@@ -23,7 +23,7 @@ The request's deadline covers writing it and waiting for the answer; each wait g
 it. A write that does not finish in time ends the session (the ssh child is killed). The request is "not
 delivered" only when the write failed with bytes still unsent, since the relay acts only on whole frames;
 when the writer cannot show that (every byte may have gone out), it is ``"unknown"``. ``close()`` ends a
-session at once, also while a request is blocked in it.
+session at once, also while a request is blocked in it or cleaning up; the child's exit is collected behind it.
 
 The host key is pinned, not trusted on first use. ``SshTarget.known_hosts`` names one known_hosts file
 that must accept exactly one key for the host, the expected one (``host_key_fingerprint``), and must hold
@@ -53,6 +53,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from recursion_core.control.client import DEFAULT_TIMEOUT_S as SOCKET_TIMEOUT_S
@@ -70,6 +71,7 @@ DEFAULT_TIMEOUT_S = SOCKET_TIMEOUT_S + 15.0
 # a setting per client (``close_grace_s``); it becomes a row of the person's settings file when that file is
 # in this tree. This is its first value, the one place it is named.
 CLOSE_GRACE_S = 5.0
+KILL_WAIT_S = 1.0  # how long a killed child gets to exit; one that could not be killed is then left behind
 STDERR_TAIL_BYTES = 4096
 STOP_METHOD = "run.stop"
 
@@ -265,6 +267,13 @@ def _kill(proc: Any) -> None:
         pass
 
 
+def _close_stream(stream: Any) -> None:
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
 def _same_id(got: object, sent: object) -> bool:
     """Whether a reply's id is the request's: of the same type and equal at every level (JSON values).
 
@@ -345,7 +354,8 @@ class SshRelayClient:
         # What the relay says this key reaches (its hello's grant: device, rights, caps); None when it gave none.
         self.grant: dict[str, Any] | None = None
         self._max_frame_bytes = max_frame_bytes
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # one request at a time, held through its cleanup; close() never waits for it
+        self._end_lock = threading.Lock()  # guards taking ``_proc``, so that exactly one thread ends the child
         # The reader cannot take the request lock while the caller waits for a reply.
         self._reply_lock = threading.Lock()
         self._in_flight = True  # the initial hello
@@ -356,6 +366,7 @@ class SshRelayClient:
         self.argv = ssh_argv(target, ssh=ssh)
         self._proc = spawn(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=0, env=env)
+        self._child = self._proc  # kept after the session ends, for a close() during the cleanup to kill
         self._reader = self._drain = None
         try:
             self._reader = threading.Thread(target=self._read_replies, args=(self._proc.stdout,),
@@ -368,13 +379,8 @@ class SshRelayClient:
         except BaseException:
             self._close_locked()
             raise
-        self.label = {
-            "transport": "ssh",
-            "host": target.host,
-            "port": target.port or 22,
-            "host_key_fingerprint": target.host_key_fingerprint,
-            "relay": hello,
-        }
+        self.label = {"transport": "ssh", "host": target.host, "port": target.port or 22,
+                      "host_key_fingerprint": target.host_key_fingerprint, "relay": hello}
 
     @property
     def closed(self) -> bool:
@@ -471,16 +477,21 @@ class SshRelayClient:
         return reply  # delivered: the daemon had it; RelayAPI reads the rest
 
     def close(self) -> None:
-        """End the session. A request blocked in it is ended too: its ssh child is killed first."""
-        if not self._lock.acquire(blocking=False):
-            proc = self._proc
-            if proc is not None:
-                _kill(proc)
-            self._lock.acquire()
+        """End the session and return at once; a thread of its own (no daemon: it outlasts an exit) collects the child.
+
+        The child is killed when a request is in progress or still cleaning up; an idle one gets the grace first.
+        """
+        proc = self._take_proc()
+        busy = self._lock.locked()  # read after the take: a request that starts from here on finds no session
+        if busy:
+            _kill(self._child)
+        if proc is None:
+            return  # whoever took it collects it
+        reaper = threading.Thread(target=self._reap, args=(proc, busy), name="remote-ssh-reaper", daemon=False)
         try:
-            self._close_locked()
-        finally:
-            self._lock.release()
+            reaper.start()
+        except RuntimeError:  # no thread to be had (the interpreter is exiting): collect it here
+            self._reap(proc, busy)
 
     def __enter__(self) -> SshRelayClient:
         return self
@@ -549,28 +560,34 @@ class SshRelayClient:
             return "write_timeout" if timed_out else error
         return "write_unknown"  # it ended on something other than an I/O failure
 
+    def _take_proc(self) -> Any:
+        """The child, for the one caller that is to end it; ``None`` for every other. The session is closed."""
+        with self._end_lock:
+            proc, self._proc = self._proc, None
+        return proc
+
     def _close_locked(self) -> int | None:
-        """End the session: close ssh's stdin (the relay sees end of input), wait, kill if it lingers."""
-        proc, self._proc = self._proc, None
-        if proc is None:
-            return None
-        try:
-            proc.stdin.close()
-        except (OSError, ValueError):
-            pass
+        """End the session and wait for its child, on the thread of the request (or handshake) that failed."""
+        proc = self._take_proc()
+        return None if proc is None else self._reap(proc)
+
+    def _reap(self, proc: Any, killed: bool = False) -> int | None:
+        """Close ssh's stdin (the relay sees end of input), wait, kill if it lingers, and release its pipes."""
+        if not killed:  # a killed child may have a write in progress: its stdin is closed after its exit
+            _close_stream(proc.stdin)
         try:
             code = proc.wait(timeout=self._grace())
         except subprocess.TimeoutExpired:
             _kill(proc)
-            code = proc.wait()
+            try:
+                code = proc.wait(timeout=KILL_WAIT_S)
+            except subprocess.TimeoutExpired:  # not killed: this thread must not hold up the interpreter's exit
+                return None  # its pipes stay open: closing one that a thread still reads can block as long
         for thread in (self._reader, self._drain):
             if thread is not None and thread.ident is not None and thread is not threading.current_thread():
                 thread.join(timeout=self._grace())
-        for stream in (proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            _close_stream(stream)
         return code
 
     def _put(self, item: tuple[str, Any]) -> bool:
@@ -626,12 +643,41 @@ def _connect_failure(err: BaseException) -> dict[str, Any]:
     return {"code": UNAVAILABLE, "delivered": False, "detail": f"connect:{detail}"}
 
 
+class _Opening:
+    """One attempt to open a session, which ``RelayAPI.close()`` can cancel at any point of it.
+
+    ``cancelled`` and ``child`` are written under ``lock``, the RelayAPI's state lock. ``check`` reads
+    ``cancelled`` without it, right before a start: releasing a lock there would let a whole close() in between.
+    """
+
+    def __init__(self, lock: Any) -> None:
+        self._lock, self.cancelled, self.child = lock, False, None
+
+    def check(self) -> None:
+        if self.cancelled:
+            raise RelayNotDelivered("session_closed")
+
+    def spawn(self, start: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Start the ssh child unless cancelled; one that was starting when the cancel came is killed here."""
+        self.check()
+        child = start(*args, **kwargs)
+        with self._lock:
+            self.child, cancelled = child, self.cancelled
+        if cancelled:
+            _kill(child)
+        return child
+
+
 class RelayAPI:
     """``call(method, params) -> dict`` over the relay, answering as ``control.client.SocketAPI`` does.
 
     ``connect()`` makes one session (default: ``SshRelayClient(target, **client_options)``). Each call
     gets a fresh session, unless ``persistent`` is set; ``run.stop`` always gets a fresh one, and does not
     wait for the shared session.
+
+    ``close()`` ends the shared session at once, also while a call is blocked in it. A persistent call that
+    began before the ``close()`` never opens another session; one made after it does. A session that call was
+    opening is cancelled: its ssh is not started, or is killed; what a ``connect`` already running returns is closed.
     """
 
     def __init__(self, target: SshTarget | None = None, *, persistent: bool = False,
@@ -641,23 +687,30 @@ class RelayAPI:
         if connect is None:
             if target is None:
                 raise ValueError("RelayAPI needs a target or a connect function")
-            connect = lambda: SshRelayClient(target, **client_options)  # noqa: E731 - one-line factory
+            run = client_options.pop("spawn", subprocess.Popen)
+            self._connect = lambda opening: SshRelayClient(target, **client_options, spawn=partial(opening.spawn, run))
         elif not callable(connect):
             raise TypeError("connect must be a function that opens a session")
+        else:
+            self._connect = lambda opening: connect()
         self.target = target
         self.label: dict[str, Any] | None = None
-        self._connect = connect
         self.grant: dict[str, Any] | None = None  # the grant the relay's hello gave the last session
         self._persistent = persistent
+        self._call_lock = threading.Lock()  # one persistent call at a time, held until it has its answer
+        self._state_lock = threading.Lock()  # guards the three fields below; never held across I/O
         self._session: Any = None
-        self._lock = threading.Lock()
+        self._opening: _Opening | None = None  # the session a persistent call is opening, for close() to cancel
+        self._closes = 0  # raised by each close(), so that a call can tell it began before one
 
     def call(self, method: str, params: dict | None = None) -> dict:
         if self._persistent and method != STOP_METHOD:
-            with self._lock:
-                return self._call_persistent(method, params)
+            with self._state_lock:
+                closes = self._closes  # before the wait for the call lock: a close() during it counts
+            with self._call_lock:
+                return self._call_persistent(method, params, closes)
         try:
-            client = self._open()
+            client = self._open(_Opening(self._state_lock))  # never cancelled: close() ends the shared one only
         except (OSError, TransportRefused) as err:
             return _connect_failure(err)
         try:
@@ -666,29 +719,55 @@ class RelayAPI:
             client.close()
 
     def close(self) -> None:
-        with self._lock:
+        with self._state_lock:
+            self._closes += 1
             session, self._session = self._session, None
+            opening, self._opening = self._opening, None
+            if opening is not None:
+                opening.cancelled = True
+        if opening is not None and opening.child is not None:
+            _kill(opening.child)  # ends its handshake; the call that was opening it collects it
         if session is not None:
-            session.close()
+            session.close()  # ends a call blocked in it, so it must not wait for the call lock
 
-    def _call_persistent(self, method: str, params: dict | None) -> dict:
+    def _call_persistent(self, method: str, params: dict | None, closes: int) -> dict:
+        closed = {"code": UNAVAILABLE, "delivered": False, "detail": "session_closed"}  # nothing was written
         for attempt in (1, 2):
-            if self._session is None:
+            with self._state_lock:
+                if self._closes != closes:
+                    return closed
+                session = self._session
+                if session is None:
+                    opening = self._opening = _Opening(self._state_lock)
+            if session is None:
                 try:
-                    self._session = self._open()
+                    session = self._open(opening)
                 except (OSError, TransportRefused) as err:
-                    return _connect_failure(err)
-            answer = self._ask(self._session, method, params)
-            if getattr(self._session, "closed", False):
-                self._session = None
+                    return closed if opening.cancelled else _connect_failure(err)
+                finally:
+                    with self._state_lock:
+                        self._opening = None
+                        if not opening.cancelled:
+                            self._session = session
+                if opening.cancelled:  # by a close() that came while this session was being opened
+                    session.close()
+                    return closed
+            answer = self._ask(session, method, params)
+            if getattr(session, "closed", False):
+                with self._state_lock:
+                    current = self._closes == closes
+                    if self._session is session:
+                        self._session = None
                 # A session that had ended while idle took nothing: open a new one and ask once more.
-                if attempt == 1 and answer.get("delivered") is False and answer.get("detail") == "session_ended":
+                if (current and attempt == 1 and answer.get("delivered") is False
+                        and answer.get("detail") == "session_ended"):
                     continue
             return answer
         return answer  # pragma: no cover - the loop always returns
 
-    def _open(self) -> Any:
-        client = self._connect()
+    def _open(self, opening: _Opening) -> Any:
+        opening.check()
+        client = self._connect(opening)
         self.label = getattr(client, "label", None)
         self.grant = getattr(client, "grant", None)
         return client

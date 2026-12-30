@@ -79,9 +79,16 @@ so nothing was carried out as asked.
 | `delivered: "unknown"` | the request may have been written whole and no complete answer came back: read the run's status before retrying |
 
 The request's deadline covers both writing it and waiting for the answer (each wait gets only what is
-left of it). `SshRelayClient.close()` ends its session at once, also while a request is blocked in it.
-`RelayAPI.close()` ends only the shared session of `persistent=True`, after a call in it has returned;
-the session of a call of its own ends when that call returns.
+left of it). `SshRelayClient.close()` ends its session at once, also while a request is blocked in it or is
+cleaning up after a failure: the ssh child is then killed (an idle one first gets `close_grace_s` to leave),
+and its exit is collected behind the caller. That wait is bounded too: a child that cannot be killed is
+left behind, and does not hold up the interpreter's exit.
+`RelayAPI.close()` detaches and closes only the shared session of `persistent=True`, also at once: it
+does not wait behind a persistent call in progress. A call begun before it keeps no new session: a start
+still pending is cancelled, and that call answers `session_closed`. `close()` does not wait for a start
+that is already past its last check before the spawn (or `connect`): that ssh may still start after
+`close()` has returned, and is then torn down at once, unused, with the same `session_closed`.
+The session of a call of its own ends when that call returns.
 
 A Stop never waits behind another call: each call gets a fresh SSH session, as the socket client
 makes one connection per call. With `persistent=True` ordinary calls share one session and `run.stop`

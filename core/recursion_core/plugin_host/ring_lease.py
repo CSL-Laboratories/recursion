@@ -19,7 +19,9 @@ source that raises) leaves the commit word at 0 and W where it was, so no reader
 
 Reading a frame takes a lease. ``lease`` checks the slot header and the commit word, computes the CRC32
 over the shared bytes in place, and returns a read-only ``memoryview`` of exactly the frame: no byte of
-it is copied. The slot stays pinned until ``release``; a producer never writes a pinned slot. This
+it is copied. The slot stays pinned until ``release``; a producer never writes a pinned slot.
+``release`` raises ``BufferError``, and the lease stays held, while a slice, cast or other view taken from
+``data`` is alive, since that view would show the slot's next frame: release the view, then the lease. This
 differs from ``Ring.take``, which copies first and checks the copy: a lease is for a producer the reader
 trusts not to write a pinned slot (this process, or a worker that keeps the pin rule), and its CRC shows
 damage at the moment of the check, not after. Use ``Ring.take`` when the peer is not trusted.
@@ -37,7 +39,9 @@ with the GIL on or off.
 
 ``SlabPool`` is a generation-tagged slab allocator: ``alloc`` gives ``(slot_id, generation)``, and
 ``free`` refuses a generation that is not the slab's current one, so a stale handle never frees a slab
-someone else holds now.
+someone else holds now. A slab is zeroed as it is given back, so its next holder never reads the last one's
+bytes. A queue slot is not zeroed: its bytes stay what ``Ring`` leaves there, and a lease shows only the
+bytes of its own frame.
 
 Standard library only; nothing here opens a file, a socket or a process.
 """
@@ -132,17 +136,35 @@ def _byte_view(buffer, *, writable: bool) -> memoryview:
     return view
 
 
+class _Frame:
+    """Exports one frame's bytes (PEP 688), so that every view of them counts as an export of ``held``.
+
+    A slice of a plain memoryview exports the ring's buffer itself, where it cannot be told from the ring's
+    own view. A slice of a view of this object keeps ``held`` exported instead, and ``held.release()``
+    raises ``BufferError`` until the last such view is gone.
+    """
+
+    __slots__ = ("_held",)
+
+    def __init__(self, held: memoryview) -> None:
+        self._held = held
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return self._held
+
+
 class Lease:
     """One frame held in place: ``data`` is a read-only view of its bytes until the ring releases it."""
 
-    __slots__ = ("seq", "generation", "_raw", "_data", "_ring", "_live", "_length")
+    __slots__ = ("seq", "generation", "_raw", "_held", "_data", "_ring", "_live", "_length")
 
     def __init__(self, ring, seq: int, generation: int, raw: memoryview) -> None:
         self.seq = seq
         self.generation = generation
         self._raw = raw
         self._length = raw.nbytes
-        self._data = raw.toreadonly()
+        self._held = raw.toreadonly()
+        self._data = memoryview(_Frame(self._held))
         self._ring = ring
         self._live = True
 
@@ -156,6 +178,16 @@ class Lease:
 
     def __len__(self) -> int:
         return self._length if self._live else 0
+
+    def _let_go(self) -> None:
+        """Release every view of the frame, or raise ``BufferError`` and leave ``data`` readable."""
+        self._data.release()
+        try:
+            self._held.release()
+        except BufferError:
+            self._data = memoryview(_Frame(self._held))
+            raise BufferError("a view taken from the lease's data is still alive; release it first") from None
+        self._raw.release()
 
     def __copy__(self):
         raise TypeError("a frame lease cannot be copied")
@@ -448,7 +480,10 @@ class LeasedRing:
         return lease
 
     def release(self, lease) -> None:
-        """Let go of a lease; once every earlier frame is released too, its slot is free for a producer."""
+        """Let go of a lease; once every earlier frame is released too, its slot is free for a producer.
+
+        Raises ``BufferError``, with the lease still held, while a view taken from ``lease.data`` is alive.
+        """
         with self._lock:
             if type(lease) is not Lease or lease._ring is not self:
                 raise Refused("bad_lease", "the lease is not one this endpoint gave")
@@ -465,8 +500,7 @@ class LeasedRing:
         seq, generation = held
         slot = seq % self.slots
         stale_gen = self._owns_epoch() and self._count(self._gen_at, slot) != generation
-        lease._data.release()
-        lease._raw.release()
+        lease._let_go()
         lease._live = False
         del self._active[lease]
         self._leases -= 1
@@ -593,6 +627,8 @@ class SlabPool:
     def _return_slot(self, slot_id):
         if self._pins[slot_id] or self._has_live_view(slot_id):
             raise Refused("E_LEASE_STALE_EPOCH", "slab still has readers")
+        slab = self._slabs[slot_id]
+        slab[:] = bytes(len(slab))  # while still held: a failure here leaves the slab with its holder
         self._generations[slot_id] += 1
         self._held[slot_id] = False
         self._free.append(slot_id)

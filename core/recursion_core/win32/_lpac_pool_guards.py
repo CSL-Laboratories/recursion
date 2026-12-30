@@ -6,7 +6,8 @@ import math
 import os
 import threading
 from contextlib import ExitStack
-from pathlib import PureWindowsPath
+
+from recursion_core.win32.paths import Win32Refused, is_canonical_sid, normalize_windows_path
 
 CWF_CREATE_ONLY = 0x00000001
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
@@ -35,6 +36,7 @@ WORKER_FLAGS = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_
 ALL_APP_PACKAGES_SID = "S-1-15-2-1"
 ALL_RESTRICTED_APP_PACKAGES_SID = "S-1-15-2-2"
 MAXIMUM_ALLOWED = 0x02000000
+REQUEST_MAX = 65536
 _NATIVE_LOCK = threading.Lock()
 
 
@@ -55,7 +57,7 @@ def _finite_float(token: str) -> float:
 def _window_station_name(slot) -> str:
     name = slot.winsta_name
     if name is not None:
-        if (not isinstance(name, str) or not name.strip() or len(name) > 240
+        if (type(name) is not str or not name.strip() or len(name) > 240
                 or any(ch in "\\/" or ord(ch) < 0x20 for ch in name)):
             raise ValueError("invalid window station name")
         return name
@@ -64,10 +66,52 @@ def _window_station_name(slot) -> str:
 
 
 def _limits(flags, required):
-    if (flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
+    if (type(flags) is not int or not 0 <= flags <= 0xFFFFFFFF
+            or flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
             or flags & required != required):
         raise LpacRefused("E_LPAC_JOB_BREAKAWAY")
     return flags
+
+
+def _seconds(value, *, zero: bool) -> bool:
+    """True for an exact ``int`` or ``float`` a lock can wait for. A NaN is not: ``wait_for`` never ends on one."""
+    return ((type(value) is int or type(value) is float) and 0 <= value <= threading.TIMEOUT_MAX
+            and (zero or value > 0))
+
+
+def _sid_under(sid, prefix: str) -> bool:
+    """True for a SID below ``prefix``, in the one spelling that Windows does not read as another SID."""
+    return is_canonical_sid(sid) and sid.startswith(prefix)
+
+
+def _request(argv) -> bytes:
+    import json
+    return json.dumps({"argv": argv}, allow_nan=False).encode() + b"\n"
+
+
+def _command(argv) -> tuple:
+    """``argv`` as a tuple that one request line can carry. Refused here, a bad call costs no worker."""
+    if isinstance(argv, (str, bytes, bytearray)):
+        raise ValueError("invalid command argv")
+    try:
+        argv = tuple(argv)
+        size = len(_request(argv))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("invalid command argv") from exc
+    if size > REQUEST_MAX:
+        raise ValueError("invalid command argv")
+    return argv
+
+
+def _worker_executable(argv) -> str:
+    """The local, normalized path of the worker. A NUL in an argument would end the command line there."""
+    try:
+        executable = normalize_windows_path(argv[0] if argv else "")
+    except Win32Refused:
+        raise LpacRefused("E_LPAC_PLATFORM", "absolute worker executable required") from None
+    if any(type(arg) is not str or "\0" in arg for arg in argv):
+        raise LpacRefused("E_LPAC_PLATFORM", "invalid worker argument")
+    return executable
 
 
 class Win32LpacBackendBase:
@@ -145,6 +189,9 @@ class Win32LpacBackendBase:
         """
         c, u = self.c, self.u
         ws_name = _window_station_name(slot)
+        # The SID goes into the SDDL as text. An empty one makes no ACE there: the conversion refuses it.
+        if slot.appcontainer_sid and not _sid_under(slot.appcontainer_sid, "S-1-15-2-"):
+            raise LpacRefused("E_LPAC_PLATFORM", "invalid package SID")
 
         class SECURITY_ATTRIBUTES(c.Structure):
             _fields_ = [("length", c.c_uint), ("sd", c.c_void_p), ("inherit", c.c_int)]
@@ -219,8 +266,7 @@ class Win32LpacBackendBase:
         return buf, values
 
     def launch(self, slot, attributes, flags):
-        if not self._argv or type(self._argv[0]) is not str or not PureWindowsPath(self._argv[0]).is_absolute():
-            raise LpacRefused("E_LPAC_PLATFORM", "absolute worker executable required")
+        executable = _worker_executable(self._argv)
         import msvcrt
         import subprocess
         c, k = self.c, self.k
@@ -251,8 +297,8 @@ class Win32LpacBackendBase:
             si.stdin, si.stdout, si.stderr, si.attrs = *handles, handles[1], c.cast(c.byref(buf), ptr)
             cmd = c.create_unicode_buffer(subprocess.list2cmdline(self._argv))
             env = c.create_unicode_buffer("SystemRoot=" + os.environ["SystemRoot"] + "\0")
-            self._ok(k.CreateProcessW(self._argv[0], cmd, None, None, True, flags, env,
-                                      os.path.dirname(self._argv[0]), c.byref(si), c.byref(pi)))
+            self._ok(k.CreateProcessW(executable, cmd, None, None, True, flags, env,
+                                      os.path.dirname(executable), c.byref(si), c.byref(pi)))
             parent.callback(k.CloseHandle, ptr(pi.process))
             parent.callback(k.CloseHandle, ptr(pi.thread))
             parent.callback(k.TerminateProcess, ptr(pi.process), 1)
@@ -311,7 +357,7 @@ class Win32LpacBackendBase:
 
     def dispatch(self, slot, argv):
         import json
-        data = json.dumps({"argv": argv}, allow_nan=False).encode() + b"\n"
+        data = _request(argv)
         with ExitStack() as pipes:
             # Own both descriptors during I/O so a concurrent abort cannot recycle them.
             with self._lock:
@@ -321,12 +367,15 @@ class Win32LpacBackendBase:
                 incoming = os.dup(recv)
                 pipes.callback(os.close, incoming)
             stream = pipes.enter_context(os.fdopen(incoming, "rb", closefd=False))
-            if len(data) > 65536 or os.write(output, data) != len(data):
+            if len(data) > REQUEST_MAX or os.write(output, data) != len(data):
                 raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             reply = stream.readline(65537)
         if len(reply) > 65536 or not reply.endswith(b"\n"):
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
-        return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float)
+        try:
+            return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float)
+        except (ValueError, RecursionError) as exc:
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED", "malformed worker reply") from exc
 
     def terminate_process(self, slot):
         self._ok(self.k.TerminateProcess(self.c.c_void_p(slot.worker_handle), 1))
@@ -358,9 +407,11 @@ class Win32LpacBackendBase:
             self._ok(close(self.c.c_void_p(handle)))
 
         # Register in reverse so every job precedes its desktop and station, pool last.
+        # While the pool job stays open another slot still runs: only the profiles of these slots go.
+        closing = {slot.appcontainer_name for slot in slots}
         with ExitStack() as cleanup:
             with self._lock:
-                profiles = list(self._created_profiles)
+                profiles = [name for name in self._created_profiles if pool_job or not slots or name in closing]
             if profiles and self.env is not None and hasattr(self.env, "DeleteAppContainerProfile"):
                 for name in reversed(profiles):
                     cleanup.callback(self._delete_profile, name)

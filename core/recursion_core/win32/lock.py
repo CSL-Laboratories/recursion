@@ -18,12 +18,20 @@ another path stand for it), and must be on a local, non-removable volume
 (``volume_not_local``: a byte lock on a network share is not one this machine
 keeps). Then a DACL that is not user-only is replaced through the handle (the
 DACL only, never the owner) and read back, and the lock is taken on a second
-handle opened from the first, never from the path. An exception or a
-cancellation after the open releases every handle taken.
+handle opened from the first, never from the path. The link count is read once
+more under the lock: until then the file could still be linked or deleted. An
+exception or a cancellation after the open releases every handle taken.
+
+One ``UserLock`` runs one call at a time. A call made from inside another one on
+the same thread (a signal handler, a finalizer) cannot wait for it: ``acquire``
+and ``verify_held`` are refused ``already_running``, and ``release`` takes effect
+when the outer call ends, which is then refused ``already_running`` as well.
 """
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from recursion_core.win32.paths import (
     SharingViolation,
@@ -42,7 +50,9 @@ LOCK_NAME = "recursion-daemon.lock"
 class UserLock:
     def __init__(self, api: object) -> None:
         self._api = api
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._busy = False                 # a call runs; read under _lock, so only its own thread can see True
+        self._release_after = False
         self._real: object | None = None   # the backend that took the lock; release gives it back there
         self._handle: object | None = None
         self.path: str | None = None
@@ -50,8 +60,24 @@ class UserLock:
         self.owner: str | None = None
         self.state_repaired: bool = False
 
-    def acquire(self) -> UserLock:
+    @contextmanager
+    def _one_call(self) -> Iterator[None]:
         with self._lock:
+            if self._busy:
+                raise Win32Refused("already_running")
+            self._busy = True
+            try:
+                yield
+            finally:
+                self._busy = False
+                released, self._release_after = self._release_after, False
+                if released:
+                    self._release()
+            if released:
+                raise Win32Refused("already_running")
+
+    def acquire(self) -> UserLock:
+        with self._one_call():
             if self._handle is not None:
                 raise Win32Refused("already_running")
             real = backend(self._api)
@@ -64,7 +90,7 @@ class UserLock:
         """Take the lock inside an already-verified ``folder`` handle (always releases ``folder``)."""
         handed_off = False
         try:
-            with self._lock:
+            with self._one_call():
                 handed_off = True
                 return self._acquire_in_state_dir(real, state, folder, state_repaired)
         finally:
@@ -100,6 +126,8 @@ class UserLock:
                 held = real.lock(opened)
             except SharingViolation:
                 raise Win32Refused("already_running") from None
+            if real.links(held) != 1:
+                raise Win32Refused("lock_hard_linked")
             path = _join(state, LOCK_NAME)
             temporary, opened = opened, None
             real.release_handle(temporary)
@@ -119,7 +147,7 @@ class UserLock:
 
     def verify_held(self) -> None:
         """Re-verify owner, link count, local volume, and protected DACL on the live held handle."""
-        with self._lock:
+        with self._one_call():
             self._verify_held()
 
     def _verify_held(self) -> None:
@@ -142,10 +170,16 @@ class UserLock:
 
     def release(self) -> None:
         with self._lock:
-            handle, real = self._handle, self._real
-            self._handle = self._real = None
-            if handle is not None:
-                real.release_handle(handle)
+            if self._busy:
+                self._release_after = True
+            else:
+                self._release()
+
+    def _release(self) -> None:
+        handle, real = self._handle, self._real
+        self._handle = self._real = None
+        if handle is not None:
+            real.release_handle(handle)
 
     def __enter__(self) -> UserLock:
         return self.acquire()

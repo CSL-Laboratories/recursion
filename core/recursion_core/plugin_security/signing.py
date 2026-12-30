@@ -352,10 +352,12 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
 
     A missing or refused backend refuses instead of answering, because "unknown" must not read as
     either valid or merely unsigned. A message that is not bytes raises ``TypeError``, as pyca does,
-    on every backend: never a verdict on a non-message.
+    on every backend: never a verdict on a non-message. So does a subclass, whose own ``__bytes__``
+    could hand the verifier other bytes than the ones it holds.
     """
     raw_key = parse_public_key(hex_key)
-    if not isinstance(message, (bytes, bytearray, memoryview)):
+    kind = type(message)
+    if not (kind is bytes or kind is bytearray or kind is memoryview):
         raise TypeError("message must be bytes")
     if type(hex_signature) is not str or not _HEX128.fullmatch(hex_signature):
         return False
@@ -373,8 +375,8 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
         cache_key = (found.verify, raw_key, raw_sig, msg_bytes)
         if _VERIFY_CACHE.get(cache_key) is True:
             return True
-    ok = found.verify(raw_key, raw_sig, msg_bytes)
-    if ok is True and cacheable:
+    ok = found.verify(raw_key, raw_sig, msg_bytes) is True  # a backend's truthy non-answer is not a yes
+    if ok and cacheable:
         with _lock:
             if cache_key not in _VERIFY_CACHE and len(_VERIFY_CACHE) >= _CACHE_MAX:
                 _VERIFY_CACHE.pop(next(iter(_VERIFY_CACHE)))

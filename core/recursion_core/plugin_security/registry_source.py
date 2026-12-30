@@ -105,9 +105,15 @@ _FROM_SOURCE = {
 
 
 def printable(text: str) -> str:
-    """``text`` with every character that is not printable written as an escape, so no line can be forged."""
-    return "".join(char if char.isprintable() else
-                   (f"\\x{ord(char):02x}" if ord(char) < 0x100 else f"\\u{ord(char):04x}") for char in str(text))
+    """``text`` with every character that is not printable written as an escape, so no line can be forged.
+
+    Each escape has its one width (``\\x`` two digits, ``\\u`` four, ``\\U`` eight), so none runs into the text after it.
+    """
+    return "".join(char if char.isprintable() else _escape(ord(char)) for char in str(text))
+
+
+def _escape(code: int) -> str:
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"
 
 
 # The marks a sentence of the registry's own reason may already end with; a full stop is added after no other.
@@ -126,9 +132,9 @@ def shown_lines(result: dict, *, status_only: bool = False) -> list:
     ``status_only`` keeps only the status line (the install of a registry folder prints no label lines yet).
     """
     lines = [] if status_only else [
-        f"Registry label: {result.get('registry_label')} (a label, not a gate).",
+        f"Registry label: {printable(result.get('registry_label'))} (a label, not a gate).",
         "Requested permissions (requested by the release, not enforced by this install): "
-        + (", ".join(result.get("requested_permissions") or ()) or "none") + "."]
+        + (", ".join(map(printable, result.get("requested_permissions") or ())) or "none") + "."]
     if result.get("status") in ("deprecated", "withdrawn"):
         lines.append(f"This release is {result['status']}: {_reason_sentence(result.get('status_reason'))}")
     return lines
@@ -161,10 +167,13 @@ def split_registry(value: object) -> tuple[str, str, str | None]:
     ``kind`` is ``pinned`` for ``<address>@<full commit>`` and ``folder`` for a folder on disk. An address
     with a scheme or a ``git@`` form and no full commit, and an ``@`` followed by anything but a full
     commit, refuse ``registry_commit_refused``. A folder on disk named by its path (starting ``/``, ``./``
-    or ``../``) whose ``@`` is followed by no full commit is that folder.
+    or ``../``) whose ``@`` is followed by no full commit is that folder. A text with a NUL names nothing on any
+    disk and refuses ``registry_address_refused``.
     """
     if type(value) is not str or not value:
         raise _refused("registry_not_named")
+    if "\x00" in value:
+        raise _refused("registry_address_refused", given=value)
     head, sep, tail = value.rpartition("@")
     networked = "://" in value or value.lower().startswith("git@")
     if sep and head and tail and "/" not in tail and ":" not in tail:

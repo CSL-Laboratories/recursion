@@ -81,7 +81,8 @@ class NetworkFirstUses:
 
     In memory only. ``(plugin_id, destination) in record`` says whether that plugin's first
     use of that destination was approved; ``destination in record`` says whether any
-    plugin's was.
+    plugin's was. Only plain text names either: a ``str`` subclass answers ``==`` and ``hash``
+    itself, and could stand for another plugin's pair, so it is in no record.
     """
 
     def __init__(self) -> None:
@@ -89,12 +90,19 @@ class NetworkFirstUses:
         self._seen: set[tuple[str, str]] = set()
 
     def __contains__(self, key: object) -> bool:
+        pair = type(key) is tuple
+        if pair and not (len(key) == 2 and type(key[0]) is str and type(key[1]) is str):
+            return False
+        if not pair and type(key) is not str:
+            return False
         with self._lock:
-            if type(key) is tuple:
+            if pair:
                 return key in self._seen
             return any(destination == key for _, destination in self._seen)
 
     def record(self, plugin_id: str, destination: str) -> None:
+        if type(plugin_id) is not str or type(destination) is not str:
+            raise TypeError("plugin_id and destination must be str")
         with self._lock:
             self._seen.add((plugin_id, destination))
 
@@ -102,9 +110,9 @@ class NetworkFirstUses:
 def _check(origin: object, handle: object, target: object, lifted: object) -> str:
     if origin is None:
         origin = "unknown"
-    if origin not in ORIGINS:
+    if type(origin) is not str or origin not in ORIGINS:  # exact: a subclass could say it equals "person"
         raise ValueError("origin must be 'person', 'model', 'unknown' or None")
-    if handle not in HANDLES:
+    if type(handle) is not str or handle not in HANDLES:
         raise ValueError("handle must be 'credential', 'network' or 'process'")
     if type(target) is not str or not target:
         raise TypeError("target must be a non-empty str")
@@ -121,7 +129,7 @@ def decide(origin: str | None, handle: str, target: str, *, lifted: bool = False
         return GO
     if lifted:
         return GO
-    if handle == "network" and plugin_id is not None and (plugin_id, target) in first_uses:
+    if handle == "network" and type(plugin_id) is str and (plugin_id, target) in first_uses:
         return GO
     return ASK
 

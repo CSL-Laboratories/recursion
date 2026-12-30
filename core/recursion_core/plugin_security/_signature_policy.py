@@ -34,6 +34,14 @@ ALLOW_MISSING = "allow_missing"
 REQUIRE_SIGNED = "require_signed"
 SIGNATURE_POLICIES = frozenset({CLASSIFY_ONLY, ALLOW_MISSING, REQUIRE_SIGNED})
 
+# The most bytes a ``manifest.sig`` holds: the figure every reader of the file has (registry.MAX_SIGNATURE_BYTES).
+_MAX_SIGNATURE_BYTES = 4096
+
+# The verdicts ``TrustStore.classify()`` gives, closed: one it does not give is malformed, never accepted.
+_SIGNED_REASON = "signature_valid_trusted_key"
+# What may stand beside an absent signature: the verifier's two answers for one, and the word a host uses for it.
+_ABSENT_REASONS = frozenset({"signature_invalid", "signer_not_on_trusted_list", "signature_missing"})
+
 # Reasons no policy that executes code accepts, signature file or not: the developer key
 # itself is revoked, or its ID names a different trusted key.
 _ALWAYS_REFUSED_REASONS = frozenset({"signer_key_revoked", "signer_key_id_collision"})
@@ -41,8 +49,10 @@ _ALWAYS_REFUSED_REASONS = frozenset({"signer_key_revoked", "signer_key_id_collis
 
 def validate_signature_policy(policy: str) -> str:
     """Return ``policy`` when it is one of ``SIGNATURE_POLICIES``; fail closed otherwise."""
-    if type(policy) is not str or policy not in SIGNATURE_POLICIES:
-        raise ValueError(f"unknown signature policy: {policy!r}")
+    if type(policy) is not str:  # not shown: its own repr would run here
+        raise ValueError("unknown signature policy: not a string")
+    if policy not in SIGNATURE_POLICIES:
+        raise ValueError(f"unknown signature policy: {policy[:64]!r}")
     return policy
 
 
@@ -52,13 +62,15 @@ def decode_signature_bytes(raw: bytes | None, *, label: str = "") -> str | None:
     The bytes must be ASCII. At most one trailing ``\\r\\n`` or ``\\n`` is removed; nothing
     else is normalised, so stray spaces, extra newlines or uppercase hex reach the verifier
     and are rejected there. A present file that is empty or only whitespace is not absence:
-    it is ``signature_invalid``.
+    it is ``signature_invalid``, as is one of more than ``_MAX_SIGNATURE_BYTES``.
     """
     if raw is None:
         return None
     prefix = f"{label}: " if label else ""
     if type(raw) is not bytes and type(raw) is not bytearray:  # a subclass's ``__bytes__`` can give other bytes
         raise Refused("signature_invalid", prefix + "signature is not bytes")
+    if len(raw) > _MAX_SIGNATURE_BYTES:
+        raise Refused("signature_invalid", prefix + "signature is too long")
     try:
         text = bytes(raw).decode("ascii")
     except UnicodeDecodeError:
@@ -79,7 +91,10 @@ def enforce_signature_policy(*, policy: str, signature_present: bool, trust_stat
     ``signature_missing`` when ``REQUIRE_SIGNED`` meets no signature; ``signature_invalid``
     (the verifier's reason in the detail) for every other refusal, a verdict that is not an
     exact ``bool`` and two exact ``str`` among them: a ``str`` subclass with its own hash is
-    missed by the set of refused reasons. ``CLASSIFY_ONLY`` never refuses.
+    missed by the set of refused reasons. A verdict the verifier never gives is malformed too: a
+    trust state other than ``signed`` and ``unsigned``, ``signed`` with no signature or with any
+    reason but the valid one, and an absent signature with an unknown reason. ``CLASSIFY_ONLY``
+    never refuses.
     """
     validate_signature_policy(policy)
     if policy == CLASSIFY_ONLY:
@@ -90,14 +105,14 @@ def enforce_signature_policy(*, policy: str, signature_present: bool, trust_stat
 
     if type(signature_present) is not bool or type(trust_state) is not str or type(reason) is not str:
         raise Refused("signature_invalid", _detail("the verifier's verdict is malformed"))
+    signed = trust_state == "signed"
     if policy == REQUIRE_SIGNED and not signature_present:
         raise Refused("signature_missing", _detail("manifest.sig is required"))
     if reason in _ALWAYS_REFUSED_REASONS:
         raise Refused("signature_invalid", _detail(reason))
-    if policy == REQUIRE_SIGNED:
-        if trust_state != "signed":
-            raise Refused("signature_invalid", _detail(reason))
-        return
-    # ALLOW_MISSING
-    if signature_present and trust_state != "signed":
+    if ((not signed and trust_state != "unsigned") or (signed and (not signature_present or reason != _SIGNED_REASON))
+            or (not signature_present and reason not in _ABSENT_REASONS)):
+        raise Refused("signature_invalid", _detail("the verifier's verdict is malformed"))
+    # Under REQUIRE_SIGNED a signature is present by now; ALLOW_MISSING lets only its absence through.
+    if signature_present and not signed:
         raise Refused("signature_invalid", _detail(reason))

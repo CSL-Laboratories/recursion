@@ -572,6 +572,7 @@ _ROOT_CTX_MAP = {
 }
 _ELEM_CTX_MAP = {"assumptions": "assumption", "options": "option", "gain_cost": "gain_cost_item", "data": "data"}
 _HEM05_MAX_ROWS = 4096
+_SCAN_CACHE_MAX = 512
 NARRATION_LABEL = "agent narration (unverified)"
 
 
@@ -613,11 +614,18 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
     if isinstance(payload, Mapping): root_ctx = "root"
     elif options and isinstance(payload, Collection) and not isinstance(payload, (str, bytes, bytearray)): root_ctx = "options"
     else: root_ctx = "strict"
-    pending, seen = [(payload, root_ctx)], set()
+    pending, seen, clean = [(payload, root_ctx)], set(), set()
+    def banned(text) -> bool:
+        # Per-call memo of clean scans, a pure function of the text. Callers apply context exemptions first.
+        # Exact str only: a subclass can override __hash__/__eq__ and impersonate a clean entry.
+        if (exact := type(text) is str) and text in clean: return False
+        if _has_banned_affordance_text(text): return True
+        if exact and len(clean) < _SCAN_CACHE_MAX: clean.add(text)
+        return False
     while pending:
         node, ctx = pending.pop()
         if isinstance(node, str):
-            if ctx != "data" and _has_banned_affordance_text(node): _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
+            if ctx != "data" and banned(node): _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
         elif isinstance(node, Mapping):
             if (marker := (id(node), ctx)) in seen: continue
             seen.add(marker)
@@ -625,7 +633,7 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
             for k, v in node.items():
                 if options and re.search("narration|prose", str(k), re.I): _check(False, "E_EFFECT_CARD_NARRATION_FORGED", on_plane_b, "option narration")
                 if isinstance(k, str):
-                    if _has_banned_affordance_text(k): _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
+                    if banned(k): _check(False, "E_CARD_BANNED_AFFORDANCE", on_plane_b, "card field")
                     k_low = k.casefold()
                 else: pending.append((k, "strict")); k_low = ""
                 if ctx == "data": child_ctx = "data"

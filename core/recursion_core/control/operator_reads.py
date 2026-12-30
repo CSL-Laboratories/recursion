@@ -104,7 +104,6 @@ _ERRORS = {
 CODES = frozenset({OK, CONTROL_API_UNAVAILABLE, *_ERRORS})
 
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
-_SCALARS = (str, int, float, bool, type(None))
 _SOURCE_KEYS = frozenset({"venue", "rows", "stale", "unreconciled", "empty_reason", "extra"})
 _COMMAND_MAX = 128
 
@@ -197,9 +196,11 @@ def _row(index: int, row: object, venue: str) -> dict:
     for key, value in row.items():
         if type(key) is not str or _KEY.fullmatch(key) is None:
             raise _Refused(ROW_INVALID, f"row {index}: key")
-        if type(value) not in _SCALARS:
+        # By identity: ``in`` or ``==`` on types would ask the value's own metaclass for equality.
+        kind = type(value)
+        if not (kind is str or kind is int or kind is float or kind is bool or value is None):
             raise _Refused(ROW_INVALID, f"row {index}: value_type")
-        if type(value) is float and not math.isfinite(value):
+        if kind is float and not math.isfinite(value):
             raise _Refused(ROW_INVALID, f"row {index}: non_finite")
         out[key] = value
     if "venue" in out and out["venue"] != venue:
@@ -264,7 +265,7 @@ class OperatorReads:
             now = self._clock()
         except Exception:  # noqa: BLE001
             return None
-        return float(now) if type(now) in (int, float) and math.isfinite(now) else None
+        return float(now) if (type(now) is int or type(now) is float) and math.isfinite(now) else None
 
     def _call(self, method: object, params: object) -> dict:
         read = METHODS.get(method) if type(method) is str else None
@@ -286,7 +287,7 @@ class OperatorReads:
         if type(venue) is not str or venue not in VENUES:
             raise _Refused(VENUE_REFUSED, "source venue")
         rows = answer.get("rows")
-        if type(rows) not in (list, tuple):
+        if type(rows) is not list and type(rows) is not tuple:
             raise _Refused(SOURCE_INVALID, "rows")
         result: dict = {read: [_row(i, row, venue) for i, row in enumerate(rows)]}
         extra = answer.get("extra", {})

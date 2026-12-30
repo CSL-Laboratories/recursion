@@ -69,7 +69,9 @@ revoked (round 6, DeepSeek 7).
 
 FAILED CHECKS are counted per peer (``FailedAuthLimit``): after ``max_failures`` failed checks within
 ``window_s`` seconds the peer is refused, valid token or not, until the window has passed. Every failed
-check is logged with the peer and the reason, never the token. A store whose file can no longer be read
+check is logged with the peer and the reason, never the token. The check that the peer is not refused,
+the token's own check and the count of a failure are one step under the locks, so concurrent checks never
+get more than ``max_failures`` answers about a token. A store whose file can no longer be read
 refuses every token (``store_unavailable``), which is not counted against the peer. All refusals are
 ``scope_refused`` with
 a detail (``CredentialRefused``), the method table's existing code.
@@ -243,7 +245,7 @@ class FailedAuthLimit:
             raise ValueError("max_failures, window_s and max_peers must be positive")
         self._max, self._window = int(max_failures), float(window_s)
         self._max_peers, self._clock = int(max_peers), clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()   # reentrant: ``CredentialStore.verify`` holds it from its check to its count
         self._failures: collections.OrderedDict[Hashable, collections.deque] = collections.OrderedDict()
 
     def _recent(self, peer: Hashable, now: float) -> collections.deque | None:
@@ -694,14 +696,16 @@ class CredentialStore:
         """The live grant ``token`` names, or ``CredentialRefused``. Failed checks count against ``peer``."""
 
         _peer_key(peer)   # failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise)
-        if self._limit.blocked(peer):
-            log.warning("credential check refused for peer %r: too many failed checks", peer)
-            raise CredentialRefused("auth_rate_limited")
-        reason = None
-        if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
-            reason = "token_malformed"
-        else:
-            with self._lock:
+        if self._limit.blocked(peer):   # refused without waiting for the store's lock
+            self._refuse_limited(peer)
+        # Asked again under the hold that also counts a failure: threads that all passed the check above would
+        # each have had an answer with one attempt left. The store's lock is always taken before the limit's.
+        with self._lock, self._limit._lock:
+            if self._limit.blocked(peer):
+                self._refuse_limited(peer)
+            if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
+                reason = "token_malformed"
+            else:
                 try:
                     self._refresh()
                 except CredentialStoreError as exc:   # not the peer's failure: not counted against it
@@ -722,10 +726,15 @@ class CredentialStore:
                     if not expired:
                         return self._credential(record)
                     reason = "token_expired"
-        now_limited = self._limit.failed(peer)
+            now_limited = self._limit.failed(peer)
         log.warning("credential check failed for peer %r: %s%s", peer, reason,
                     "; the peer is now refused for a while" if now_limited else "")
         raise CredentialRefused(reason)
+
+    @staticmethod
+    def _refuse_limited(peer: Hashable) -> None:
+        log.warning("credential check refused for peer %r: too many failed checks", peer)
+        raise CredentialRefused("auth_rate_limited")
 
     def grant_scopes(self, token_id: object, kind: object, principal_id: object) -> frozenset[str]:
         """The scopes of the one grant ``token_id``, NOW: nothing unless it exists, is live (not revoked, not

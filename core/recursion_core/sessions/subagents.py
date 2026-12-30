@@ -10,12 +10,14 @@ from __future__ import annotations
 import copy
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
+from recursion_core.sessions._session_budgets import session_page, status_reply, turn_view
 from recursion_core.sessions.store import (
     MAX_THREAD_INBOX,
     SESSION_STATUSES,
@@ -85,7 +87,8 @@ class CrossFamilyOrchestrator:
         self._route_policy = route_policy
         self._clock, self._monotonic = clock, monotonic
         self._turn_locks_guard = threading.Lock()
-        self._turn_locks: dict[str, threading.Lock] = {}
+        # A lock lives while a turn holds or awaits it, so finished sessions leave nothing here.
+        self._turn_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 
     def _turn_lock(self, sid: str) -> threading.Lock:
         with self._turn_locks_guard:
@@ -213,18 +216,22 @@ class CrossFamilyOrchestrator:
             metadata = data.get("metadata")
             if metadata is not None and not isinstance(metadata, Mapping):
                 raise SessionError("request_invalid", "metadata")
+            # Read before any wait below: a Stop from here on refuses this turn, on an ended session too.
+            stop_gen = self.store.stop_generation(session_id)
             self.refresh(session_id if type(session_id) is str else None)
-            meta = dict(metadata) if metadata is not None else {}
+            meta = dict(metadata) if metadata is not None else None
+            launch_meta: dict[str, Any] = {}
             if type(session_id) is not str or not session_id:
-                rec, turn = self.store.record_turn(session_id, prompt, expected_revision=expected_revision, metadata=meta or None)
-                return {"code": "ok", "session": rec.to_dict(), "turn": turn}
+                raise SessionError("request_invalid", "session_id")
             if self.store.get_session(session_id) is None:
                 return {"code": "session_unknown", "detail": session_id}
             with self._turn_lock(session_id):
                 run_id, ses_preview, commit_fn, abort_fn = None, None, None, None
                 turn_unconfirmed, unconfirmed_detail = False, None
                 if self._turn_starter is not None:
-                    ses_preview = self.store.preview_turn(session_id, prompt, expected_revision=expected_revision)
+                    ses_preview = self.store.preview_turn(
+                        session_id, prompt, expected_revision=expected_revision, metadata=meta, expected_stop_gen=stop_gen,
+                    )
                     client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
                     try:
                         launched = self._turn_starter({
@@ -240,17 +247,18 @@ class CrossFamilyOrchestrator:
                     rid = launched.get("run_id")
                     if type(rid) is str and rid:
                         run_id = rid
-                        meta["run_id"] = rid
+                        launch_meta["run_id"] = rid
                     if launched.get("unconfirmed") or launched.get("code") == "start_unconfirmed":
                         turn_unconfirmed = True
                         ud = launched.get("detail")
                         unconfirmed_detail = ud if type(ud) is str and ud else "start_unconfirmed"
-                        meta["unconfirmed"] = True
+                        launch_meta["unconfirmed"] = True
                     commit_fn = launched.get("commit") if callable(launched.get("commit")) else None
                     abort_fn = launched.get("abort") if callable(launched.get("abort")) else None
                 try:
                     rec, turn = self.store.record_turn(
-                        session_id, prompt, expected_revision=expected_revision, metadata=meta or None, run_id=run_id,
+                        session_id, prompt, expected_revision=expected_revision, metadata=meta, run_id=run_id,
+                        launch_metadata=launch_meta, expected_stop_gen=stop_gen,
                     )
                 except BaseException:
                     self._cleanup_rejected_turn(abort_fn, run_id, ses_preview)
@@ -262,7 +270,7 @@ class CrossFamilyOrchestrator:
                         pass
             answer: dict[str, Any] = {
                 "code": "start_unconfirmed" if turn_unconfirmed else "ok",
-                "session": rec.to_dict(), "turn": turn,
+                "session": turn_view(rec, turn), "turn": turn,
             }
             if run_id is not None:
                 answer["run_id"] = run_id
@@ -292,8 +300,7 @@ class CrossFamilyOrchestrator:
             rec = self.store.get_session(sid)
             if rec is None:
                 return {"code": "session_unknown", "session_id": sid}
-            subs = [sub.to_dict() for sub in self.store.descendant_subagents(rec.thread_id)]
-            return {"code": "ok", "session": rec.to_dict(), "subagents": subs}
+            return status_reply(rec, self.store.descendant_subagents(rec.thread_id))
         except SessionError as err:
             return err.answer()
 
@@ -309,7 +316,9 @@ class CrossFamilyOrchestrator:
                 after=data.get("after"),
                 status=status,
             )
-            answer: dict[str, Any] = {"code": "ok", "sessions": [rec.to_dict() for rec in records]}
+            sessions, cut_after = session_page(records)
+            answer: dict[str, Any] = {"code": "ok", "sessions": sessions}
+            next_after = cut_after or next_after
             if next_after is not None:
                 answer["next_after"] = next_after
             return answer
@@ -482,7 +491,7 @@ class CrossFamilyOrchestrator:
                 "target_engine": rec.target_engine, "family": rec.target_family,
                 "target_family": rec.target_family, "role": rec.role, "prompt": rec.prompt, "depth": rec.depth,
             }
-            spawn_unconfirmed, spawn_detail = False, None
+            spawn_detail = None
             if self._starter is not None:
                 try:
                     launched = self._starter(launch_payload)
@@ -497,44 +506,14 @@ class CrossFamilyOrchestrator:
                         text = detail if type(detail) is str and detail else "start_failed"
                         self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{text}")
                         return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": text}
-                    child_run_id = launched.get("run_id") or launched.get("child_run_id")
-                    if type(child_run_id) is str and child_run_id:
-                        rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
-                    stopped_during_launch = rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id)
-                    if stopped_during_launch:
-                        if self._stopper is not None and rec.child_run_id:
-                            confirmed = True
-                            try:
-                                verdict = self._stopper(rec)
-                            except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
-                                confirmed = False
-                            else:
-                                if isinstance(verdict, Mapping) and verdict.get("code") not in ("stopped", "ended", None):
-                                    confirmed = False
-                            if confirmed:
-                                rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
-                            else:
-                                rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
-                    else:
-                        status = launched.get("status")
-                        if status in TERMINAL_SUBAGENT_STATUSES:
-                            rec = self.store.complete_subagent(
-                                rec.subagent_id, status=status,
-                                result=launched.get("result"), error=launched.get("error"),
-                                allow_from_stopping=(status != "completed"),
-                            )
-                        elif launched.get("unconfirmed"):
-                            spawn_unconfirmed = True
-                            sd = launched.get("detail")
-                            spawn_detail = sd if type(sd) is str and sd else "start_unconfirmed"
-                        elif status is None and "result" in launched and not launched.get("async"):
-                            rec = self.store.complete_subagent(
-                                rec.subagent_id, status="completed", result=launched.get("result"), allow_from_stopping=False,
-                            )
+                    try:
+                        rec, spawn_detail = self._bind_launched_child(rec, launched)
+                    except Exception as exc:  # noqa: BLE001 - a registered subagent always leaves with a truthful state
+                        return self._reject_launched_child(rec, launched, exc)
             handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
             rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)
             ans: dict[str, Any] = {
-                "code": "start_unconfirmed" if spawn_unconfirmed else "ok",
+                "code": "start_unconfirmed" if spawn_detail else "ok",
                 "subagent_id": rec.subagent_id, "parent_run_id": rec.parent_run_id,
                 "parent_thread_id": rec.parent_thread_id, "child_thread_id": rec.child_thread_id,
                 "root_thread_id": rec.root_thread_id, "parent_engine": rec.parent_engine,
@@ -542,11 +521,70 @@ class CrossFamilyOrchestrator:
                 "target_family": rec.target_family, "role": rec.role,
                 "depth": rec.depth, "status": rec.status, "child_run_id": rec.child_run_id, "handoff_ms": handoff_ms,
             }
-            if spawn_unconfirmed and spawn_detail:
+            if spawn_detail:
                 ans["detail"] = spawn_detail
             return ans
         except SessionError as err:
             return err.answer()
+
+    def _bind_launched_child(self, rec: SubagentRecord, launched: Mapping[str, Any]) -> tuple[SubagentRecord, str | None]:
+        """Apply a starter's answer to rec. Returns (record, why the start is unconfirmed, or None)."""
+
+        child_run_id = launched.get("run_id") or launched.get("child_run_id")
+        if type(child_run_id) is not str or not child_run_id:
+            child_run_id = None
+        # Also without a run id: this raises when the record was evicted while its child was launching.
+        rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
+        if rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id):
+            if self._stopper is not None and rec.child_run_id:
+                try:
+                    verdict = self._stopper(rec)
+                    confirmed = not isinstance(verdict, Mapping) or verdict.get("code") in ("stopped", "ended", None)
+                except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
+                    confirmed = False
+                if confirmed:
+                    rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
+                else:
+                    rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
+            return rec, None
+        status = launched.get("status")
+        if type(status) is str and status in TERMINAL_SUBAGENT_STATUSES:
+            rec = self.store.complete_subagent(
+                rec.subagent_id, status=status, result=launched.get("result"), error=launched.get("error"),
+                allow_from_stopping=(status != "completed"),
+            )
+        elif launched.get("unconfirmed"):
+            detail = launched.get("detail")
+            return rec, detail if type(detail) is str and detail else "start_unconfirmed"
+        elif status is None and "result" in launched and not launched.get("async"):
+            rec = self.store.complete_subagent(
+                rec.subagent_id, status="completed", result=launched.get("result"), allow_from_stopping=False,
+            )
+        return rec, None
+
+    def _reject_launched_child(
+        self, rec: SubagentRecord, launched: Mapping[str, Any], exc: Exception,
+    ) -> dict[str, Any]:
+        """Fail a subagent whose launch cannot be recorded, which frees its slot, then stop what was launched."""
+
+        detail = (exc.detail or exc.code) if isinstance(exc, SessionError) else type(exc).__name__
+        child_run_id = launched.get("run_id") or launched.get("child_run_id")
+        try:
+            self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{detail}")
+        except SessionError:  # evicted with its session, but what was launched still has to be stopped
+            pass
+        bound = self.store.get_subagent(rec.subagent_id)
+        if bound is None:  # binding could not check the run id, so look for another agent holding it here
+            bound = rec
+            detail = "run_exists" if self.store.ancestor_lineage(child_run_id)[1] else "subagent_unknown"
+        try:
+            if callable(launched.get("abort")):
+                launched["abort"]()
+            elif self._stopper is not None and detail != "run_exists":  # a duplicate id names another agent's run
+                self._stopper(bound if bound.child_run_id else bound._replace(child_run_id=child_run_id))
+        except Exception:  # noqa: BLE001 - best-effort cleanup of a rejected child run
+            pass
+        return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": detail}
 
     def complete_subagent(
         self,

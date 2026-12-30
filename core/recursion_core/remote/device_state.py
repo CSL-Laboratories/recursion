@@ -24,7 +24,10 @@ the phone door of this lane's later slices keep, so that they are tested before 
   changes only under its lock (a revocation replaces the record).
 * A wrong argument (no grant, a device id that is not a non-empty ``str``, a subclass of ``str`` included,
   an expiry that is not a finite number, a connection id that cannot be a key) is a typed refusal, never a
-  ``TypeError``.
+  ``TypeError`` or an ``OverflowError`` (an int no float holds is not a finite number).
+* A clock that gives no finite time never loosens anything: no device is added and no release is timed
+  (``bad_clock``), a device is taken as expired, a revoked device's connection stays held, and a revocation
+  still takes effect.
 
 How long a device stays paired is capped by the settled values in ``pairing.py`` (record
 20261115-csl238-harness-dr-09-phone-pairing-01): at most 30 days from pairing, and 7 days from
@@ -44,8 +47,8 @@ import time
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 
-from .pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, device_label, device_scopes,
-                      pairing_lapsed)
+from recursion_core.remote.pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, device_label,
+                                           device_scopes, finite_number, pairing_lapsed, read_clock)
 
 
 # How long the book keeps the record of a revoked device's connection after the door's disconnect of it,
@@ -84,7 +87,8 @@ class DeviceRecord:
         """What a list shows: no secret is held here, and none is shown."""
         if self.revoked_at is not None:
             state = "revoked"
-        elif now >= self.expires_at or pairing_lapsed(self.paired_at, self.last_accepted_at, now):
+        elif (not finite_number(now) or now >= self.expires_at
+                or pairing_lapsed(self.paired_at, self.last_accepted_at, now)):
             state = "expired"
         else:
             state = "active"
@@ -127,8 +131,11 @@ class DeviceBook:
 
     def __post_init__(self) -> None:
         keep = self.revoked_connection_keep_s
-        if keep is not None and (isinstance(keep, bool) or not isinstance(keep, (int, float))
-                                 or math.isnan(keep) or keep < 0):
+        # The float infinity is taken (it never forgets, as None); any other value must be finite as a float.
+        # The type is checked before the value: Decimal("Infinity") equals math.inf, and comparing
+        # Decimal("sNaN") raises decimal.InvalidOperation.
+        never = keep is None or (type(keep) is float and keep == math.inf)
+        if not never and (not finite_number(keep) or keep < 0):
             raise PairingRefused("setting_invalid", "revoked_connection_keep_s is None (never forget) or a "
                                  "number of seconds, 0 or more")
 
@@ -138,12 +145,12 @@ class DeviceBook:
             raise PairingRefused("grant_invalid", "a device is added from a PairingGrant")
         if type(grant.device_id) is not str or not grant.device_id:
             raise PairingRefused("grant_invalid", "a device id is a non-empty string")
-        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not math.isfinite(expires_at):
+        if not finite_number(expires_at):
             raise PairingRefused("expiry_invalid", "a device's expiry is a finite number on the book's clock")
         scopes = device_scopes(grant.scopes)
         label = device_label(grant.label)
         with self._lock:
-            now = self.clock()
+            now = read_clock(self.clock)
             if grant.device_id in self._devices:
                 raise PairingRefused("device_exists", "a device id is never reused")
             if not expires_at > now:
@@ -231,7 +238,7 @@ class DeviceBook:
                 if keep == 0:
                     del self._revoked[conn_id]
                 else:
-                    now = self.clock()
+                    now = read_clock(self.clock)  # refused: the record stays held, for a later disconnect
                     self._revoked[conn_id] = dataclasses.replace(revoked, released_at=now)
                     if keep is not None and math.isfinite(keep):
                         self._revoked_seq += 1
@@ -246,7 +253,12 @@ class DeviceBook:
                 raise PairingRefused("device_unknown")
             now = self.clock() if record.revoked_at is None else None
             if record.revoked_at is None:
-                self._devices[device_id] = dataclasses.replace(record, revoked_at=now)
+                revoked_at = now
+                if not finite_number(now):
+                    # A broken clock never stops a revocation: it is dated at the last time known of the device.
+                    revoked_at = record.paired_at if record.last_accepted_at is None else record.last_accepted_at
+                    now = None
+                self._devices[device_id] = dataclasses.replace(record, revoked_at=revoked_at)
             closing = tuple(conn for conn, owner in self._connections.items() if owner == device_id)
             for conn in closing:
                 del self._connections[conn]
@@ -280,7 +292,7 @@ class DeviceBook:
         if revoked.released_at is None or keep is None:
             return True
         now = self.clock()
-        if now < revoked.released_at + keep:
+        if not finite_number(now) or now < revoked.released_at + keep:
             return True
         del self._revoked[conn_id]
         self._sweep_revoked(now)
@@ -308,7 +320,8 @@ class DeviceBook:
         if record.revoked_at is not None:
             return Admission(False, "device_revoked"), None, None
         now = self.clock()
-        if now >= record.expires_at or pairing_lapsed(record.paired_at, record.last_accepted_at, now):
+        if (not finite_number(now) or now >= record.expires_at
+                or pairing_lapsed(record.paired_at, record.last_accepted_at, now)):
             return Admission(False, "device_expired"), None, None
         if scope == MANAGE:
             return Admission(False, "scope_refused", "pairing never grants manage"), None, None

@@ -380,7 +380,7 @@ def _probe_user_manager():
         return _body("unknown", "systemctl --user is-system-running timed out")
     except OSError as exc:
         return _body("unknown", f"{type(exc).__name__}: {exc}")
-    lines = (done.stdout or "").strip().splitlines()
+    lines = _TERMINAL.sub("", done.stdout or "").strip().splitlines()
     word = lines[0].strip() if lines else ""
     if word == "running":
         return _body("ok", "systemd user manager is running")

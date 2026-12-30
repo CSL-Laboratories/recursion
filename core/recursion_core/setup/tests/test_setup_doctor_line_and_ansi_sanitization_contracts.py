@@ -224,6 +224,19 @@ class EngineVersionTests(unittest.TestCase):
             row = doctor._probe_user_manager()
         self.assertEqual((row["state"], row["detail"]), ("unknown", "systemd user manager: no bus"))
 
+    def test_a_break_inside_a_control_string_does_not_hide_the_manager_state(self):
+        expected = (("running", "ok"), ("degraded", "warn"), ("maintenance", "fail"), ("starting", "unknown"))
+        for brk in ("\r", "\n", "\r\n"):
+            for word, state in expected:
+                with self.subTest(brk=ascii(brk), word=word):
+                    done = subprocess.CompletedProcess(["fake"], 1, f"\x1b]0;build{brk}info\x1b\\{word}\n", "")
+                    with (mock.patch.object(doctor, "_injected_home", return_value=(False, None)),
+                          mock.patch.object(doctor.subprocess, "run", return_value=done)):
+                        row = doctor._probe_user_manager()
+                        report = doctor.run(_probes(**{"systemd.user_manager": doctor._probe_user_manager}))
+                    self.assertEqual((row["state"], row["detail"]), (state, f"systemd user manager is {word}"))
+                    self.assertEqual(doctor.exit_code(report), int(state == "fail"))
+
 
 if __name__ == "__main__":
     unittest.main()

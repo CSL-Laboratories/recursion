@@ -19,6 +19,7 @@ Pure: nothing here reads a file, the clock or the environment.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 # The core's vocabulary of rights, in its own order (control.credentials.SCOPES).
@@ -31,8 +32,8 @@ NEEDS_ALL = "all"
 CONTROL_OP = "control"
 TRANSPORT_OPS = {"ping": "read", "health": "read"}
 TABLE_VERSION = "1.0-draft.10"
-# The scope column of the published method table, row for row, in its order.
-METHOD_RIGHTS: Mapping[str, str] = {
+# The scope column of the published method table, row for row, in its order. Read-only.
+METHOD_RIGHTS: Mapping[str, str] = MappingProxyType({
     "run.start": "run",
     "run.status": "read",
     "run.list": "read",
@@ -71,7 +72,7 @@ METHOD_RIGHTS: Mapping[str, str] = {
     "surface.prefs.set": "run",
     "doctor": "read",
     "methods.list": "read",
-}
+})
 
 
 class RightsRefused(ValueError):

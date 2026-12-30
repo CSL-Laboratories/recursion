@@ -369,18 +369,41 @@ def _compute_seal(data):
     # The LF is part of the sealed bytes. Validate each DSSE frame, but only
     # the aggregate needs threshold signature verification.
     _check(b"\r" not in data and b"\0" not in data, "invalid JSONL framing")
-    rows = data.split(b"\n")
-    _check(not rows.pop(), "missing final LF")
-    digests = []
-    for row in rows:
-        line = row + b"\n"
+    if not isinstance(data, (bytes, bytearray)):
+        # Preserve the original missing-attribute error for memoryview.
+        getattr(data, "split")
+    # Like built-in split, scan the underlying buffer even if a subclass
+    # overrides count, find, slicing or truth testing.
+    buffer = bytearray if isinstance(data, bytearray) else bytes
+    _check(not buffer.__len__(data) or buffer.endswith(data, b"\n"), "missing final LF")
+    count = buffer.count(data, b"\n")
+    get_slice = buffer.__getitem__
+    first = last = None
+    if count:
+        first_end = buffer.find(data, b"\n") + 1
+        first = last = _sha(get_slice(data, slice(first_end)))
+        if count > 1:
+            last_start = buffer.rfind(data, b"\n", 0, -1) + 1
+            last = _sha(get_slice(data, slice(last_start, None)))
+    summary = {"line_count": count, "first_digest": first, "last_digest": last}
+
+    # ordered_line_digests sorts last. Hex digests need no JSON escaping.
+    seal = hashlib.sha256(_compact(summary)[:-1] + b',"ordered_line_digests":[')
+    start, last_index = 0, count - 1
+    for i in range(count):
+        end = buffer.find(data, b"\n", start) + 1
+        line = get_slice(data, slice(start, end))
         _validate_line(line)
-        digests.append(_sha(line))
-    summary = {"line_count": len(digests), "first_digest": digests[0] if digests else None,
-               "last_digest": digests[-1] if digests else None}
-    # This fixed schema uses only ASCII hex strings, null and a bounded count.
-    seal = _sha(_compact(dict(summary, ordered_line_digests=digests)))
-    return dict(summary, predicateType=_SCAI, seal=seal)
+        if i == 0:
+            digest = first
+        elif i == last_index:
+            digest = last
+        else:
+            digest = _sha(line)
+        seal.update((b',"' if i else b'"') + digest.encode("ascii") + b'"')
+        start = end
+    seal.update(b"]}")
+    return dict(summary, predicateType=_SCAI, seal=seal.hexdigest())
 
 
 def _seal(data):

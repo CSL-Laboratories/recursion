@@ -165,7 +165,7 @@ def vetoed(tx, digest: str) -> bool:
         try:
             held = json.loads(text)
         except (ValueError, TypeError):
-            continue
+            return True  # the row's state says refused and its text names the digest: damage never lifts a veto
         if type(held) is dict and held.get("digest") == digest:
             return True
     return False

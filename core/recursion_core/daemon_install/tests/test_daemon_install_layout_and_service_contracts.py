@@ -34,8 +34,7 @@ INSTALL = importlib.import_module("recursion_core.daemon_install.install")
 # itself (test_the_installer_reads_the_stand_in_table), since test_store_filesystem's PINNED list is that file's own.
 install_profile, upgrade_profile = INSTALL.install, INSTALL.upgrade
 ME, OTHER, HOME = 1000, 2000, "/home/u"
-UNIT = HOME + "/.config/systemd/user/recursion-daemon.service"
-PLIST = HOME + "/Library/LaunchAgents/recursiond.plist"
+UNIT, PLIST = HOME + "/.config/systemd/user/recursion-daemon.service", HOME + "/Library/LaunchAgents/recursiond.plist"
 STATE = HOME + "/.local/state/recursion"
 TAIL = ("-I", "-X", "gil=0", "-m", "recursion_core.daemon")
 EXEC, EXEC_NEXT = ("/opt/r/bin/python3",) + TAIL, ("/opt/r2/bin/python3",) + TAIL
@@ -535,3 +534,7 @@ class ConcurrencyTests(_Case):
         self.host.put(HOME + "/f")
         self.assertEqual([False] * 7 + [True], sorted(self.race("unlink", lambda _: layout.unlink_regular(HOME + "/f")), key=repr))
         self.assertEqual({"/", "/home", HOME, HOME + "/d"}, set(self.host.nodes))
+
+
+if __name__ == "__main__":  # the gate runs a guarded file as a script; without this, unittest skips setUpModule there
+    unittest.main()

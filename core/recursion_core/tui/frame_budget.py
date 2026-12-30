@@ -169,10 +169,12 @@ class FrameScheduler:
         """The epoch an offer joins, or None when the fence refuses it. Called under the lock."""
 
         chosen = self.active if epoch is None else epoch
-        if isinstance(chosen, bool) or not isinstance(chosen, int) or chosen != self.active or chosen <= self._retired_up_to:
-            self.refused += 1
-            return None
-        return chosen
+        if not isinstance(chosen, bool) and isinstance(chosen, int):
+            chosen = int.__index__(chosen)  # a plain int: a subclass may answer any comparison as it likes
+            if chosen == self.active and chosen > self._retired_up_to:
+                return chosen
+        self.refused += 1
+        return None
 
     def offer(self, lane: str, key: object, ops: int, run: Run, *, epoch: int | None = None) -> bool:
         """Queue ``ops`` ops of work at the tail of ``lane``; False when the epoch fence refuses it."""
@@ -206,8 +208,7 @@ class FrameScheduler:
     def _patch(self, _offset: int, _count: int) -> None:
         with self._lock:
             self._patch_pending = False
-            self.patches += 1
-            self._frame_patch_count += 1
+            self._frame_patch_count += 1  # joins ``patches`` when the frame is counted, in one step
         if self.on_patch is not None:
             self.on_patch()
 
@@ -255,6 +256,7 @@ class FrameScheduler:
     def retired(self, epoch: int) -> bool:
         if isinstance(epoch, bool) or not isinstance(epoch, int):  # True is not epoch 1
             return False
+        epoch = int.__index__(epoch)
         with self._lock:
             return 1 <= epoch <= self._retired_up_to
 
@@ -350,6 +352,7 @@ class FrameScheduler:
                     self.slots_elapsed += elapsed
                     self.skipped += max(0, elapsed - 1)
                     self.late += late
+                    self.patches += self._frame_patch_count
                     self.frame_ops.append(spent)
                     self.frame_patches.append(self._frame_patch_count)
         return spent

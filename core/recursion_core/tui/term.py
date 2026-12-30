@@ -35,6 +35,7 @@ Stop armed or a command line typed with one, confirm the Stop or send the line o
 
 from __future__ import annotations
 
+import _thread
 import collections
 import contextlib
 import errno
@@ -44,6 +45,7 @@ import select
 import shutil
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import TextIO
@@ -305,7 +307,7 @@ class Tty:
 
 def _run_all(steps: list[Callable[[], object]], first: BaseException | None = None) -> None:
     """Run every step in order, whatever the ones before it raised, then raise the first failure. Nested, not a
-    loop: an interrupt that lands between two steps still leaves the rest to run."""
+    loop: an exception raised by any step still leaves the rest to run."""
 
     try:
         steps[0]()
@@ -316,6 +318,57 @@ def _run_all(steps: list[Callable[[], object]], first: BaseException | None = No
             _run_all(steps[1:], first)
         elif first is not None:
             raise first
+
+
+def _uninterrupted(work: Callable[[], object]) -> Callable[[], None]:
+    """A call that runs ``work`` once, to its end, whatever SIGINT does, and then raises what it raised, or else the
+    interrupt that came meanwhile. Python runs signal handlers on the main thread only, so ``work`` gets a thread
+    of its own, which no Ctrl-C can cut short, and the caller waits for it, again after each interrupt.
+
+    The caller starts and waits with single calls in C. ``Thread.start`` and ``Event.wait`` are Python code: an
+    interrupt inside them can leave their lock held or let go twice, and the other thread stuck on it."""
+
+    claim, gate, ended, raised = threading.Lock(), threading.Lock(), [], []
+    gate.acquire()  # let go when ``work`` has ended
+
+    def run() -> None:
+        if not claim.acquire(blocking=False):  # an interrupt just after the start had it started twice: one runs
+            return
+        try:
+            work()
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller
+            raised.append(exc)
+        finally:
+            ended.append(True)
+            gate.release()
+
+    def wait() -> None:
+        cut = None
+        try:
+            while not ended:
+                try:
+                    if not claim.locked():
+                        try:
+                            _thread.start_new_thread(run, ())
+                        except RuntimeError:  # no thread to be had: here, then
+                            run()
+                    gate.acquire()
+                except BaseException as exc:  # noqa: BLE001 - an interrupt, or what the host's handler raises
+                    cut = cut or exc
+        finally:
+            if not ended:  # another one, while the last was being noted
+                wait()
+        if cut is not None and not raised:
+            raise cut
+
+    def finish() -> None:
+        try:
+            wait()
+        finally:
+            if raised:
+                raise raised.pop()
+
+    return finish
 
 
 def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, alt_screen: bool = True,
@@ -397,10 +450,44 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         painter, reader = InlinePainter(app.color), LogReader(app)
         loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
                     render=lambda: [], size=size, **tick)
-    try:
+    mode, failed = contextlib.ExitStack(), []
+
+    def halt() -> None:
+        cut = None
+        while True:
+            try:
+                loop.shutdown()
+                break
+            except KeyboardInterrupt as exc:
+                cut = cut or exc
+                if loop._halt.is_set() and not any(t.is_alive() for t in loop._threads):
+                    break
+                # cut short before the paint fence was up or every worker was told to end: once more
+        if cut is not None:
+            raise cut
+
+    def teardown() -> None:
+        # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
+        # takes no event after close, so close is the last event whatever that thread does next.
+        # The terminal gets its own mode back first, so a second Ctrl-C is a real SIGINT and can come in any of
+        # these waits. It is raised after the last step: painting ends, then the workers, then the app closes
+        # and the screen is put back.
+        steps: list[Callable[[], object]] = [mode.close]
+        if sched is not None:
+            steps.append(sched.stop)
+        steps += [halt, lambda: app.closed or app.close(), lambda: write(PASTE_OFF)]
         if alt_screen:
-            write("\x1b[?1049h\x1b[?25l")
-        with terminal.cbreak():
+            steps.append(lambda: write("\x1b[?25h\x1b[?1049l"))
+        else:
+            steps.append(lambda: write(painter.end(reader.new_lines())))
+        _run_all(steps, failed[0] if failed else None)
+
+    finish = _uninterrupted(teardown)
+    try:
+        try:
+            if alt_screen:
+                write("\x1b[?1049h\x1b[?25l")
+            mode.enter_context(terminal.cbreak())
             write(PASTE_ON)
             loop.start()
             while not app.closed:
@@ -409,29 +496,13 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
                     loop.press(key, burst=bool(getattr(terminal, "burst", False)))
                 elif getattr(terminal, "eof", False) or gone[0]:
                     break  # the terminal ended (R2 finding 10): close below; never read or paint it again
-    except KeyboardInterrupt:
-        pass  # a SIGINT from outside closes, below, like q: nothing is sent
+        except KeyboardInterrupt:
+            pass  # a SIGINT from outside closes, below, like q: nothing is sent
+        except BaseException as exc:  # noqa: BLE001 - raised again after the last step
+            failed.append(exc)
+        finish()
     finally:
-        # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
-        # takes no event after close, so close is the last event whatever that thread does next.
-        # The terminal has its own mode back here, so a second Ctrl-C is a real SIGINT and can land in any of
-        # these waits: whatever is raised, painting ends first, then the app closes and the screen is put back.
-        def halt() -> None:
-            try:
-                loop.shutdown()
-            except KeyboardInterrupt:
-                if not loop._halt.is_set():  # cut short in its wait for the paint under way: wait again
-                    halt()
-                raise
-
-        steps: list[Callable[[], object]] = [halt, lambda: app.closed or app.close(), lambda: write(PASTE_OFF)]
-        if sched is not None:
-            steps.insert(0, sched.stop)
-        if alt_screen:
-            steps.append(lambda: write("\x1b[?25h\x1b[?1049l"))
-        else:
-            steps.append(lambda: write(painter.end(reader.new_lines())))
-        _run_all(steps)
+        finish()  # for an interrupt that came just before the one above; else it has nothing left to do
     if alt_screen:  # also after the screen hung up: stderr may be another stream that still works (a log file)
         err = stderr or sys.stderr
         try:

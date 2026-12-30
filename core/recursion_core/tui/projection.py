@@ -43,6 +43,8 @@ def row_height(text: str, width: int) -> int:
     if type(text) is str and text.isascii():
         step = width if width > 1 else 1
         return max(1, -(-len(text) // step))
+    if not isinstance(text, str):  # an empty list or bytes would count as one row, and fail when it is drawn
+        raise TypeError(f"an entry must be text, not {type(text).__name__}")
     rows, used, occupied = 1, 0, False
     for ch in text:
         size = cell_width(ch)

@@ -41,7 +41,6 @@ in an otherwise good file is skipped. Either way the reason is returned for the 
 
 from __future__ import annotations
 
-import bisect
 import copy
 import re
 import threading
@@ -366,17 +365,12 @@ class Keymap:
         a binding another client adds meanwhile cannot break it (review 2 of #404, DeepSeek L5)."""
 
         merged: dict[tuple[str, ...], str] = {}
-        # The merged sequences, sorted. None is a prefix of another, so whatever overlaps a new one sorts right
-        # beside it: two neighbours are compared, and no prefix is kept (this runs on every key).
-        ranked: list[tuple[str, ...]] = []
+        claimed: list = []  # a prefix tree of the merged sequences (this runs on every key)
         with self._lock:
             for context in VIEWS.get(focus, (focus,)):
                 for seq, action in self.bindings.get(context, {}).copy().items():
-                    at = bisect.bisect_left(ranked, seq)
-                    if any(near[:len(seq)] == seq[:len(near)] for near in ranked[max(0, at - 1):at + 1]):
-                        continue  # shadowed by the focused context
-                    merged[seq] = action
-                    ranked.insert(at, seq)
+                    if _claim(claimed, seq):  # else shadowed by the focused context
+                        merged[seq] = action
         return merged
 
     def feed(self, key: str, focus: str) -> str | Pending | Unbound | None:
@@ -413,6 +407,33 @@ class Keymap:
 
     def keys_for(self, action: str, focus: str) -> list[str]:
         return sorted(show_sequence(s, self.leader) for s, a in self.view(focus).items() if a == action)
+
+
+def _claim(root: list, seq: tuple[str, ...]) -> bool:
+    """Add ``seq`` to the prefix tree ``root`` (empty at first), unless it is a prefix of a sequence there or one
+    there is a prefix of it. O(len(seq)) time. A node is ``[sequence, end, children]``: it stands for the keys of
+    ``sequence`` up to ``end``, so a run of keys with no branch is one node and holds no copy of the keys;
+    ``children`` (by next key) is None where a sequence ends."""
+
+    size = len(seq)
+    if not root:
+        root[:] = seq, size, None
+        return True
+    node, at = root, 0
+    while True:
+        other, end, children = node
+        while at < end and at < size and other[at] == seq[at]:
+            at += 1
+        if at == size or (at == end and children is None):
+            return False
+        if at < end:  # they part inside this run: split it there
+            node[1:] = at, {other[at]: [other, end, children], seq[at]: [seq, size, None]}
+            return True
+        node = children.get(seq[at])
+        if node is None:
+            children[seq[at]] = [seq, size, None]
+            return True
+        at += 1  # the child was found by this key
 
 
 def load(text: str, base: Keymap | None = None) -> Keymap:

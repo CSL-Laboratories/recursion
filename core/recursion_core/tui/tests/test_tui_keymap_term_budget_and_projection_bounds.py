@@ -6,10 +6,13 @@ import collections
 import contextlib
 import errno
 import io
+import itertools
 import os
 import random
+import signal
 import sys
 import threading
+import time
 import tracemalloc
 import unittest
 from unittest import mock
@@ -53,6 +56,25 @@ class FrameBudgetBounds(unittest.TestCase):
                 sched.stop()
                 self.assertFalse(sched.retired(bad))
                 self.assertTrue(sched.retired(1))
+
+    def test_a_number_with_its_own_comparisons_does_not_pass_the_fence(self) -> None:
+        class Epoch(int):
+            __ne__ = __le__ = lambda self, other: False
+            __eq__ = __ge__ = __gt__ = lambda self, other: True
+            __hash__ = int.__hash__
+
+        sched, ran = FrameScheduler(clock=VirtualClock()), []
+        sched.stop()
+        for active in (None, 2):
+            with self.subTest(active=active):
+                self.assertEqual(sched.active, active)
+                self.assertFalse(sched.offer("viewport", "x", 1, lambda *_: ran.append(1), epoch=Epoch(1)))
+                self.assertFalse(sched.note_token(epoch=Epoch(1)))
+                self.assertEqual((sched.pending(), sched.run_frame(), ran), (0, 0, []))
+                self.assertEqual((sched.retired(Epoch(1)), sched.retired(Epoch(3))), (True, False))
+                sched.resume()
+        self.assertTrue(sched.offer("viewport", "x", 1, nothing, epoch=Epoch(2)))
+        self.assertIs(type(sched._lanes["viewport"][0].epoch), int)
 
     def test_a_bad_clock_reading_does_not_poison_the_budget(self) -> None:
         for bad in (NAN, INF, -INF, True, None):
@@ -124,6 +146,25 @@ class FrameBudgetBounds(unittest.TestCase):
         for s in seen:
             self.assertEqual((len(s["frame_ops"]), s["slots_elapsed"]), (s["attempts"], s["attempts"] + s["skipped"]))
         self.assertEqual((seen[-1]["attempts"], seen[-1]["slots_elapsed"], seen[-1]["skipped"]), (4, 9, 5))
+
+    def test_stats_read_while_a_patch_runs_count_no_part_of_its_frame(self) -> None:
+        sched, seen = FrameScheduler(clock=VirtualClock()), []
+        fails = [False, True, False]
+
+        def on_patch() -> None:
+            seen.append(sched.stats())
+            if fails[len(seen) - 1]:
+                raise OSError("the paint failed")
+
+        sched.on_patch = on_patch
+        for bad in fails:
+            sched.note_token()
+            with self.assertRaises(OSError) if bad else contextlib.nullcontext():
+                sched.run_frame()
+        seen.append(sched.stats())
+        self.assertEqual([(s["patches"], s["attempts"], len(s["frame_ops"])) for s in seen],
+                         [(n, n, n) for n in range(4)])
+        self.assertEqual(list(sched.frame_patches), [1, 1, 1])
 
     def test_jitter_back_over_a_boundary_keeps_the_deadline(self) -> None:
         readings = iter([10, 10, 9, 10, 11])
@@ -223,11 +264,30 @@ class KeymapBounds(unittest.TestCase):
             if not traced:
                 tracemalloc.stop()
         self.assertEqual(table[("x",) * 4096], "help.close")
-        self.assertLess(peak, 2 * 1024 * 1024)
+        self.assertLess(peak, 64 * 1024)
+
+    def test_the_view_scales_with_the_bindings_in_any_order(self) -> None:
+        def cost(count: int) -> float:
+            km, best = Keymap(bindings={"help": dict.fromkeys(ranked[-count:][::-1], "help.close")}), 1e9
+            for _ in range(7):
+                start = time.perf_counter()
+                table = km.view("help")
+                best = min(best, time.perf_counter() - start)
+            self.assertEqual(list(table), ranked[-count:][::-1])
+            return best
+
+        ranked = list(itertools.product("abcdefgh", repeat=5))  # sorted; read last to first
+        self.assertEqual(len(ranked), 32768)
+        ratios = []
+        for _ in range(3):  # 8 times the bindings: about 8 times the time, or about 30 when it is quadratic
+            ratios.append(cost(32768) / cost(4096))
+            if ratios[-1] < 16:
+                return
+        self.fail(f"not linear: {ratios}")
 
     def test_the_view_drops_exactly_what_overlaps(self) -> None:
         rng = random.Random(238)
-        for _ in range(500):
+        for _ in range(1500):
             tables = {context: {tuple(rng.choices("abc", k=rng.randint(1, 4))): context for _ in range(6)}
                       for context in ("runs", "global")}
             want: dict = {}
@@ -274,6 +334,19 @@ class ProjectionBounds(unittest.TestCase):
                 self.assertEqual((index.snapshot(), len(index._texts)), (before, 1))
                 index.extend(["last"])
                 self.assertEqual(index.project(0, 9, 4)[1], ["firs", "t", "last"])
+
+    def test_a_batch_holds_text_only(self) -> None:
+        for bad in ([], b"", (), {}, bytearray(), ["a"], b"a"):
+            for good in (1, 100):  # added one by one, and as one build
+                with self.subTest(bad=bad, good=good):
+                    index = RowIndex(4)
+                    index.append("first")
+                    before = index.snapshot()
+                    with self.assertRaisesRegex(TypeError, "must be text"):
+                        index.extend(["x"] * good + [bad])
+                    with self.assertRaisesRegex(TypeError, "must be text"):
+                        index.append(bad)
+                    self.assertEqual((index.snapshot(), len(index._texts)), (before, 1))
 
     def test_a_number_with_its_own_arithmetic_is_read_as_a_plain_one(self) -> None:
         class Width(int):
@@ -409,6 +482,218 @@ class TerminalBounds(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertIn("closed: no request sent", out.getvalue())
                 self.assertTrue(app.closed)
+
+
+class RepeatedInterrupts(unittest.TestCase):
+    """Ctrl-C again and again while the terminal closes: a real SIGINT, raised at the exact step."""
+
+    def setUp(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        self.out, self.apps, self.loops = io.StringIO(), [], []
+
+    def drive(self, hz: int, tty: FakeTty | None = None, halt: type = threading.Event, out=None) -> None:
+        test = self
+
+        class Watched(term.Loop):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self._halt = halt()
+                test.loops.append(self)
+
+        if tty is None:
+            tty = FakeTty()
+            tty.eof = True
+        with mock.patch.object(term, "Loop", Watched):
+            term.interactive(FakeDriver().api, out or self.out, {}, tty, on_app=self.apps.append, frame_hz=hz)
+
+    def check_closed(self) -> None:
+        self.assertTrue(self.out.getvalue().endswith(RESTORE), self.out.getvalue()[-60:])
+        self.assertTrue(self.apps[-1].closed)
+        self.assertEqual(len(self.loops[-1]._threads), 3)
+        self.assertEqual([t for t in self.loops[-1]._threads if t.is_alive()], [])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_interrupts_in_the_wait_for_a_paint_and_in_its_retry(self) -> None:
+        for hz, painter, name in ((0, term, "to_ansi"), (120, damage, "apply_ansi")):
+            with self.subTest(hz=hz):
+                (under_way, release, closing), hits = (threading.Event() for _ in range(3)), []
+                real_stop, real_shutdown = FrameScheduler.stop, term.Loop.shutdown
+
+                def interrupt() -> None:
+                    if closing.is_set() and threading.current_thread() not in self.loops[-1]._threads:
+                        hits.append(1)
+                        signal.raise_signal(signal.SIGINT)
+
+                class Halt(threading.Event):
+                    def is_set(self) -> bool:  # what the retry asks first
+                        interrupt()
+                        return super().is_set()
+
+                def held(*_args, **_kwargs) -> str:
+                    under_way.set()
+                    release.wait(10)
+                    return "PAINT"
+
+                def begin(real, this):
+                    if not closing.is_set():
+                        closing.set()
+                        threading.Timer(0.2, release.set).start()
+                    interrupt()
+                    return real(this)
+
+                class Ends(FakeTty):
+                    def read_key(self, _timeout: float):
+                        self.eof = under_way.wait(10)
+
+                with mock.patch.object(painter, name, held), \
+                        mock.patch.object(FrameScheduler, "stop", lambda this: begin(real_stop, this)), \
+                        mock.patch.object(term.Loop, "shutdown", lambda this: begin(real_shutdown, this)), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.drive(hz, Ends(), Halt)
+                self.assertGreater(len(hits), 0)
+                self.assertTrue(self.out.getvalue().endswith("PAINT" + RESTORE), self.out.getvalue()[-60:])
+                self.check_closed()
+
+    def test_an_interrupt_between_any_two_steps_skips_none(self) -> None:
+        real = term._run_all
+        for hz, steps in ((0, 5), (120, 6)):
+            for at in range(steps):
+                with self.subTest(hz=hz, at=at):
+                    calls = []
+
+                    def between(*args):
+                        calls.append(1)
+                        if len(calls) > at:  # before this step, and before each one after it
+                            signal.raise_signal(signal.SIGINT)
+                        return real(*args)
+
+                    with mock.patch.object(term, "_run_all", between), self.assertRaises(KeyboardInterrupt):
+                        self.drive(hz)
+                    self.assertEqual(len(calls), steps)
+                    self.check_closed()
+
+    def test_an_interrupt_before_the_workers_are_told_to_end_leaves_none(self) -> None:
+        def raised() -> None:
+            raise KeyboardInterrupt
+
+        for name, cut in (("signal", lambda: signal.raise_signal(signal.SIGINT)), ("raised", raised)):
+            for hz in (0, 120):
+                for times in (1, 3):
+                    with self.subTest(name=name, hz=hz, times=times):
+                        left = [times]
+
+                        class Halt(threading.Event):
+                            def set(self) -> None:
+                                super().set()
+                                if left[0]:
+                                    left[0] -= 1
+                                    cut()
+
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.drive(hz, halt=Halt)
+                        self.check_closed()
+
+    def test_an_interrupt_while_the_mode_is_put_back(self) -> None:
+        restored = []
+
+        class Mode(FakeTty):
+            eof = True
+
+            @contextlib.contextmanager
+            def cbreak(self):
+                yield
+                signal.raise_signal(signal.SIGINT)
+                restored.append(True)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.drive(0, Mode())
+        self.assertEqual(restored, [True])
+        self.check_closed()
+
+    def test_the_first_failure_outlives_a_held_interrupt(self) -> None:
+        class Busy(io.StringIO):
+            def write(self, text: str) -> int:
+                if text == term.PASTE_OFF:
+                    signal.raise_signal(signal.SIGINT)
+                    raise BlockingIOError(errno.EAGAIN, "try again")
+                return super().write(text)
+
+        out = Busy()
+        with self.assertRaises(BlockingIOError):
+            self.drive(0, out=out)
+        self.assertTrue(out.getvalue().endswith("\x1b[?25h\x1b[?1049l"), out.getvalue()[-60:])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_the_wait_for_the_teardown_outlasts_every_interrupt(self) -> None:
+        main, real = threading.get_ident(), threading.Lock
+        for cuts in (1, 2, 50):
+            with self.subTest(cuts=cuts):
+                left, ran, until = [0], [], threading.Event()
+
+                class Cut:
+                    def __init__(self) -> None:
+                        self.lock = real()
+                        self.locked, self.release = self.lock.locked, self.lock.release
+
+                    def acquire(self, blocking: bool = True) -> bool:
+                        if left[0] and threading.get_ident() == main:
+                            left[0] -= 1
+                            raise KeyboardInterrupt
+                        return self.lock.acquire(blocking)
+
+                with mock.patch.object(threading, "Lock", Cut):
+                    finish = term._uninterrupted(lambda: ran.append(until.wait(10)))
+                left[0] = cuts
+                threading.Timer(0.1, until.set).start()
+                with self.assertRaises(KeyboardInterrupt):
+                    finish()
+                self.assertEqual((left, ran), ([0], [True]))
+                finish()  # nothing is left to run or to raise
+                self.assertEqual(ran, [True])
+
+    def test_a_storm_of_interrupts_neither_ends_nor_blocks_the_teardown(self) -> None:
+        interrupt = lambda main=threading.get_ident(): (  # noqa: E731 - POSIX: breaks into the wait itself
+            signal.pthread_kill(main, signal.SIGINT) if hasattr(signal, "pthread_kill")
+            else signal.raise_signal(signal.SIGINT))
+        for _ in range(20):
+            ran = []
+
+            def work() -> None:
+                for _ in range(20):
+                    interrupt()
+                    time.sleep(0.0005)
+                ran.append(True)
+
+            with self.assertRaises(KeyboardInterrupt):
+                term._uninterrupted(work)()
+            self.assertEqual(ran, [True])
+
+    def test_teardown_runs_even_when_no_thread_can_start(self) -> None:
+        ran = []
+        with mock.patch.object(term._thread, "start_new_thread", side_effect=RuntimeError("no thread")):
+            term._uninterrupted(lambda: ran.append(True))()
+        self.assertEqual(ran, [True])
+
+    def test_off_the_main_thread_no_handler_is_touched(self) -> None:
+        ended = []
+
+        class Halt(threading.Event):
+            def set(self) -> None:
+                super().set()
+                if not ended:
+                    ended.append("cut")
+                    raise KeyboardInterrupt
+
+        def run() -> None:
+            try:
+                self.drive(0, halt=Halt)
+            except KeyboardInterrupt:
+                ended.append("raised")
+
+        (worker := threading.Thread(target=run, daemon=True)).start()
+        worker.join(30)
+        self.assertEqual(ended, ["cut", "raised"])
+        self.check_closed()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import struct
@@ -27,12 +28,20 @@ from recursion_core.events import db
 from recursion_core.events import turn_codec as C
 from recursion_core.events import turnlog as T
 from recursion_core.events.tests import turnlog_support as S
-from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule as stub_sqlite_wal
 from recursion_core.plugin_security.canonical import canonical
 
 BOUND_S = 60.0          # only ends a wait that would otherwise never end; it never decides a pass
 FREE_THREADED = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
 WORKERS = 6
+
+
+def setUpModule() -> None:
+    stub_sqlite_wal()
+    if os.name == 'nt' and importlib.util.find_spec('msvcrt') is None:
+        # Simulated Windows on a POSIX host has no lock module. No test here contends for the lock, so a stub serves.
+        unittest.enterModuleContext(mock.patch.object(
+            T, 'msvcrt', mock.Mock(spec_set=('locking', 'LK_NBLCK', 'LK_UNLCK'))))
 
 
 def outcome(fn, *args, **kwargs) -> tuple:
@@ -82,7 +91,6 @@ def matches(packed: bytes) -> tuple:
         while more:
             nibble, more, pos = nibble + packed[pos], packed[pos] == 255, pos + 1
         return nibble, pos
-
     found, pos, made = [], 0, 0
     while True:
         token = packed[pos]
@@ -150,7 +158,6 @@ class WireTextTests(unittest.TestCase):
             def __instancecheck__(cls, obj):
                 calls.append('instancecheck')
                 return False
-
         names = ('copy', 'keys', 'items', 'get', '__getitem__', '__contains__', '__len__')
         trap = Meta('Trap', (dict,), {name: loud(name) for name in names})(event(n=1))
         calls.clear()
@@ -164,7 +171,6 @@ class WireTextTests(unittest.TestCase):
         class Plain:
             def __init__(self, tag):
                 made.append(tag)
-
         guarded = export._wrap(Plain)
         narrower = type('Narrower', (guarded,), {})
         before = Plain('before')
@@ -433,7 +439,6 @@ class SealTests(unittest.TestCase):
             (folder / 'MANIFEST.json').write_bytes(canonical(manifest))
             got = outcome(export.verify_bundle, folder, clock=lambda: 0.0, allow_unsigned=not export._signing_available())
             return got if got[0] != 'ok' else ('ok', got[1]['seal'])
-
         lines = (folder / 'attestations.intoto.jsonl').read_bytes().splitlines(keepends=True)
         self.assertEqual(rewrite('attestations.intoto.jsonl', b''.join(lines)), ('ok', reference_seal(lines)['seal']))
         lines[2], lines[3] = lines[3], lines[2]
@@ -457,7 +462,6 @@ class ParallelTests(unittest.TestCase):
         def run(number: int) -> None:
             start.wait(BOUND_S)
             results[number] = outcome(work, number)
-
         threads = [threading.Thread(target=run, args=(number,), daemon=True) for number in range(WORKERS)]
         for thread in threads:
             thread.start()
@@ -477,7 +481,6 @@ class ParallelTests(unittest.TestCase):
                     raise ValueError(f'frame {seq} decodes to another record')
                 previous = hashlib.sha256(frames[-1]).digest()
             return frames
-
         serial = [outcome(chain, number) for number in range(WORKERS)]
         self.assertEqual([kind for kind, _ in serial], ['ok'] * WORKERS)
         self.assertEqual(self.together(chain), serial)
@@ -490,7 +493,6 @@ class ParallelTests(unittest.TestCase):
             if not held.is_set():
                 held.set()
                 wait_until(lambda: len(log._queue) == WORKERS)
-
         # The writer is held in the gate turn's commit until every producer waits, so its next group is all of them.
         log._before_commit = hold
         gate = threading.Thread(target=log.append_turn, args=(S.turn('turn-gate'),), daemon=True)
@@ -514,7 +516,6 @@ class ParallelTests(unittest.TestCase):
         def release() -> None:
             wait_until(lambda: len(store._ready[0]) == WORKERS)
             holder.__exit__(None, None, None)
-
         results = self.together(lambda number: store.commit_ready([event(by=number), event(by=number)]), release)
         kept = {item['seq']: item['payload']['by'] for item in store.events}
         self.assertEqual([[kept.get(seq) for seq in seqs] for _, seqs in results], [[n, n] for n in range(WORKERS)])
@@ -528,7 +529,6 @@ class ParallelTests(unittest.TestCase):
             order = [(number * 3 + step) % 20 for step in range(20)]
             got = {index: export._seal(b''.join(batches[index])) for index in order}
             return [got[index] for index in range(20)]
-
         with mock.patch.object(export, '_line_summaries', OrderedDict()) as cache:
             self.assertEqual(self.together(work), [('ok', expected)] * WORKERS)
             self.assertEqual(len(cache), 16)

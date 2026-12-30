@@ -472,10 +472,29 @@ _DIRECT_BRIDGE_CACHE: dict[
 ] = {}
 
 
+def _openai_defs(raw_tools: tuple[Tool, ...]) -> tuple[dict[str, Any], ...]:
+    return tuple(
+        {"name": str(t.name), "description": str(t.descriptor.get("description", "")),
+         "parameters": mcp_table._clone_json(t.input_schema)}
+        for t in raw_tools
+    )
+
+
+def _own_bundle(
+    entry: tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]],
+) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
+    """A caller's own copy of a cached bundle: descriptors are plain dicts, so the cached ones never leave."""
+    raw_tools, openai_defs, names = entry
+    return (
+        tuple(Tool(t.name, t.method, mcp_table._clone_json(t.descriptor)) for t in raw_tools),
+        tuple(mcp_table._clone_dict(item) for item in openai_defs), names,
+    )
+
+
 def cached_direct_loop_tool_bundle(
     api: Any, *, is_socket: bool, extensions_enabled: bool, environ: Mapping[str, str] | None = None,
 ) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
-    """Return ``(raw_tools, openai_defs, tool_names)``, caching immutable static tool sets."""
+    """Return ``(raw_tools, openai_defs, tool_names)``, caching static tool sets; each caller owns its copy."""
     if not is_socket:
         rt = _peek_provider_runtime(_provider_for_api(api)) if extensions_enabled else None
         has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
@@ -487,29 +506,23 @@ def cached_direct_loop_tool_bundle(
             with _DIRECT_BRIDGE_CACHE_LOCK:
                 cached = _DIRECT_BRIDGE_CACHE.get(key)
             if cached is not None:
-                return cached
+                return _own_bundle(cached)
             raw_tools = (
                 composed_extension_tool_table(api, query_api=False, include_host_tools=bool(want_host), environ=environ)
                 if extensions_enabled
                 else mcp_table.tool_table()
             )
-            openai_defs = tuple(
-                {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
-                for t in raw_tools
-            )
+            openai_defs = _openai_defs(raw_tools)
             entry = (raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs))
             with _DIRECT_BRIDGE_CACHE_LOCK:
                 _DIRECT_BRIDGE_CACHE.setdefault(key, entry)
-            return entry
+            return _own_bundle(entry)
     raw_tools = (
         composed_extension_tool_table(api, query_api=is_socket, environ=environ)
         if extensions_enabled
         else mcp_table.tool_table()
     )
-    openai_defs = tuple(
-        {"name": str(t.name), "description": str(t.descriptor.get("description", "")), "parameters": dict(t.input_schema)}
-        for t in raw_tools
-    )
+    openai_defs = _openai_defs(raw_tools)
     return raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs)
 
 

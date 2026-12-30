@@ -14,7 +14,7 @@ Nothing is followed. A capture is refused (``CaptureRefused``) on:
 * ``name``          a name that ``names.check_component`` refuses (traversal, a stream, a device name, a
                     trailing dot or space, a byte outside printable ASCII); ``name_code`` keeps its code;
 * ``case_conflict`` two names that differ only in case;
-* ``too_many_files``, ``file_too_large``, ``too_large`` over the given bounds;
+* ``too_many_files``, ``too_many_dirs``, ``file_too_large``, ``too_large`` over the given bounds;
 * ``unreadable``    an ``OSError`` on the way; ``not_directory`` when the root is not a directory.
 
 On POSIX hosts that offer ``dir_fd`` the walk holds each directory open by descriptor
@@ -26,7 +26,13 @@ compared with the ``lstat``; a reparse point swapped in between shows as another
 NTFS alternate data streams are never named: a name with a colon is refused, and a plain open reads only
 the unnamed stream.
 
-Top-level names in ``exclude`` (``.git`` by default) are left out of the map. A capture writes nothing.
+The path walk holds one handle for each directory until it ends, so ``max_dirs`` (directories below the
+root, empty ones included) bounds the handles as well as the walk. It does not follow ``max_files``: a
+small file bound says nothing about how many directories hold those files.
+
+Top-level names in ``exclude`` (``.git`` by default) are left out of the map. On Windows an excluded
+``.git`` also covers ``.GIT`` and every other spelling, which NTFS opens as the same directory. A capture
+writes nothing.
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ from recursion_core.vfs import names
 from recursion_core.vfs.guard import PathGuard
 
 MAX_FILES = 32768
+MAX_DIRS = 32768
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 DEFAULT_EXCLUDE = (".git",)
@@ -173,12 +180,14 @@ def _same(a, b) -> bool:
 
 
 class _Budget:
-    def __init__(self, max_files: int, max_file_bytes: int, max_total_bytes: int) -> None:
-        for value in (max_files, max_file_bytes, max_total_bytes):
+    def __init__(self, max_files: int, max_file_bytes: int, max_total_bytes: int, max_dirs: int = MAX_DIRS) -> None:
+        for value in (max_files, max_file_bytes, max_total_bytes, max_dirs):
             if type(value) is not int or value < 0:
                 raise TypeError("capture bounds are non-negative ints")
         self.max_files, self.max_file_bytes, self.max_total_bytes = max_files, max_file_bytes, max_total_bytes
+        self.max_dirs = max_dirs
         self.files = 0
+        self.dirs = 0
         self.total = 0
         self.spellings = {}
 
@@ -187,6 +196,12 @@ class _Budget:
         previous = self.spellings.setdefault(key, vname)
         if previous != vname:
             raise CaptureRefused("case_conflict", "encountered conflicting spellings", "case_conflict")
+
+    def enter_dir(self) -> None:
+        """Count one directory below the root, before it is opened or pinned."""
+        self.dirs += 1
+        if self.dirs > self.max_dirs:
+            raise CaptureRefused("too_many_dirs", "more than %d directories" % self.max_dirs)
 
     def admit(self, vname: str, size: int) -> None:
         self.files += 1
@@ -225,6 +240,11 @@ def _child(vdir: str, entry: str) -> str:
         raise CaptureRefused("name", "%r under %s: %s" % (shown[:80], vdir, exc.detail), exc.code) from None
 
 
+def _excluded(entry: str, exclude) -> bool:
+    """True when top-level ``entry`` is left out; on Windows any spelling of ``.git`` is the same directory."""
+    return entry in exclude or (os.name == "nt" and entry.lower() == ".git" and ".git" in exclude)
+
+
 def _by_fd_supported() -> bool:
     if os.name == "nt":
         return False
@@ -260,7 +280,7 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
                 stack.pop()
                 os.close(dir_fd)
                 continue
-            if vdir == names.ROOT and entry in exclude:
+            if vdir == names.ROOT and _excluded(entry, exclude):
                 continue
             vname = _child(vdir, entry)
             budget.encounter(vname)
@@ -268,6 +288,7 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
             if _is_link(info):
                 raise CaptureRefused("link", "%s is a link" % vname)
             if stat.S_ISDIR(info.st_mode):
+                budget.enter_dir()
                 try:
                     child = os.open(entry, dir_flags, dir_fd=dir_fd)
                 except OSError as exc:
@@ -335,7 +356,7 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
         if _is_link(again, path) or not _same(again, seen):
             raise CaptureRefused("changed", "%s moved while it was listed" % vdir)
         for entry in entries:
-            if vdir == names.ROOT and entry in exclude:
+            if vdir == names.ROOT and _excluded(entry, exclude):
                 continue
             vname = _child(vdir, entry)
             budget.encounter(vname)
@@ -344,6 +365,7 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
             if _is_link(info, child):
                 raise CaptureRefused("link", "%s is a link or a junction" % vname)
             if stat.S_ISDIR(info.st_mode):
+                budget.enter_dir()
                 guard.pin(child)
                 pending.append((child, vname, info))
                 continue
@@ -368,7 +390,7 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
 
 
 def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file_bytes=MAX_FILE_BYTES,
-                 max_total_bytes=MAX_TOTAL_BYTES, by_fd=None) -> BaseSnapshot:
+                 max_total_bytes=MAX_TOTAL_BYTES, max_dirs=MAX_DIRS, by_fd=None) -> BaseSnapshot:
     """Read the checkout at ``root`` once into a ``BaseSnapshot``, or raise ``CaptureRefused``.
 
     ``by_fd`` forces the descriptor walk (True) or the path walk (False); by default the descriptor walk
@@ -381,7 +403,7 @@ def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file
         if type(entry) is not str:
             raise TypeError("exclude holds top-level names as str")
     root = os.path.abspath(root)
-    budget = _Budget(max_files, max_file_bytes, max_total_bytes)
+    budget = _Budget(max_files, max_file_bytes, max_total_bytes, max_dirs)
     table = BlobTable()
     walk_by_fd = _by_fd_supported() if by_fd is None else bool(by_fd)
     try:

@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextvars
 import os
 import sys
+import threading
 from contextlib import contextmanager
 
 # Both stand in setup.signin_stores, which imports nothing; daemon.engine_user and subscription_routes.policy
@@ -41,26 +42,39 @@ _CLAUDE_CREDENTIALS = ".claude/.credentials.json"
 # The denied entries' paths, names and identities, read once inside one ``scope`` and dropped with it; None
 # outside every scope, where each call reads them afresh as before. A scope covers the checks of ONE file:
 # nothing that can create or retarget a sign-in store (a login CLI) runs inside one. The inspected path itself
-# is never kept: it is read afresh on every check.
+# is never kept: it is read afresh on every check. A context can be copied into another thread (a free-threaded
+# build does so for every new one) and outlive the scope there, so a memo answers only the thread that opened it,
+# and only until its scope ends.
 _SCOPE: contextvars.ContextVar = contextvars.ContextVar("recursion_deny_scope", default=None)
+
+
+class _Memo:
+    __slots__ = ("kept", "open", "owner")
+
+    def __init__(self) -> None:
+        self.kept: dict = {}
+        self.open = True
+        self.owner = threading.get_ident()
 
 
 @contextmanager
 def scope():
-    token = _SCOPE.set({})
+    memo = _Memo()
+    token = _SCOPE.set(memo)
     try:
         yield
     finally:
+        memo.open = False
         _SCOPE.reset(token)
 
 
 def _kept(key, read):
     memo = _SCOPE.get()
-    if memo is None:
+    if memo is None or not memo.open or memo.owner != threading.get_ident():
         return read()
-    if key not in memo:
-        memo[key] = read()
-    return memo[key]
+    if key not in memo.kept:
+        memo.kept[key] = read()
+    return memo.kept[key]
 
 
 def denied_paths(home: str) -> tuple[str, ...]:
@@ -143,10 +157,22 @@ def _within(name: str, denied: str) -> bool:
     # NTFS and the default APFS compare names without case: C:\h\.CODEX\AUTH.JSON is the denied file.
     if os.name == "nt" or sys.platform == "darwin":
         name, denied = name.casefold(), denied.casefold()
+    if os.name == "nt":
+        name, denied = _streamless(name), _streamless(denied)
     if name == denied:
         return True
     prefix = denied if denied.endswith(os.sep) else denied + os.sep
     return name.startswith(prefix)
+
+
+def _streamless(name: str) -> str:
+    # NTFS reads auth.json::$DATA and auth.json:x as streams of auth.json, and .codex:$I30:$INDEX_ALLOCATION as .codex.
+    # The colon of a drive letter is kept: a name here is absolute and its device prefix is already read off.
+    cut = 2 if name[1:2] == ":" else 0
+    drive, rest = name[:cut], name[cut:]
+    if ":" not in rest:
+        return name
+    return drive + os.sep.join(part.split(":", 1)[0] for part in rest.split(os.sep))
 
 
 def _fold(text: str) -> str:
@@ -213,7 +239,8 @@ def _decode(path) -> str:
         raise TypeError(f"the deny check reads a path given as str, bytes or os.PathLike, not as {kind}") from None
     if isinstance(value, bytes):
         try:
-            value = os.fsdecode(value)
+            # os.fsdecode calls the value's own decode, which a bytes subclass can answer with another path.
+            value = bytes.decode(value, sys.getfilesystemencoding(), sys.getfilesystemencodeerrors())
         except UnicodeDecodeError:
             raise ValueError(f"the deny check cannot decode the bytes of the path given as {kind}") from None
     value = str.__str__(value)

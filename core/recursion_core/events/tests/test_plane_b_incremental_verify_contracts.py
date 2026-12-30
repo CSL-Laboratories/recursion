@@ -72,6 +72,38 @@ class PlaneBContracts(unittest.TestCase):
             conn.execute("DELETE FROM pb_entry WHERE seq = ?", (entry.seq,))
         self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
 
+    def test_peer_growth_rejects_changed_checkpoint_timestamp(self):
+        writer, peer = self.ledger(), self.ledger()
+        entry = writer.append_entry(self.envelope, created_ms=42)
+        peer.append_entry(self.envelope)
+        data = writer.log_path.read_bytes()
+        with peer._conn as conn:
+            conn.execute("DROP TRIGGER pb_entry_no_upd")
+            conn.execute("UPDATE pb_entry SET created_ms = 43 WHERE seq = ?", (entry.seq,))
+        self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
+
+    def grow_past_seal(self):
+        writer, peer = self.ledger(), self.ledger()
+        writer.append_entry(self.envelope)
+        seal = writer.close_batch_seal(self.signers)
+        writer.append_entry(self.envelope)
+        peer.close_batch_seal(self.signers)
+        return writer, peer, seal, writer.log_path.read_bytes()
+
+    def test_peer_growth_rejects_changed_checkpoint_seal(self):
+        writer, peer, seal, data = self.grow_past_seal()
+        with peer._conn as conn:
+            conn.execute("DROP TRIGGER pb_seal_no_upd")
+            conn.execute("UPDATE pb_seal SET lines_sha256 = zeroblob(32) WHERE seal_seq = ?", (seal.seal_seq,))
+        self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
+
+    def test_peer_growth_rejects_missing_checkpoint_seal(self):
+        writer, peer, seal, data = self.grow_past_seal()
+        with peer._conn as conn:
+            conn.execute("DROP TRIGGER pb_seal_no_del")
+            conn.execute("DELETE FROM pb_seal WHERE seal_seq = ?", (seal.seal_seq,))
+        self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
+
     def test_alternating_writers_verify_only_new_lines_until_full_audit(self):
         writers = self.ledger(), self.ledger()
         with mock.patch.object(b, "verify_dsse_threshold", wraps=b.verify_dsse_threshold) as verify:

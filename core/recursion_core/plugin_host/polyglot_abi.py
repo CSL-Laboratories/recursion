@@ -82,7 +82,10 @@ def _whole(value, low: int, high: int, what: str) -> int:
 
 
 def _shown(value) -> str:
-    return ascii(value)[:80] if type(value) in (int, str, bytes) else f"a {type(value).__name__}"
+    kind = type(value)
+    if kind is int and value.bit_length() > 2048:  # past the smallest digit limit, printing an int raises
+        return f"an int of {value.bit_length()} bits"
+    return ascii(value)[:80] if kind is int or kind is str or kind is bytes else f"a {kind.__name__}"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -149,7 +152,7 @@ def host_supported() -> bool:
 
 def check_layout(reported) -> tuple:
     """Return the reported layout when it is exactly FLAT_LAYOUT; refuse it otherwise."""
-    if type(reported) not in (tuple, list):
+    if type(reported) is not tuple and type(reported) is not list:
         raise Refused("layout_mismatch", "a layout is a tuple or list of 14 ints")
     numbers = tuple(reported)
     if len(numbers) != len(FLAT_LAYOUT):
@@ -371,7 +374,8 @@ def is_reserved(name) -> bool:
 
 
 def _names(values, what: str) -> frozenset:
-    if type(values) not in (tuple, list, frozenset):
+    kind = type(values)
+    if kind is not tuple and kind is not list and kind is not frozenset:
         raise Refused("bad_name", f"{what} must be a tuple, list or frozenset of names")
     items = tuple(values)  # one snapshot
     if len(items) > MAX_NAMES:

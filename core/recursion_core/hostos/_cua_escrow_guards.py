@@ -1,4 +1,7 @@
-"""Private journal persistence, snapshot, and validation guards for ``cua_escrow``."""
+"""Private journal persistence, snapshot, and validation guards for ``cua_escrow``.
+
+Also names the secrets of an accessibility tree for ``computer_use`` (``key_holds_secret``, ``is_secret_marker``).
+"""
 from __future__ import annotations
 
 import contextlib
@@ -11,6 +14,99 @@ from collections.abc import Mapping
 from pathlib import Path
 
 _ORIG_PATH_READ_BYTES = Path.read_bytes
+
+_SECRET_ROLES = frozenset({
+    "password", "passwordtext", "passwordfield", "securetext", "secureinput", "axsecuretextfield",
+    "pin", "passcode", "secret",
+})
+_SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
+_SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
+_SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
+_SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
+_SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
+# Words that only contain a secret one. They are left out of a key; its other words are still judged.
+_ORDINARY_WORD_RE = re.compile(r"(?:de|pre)?tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|insecure")
+# Each form below describes a WHOLE key, word by word and in order. A key with any other word, or with these words in
+# another order ("session_tokens_in_cache", "user_tokens_used_for_sign_in"), has no form and stays secret.
+_MEASURE = (
+    r"(?:count|counter|type|kind|limit|length|len|size|budget|usage|used|total|index|offset|rate|ttl"
+    r"|expiry|expires|expiration)s?_"
+)
+_MEASURES = r"_?" + _MEASURE + r"(?:" + _MEASURE + r")*(?:at_)?"
+_PER = r"per_(?:second|minute|min|hour|day|month|request|turn|session|run)_"
+_USAGE = (
+    r"(?:reasoning|thinking|cached?|input|output|prompt|completion|prediction|total|max|min|num|counts?|used|remaining"
+    r"|budget|billable|billed|audio|image|video|text|context)_"
+)
+_USAGE_DETAIL = r"(?:read|write|creation|accepted|rejected|new|estimated|average|avg|daily|monthly)_"
+_COUNTED = r"(?:candidates|thoughts|content|tool_use)_"  # only before "token_count"
+# A session, a request and so on may own a counter, but only if a usage word follows ("session_input_tokens").
+_OWNER = r"(?:(?:session|turn|run|request|model|response)_(?=" + _USAGE + r"))?"
+_ORDINARY_TOKEN_RE = re.compile(
+    r"_" + _OWNER + r"(?:" + _USAGE_DETAIL + r")*" + _USAGE + r"(?:" + _USAGE_DETAIL + r"|" + _USAGE + r")*"
+    r"tokens_(?:details?_|to_sample_|remaining_|in_|out_|" + _PER + r")?"
+    r"|_" + _OWNER + r"(?:" + _USAGE_DETAIL + r"|" + _USAGE + r"|" + _COUNTED + r")*"
+    r"tokens?" + _MEASURES + r"(?:" + _PER + r")?"
+    r"|_tokens_(?:in|out|input|output|prompt|completion|reasoning|remaining|billed|cache_read|cache_write)_"
+    r"|_tokens?_" + _PER + r"|_(?:in|out)_tokens_"
+)
+_ORDINARY_COOKIE_RE = re.compile(
+    r"_(?:cookie|otp|cvv)s?" + _MEASURES
+    + r"|_(?:(?:is|has|show|hide|data|aria)_)?cookies?_?(?:(?:consent|policy|banner|notice|settings|enabled)_)+"
+)
+# "pin_to_taskbar" and "pin_tab" are the verb of a window or tab, "pin_length" measures, and "map_pins" are markers.
+_PIN_TARGET = (
+    r"(?:task|taskbar|bar|top|bottom|left|right|tabs?|windows?|panels?|side|sidebar|toolbar|dock|menu|shelf|items?"
+    r"|icons?|tiles?|buttons?|columns?|rows?|apps?|desktop|state|position)_"
+)
+_ORDINARY_PIN_RE = re.compile(
+    r"_(?:(?:aria|btn|button|can|data|is|menu|should|toggle)_)*pins?_(?=[a-z])"
+    r"(?:" + _PIN_TARGET + r")*(?:to_(?:" + _PIN_TARGET + r"|(?:start|home)_)+)?"
+    r"|_pins?_?(?:count|counter|length|len|size|limit|type|kind|index|total|ttl|expiry|expires|expiration)s?_(?:at_)?"
+    r"|_map_pins_"
+)
+
+
+def _key_words(key: str) -> str:
+    """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), or "_" when the whole key is an ordinary one."""
+    snake = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
+    words = [w for w in re.split(r"[^a-z]+", snake.lower()) if w]
+    whole = "_" + "_".join(words) + "_"
+    split = re.sub(r"(?<=[a-z])tokens_", "_tokens_", whole)  # "reasoningtokens" is judged like "reasoning_tokens"
+    if key.isascii() and (
+        _ORDINARY_TOKEN_RE.fullmatch(split) or _ORDINARY_COOKIE_RE.fullmatch(whole) or _ORDINARY_PIN_RE.fullmatch(whole)
+    ):
+        return "_"
+    words = [w for w in words if not _ORDINARY_WORD_RE.fullmatch(w)]
+    return "_" + "_".join(words) + "_" if words else "_"
+
+
+def is_secret_marker(val: str, *, include_states: bool = False) -> bool:
+    """True when ``val``, a role, an identifier or a label, names a secret."""
+    low = val.strip().lower()
+    compact = re.sub(r"[^a-z0-9]+", "", low)
+    if re.fullmatch(r"[a-z0-9_.-]+", low):  # an identifier is judged like a key; a label ("PIN, length 4") is not
+        val = _key_words(val)
+        low = compact = val.replace("_", "")
+    if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
+        return True
+    words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
+    return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
+
+
+def key_holds_secret(key: str, val: object) -> bool:
+    """True when ``key`` names a secret and ``val`` is neither empty nor an explicit "false" flag."""
+    words = _key_words(key)
+    if not (_SECRET_KEY_RE.search(words) or any(tok in words.replace("_", "") for tok in _SECRET_KEY_SUBSTR)):
+        return False
+    kind = type(val)
+    if val is None or kind is bool or kind is int or kind is float:
+        return bool(val)
+    if kind is str:
+        return val != "" and val.strip().lower() not in ("false", "0", "no")
+    if isinstance(val, (Mapping, list, tuple)):
+        return len(val) > 0
+    return True
 
 
 def journal_bytes_match(path: Path, expected: bytes) -> bool | None:
@@ -217,7 +313,8 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
                 raise error_cls("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
             snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
                            depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
-        return value
+        if not isinstance(value, (list, tuple)):
+            return value  # a sequence subclass also has items, which are checked and copied below
     if isinstance(value, Mapping):
         try:
             items = list(value.items())
@@ -232,13 +329,16 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
                                       depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
         return out
     if isinstance(value, (list, tuple)):
+        base = tuple if isinstance(value, tuple) else list
         try:
-            seq = list(value)
+            # The stored items: a subclass's own __iter__ or copy could hide some. ``list.copy`` holds the
+            # list's lock, so without a GIL a concurrent ``value[:] = ...`` cannot tear the snapshot.
+            seq = list.copy(value) if base is list else list(tuple.__iter__(value))
         except (RuntimeError, TypeError) as exc:
             raise error_cls("E_CUA_SCHEMA_INVALID") from exc
         copied = [snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
                                  depth=depth + 1, proof=proof) for item in seq]
-        return tuple(copied) if isinstance(value, tuple) else copied
+        return base(copied)
     return value
 
 
@@ -273,6 +373,12 @@ def check_box_match(expected, dpi, actual, scale, *, max_px_delta: int, error_cl
         raise error_cls("E_CUA_L4_BBOX", layer=4)
 
 
+def _is_num(value) -> bool:
+    # Identity, never ``in``: a forged metaclass answers ``==`` as it likes. bool is not a number here.
+    kind = type(value)
+    return kind is int or kind is float
+
+
 def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max_change, error_cls) -> None:
     expected, actual = target.crop_digest, live.get("crop_digest")
     norm_proofs = []
@@ -293,8 +399,8 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
     if hmac.compare_digest(canonical_fn(norm_proofs[0]), canonical_fn(norm_proofs[1])):
         return
     score, change = live.get("masked_ssim"), live.get("global_changed_fraction")
-    if not (type(score) in (int, float) and min_ssim <= score <= 1
-            and type(change) in (int, float) and 0 <= change < max_change
+    if not (_is_num(score) and min_ssim <= score <= 1
+            and _is_num(change) and 0 <= change < max_change
             and type(target.ssim_mask_ref) is str and target.ssim_mask_ref
             and type(live.get("ssim_mask_ref")) is str and target.ssim_mask_ref == live["ssim_mask_ref"]):
         raise error_cls("E_CUA_L5_PIXELS", layer=5)

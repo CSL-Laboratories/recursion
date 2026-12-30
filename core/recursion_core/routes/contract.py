@@ -93,6 +93,25 @@ PROFILE_ENGINES = ("pi", "hermes", "opencode")
 CONNECTION_KINDS = ("subscription", "api_key", "passthrough")
 
 
+def finite_number(value: object) -> bool:
+    """True for an exact ``int`` or ``float`` that a float can hold. Never raises.
+
+    Types are compared by identity: ``isinstance`` believes a ``__class__`` property, and
+    ``in (int, float)`` believes a metaclass ``__eq__``. An int is converted, not compared with the
+    float range, so the answer is ``math.isfinite``'s: ``10**400`` overflows and is refused, while an
+    int just past the largest float rounds down to it and is kept. A caller that picks the latest of
+    several resets with ``math.isfinite`` would otherwise have its pick refused here. A bool is not a
+    number.
+    """
+
+    if not (type(value) is int or type(value) is float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 class RouteError(Exception):
     """A typed refusal; ``code`` is one of ``CODES``."""
 
@@ -113,7 +132,7 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
         if not isinstance(request.get(name), str) or not request[name]:
             raise RouteError(REQUEST_INVALID, name)
     deadline = request.get("deadline_s")
-    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline) or deadline <= 0:
+    if not finite_number(deadline) or deadline <= 0:
         raise RouteError(REQUEST_INVALID, "deadline_s")
     route = request.get("route")
     if not isinstance(route, Mapping):
@@ -163,11 +182,12 @@ def vendor_reset(epoch: object, clock: Callable[[], float], wall: Callable[[], f
 
     ``clock`` is the breaker and deadline clock and may be monotonic. ``wall`` reads Unix epoch
     seconds (``time.time``). The same function for both leaves the number unchanged, which is what
-    the fakes do. A non-finite value, or a reset that is already past on ``clock``, becomes None so
-    the breaker uses its own cooldown instead of treating a real epoch as eight days away.
+    the fakes do. A value that is not a ``finite_number``, or a reset that is already past on
+    ``clock``, becomes None so the breaker uses its own cooldown instead of treating a real epoch
+    as eight days away.
     """
 
-    if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not math.isfinite(float(epoch)):
+    if not finite_number(epoch):
         return None
     translated = clock() + (float(epoch) - wall())
     if not math.isfinite(translated) or translated <= clock():
@@ -180,10 +200,7 @@ def limit_signal(scope: str, source: str, *, model: str | None = None, reset_at:
 
     if scope not in ("connection", "model") or (scope == "model" and not model):
         raise ValueError(scope)
-    try:
-        if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at):
-            reset_at = None
-    except OverflowError:
+    if not finite_number(reset_at):
         reset_at = None
     return {"scope": scope, "model": model if scope == "model" else None, "reset_at": reset_at, "source": source}
 

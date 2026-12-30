@@ -48,6 +48,7 @@ _RUN_START_ALLOWED_KEYS = frozenset({"tenant", "engine", "prompt", "client_key"}
 _EXT_RUN_ID_METHODS = frozenset({"ext.codemode.run", "ext.plugin.call", "ext.computer_use"})
 _THREAD_SCOPED_PREFIXES = ("thread.", "session.", "subagent.")
 _CALLER_CTX = threading.local()
+_NO_UID = object()
 
 
 def _named_run_ids(params: Any) -> tuple[Any, ...]:
@@ -148,10 +149,16 @@ def peer_run_id(pid: Any) -> str | None:
 
 
 def _peer_uid_matches(cred: Any) -> bool:
-    uid = getattr(cred, "uid", None)
-    if type(uid) is int and hasattr(os, "geteuid"):
-        return uid == os.geteuid()
-    return True
+    """True iff the uid ``cred`` carries is exactly an ``int`` equal to ours; ``None``, ``bool``, etc. fail closed.
+
+    ``PeerCred`` always carries a uid. A record without the attribute makes no uid claim to check here; the
+    callers' kernel pid and cgroup checks still decide it. A host without ``geteuid`` cannot verify a uid.
+    """
+    uid = getattr(cred, "uid", _NO_UID)
+    if uid is _NO_UID:
+        return cred is not None
+    geteuid = getattr(os, "geteuid", None)
+    return type(uid) is int and geteuid is not None and uid == geteuid()
 
 
 def admit_engine_mcp_peer(cred: Any) -> bool:
@@ -210,27 +217,30 @@ class RunLineageStore:
                 return cached
         return self._session_store_parent(control, run_id) if control is not None else None
 
-    def _walk_ancestors(self, run_id: str, *, control: Any = None) -> list[str]:
+    def _walk_ancestors(self, run_id: str, *, control: Any = None) -> set[str] | None:
+        """Every ancestor of ``run_id`` at any depth, or ``None`` when the chain runs into a cycle."""
         if type(run_id) is not str or not run_id:
-            return []
-        out: list[str] = []
-        cur, seen = run_id, {run_id}
-        for _ in range(MAX_LINEAGE_DEPTH + 4):
-            parent = self.parent_of(cur, control=control)
-            if parent is None or parent in seen:
-                break
-            out.append(parent)
-            seen.add(parent)
-            cur = parent
-        return out
+            return set()
+        visited = {run_id}
+        parent = self.parent_of(run_id, control=control)
+        while parent is not None:
+            if parent in visited:
+                return None
+            visited.add(parent)
+            parent = self.parent_of(parent, control=control)
+        visited.discard(run_id)
+        return visited
 
     def is_descendant(self, ancestor: str, descendant: str, *, control: Any = None) -> bool:
         if type(ancestor) is not str or type(descendant) is not str or not ancestor or not descendant or ancestor == descendant:
             return False
-        return ancestor in self._walk_ancestors(descendant, control=control)
+        ancestors = self._walk_ancestors(descendant, control=control)
+        return ancestors is not None and ancestor in ancestors
 
     def depth_of(self, run_id: str, *, control: Any = None) -> int:
-        return len(self._walk_ancestors(run_id, control=control))
+        """Number of ancestors; a cyclic chain counts as at the cap, so it can start nothing."""
+        ancestors = self._walk_ancestors(run_id, control=control)
+        return MAX_LINEAGE_DEPTH if ancestors is None else len(ancestors)
 
     def record_child(self, parent_run_id: str, child_run_id: str) -> bool:
         if (
@@ -243,7 +253,8 @@ class RunLineageStore:
             existing = self._parent_by_child.get(child_run_id)
             if existing is not None:
                 return existing == parent_run_id
-            if self.is_descendant(child_run_id, parent_run_id):
+            ancestors = self._walk_ancestors(parent_run_id)
+            if ancestors is None or child_run_id in ancestors:
                 return False
             self._parent_by_child[child_run_id] = parent_run_id
         return True

@@ -20,7 +20,7 @@ import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 
-from recursion_core.child_env.policy import EnvRefused, ValidatedEnv, _posix_supported, _unsafe_file
+from recursion_core.child_env.policy import EnvRefused, ValidatedEnv, _plain_text, _posix_supported, _unsafe_file
 
 __all__ = ["spawn"]
 
@@ -43,14 +43,17 @@ def spawn(
         raise EnvRefused(None, "platform_unsupported")
     if type(env) is not ValidatedEnv:
         raise TypeError("spawn needs the ValidatedEnv build_child_env returned, not a plain mapping")
-    if isinstance(argv, (str, bytes)) or not argv:
+    # A set or a mapping has no argument order, and an item exec cannot encode would fail inside Popen, not here.
+    if not isinstance(argv, (list, tuple)):
         raise EnvRefused(None, "argv_malformed")
     argv = tuple(argv)
-    if not argv or any(not isinstance(item, str) or "\0" in item for item in argv):
+    if not argv or not all(map(_plain_text, argv)):
         raise EnvRefused(None, "argv_malformed")
     bad = sorted(_FORBIDDEN.intersection(popen_kwargs))
     if "start_new_session" in popen_kwargs and popen_kwargs["start_new_session"] is not True:
         bad.append("start_new_session")  # the child always gets its own session (cleanup signals its group)
+    if cwd is not None and not _plain_text(os.fspath(cwd)):
+        bad.append("cwd")
     if bad:
         raise EnvRefused(None, "launch_option_denied:" + ",".join(bad))
     executable = _resolve_executable(argv[0], env)

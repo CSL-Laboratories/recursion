@@ -50,13 +50,10 @@ def canonical_json(obj) -> str:
     return _CANONICAL_ENCODE(obj)
 
 
-_JSON_SCALARS = (str, int, bool, type(None))
-
-
 def clone_json_value(obj, _depth: int = 0):
     """Fast deep-copy and JSON-compliance check equivalent to ``json.loads(canonical_json(obj))``."""
-    t = type(obj)
-    if t in _JSON_SCALARS:
+    t = type(obj)  # compared by identity throughout: a metaclass may define ``==``, so never ``in``
+    if obj is None or t is str or t is int or t is bool:
         return obj
     if t is float:
         if math.isfinite(obj):
@@ -70,7 +67,7 @@ def clone_json_value(obj, _depth: int = 0):
             if type(k) is not str:
                 return json.loads(_CANONICAL_ENCODE(dict(obj)))
             vt = type(v)
-            if vt in _JSON_SCALARS:
+            if v is None or vt is str or vt is int or vt is bool:
                 out[k] = v
             elif vt is float and math.isfinite(v):
                 out[k] = v
@@ -79,7 +76,8 @@ def clone_json_value(obj, _depth: int = 0):
         return out
     if t is list or t is tuple:
         return [
-            item if type(item) in _JSON_SCALARS else clone_json_value(item, _depth + 1)
+            item if item is None or (it := type(item)) is str or it is int or it is bool
+            else clone_json_value(item, _depth + 1)
             for item in obj
         ]
     return json.loads(_CANONICAL_ENCODE(obj))
@@ -319,7 +317,7 @@ class PromotionPolicy:
 
     def __post_init__(self) -> None:
         r = self.hard_pass_sample_rate
-        if not isinstance(r, (int, float)) or isinstance(r, bool) or not 0.0 <= float(r) <= 1.0:
+        if (type(r) is not int and type(r) is not float) or not 0.0 <= r <= 1.0:  # compared, never converted
             raise ValueError("hard_pass_sample_rate must be a float in [0.0, 1.0]")
 
     def sample_bucket(self, run_id: str) -> float:

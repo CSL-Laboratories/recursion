@@ -51,6 +51,27 @@ class PlaneBContracts(unittest.TestCase):
         self.assertEqual(writer._conn.total_changes, changes)
         self.assertFalse(writer._conn.in_transaction)
 
+    def test_direct_append_defaults_to_checkpoint_size(self):
+        ledger = self.ledger()
+        ledger.append_entry(self.envelope)
+        prefix = ledger.log_path.read_bytes()
+        ledger._append(b"line\n")
+        self.assertEqual(ledger.log_path.read_bytes(), prefix + b"line\n")
+
+    def test_peer_growth_rejects_changed_or_missing_checkpoint_row(self):
+        writer, peer = self.ledger(), self.ledger()
+        entry = writer.append_entry(self.envelope)
+        peer.append_entry(self.envelope)
+        data = writer.log_path.read_bytes()
+        with peer._conn as conn:
+            conn.execute("DROP TRIGGER pb_entry_no_upd")
+            conn.execute("UPDATE pb_entry SET entry_sha256 = zeroblob(32) WHERE seq = ?", (entry.seq,))
+        self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
+        with peer._conn as conn:
+            conn.execute("DROP TRIGGER pb_entry_no_del")
+            conn.execute("DELETE FROM pb_entry WHERE seq = ?", (entry.seq,))
+        self.assert_refused(writer, data, b.E_PLANE_B_TRUNCATED)
+
     def test_alternating_writers_verify_only_new_lines_until_full_audit(self):
         writers = self.ledger(), self.ledger()
         with mock.patch.object(b, "verify_dsse_threshold", wraps=b.verify_dsse_threshold) as verify:

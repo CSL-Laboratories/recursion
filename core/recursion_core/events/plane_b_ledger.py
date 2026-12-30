@@ -405,7 +405,8 @@ class PlaneBLedger:
             raise _broken("index ahead of log")
         return self._checkpoint()
 
-    def _append(self, line, expected_size):
+    def _append(self, line, expected_size=None):
+        expected_size = self._size if expected_size is None else expected_size
         with self._latch, ExitStack() as files:
             size = self._stat_size()
             if (0 if size is None else size) != expected_size:
@@ -482,10 +483,15 @@ class PlaneBLedger:
             yield from stream
 
     def _audit(self, bundles=None, *, expected_size, incremental=False):
-        # Both paths verify the same records. Work on a private batch hash
-        # until the entire range, both index cursors and EOF agree.
+        # Peer growth checks the checkpoint row and verifies only the new suffix.
+        # __init__, close_batch_seal and verify_ledger recheck the verified prefix bytes.
+        # Keep the batch hash private until both index cursors and EOF agree.
         if incremental:
             last, count, size, first, prev, batch = self._checkpoint()
+            if last > 0:
+                row = self._conn.execute("SELECT entry_sha256 FROM pb_entry WHERE seq = ?", (last,)).fetchone()
+                if row != (prev,):
+                    raise _broken("checkpoint index row changed")
             entries = self._conn.execute("SELECT * FROM pb_entry WHERE seq > ? ORDER BY seq", (last,))
             seals = self._conn.execute("SELECT * FROM pb_seal WHERE seal_seq > ? ORDER BY seal_seq", (count,))
         else:

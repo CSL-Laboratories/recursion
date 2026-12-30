@@ -6,13 +6,13 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
-import math
 import re
 
 from recursion_core.events.plane_a_telemetry import E_DWPD_CEILING, NullTelemetry, PlaneAError
 
 from recursion_core.gui.supervisory_rungs import (
-    E_JHM3_UT_CEILING, E_UX_ALARM_BUDGET, ISA182_ALARM_BUDGET_PER_HR, UT_CEILING, PlaneBSource, SupervisoryError, locked,
+    E_JHM3_UT_CEILING, E_UX_ALARM_BUDGET, ISA182_ALARM_BUDGET_PER_HR, UT_CEILING, PlaneBSource, SupervisoryError, _number,
+    locked,
 )
 
 ALLOWED_EVENT_FIELDS = frozenset({"event_kind", "ts_ms", "dwell_ms", "rung", "gate_class", "decision"})
@@ -38,7 +38,7 @@ class Jhm3MonitorError(SupervisoryError):
 
 
 def _nonnegative(value):
-    return type(value) in (int, float) and 0 <= value < math.inf
+    return _number(value) and value >= 0
 
 
 def has_affect_label(value, depth=0):
@@ -48,7 +48,7 @@ def has_affect_label(value, depth=0):
         return any(type(k) is not str or AFFECT_FIREWALL_RE.search(k) or has_affect_label(v, depth + 1)
                    or k.lower() in ("event_kind", "payload_type") and type(v) is str and AFFECT_FIREWALL_RE.search(v)
                    for k, v in value.items())
-    elif type(value) in (tuple, list):
+    elif type(value) is tuple or type(value) is list:
         return any(has_affect_label(item, depth + 1) for item in value)
     return False
 
@@ -126,8 +126,8 @@ class Jhm3Monitor(PlaneBSource):
         if (type(kind) is not int or not 1 <= kind <= 64
                 or type(ts_ms) is not int or not 0 <= ts_ms <= 9007199254740991
                 or dwell_ms is not None and (type(dwell_ms) is not int or not 0 <= dwell_ms < 2**63)
-                or any(type(payload[key]) not in (str, int, bool, type(None))
-                       for key in ("rung", "gate_class", "decision") if key in payload)):
+                or any(not (value is None or type(value) is str or type(value) is int or type(value) is bool)
+                       for value in (payload[key] for key in ("rung", "gate_class", "decision") if key in payload))):
             self._refuse(E_PERF_EFFECT_CARD, "invalid measurement")
         fields = {"ts_ms": ts_ms, "kind": kind, "dwell_ms": dwell_ms}
         try:
@@ -174,13 +174,13 @@ class Jhm3Monitor(PlaneBSource):
 
     @locked
     def check_utilization(self, ut_ratio: float, stories: list[dict] = (), *, rung: str = "R4_mission_board") -> dict:
-        if (not _nonnegative(ut_ratio) or type(stories) not in (list, tuple)
+        if (not _nonnegative(ut_ratio) or type(stories) is not list and type(stories) is not tuple
                 or any(type(story) is not dict for story in stories)):
             self._refuse(E_JHM3_UT_CEILING, "invalid utilization sample")
         active, deferred = {}, {}
         for index, story in enumerate(stories):
             key = story.get("id")
-            if key is not None and type(key) not in (str, int):
+            if key is not None and type(key) is not str and type(key) is not int:
                 self._refuse(E_JHM3_UT_CEILING, "invalid story id")
             key = (index,) if key is None else key
             if ut_ratio > self._ut_ceiling and story.get("ring_state") != "needs_you" and not story.get("blocking"):
@@ -216,12 +216,14 @@ class Jhm3Monitor(PlaneBSource):
             self._refuse(E_PERF_EFFECT_CARD, "invalid verdict inputs")
 
         try:
-            if type(agent_escalations_per_hr) not in (list, tuple) or len(agent_escalations_per_hr) > MAX_VERDICT_AGENTS:
+            kind = type(agent_escalations_per_hr)
+            if kind is not list and kind is not tuple or len(agent_escalations_per_hr) > MAX_VERDICT_AGENTS:
                 raise ValueError("invalid escalation rates")
             rates = tuple(agent_escalations_per_hr)
             outcomes = None
             if canary_outcomes is not None:
-                if type(canary_outcomes) not in (list, tuple) or len(canary_outcomes) > MAX_CANARY_OUTCOMES:
+                kind = type(canary_outcomes)
+                if kind is not list and kind is not tuple or len(canary_outcomes) > MAX_CANARY_OUTCOMES:
                     raise ValueError("invalid canary outcomes")
                 outcomes = tuple(canary_outcomes)
             metrics = split_plane.Jhm3Metrics(

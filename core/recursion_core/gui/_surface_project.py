@@ -367,7 +367,7 @@ def _admitted_doc_digest(snapshot: dict) -> str:
 
 def admit_document_with_digest(doc) -> tuple[dict, str]:
     """Admit ``doc`` via ``surface_ir`` rules and return ``(snapshot, doc_digest)`` with one ``canonical_bytes``."""
-    if type(doc) in (bytes, str):
+    if type(doc) is bytes or type(doc) is str:
         snapshot = _ir.loads_document(doc)
         return snapshot, _admitted_doc_digest(snapshot)
     snapshot, raw = _validate_and_copy(doc)
@@ -720,6 +720,8 @@ def diff_render_plans_fast(
     max_regions: int = _srp.MAX_SCISSOR_REGIONS,
 ) -> _srp.DamagePatch:
     """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing or closures)."""
+    if not _srp._exact_int(max_regions, 1, _srp.MAX_SCISSOR_REGIONS):
+        raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
     if prev is not None and prev_keyed is None:
         return _srp.diff_render_plans(prev, curr, max_regions=max_regions)
     width, height = curr.viewport.width, curr.viewport.height

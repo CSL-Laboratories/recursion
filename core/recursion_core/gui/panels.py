@@ -89,7 +89,7 @@ def panel_registry(panels):
             raise ValueError(_DUPLICATE_OR_TITLE)
         # One copy, taken before any check: what is checked is what is kept.
         reads = _panel_value(panel, "reads")
-        reads = tuple(reads) if type(reads) in (list, tuple) else ()
+        reads = tuple(reads) if type(reads) is list or type(reads) is tuple else ()
         if not reads or any(type(r) is not str or r not in READS for r in reads):
             raise ValueError(_BAD_READS)
         venue = _panel_value(panel, "venue")

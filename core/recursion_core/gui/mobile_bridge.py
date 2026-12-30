@@ -156,7 +156,7 @@ class MobileBridge(PlaneBSource):
                           now_s: float | None = None, conn_id=None) -> dict:
         """The caller's display time cannot override pairing expiry."""
         book = self._book()
-        if type(stories) not in (list, tuple) or type(cards) not in (list, tuple):
+        if any(type(rows) is not list and type(rows) is not tuple for rows in (stories, cards)):
             self._refuse(E_BRIDGE_DEVICE_STATE_UNAVAILABLE, "invalid projection")
         target_device = self._authenticate_target(book, device_id, conn_id)
         # Non-renewing pre-check avoids scanning large payloads for unknown/revoked devices.

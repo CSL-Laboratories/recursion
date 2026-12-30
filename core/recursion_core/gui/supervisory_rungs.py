@@ -6,8 +6,8 @@ from contextlib import ExitStack
 from copy import deepcopy
 from functools import wraps
 import json
-import math
 import re
+import sys
 import threading
 
 RUNG_ORDER = ("R1_chat", "R2_exception_feed", "R3_semantic_zoom", "R4_mission_board")
@@ -17,6 +17,7 @@ R3_TARGET_NODES, R3_HARD_NODE_CAP = 12, 15
 ISA182_ALARM_BUDGET_PER_HR, R4_ESCALATION_PER_AGENT_HR = 6.0, 0.12
 UT_CEILING, UT_SHED_HOLD_S = 0.70, 900.0
 MAX_TIME_S = 4_102_444_800.0
+_MAX_FLOAT = sys.float_info.max
 _MAX_CLUSTER_EVENT_BYTES = 65_536
 
 E_UX_NODE_CAP = "E_UX_NODE_CAP"
@@ -40,7 +41,9 @@ class SupervisoryRungError(SupervisoryError):
 
 
 def _number(value):
-    return type(value) in (int, float) and -math.inf < value < math.inf
+    # Exact comparisons, never float(value): NaN, the infinities and an int past the float range
+    # (accepted, it would raise OverflowError in later float arithmetic) are all refused here.
+    return (type(value) is int or type(value) is float) and -_MAX_FLOAT <= value <= _MAX_FLOAT
 
 
 def _has_affect_payload(value, depth=0):
@@ -50,7 +53,7 @@ def _has_affect_payload(value, depth=0):
         return any(type(k) is not str or _AFFECT_RE.search(k) or _has_affect_payload(v, depth + 1)
                    or k.lower() in ("event_kind", "payload_type") and type(v) is str and _AFFECT_RE.search(v)
                    for k, v in value.items())
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         return any(_has_affect_payload(item, depth + 1) for item in value)
     return False
 
@@ -94,7 +97,7 @@ def checked_snapshot(value, forbidden, depth=0):
             checked_snapshot(key, forbidden, depth + 1)
             result[key] = checked_snapshot(item, forbidden, depth + 1)
         return result
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         return [checked_snapshot(item, forbidden, depth + 1) for item in value]
     if type(value) is str:
         if match := forbidden.search(value):

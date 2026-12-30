@@ -584,7 +584,7 @@ def _constant(token):
 
 def loads_document(data) -> dict:
     """Parse and admit untrusted UTF-8 wire JSON (duplicate keys and lossy numbers refused)."""
-    if type(data) not in (bytes, str):
+    if type(data) is not bytes and type(data) is not str:
         raise AdmissionError("wire: expected bytes or text")
     try:
         raw = data if type(data) is bytes else data.encode("utf-8")
@@ -828,7 +828,7 @@ def check_tool_args(name, args) -> None:
         raise AdmissionError("tool: missing or undeclared argument")
     for key, value in args.items():
         kinds, minimum, _ = fields[key]
-        kind = _KIND.get(type(value))
+        kind = next((label for t, label in _KIND.items() if type(value) is t), None)
         if kind not in kinds and not (kind == "int" and "num" in kinds):
             raise AdmissionError(f"tool: {key} has the wrong type")
         if kind == "num" and not math.isfinite(value):
@@ -847,7 +847,7 @@ def _host_id(value, what="identifier"):
 
 
 def _host_ids(items):
-    if type(items) not in (list, tuple, set, frozenset):
+    if not (type(items) is list or type(items) is tuple or type(items) is set or type(items) is frozenset):
         raise ValueError("expected a collection of host identifiers")
     return frozenset(_host_id(x) for x in items)
 
@@ -1055,11 +1055,11 @@ class SurfaceAuthority:
                  clock=time.monotonic):
         if type(mode) is not str or mode not in ("PER_CALL", "SESSION_HOLD"):
             raise ValueError("mode is PER_CALL or SESSION_HOLD")
-        if type(hold_ttl_s) is not int or hold_ttl_s <= 0:
+        if type(hold_ttl_s) is not int or not 0 < hold_ttl_s <= MAX_INT:
             raise ValueError("hold_ttl_s is a positive integer")
         if type(max_surfaces) is not int or max_surfaces <= 0:
             raise ValueError("max_surfaces is a positive integer")
-        if type(reuse_threshold) not in (int, float) or not reuse_threshold >= 0:
+        if _number(reuse_threshold, "reuse_threshold") < 0:
             raise ValueError("reuse_threshold is a non-negative number")
         self._policy = _host_ids(allowed_capabilities)
         self._mode = mode

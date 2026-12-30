@@ -3,7 +3,8 @@
 Owner-only ``<runtime_dir>/control.sock`` still refuses every peer inside ``recursion-run-*``.
 Engine-injected MCP servers connect to ``<runtime_dir>/mcp.sock`` (0700 dir,
 0600 socket, ``SO_PEERCRED`` same-UID) with a closed MCP method allowlist and kernel-verified
-``/proc/<pid>/cgroup`` lineage enforcement for ``run.start``, ``subagent.spawn``, and ``run.stop``.
+``/proc/<pid>/cgroup`` lineage enforcement for ``run.start``, ``run.stop``, and every
+admitted ``subagent.*`` / ``thread.*`` method (own or descendant threads only, sender bound to the caller).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from ._flight_bridge import _find_retained_start
 __all__ = [
     "ENGINE_MCP_ALLOWED_METHODS", "ENGINE_MCP_SOCKET_NAME", "EngineMcpHandler", "MAX_LINEAGE_DEPTH",
     "PeerCgroupUnreadable", "RunLineageStore", "admit_engine_mcp_peer", "build_engine_mcp_server",
-    "current_caller_run_id", "peer_run_id", "prepare_route_mcp_request",
+    "current_caller_run_id", "peer_run_id", "prepare_route_mcp_request", "requires_caller_grant",
 ]
 
 ENGINE_MCP_SOCKET_NAME = "mcp.sock"
@@ -45,7 +46,27 @@ ENGINE_MCP_ALLOWED_METHODS: frozenset[str] = frozenset({
 
 _RUN_START_ALLOWED_KEYS = frozenset({"tenant", "engine", "prompt", "client_key"})
 _EXT_RUN_ID_METHODS = frozenset({"ext.codemode.run", "ext.plugin.call", "ext.computer_use"})
+_THREAD_SCOPED_PREFIXES = ("thread.", "session.", "subagent.")
 _CALLER_CTX = threading.local()
+
+
+def _named_run_ids(params: Any) -> tuple[Any, ...]:
+    """Run ids an ``ext.*`` call names: its own ``run_id`` and the one inside its approval ``effect``."""
+    if not isinstance(params, Mapping):
+        return ()
+    effect = params.get("effect")
+    nested = effect.get("run_id") if isinstance(effect, Mapping) else None
+    return tuple(rid for rid in (params.get("run_id"), nested) if rid is not None)
+
+
+def requires_caller_grant(method: str, params: Any = None) -> bool:
+    """True iff the call acts on a run, thread, session, or subagent, so it needs a verified caller run.
+
+    ``ext.*`` methods with an optional ``run_id`` need one only when ``params`` or its ``effect`` names a run.
+    """
+    if method in ("run.start", "run.stop") or method.startswith(_THREAD_SCOPED_PREFIXES):
+        return True
+    return method in _EXT_RUN_ID_METHODS and bool(_named_run_ids(params))
 
 
 class PeerCgroupUnreadable(OSError):
@@ -164,7 +185,7 @@ class RunLineageStore:
 
     @staticmethod
     def _session_store_parent(control: Any, child_run_id: str) -> str | None:
-        store = getattr(getattr(getattr(control, "_mcp_provider", None), "orchestrator", None), "store", None)
+        store = getattr(_orchestrator_of(control), "store", None)
         subagents = getattr(store, "_subagents", None)
         if not isinstance(subagents, Mapping):
             return None
@@ -233,6 +254,29 @@ def _locked_values(lock: Any, mapping: Mapping[Any, Any]) -> tuple[Any, ...]:
         return tuple(mapping.values())
 
 
+def _orchestrator_of(control: Any) -> Any:
+    return getattr(getattr(control, "_mcp_provider", None), "orchestrator", None)
+
+
+def _agent_in_thread(store: Any, thread_id: str, agent_id: Any) -> str | None:
+    """Canonical id of ``agent_id`` (run, session, or subagent id) in ``thread_id``'s root thread."""
+    if type(agent_id) is not str or not agent_id:
+        return None
+    with store._lock:
+        root_tid = store._thread_root.get(thread_id)
+        entry = store._canonical_agent_locked(root_tid, agent_id) if root_tid is not None else None
+        return entry["agent_id"] if entry is not None else None
+
+
+def _thread_run_ids(store: Any, thread_id: str) -> set[str]:
+    """Every run bound to ``thread_id``'s root thread: root and turn runs plus subagent child runs."""
+    with store._lock:
+        root_tid = store._thread_root.get(thread_id)
+        runs = {rid for rid, tid in store._root_runs.items() if tid == root_tid}
+        subs = (sub for sub in store._subagents.values() if sub.root_thread_id == root_tid)
+        return runs | {sub.child_run_id for sub in subs if sub.child_run_id}
+
+
 def _result_run_id(result: Mapping[str, Any]) -> str | None:
     direct = result.get("run_id")
     if type(direct) is str and direct:
@@ -286,6 +330,63 @@ class EngineMcpHandler:
         if caller_run_id is not None:
             return self._handle_run_scoped(caller_run_id, method, params, reserved)
         return {"ok": True, "result": self._control._answer(method, params, reserved, control_hooks.OWNER)}
+
+    def _thread_in_scope(self, store: Any, caller_run_id: str, thread_id: str) -> bool:
+        """True iff the caller, or a run descended from it, takes part in ``thread_id``'s root thread."""
+        if _agent_in_thread(store, thread_id, caller_run_id) is not None:
+            return True
+        # The caller's own run may not be synced yet; never refresh on the untrusted thread_id.
+        _orchestrator_of(self._control).refresh(caller_run_id, include_descendants=False)
+        return _agent_in_thread(store, thread_id, caller_run_id) is not None or any(
+            self._lineage.is_descendant(caller_run_id, rid, control=self._control)
+            for rid in _thread_run_ids(store, thread_id)
+        )
+
+    def _owns_inbox(self, store: Any, caller_run_id: str, thread_id: str, agent_id: Any) -> bool:
+        target = _agent_in_thread(store, thread_id, agent_id)
+        if target is not None and target == _agent_in_thread(store, thread_id, caller_run_id):
+            return True
+        sub = store.get_subagent(target) if target is not None else None
+        run_id = target if sub is None else sub.child_run_id
+        return self._lineage.is_descendant(caller_run_id, run_id, control=self._control)
+
+    def _handle_thread_scoped(
+        self, caller_run_id: str, method: str, params: dict[str, Any] | None, reserved: int,
+    ) -> dict[str, Any]:
+        """Admit thread and subagent methods only inside the caller's own or descendant threads."""
+        if method == "subagent.await":
+            field, refusal = "subagent_id", "subagent_outside_caller_lineage"
+        elif method in ("thread.agents.list", "thread.message.send", "thread.message.recv"):
+            field, refusal = "thread_id", "thread_outside_caller_lineage"
+        else:  # A method allowlisted later without a scope rule here must fail closed.
+            return _scope_result("method_has_no_run_scope_rule")
+        effective = dict(params or {})
+        thread_id = effective.get(field)
+        if type(thread_id) is not str or not thread_id:
+            return {"ok": True, "result": {"code": "request_invalid", "detail": field}}
+        store = getattr(_orchestrator_of(self._control), "store", None)
+        if store is None:
+            return _scope_result(refusal)
+        if method == "subagent.await":
+            sub = store.get_subagent(thread_id)
+            if sub is None:
+                return _scope_result(refusal)
+            thread_id = sub.child_thread_id
+        if not self._thread_in_scope(store, caller_run_id, thread_id):
+            return _scope_result(refusal)
+        if method == "thread.message.send":
+            claimed = effective.get("from_agent_id")
+            if claimed is not None and claimed != caller_run_id:
+                sender = _agent_in_thread(store, thread_id, claimed)
+                if sender is None or sender != _agent_in_thread(store, thread_id, caller_run_id):
+                    return _scope_result("from_agent_id_mismatch")
+            effective["from_agent_id"] = caller_run_id
+        elif method == "thread.message.recv":
+            if effective.get("agent_id") is None:
+                effective["agent_id"] = caller_run_id
+            if not self._owns_inbox(store, caller_run_id, thread_id, effective["agent_id"]):
+                return _scope_result("agent_id_outside_caller_lineage")
+        return {"ok": True, "result": self._control._answer(method, effective, reserved, control_hooks.OWNER)}
 
     def _handle_run_scoped(
         self, caller_run_id: str, method: str, params: dict[str, Any] | None, reserved: int,
@@ -345,12 +446,14 @@ class EngineMcpHandler:
                     self._lineage.record_child(caller_run_id, child_id)
             return {"ok": True, "result": result}
 
-        if method in _EXT_RUN_ID_METHODS and isinstance(params, dict) and params.get("run_id") is not None:
-            rid = params.get("run_id")
-            if type(rid) is str and rid != caller_run_id and not self._lineage.is_descendant(
-                caller_run_id, rid, control=self._control
-            ):
-                return _scope_result("run_id_outside_caller_lineage")
+        if method.startswith(_THREAD_SCOPED_PREFIXES):
+            return self._handle_thread_scoped(caller_run_id, method, params, reserved)
+
+        if method in _EXT_RUN_ID_METHODS and any(
+            rid != caller_run_id and not self._lineage.is_descendant(caller_run_id, rid, control=self._control)
+            for rid in _named_run_ids(params)
+        ):
+            return _scope_result("run_id_outside_caller_lineage")
 
         return {"ok": True, "result": self._control._answer(method, params, reserved, control_hooks.OWNER)}
 

@@ -101,6 +101,7 @@ reader's thread an exit or an interrupt then goes on to the caller of ``receive`
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import threading
 from collections.abc import Callable, Iterable
@@ -601,6 +602,30 @@ class LegacySession:
             if worker is not me:
                 worker.join(timeout=5.0)
 
+    def abandon(self) -> None:
+        """Reading failed: wait for no call. Idle workers end now, a busy one once its call is over."""
+
+        with self._pool_lock:
+            self._max_pool = 0  # no worker waits for another call (_worker_loop)
+            idle = list(self._pool_idle)
+            self._pool_idle.clear()
+        for slot in idle:
+            slot[0].release()
+
+
+def _tear_down(session: LegacySession, replies: ReplyQueue, diagnostics: DiagnosticQueue,
+               drain_s: float | None) -> None:
+    """End ``serve``'s helper threads after a failure, in bounded time and raising no ``Exception``, so the
+    failure goes on. A thread stuck in a write that never returns cannot be ended: it ends with that write."""
+
+    try:
+        session.abandon()
+        with contextlib.suppress(Exception):
+            replies.close(write_timeout=DIAGNOSTIC_DRAIN_S)
+    finally:  # an interrupt while the answers drain still ends the diagnostics
+        with contextlib.suppress(Exception):
+            diagnostics.close(timeout=DIAGNOSTIC_DRAIN_S if drain_s is None else drain_s)
+
 
 def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None = None,
           tools: Iterable[Tool] | None = None,
@@ -615,7 +640,10 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
     Reading runs on a thread of its own, so that a failure of stdout ends the session even while the
     reader waits for input; the reader's answers are written by the reply queue's thread (REPLIES), and
     every event for ``log`` is delivered by a diagnostics thread (DIAGNOSTICS). An exception raised while
-    reading (an interrupt included) is raised here at once; diagnostics not yet delivered then may be lost.
+    reading, or while this thread waits (an interrupt included), is raised here without waiting for the calls
+    in flight, once the reply and diagnostics threads have been ended (``_tear_down``): the answers already
+    taken get at most ``DIAGNOSTIC_DRAIN_S`` to be written, and the diagnostics then at most
+    ``max_diagnostic_drain_s`` (``DIAGNOSTIC_DRAIN_S`` when that is ``None``); what is left then may be lost.
     ``max_diagnostic_drain_s`` is ``None`` for no limit or a number of seconds from 0 to a day
     (``diagnostics.check_seconds``); anything else is a ``ValueError`` before anything is read. The queues'
     bounds and the session's limits are refused before anything is read too: a ``ValueError`` for a number out
@@ -641,8 +669,6 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
         done.set()
 
     writer.on_broken = output_failed
-    diagnostics.start()
-    replies.start()
 
     def read() -> None:
         try:
@@ -653,12 +679,20 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
         finally:
             done.set()
 
-    threading.Thread(target=read, name="mcp-stdin", daemon=True).start()
-    done.wait()
-    if failure:
-        raise failure[0]
-    session.close()
-    replies.close()
-    diagnostics.close(last={"event": "end_of_input" if not writer.broken else "output_failed",
-                            "stdout_broken": writer.broken}, timeout=max_diagnostic_drain_s)
+    ended = False
+    try:
+        diagnostics.start()
+        replies.start()
+        threading.Thread(target=read, name="mcp-stdin", daemon=True).start()
+        done.wait()
+        if failure:
+            raise failure[0]
+        session.close()
+        replies.close()
+        diagnostics.close(last={"event": "end_of_input" if not writer.broken else "output_failed",
+                                "stdout_broken": writer.broken}, timeout=max_diagnostic_drain_s)
+        ended = True
+    finally:
+        if not ended:
+            _tear_down(session, replies, diagnostics, max_diagnostic_drain_s)
     return 0

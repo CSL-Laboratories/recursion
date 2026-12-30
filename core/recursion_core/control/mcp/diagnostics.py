@@ -61,6 +61,13 @@ def _snapshot(event: dict) -> tuple[dict, int]:
     return json.loads(encoded), len(encoded)
 
 
+def join_ending(thread: threading.Thread) -> None:
+    """Join a queue's thread that has nothing left to do; one never started, or the caller's own, is left."""
+
+    if thread.is_alive() and thread is not threading.current_thread():
+        thread.join()
+
+
 class DiagnosticQueue:
     def __init__(self, log: Log, *, max_bytes: int = MAX_PENDING_DIAGNOSTIC_BYTES) -> None:
         if max_bytes < 1:
@@ -142,7 +149,7 @@ class DiagnosticQueue:
     def close(self, last: dict | None = None, timeout: float | None = None) -> bool:
         """Take ``last`` whatever the bound, then nothing more; wait until every event taken has been
         delivered (or discarded), at most ``timeout`` seconds (``None``: no limit). ``True`` when nothing
-        is left."""
+        is left, and the thread has then ended."""
 
         check_seconds(timeout, "timeout")  # before anything changes
         self.start()  # a queue never started still delivers what it took
@@ -151,4 +158,7 @@ class DiagnosticQueue:
                 self._enqueue(_snapshot(last) if last is not None else None, final=True)
             self._closing = True
             self._cond.notify_all()
-            return self._cond.wait_for(lambda: not self._pending, timeout)
+            drained = self._cond.wait_for(lambda: not self._pending, timeout)
+        if drained:
+            join_ending(self._thread)
+        return drained

@@ -55,7 +55,7 @@ def check_value(value: object, depth: int = 0) -> None:
         if value.isascii():
             return
         raise Refused("noncanonical_value", "non-ASCII text")
-    if type(value) in (list, tuple):
+    if type(value) is list or type(value) is tuple:
         for item in value:
             check_value(item, depth + 1)
         return
@@ -126,7 +126,7 @@ def _canonical_py(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
         check_value(value)
-        if type(value) not in (dict, list, tuple):
+        if type(value) is not dict and type(value) is not list and type(value) is not tuple:
             # An exact checked scalar cannot change while it is encoded.
             raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                              allow_nan=False).encode("ascii")

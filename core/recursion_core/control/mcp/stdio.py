@@ -6,7 +6,8 @@
 * ``FdWriter`` writes each message with ``os.write`` and buffers nothing. When the client stops reading,
   the write fails at once with ``BrokenPipeError`` (Python ignores SIGPIPE), the server stops, and nothing
   is left in ``sys.stdout``'s buffer for the interpreter's final flush to fail on (a failing final flush
-  makes the process exit 120 with a traceback on stderr).
+  makes the process exit 120 with a traceback on stderr). A write that takes nothing has failed the same
+  way: it raises ``BrokenPipeError`` instead of being tried again without end.
 * ``FdReader`` reads with ``os.read`` into a buffer of its own. The reader thread blocked in it holds no
   lock of ``sys.stdin``, so the interpreter can end while it waits (a daemon thread holding the lock of a
   buffered ``sys.stdin`` can make the interpreter abort at shutdown).
@@ -17,6 +18,7 @@ first newline when there is one within them; ``b""`` only at end of input.
 
 from __future__ import annotations
 
+import errno
 import os
 
 _CHUNK = 64 * 1024
@@ -58,7 +60,10 @@ class FdWriter:
     def write(self, data: bytes) -> int:
         view = memoryview(data)
         while view:
-            view = view[os.write(self._fd, view):]
+            taken = os.write(self._fd, view)
+            if taken <= 0:  # no progress: as framing.FrameWriter has it, the stream has failed
+                raise BrokenPipeError(errno.EPIPE, "the write took no bytes")
+            view = view[taken:]
         return len(data)
 
     def flush(self) -> None:

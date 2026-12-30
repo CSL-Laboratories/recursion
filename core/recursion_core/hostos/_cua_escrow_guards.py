@@ -273,6 +273,12 @@ def check_box_match(expected, dpi, actual, scale, *, max_px_delta: int, error_cl
         raise error_cls("E_CUA_L4_BBOX", layer=4)
 
 
+def _is_num(value) -> bool:
+    # Identity, never ``in``: a forged metaclass answers ``==`` as it likes. bool is not a number here.
+    kind = type(value)
+    return kind is int or kind is float
+
+
 def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max_change, error_cls) -> None:
     expected, actual = target.crop_digest, live.get("crop_digest")
     norm_proofs = []
@@ -293,8 +299,8 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
     if hmac.compare_digest(canonical_fn(norm_proofs[0]), canonical_fn(norm_proofs[1])):
         return
     score, change = live.get("masked_ssim"), live.get("global_changed_fraction")
-    if not (type(score) in (int, float) and min_ssim <= score <= 1
-            and type(change) in (int, float) and 0 <= change < max_change
+    if not (_is_num(score) and min_ssim <= score <= 1
+            and _is_num(change) and 0 <= change < max_change
             and type(target.ssim_mask_ref) is str and target.ssim_mask_ref
             and type(live.get("ssim_mask_ref")) is str and target.ssim_mask_ref == live["ssim_mask_ref"]):
         raise error_cls("E_CUA_L5_PIXELS", layer=5)

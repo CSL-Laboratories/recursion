@@ -42,7 +42,6 @@ _DOS_DEV_CACHE: dict[tuple[str, int], str] = {}
 _CACHE_MAX = 64
 _PAYLOAD_CACHE_MAX = 16
 _VOL_CACHE_MAX = 16
-_FLAT_TYPES = (str, int, float, bool, type(None))
 _SHARED_API: Any = None
 _WAPI_MOD: Any = None
 _REAL_LOCAL_VOLUME: Any = None
@@ -270,6 +269,12 @@ def _fast_final_path_dos(
     return real.final_path_dos(handle)
 
 
+def _is_flat(value: Any) -> bool:
+    """An immutable JSON scalar, by type identity: a metaclass may define ``==``, so never ``in``."""
+    t = type(value)
+    return value is None or t is str or t is int or t is float or t is bool
+
+
 def _parse_payload_cached(parse_payload: Callable[[bytes], dict[str, Any]], raw: bytes) -> dict[str, Any]:
     """Parse live endpoint bytes, reusing validated flat primitive dicts for byte-identical payloads."""
     key = (parse_payload, raw)
@@ -277,7 +282,7 @@ def _parse_payload_cached(parse_payload: Callable[[bytes], dict[str, Any]], raw:
     if cached is not None:
         return dict(cached)
     doc = parse_payload(raw)
-    if type(doc) is dict and all(type(k) is str and type(v) in _FLAT_TYPES for k, v in doc.items()):
+    if type(doc) is dict and all(type(k) is str and _is_flat(v) for k, v in doc.items()):
         with _CACHE_LOCK:
             if key not in _PAYLOAD_CACHE and len(_PAYLOAD_CACHE) >= _PAYLOAD_CACHE_MAX:
                 _PAYLOAD_CACHE.pop(next(iter(_PAYLOAD_CACHE)))

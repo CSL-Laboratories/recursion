@@ -34,7 +34,7 @@ _SOCKET_CHECK = "daemon.socket"
 
 
 def _finite_positive_budget(bound_s: object) -> bool:
-    if type(bound_s) not in (int, float):
+    if type(bound_s) is not int and type(bound_s) is not float:
         return False
     try:
         return bound_s > 0 and math.isfinite(bound_s)

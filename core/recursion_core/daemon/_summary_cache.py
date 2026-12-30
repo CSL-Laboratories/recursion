@@ -13,8 +13,12 @@ _LIST_RESULT_KEYS = ('status', 'code', 'detail')
 _LIST_CACHE_ENTRIES, _STATUS_CACHE_ENTRIES = 8192, 512
 _LIST_CACHE_BYTES = _STATUS_CACHE_BYTES = 8 * 1024 * 1024
 _JSON_ESCAPE = re.compile(r'["\\\x00-\x1f]')
-_JSON_SCALARS = (str, int, float, bool, type(None))
 _SURROGATE_PAIR = re.compile(r'[\ud800-\udbff][\udc00-\udfff]')
+
+def _is_scalar(value):
+    """An immutable JSON scalar, by type identity: a metaclass may define ``==``, so never ``in``."""
+    kind = type(value)
+    return value is None or kind is str or kind is int or kind is float or kind is bool
 
 def clone_json_value(value):
     """Detach a JSON tree, retaining the codec's conversions for other types and keys."""
@@ -37,7 +41,7 @@ def _clone_json_tree(value):
     # The codec combines escaped surrogate pairs and enforces the interpreter's integer digit limit.
     if kind is str and not value.isascii() and _SURROGATE_PAIR.search(value):
         raise TypeError
-    if kind not in _JSON_SCALARS or kind is int and value.bit_length() > 2100:
+    if not _is_scalar(value) or kind is int and value.bit_length() > 2100:
         raise TypeError
     return value
 
@@ -164,7 +168,7 @@ def copy_summary(summary):
     if not isinstance(summary, dict):
         return clone_json_value(summary)
     out = summary.copy()
-    if all(type(item) in _JSON_SCALARS for item in out.values()):
+    if all(_is_scalar(item) for item in out.values()):
         return out
     copies = {id(summary): out}
     pending = [out]

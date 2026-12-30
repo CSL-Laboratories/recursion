@@ -129,7 +129,7 @@ _DEFAULT_MODES = (
 
 
 def _timeout_ok(value: object) -> bool:
-    return type(value) in (int, float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
+    return (type(value) is int or type(value) is float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +160,8 @@ class SoundgatePolicy:
             by_principal[principal] = mode
         if set(by_principal) != set(PrincipalKind):
             raise SoundgateConfigError("modes: every principal must be named")
-        if type(self.auto_allow) not in (frozenset, set, tuple, list):
+        kind = type(self.auto_allow)  # compared by identity: a metaclass may define ``==``
+        if not (kind is frozenset or kind is set or kind is tuple or kind is list):
             raise SoundgateConfigError("auto_allow: a set of (principal, effect) pairs")
         items = tuple(self.auto_allow)  # every element is checked before any is hashed
         for pair in items:

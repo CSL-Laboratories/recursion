@@ -1,7 +1,7 @@
 """Offline compliance bundles with optional external principal -> public key pins."""
 from __future__ import annotations
 
-import base64, contextvars, errno, hashlib, io, json, os, re, shutil, socket, stat, struct, sys, tempfile, threading, time
+import base64, contextvars, errno, hashlib, json, os, re, shutil, socket, stat, struct, sys, tempfile, threading, time
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
@@ -320,10 +320,7 @@ def _line(event, run_id):
 
 def _event_data(events, run_id):
     try:
-        with io.BytesIO() as stream:
-            for event in (() if events is None else events):
-                stream.write(_line(event, run_id))
-            return stream.getvalue()
+        return b"".join(_line(event, run_id) for event in (() if events is None else events))
     except ComplianceExportError:
         raise
     except Exception:

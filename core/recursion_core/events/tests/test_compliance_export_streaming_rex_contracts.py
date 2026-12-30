@@ -1,4 +1,4 @@
-"""Differential contracts for JSONL assembly and uncached ordered seals."""
+"""Byte-exact JSONL assembly and streaming ordered seal contracts."""
 
 import hashlib
 import os
@@ -24,9 +24,8 @@ def _frame(payload="e30=", signatures=()):
     return {"payloadType": export._PT, "payload": payload, "signatures": list(signatures)}
 
 
-# Keep the original materializing algorithms as independent oracles for the
-# two changed functions. The frame encoder and validator are unchanged.
 def _reference_data(events, run_id):
+    """Baseline join and error handling for iterable inputs."""
     try:
         return b"".join(export._line(e, run_id) for e in (() if events is None else events))
     except export.ComplianceExportError:
@@ -36,6 +35,7 @@ def _reference_data(events, run_id):
 
 
 def _reference_seal(data):
+    """Materialize all line digests to check the streaming seal."""
     export._check(b"\r" not in data and b"\0" not in data, "invalid JSONL framing")
     rows = data.split(b"\n")
     export._check(not rows.pop(), "missing final LF")
@@ -87,6 +87,14 @@ class StreamingComplianceTests(unittest.TestCase):
         self.assertIs(type(data), bytes)
         self.assertEqual(data, expected)
         self.assertEqual(export._compute_seal(data), _reference_seal(expected))
+
+    def test_assembly_preserves_exact_frame_bytes_and_order(self):
+        frames = iter([_frame("e30="), _frame("W10=")])
+        expected = (
+            b'{"payload":"e30=","payloadType":"application/vnd.in-toto+json","signatures":[]}\n'
+            b'{"payload":"W10=","payloadType":"application/vnd.in-toto+json","signatures":[]}\n'
+        )
+        self.assertEqual(export._event_data(frames, _RUN), expected)
 
     def test_empty_single_and_large_batches(self):
         for events in (None, [], [None], [_frame()], [1, 1], _batch()):
@@ -167,6 +175,7 @@ class StreamingComplianceTests(unittest.TestCase):
                         self.assertNotEqual(expected["seal"], original["seal"])
 
     def test_seal_peak_memory(self):
+        """Bound peak traced allocations for the uncached seal alone."""
         if tracemalloc.is_tracing():
             # Leave any test runner's active tracing session intact.
             env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[3]))
@@ -175,7 +184,9 @@ class StreamingComplianceTests(unittest.TestCase):
             subprocess.run([sys.executable, "-B", "-X", f"utf8={sys.flags.utf8_mode}", __file__, case],
                            check=True, env=env, timeout=60)
             return
-        data = _reference_data(_batch(), _RUN)
+        events = _batch()
+        data = export._event_data(iter(events), _RUN)
+        self.assertEqual(data, _reference_data(events, _RUN))
         self.assertGreater(len(data), 1 << 20)
         tracemalloc.start()
         try:

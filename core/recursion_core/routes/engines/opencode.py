@@ -511,7 +511,8 @@ def _cost(value: object) -> dict:
 
 
 def _positive_finite(value: object, *, scale: float = 1.0) -> float | None:
-    if type(value) not in (int, float):
+    t = type(value)
+    if t is not int and t is not float:   # identity: a metaclass __eq__ can equal any type
         return None
     try:
         number = float(value)

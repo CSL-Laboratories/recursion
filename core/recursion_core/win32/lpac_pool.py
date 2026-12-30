@@ -41,7 +41,10 @@ from ._lpac_pool_guards import (
     WORKER_FLAGS,
     Win32LpacBackendBase,
     _NATIVE_LOCK,
+    _command,
     _limits,
+    _seconds,
+    _sid_under,
     _window_station_name,
 )
 
@@ -125,7 +128,7 @@ class LpacPool:
         self._pool_job_deferred = False
 
     def _check_caps(self, caps):
-        if any(type(s) is not str or s not in self._allowed or not re.fullmatch(r"S-1-15-3-(?:[0-9]+-)*[0-9]+", s) for s in caps):
+        if any(not _sid_under(s, "S-1-15-3-") or s not in self._allowed for s in caps):
             raise LpacRefused("E_LPAC_CAPABILITY_EXCESS")
 
     def _is_closing(self) -> bool:
@@ -188,6 +191,8 @@ class LpacPool:
             raise
 
     def provision_slot(self, slot_id=0):
+        if type(slot_id) is not int or not 0 <= slot_id < len(self.slots):
+            raise ValueError("invalid slot id")
         with self._condition:
             slot = self.slots[slot_id]
             while slot.state in (SlotState.PROVISIONING, SlotState.VERIFYING) and not self._closed:
@@ -228,8 +233,10 @@ class LpacPool:
                 self._condition.notify_all()
                 cleanup_needed = False
         if cleanup_needed:
-            self.backend.terminate_job(slot)
-            self._finish_closing_slot(slot)
+            try:
+                self.backend.terminate_job(slot)
+            finally:
+                self._finish_closing_slot(slot)
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
         return slot
 
@@ -270,6 +277,8 @@ class LpacPool:
             try:
                 if slot.state is SlotState.VERIFYING or slot.worker_handle:
                     self.backend.terminate_process(slot)
+            except OSError:
+                pass  # Ending the job ends the process too; the refusal being raised is the one to report.
             finally:
                 self.backend.terminate_job(slot)
             raise
@@ -286,13 +295,12 @@ class LpacPool:
         self.backend.terminate_job(slot)
 
     def run_command(self, argv, *, timeout=0, command_timeout=None, capabilities=()):
-        capabilities = tuple(capabilities)
+        argv, capabilities = _command(argv), tuple(capabilities)
         self._check_caps(capabilities)
         if not set(capabilities).issubset(self._requested):
             raise LpacRefused("E_LPAC_CAPABILITY_EXCESS")
-        io_timeout = command_timeout if command_timeout is not None else (
-            timeout if timeout and timeout > 0 else DEFAULT_COMMAND_TIMEOUT_S)
-        if not 0 < io_timeout <= threading.TIMEOUT_MAX:
+        io_timeout = command_timeout if command_timeout is not None else (timeout or DEFAULT_COMMAND_TIMEOUT_S)
+        if not _seconds(io_timeout, zero=False) or not (timeout is None or _seconds(timeout, zero=True)):
             raise LpacRefused("E_LPAC_TIMEOUT", "invalid command timeout")
         timed_out = threading.Event()
 
@@ -305,25 +313,30 @@ class LpacPool:
         watchdog = threading.Timer(io_timeout, _abort_hung_slot)
         watchdog.daemon = True
         with self._condition:
-            def available():
-                return self._closed or any(s.state is SlotState.IDLE for s in self.slots)
-            if not self._condition.wait_for(available, timeout) or self._closed:
+            def settled():
+                # A quarantined slot never returns, so with no other kind left there is nothing to wait for.
+                return (self._closed or any(s.state is SlotState.IDLE for s in self.slots)
+                        or all(s.state is SlotState.QUARANTINED for s in self.slots))
+            self._condition.wait_for(settled, timeout)
+            slot = None if self._closed else next((s for s in self.slots if s.state is SlotState.IDLE), None)
+            if slot is None:
                 raise LpacRefused("E_LPAC_POOL_EXHAUSTED")
-            slot = next(s for s in self.slots if s.state is SlotState.IDLE)
             slot.state = SlotState.BUSY
         try:
             watchdog.start()
             try:
-                result = self.backend.dispatch(slot, tuple(argv))
+                result = self.backend.dispatch(slot, argv)
             finally:
                 watchdog.cancel()
                 # A callback already in flight must finish before slot reuse.
                 watchdog.join()
-        except BaseException:
+        except BaseException as exc:
             with self._condition:
                 if slot.state is SlotState.BUSY:
                     self._abort(slot)
                     raise
+            if not isinstance(exc, Exception):
+                raise  # An interrupt is the caller's own, not the hung worker's.
             raise LpacRefused("E_LPAC_TIMEOUT", "worker command timed out")
         with self._condition:
             if timed_out.is_set() or slot.state is SlotState.QUARANTINED:
@@ -362,13 +375,15 @@ class LpacPool:
                     self._condition.notify_all()
                     cleanup_recycle = False
             if cleanup_recycle:
-                if launched:
-                    self.backend.terminate_job(slot)
-                self._finish_closing_slot(slot)
+                try:
+                    if launched:
+                        self.backend.terminate_job(slot)
+                finally:
+                    self._finish_closing_slot(slot)
         return result
 
     def close(self, *, timeout: float = DEFAULT_CLOSE_TIMEOUT_S):
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= threading.TIMEOUT_MAX:
+        if not _seconds(timeout, zero=True):
             raise ValueError("invalid close timeout")
         active_states = (SlotState.PROVISIONING, SlotState.VERIFYING, SlotState.RECYCLING)
         in_flight = (SlotState.BUSY, *active_states)

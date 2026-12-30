@@ -20,7 +20,8 @@ from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
 from recursion_core.routes._fleet_reconcile import (
-    _extract_content_text, _message_bound, _reconcile_agent_end_text, _Report, _report, _unrecorded_usage,
+    _extract_content_text, _first_present, _message_bound, _reconcile_agent_end_text, _Report, _report,
+    _unrecorded_usage,
 )
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol, scalar
 from recursion_core.routes.engines import opencode as oc
@@ -30,6 +31,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _MISSING = object()
+_CHECK_EVERY = 64  # messages of one frame between two looks at the deadline
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
@@ -84,13 +86,6 @@ def _cost_measure(value: object) -> dict:
     if number is None:
         return u.unknown()
     return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
-
-
-def _first_present(raw: Mapping, *keys: str) -> object:
-    for key in keys:
-        if key in raw and raw[key] is not None:
-            return raw[key]
-    return None
 
 
 def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: str | None,
@@ -407,6 +402,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     fresh = _unrecorded_usage(
                         messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
                     for index, entry in enumerate(messages):
+                        if index % _CHECK_EVERY == _CHECK_EVERY - 1:
+                            check()
                         got_u, err_f = _consume_pi_message(
                             engine, entry, conn_id, model, text_parts, events, recorded,
                             collect_text=False, record_usage=index in fresh,
@@ -416,6 +413,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                             last_error = err_f
                             found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
                             limit = _merge_limit(found, limit)
+                    if limit is None and last_error is None:
+                        check()  # an answer can be too late; a limit or an error found is reported all the same
                 return _finish_turn(engine, rid, conn_id, model, text_parts, events,
                                     usage_seen, limit, last_error, clock, wall_clock)
             elif kind == "turn.completed":

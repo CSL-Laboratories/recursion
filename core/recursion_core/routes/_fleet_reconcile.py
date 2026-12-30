@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left
-from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from functools import cache
 from heapq import heappop, heappush
+from itertools import islice
 from typing import NamedTuple
+
+from recursion_core.routes import usage as u
 
 _TOOL_CALLS = frozenset({"toolCall", "tool_call", "toolUse", "tool_use", "functionCall", "function_call"})
 _CHECK_EVERY = 256  # steps between two looks at the deadline
-_NAMED = 0  # in place of a message id: any message that has one
 _FEW = 8  # offsets that are cheaper to compare one by one than all at once
 _MEMO_BYTES = 4 << 20  # what the remembered comparisons of one piece may hold
 
@@ -28,6 +31,13 @@ _Keys = Callable[["_Report", bool], list[tuple]]
 
 def _no_check() -> None:
     """The ``check`` of a caller that has no deadline."""
+
+
+def _first_present(raw: Mapping, *keys: str) -> object:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return raw[key]
+    return None
 
 
 def _extract_content_text(content: object) -> list[str]:
@@ -65,39 +75,43 @@ def _tool_calls(message: Mapping) -> tuple[str, ...]:
 class _Report(NamedTuple):
     """One usage report and the message it is for. A ``usage`` frame names no message: ``frame`` is true.
 
-    ``figures`` are the numbers of ``usage`` as the vendor gave them, ``None`` where it gave none.
+    ``figures`` are the numbers of ``usage`` as the vendor gave them, ``None`` where it gave none. The usage, the
+    id and the text are only compared, so ``_compact`` may put short stand-ins in their place.
     """
 
-    usage: tuple
-    message_id: str = ""
-    text: str = ""
+    usage: object
+    message_id: object = ""
+    text: object = ""
     tools: tuple[str, ...] = ()
     frame: bool = False
     figures: tuple = ()
 
 
-def _figures(data: Mapping) -> tuple:
-    """The figures the vendor gave. An output count holds the reasoning count once that is given, so the two
-    are taken apart again: adding a reasoning count does not change the output count that was reported."""
+def _figures(data: Mapping, raw: object = None) -> tuple:
+    """The figures the vendor gave. The output count of a usage event holds the reasoning count, and stands in
+    for an output count that was never given, so the one in the vendor's ``raw`` usage is taken instead.
+    Without ``raw`` the two are taken apart again, and an output count that is only a lower bound is not one."""
     out: list[object] = []
     for payload in data["spans"].values():
-        given = {name: value["value"] if isinstance(value, dict) else value for name, value in payload.items()}
+        given = {name: payload[name]["value"] for name in (*u.COUNTS, "cost_usd")}
         total, reasoning = given["output_tokens"], given["reasoning_tokens"]
-        if total is not None and reasoning is not None:
-            only_reasoning = total and payload["output_tokens"]["quality"] == "lower_bound"
-            given["output_tokens"] = None if only_reasoning else total - reasoning
+        if isinstance(raw, Mapping):
+            given["output_tokens"] = u.whole(_first_present(raw, "output_tokens", "output"))
+        elif total is not None and reasoning is not None:
+            bound = payload["output_tokens"]["quality"] == "lower_bound"
+            given["output_tokens"] = None if bound else total - reasoning
         out.extend(given.values())
     return tuple(out)
 
 
 def _report(data: Mapping, message: Mapping | None = None) -> _Report:
-    usage = tuple((span, name, tuple(value.items()) if isinstance(value, dict) else value)
-                  for span, payload in data["spans"].items() for name, value in payload.items())
+    usage = tuple([(span, name, tuple(value.items()) if isinstance(value, dict) else value)
+                   for span, payload in data["spans"].items() for name, value in payload.items()])
     if message is None:
         return _Report(usage, frame=True, figures=_figures(data))
     message_id = message.get("id")
     return _Report(usage, message_id if isinstance(message_id, str) else "", _message_text(message),
-                   _tool_calls(message), figures=_figures(data))
+                   _tool_calls(message), figures=_figures(data, message.get("usage")))
 
 
 def _message_keys(report: _Report, seen: bool) -> list[tuple]:
@@ -125,7 +139,7 @@ def _call_keys(report: _Report, seen: bool) -> list[tuple]:
 def _id_keys(keys: list[tuple], report: _Report, seen: bool) -> list[tuple]:
     """The keys, each with a message id: two messages with different ids never share one."""
     if report.message_id:
-        ids = (report.message_id, "") if seen else (None, report.message_id, _NAMED)
+        ids = (report.message_id, "") if seen else (None, report.message_id)
     else:
         ids = (None,) if seen else (None, "")
     return [(key, message_id) for key in keys for message_id in ids]
@@ -161,25 +175,21 @@ def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, i
 
     Messages with different ids are never paired. The message is looked for after those of the reports
     before it. ``in_order`` also keeps it before those of the reports after it; otherwise an earlier free
-    message is taken when there is no later one, and a report without an id leaves a message without one to
-    a report that can take no other, when both can then be paired.
+    message is taken when there is no later one.
     """
-    if len(pairs) == len(seen):
-        return
     taken = set(pairs.values())
+    if len(pairs) == len(seen) or len(taken) == len(finals):
+        return
+    keys_of = cache(lambda report, is_seen: _id_keys(keys(report, is_seen), report, is_seen))
     ahead: dict[tuple, deque[int]] = {}
-    # Content -> how many free reports with and without an id, and free messages without and with one.
-    room: defaultdict[tuple, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
     for j, final in enumerate(finals):
         if j % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
         if j not in taken:
-            room[final.text, final.tools][3 if final.message_id else 2] += 1
-            for key in _id_keys(keys(final, False), final, False):
+            for key in keys_of(final, False):
                 ahead.setdefault(key, deque()).append(j)
-    for i, report in enumerate(seen):
-        if i not in pairs:
-            room[report.text, report.tools][0 if report.message_id else 1] += 1
+    if not ahead:
+        return
     passed: dict[tuple, deque[int]] = {}
     before = [len(finals)] * len(seen)  # the first message already paired with a later report
     for i in range(len(seen) - 1, 0, -1):
@@ -188,12 +198,10 @@ def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, i
     for i, report in enumerate(seen):
         if i % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
-        free = room[report.text, report.tools]
-        spare = not in_order and not report.message_id and free[2] <= free[0] and free[1] <= free[3]
-        for key in () if i in pairs else _id_keys(keys(report, True), report, True):
-            if spare and key[0][0] == "whole":
-                key = (key[0], _NAMED)
-            later, earlier = ahead.get(key, deque()), passed.setdefault(key, deque())
+        for key in () if i in pairs else keys_of(report, True):
+            if (later := ahead.get(key)) is None:
+                continue
+            earlier = passed.setdefault(key, deque())
             while later and (later[0] <= last or later[0] in taken):
                 earlier.append(later.popleft())
             while earlier and earlier[0] in taken:
@@ -205,21 +213,13 @@ def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, i
             else:
                 continue
             taken.add(pairs[i])
-            final = finals[pairs[i]]
-            free[0 if report.message_id else 1] -= 1
-            room[final.text, final.tools][3 if final.message_id else 2] -= 1
             break
         last = max(last, pairs.get(i, -1))
 
 
 def _shape(report: _Report) -> tuple[int, ...]:
     """Which figures a report gives."""
-    return tuple(k for k, value in enumerate(report.figures) if value is not None)
-
-
-def _supplements(seen: _Report, final: _Report) -> bool:
-    """Whether a final message has every figure the seen report gave: it may add some, but not change them."""
-    return all(value is None or value == other for value, other in zip(seen.figures, final.figures))
+    return tuple([k for k, value in enumerate(report.figures) if value is not None])
 
 
 def _known_keys(seen: list[_Report], pairs: dict[int, int], keys: _Keys) -> Iterator[_Keys]:
@@ -229,12 +229,11 @@ def _known_keys(seen: list[_Report], pairs: dict[int, int], keys: _Keys) -> Iter
     held grows with the reports and the messages, not with the combinations of their fields.
     """
     asked: dict[int, dict[tuple, dict[tuple, set[tuple]]]] = {}  # size -> key -> shape -> figures
-    for i, report in enumerate(seen):
-        if i not in pairs:
-            shape = _shape(report)
-            for key in keys(report, True):
-                shapes = asked.setdefault(len(shape), {}).setdefault(key, {})
-                shapes.setdefault(shape, set()).add(tuple(report.figures[k] for k in shape))
+    for report in dict.fromkeys(report for i, report in enumerate(seen) if i not in pairs):
+        shape = _shape(report)
+        for key in keys(report, True):
+            shapes = asked.setdefault(len(shape), {}).setdefault(key, {})
+            shapes.setdefault(shape, set()).add(tuple(report.figures[k] for k in shape))
 
     def sized(size: int) -> _Keys:
         def known(report: _Report, is_seen: bool) -> list[tuple]:
@@ -261,48 +260,196 @@ def _pair_by_figures(seen: list[_Report], finals: list[_Report], pairs: dict[int
     _pair_reports(seen, finals, pairs, keys, in_order=False, check=check)
 
 
-def _pair_the_rest(seen: list[_Report], finals: list[_Report], pairs: dict[int, int], fixed: set[int],
-                   check: Callable[[], None]) -> None:
-    """Pair every report that can still be paired on its content when others take another message.
+def _links(seen: Iterable[_Report], finals: Iterable[_Report], step: int,
+           check: Callable[[], None]) -> tuple[dict[_Report, tuple], dict[_Report, tuple], list[int]]:
+    """What each report and each final message can be paired through, and what a pair made through it costs.
 
-    Each search follows augmenting paths, so afterwards no larger pairing exists. The messages in ``fixed``
-    stay with their reports. What a failed search visited can never help a later one, and is not visited again.
+    A link is a key that both sides have, alone or with figures. An added figure costs 1, a corrected one
+    ``step``, and content without the same identified tool calls ``step ** 2``. What only one side has is left
+    out, so all the messages that can take the same partners at the same costs have the same links. A link is
+    given as a number, which is its place in the list of costs.
     """
-    owner = {j: i for i, j in pairs.items()}
-    if len(pairs) == len(seen) or len(owner) == len(finals):
-        return
-    filed: dict[tuple, list[int]] = {}
-    for j, final in enumerate(finals):
-        if j not in fixed:
-            for key in _id_keys(_message_keys(final, False), final, False):
-                filed.setdefault(key, []).append(j)
-    dead: set[tuple] = set()
-    for i in range(len(seen)):
-        if i in pairs:
+    asked: dict[tuple, dict[tuple, set[tuple]]] = {}  # key -> shape -> the figures some report gives
+    number: dict[tuple, int] = {}
+    price: list[int] = []
+    ours: dict[_Report, list[int]] = {}
+    theirs: dict[_Report, tuple] = {}
+    for report in seen:
+        if report in ours:
             continue
-        done: set[tuple] = set()
-        reached: dict[int, int] = {}  # final message -> the report that may take it
-        waiting, free = deque([i]), None
-        while waiting and free is None:
+        if len(ours) % _CHECK_EVERY == _CHECK_EVERY - 1:
             check()
-            at = waiting.popleft()
-            for key in _id_keys(_message_keys(seen[at], True), seen[at], True):
-                if key in done or key in dead:
-                    continue
-                done.add(key)
-                fresh = [j for j in filed.get(key, ()) if j not in reached]
-                reached.update(dict.fromkeys(fresh, at))
-                waiting.extend(owner[j] for j in fresh if j in owner)
-                spare = [j for j in fresh if j not in owner]
-                if spare:
-                    free = min(spare, key=lambda j: (seen[at].usage != finals[j].usage,
-                                                     not _supplements(seen[at], finals[j])))
+        shape, sure = _shape(report), _call_keys(report, True)
+        given = tuple(report.figures[k] for k in shape)
+        links = ours[report] = []
+        for key in _id_keys(_message_keys(report, True), report, True):
+            base = 0 if key[0] in sure else step * step
+            asked.setdefault(key, {}).setdefault(shape, set()).add(given)
+            for link, cost in (((key, report.usage), base), ((key, shape, given), base + 1), ((key,), base + step)):
+                at = number.setdefault(link, len(price))
+                if at == len(price):
+                    price.append(cost)
+                links.append(at)
+    shared: set[int] = set()
+    for final in finals:
+        if final in theirs:
+            continue
+        if len(theirs) % _CHECK_EVERY == _CHECK_EVERY - 1:
+            check()
+        links = []
+        for key in _id_keys(_message_keys(final, False), final, False):
+            if key in asked:
+                links.append(number[(key,)])
+                if (at := number.get((key, final.usage))) is not None:
+                    links.append(at)
+                for shape, wanted in asked[key].items():
+                    if (given := tuple([final.figures[k] for k in shape])) in wanted:
+                        links.append(number[key, shape, given])
+        shared.update(links)
+        theirs[final] = tuple(links)
+    return {report: tuple(sorted([link for link in links if link in shared], key=price.__getitem__))
+            for report, links in ours.items()}, theirs, price
+
+
+def _cheapest_flow(size: int, edges: list[tuple[int, int, int, int]], check: Callable[[], None]) -> list[int]:
+    """How much each edge (from, to, room, cost) carries in the largest flow from node 0 to node 1, and among
+    the largest ones the cheapest. Every round fills all the shortest of the cheapest ways that are left."""
+    to: list[int] = []
+    room: list[int] = []
+    cost: list[int] = []
+    leaving: list[list[int]] = [[] for _ in range(size)]
+    for a, b, most, price in edges:
+        for start, end, free, paid in ((a, b, most, price), (b, a, 0, -price)):  # each edge, then its undoing
+            leaving[start].append(len(to))
+            to.append(end)
+            room.append(free)
+            cost.append(paid)
+    paid_to = [0] * size  # the cost of the cheapest way to each node, as of the last round
+    while True:
+        check()
+        best = {0: (0, 0)}  # node -> added cost and number of edges of the best way to it so far
+        final: dict[int, tuple[int, int]] = {}
+        waiting = [(0, 0, 0)]
+        while waiting and 1 not in final:
+            added, steps, at = heappop(waiting)
+            if at in final:
+                continue
+            final[at] = (added, steps)
+            if len(final) % _CHECK_EVERY == _CHECK_EVERY - 1:
+                check()
+            for e in leaving[at]:
+                if room[e] and to[e] not in final:
+                    way = (added + cost[e] + paid_to[at] - paid_to[to[e]], steps + 1)
+                    if to[e] not in best or way < best[to[e]]:
+                        best[to[e]] = way
+                        heappush(waiting, (*way, to[e]))
+        if 1 not in final:
+            return room[1::2]
+        for node in range(size):
+            paid_to[node] += final.get(node, final[1])[0]
+        tried = [0] * size  # how many of the edges that leave each node are used up in this round
+        path: list[int] = []
+        at = 0
+        while True:
+            if at == 1:
+                carried = min(room[e] for e in path)
+                for e in path:
+                    room[e] -= carried
+                    room[e ^ 1] += carried
+                full = next(k for k, e in enumerate(path) if not room[e])
+                at = to[path[full] ^ 1]
+                del path[full:]
+            out = leaving[at]
+            while tried[at] < len(out):
+                e = out[tried[at]]
+                if room[e] and to[e] in final and final[to[e]][1] == final[at][1] + 1 \
+                        and paid_to[at] + cost[e] == paid_to[to[e]]:
+                    path.append(e)
+                    at = to[e]
                     break
-        if free is None:
-            dead |= done
-        while free is not None:
-            at = owner[free] = reached[free]
-            pairs[at], free = free, pairs.get(at)
+                tried[at] += 1
+            else:
+                if not path:
+                    break
+                at = to[path.pop() ^ 1]
+                tried[at] += 1
+
+
+def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int], fixed: set[int],
+               check: Callable[[], None]) -> None:
+    """Change the pairs made on content where that pairs more reports, or as many on surer grounds.
+
+    No larger pairing exists than the result. Among the largest ones it has the most pairs with the same
+    identified tool calls, then the fewest with a corrected figure, then the fewest with an added one. Pairs
+    that are that good already stay as they are, and the messages in ``fixed`` stay with their reports.
+
+    Messages with the same links are one group, so the work grows with the number of different messages, and
+    a payload that repeats itself takes linear time.
+    """
+    step = min(len(seen), len(finals)) + 1
+    ours = {i: report for i, report in enumerate(seen) if pairs.get(i) not in fixed}
+    theirs = {j: final for j, final in enumerate(finals) if j not in fixed}
+    our_links, their_links, price = _links(ours.values(), theirs.values(), step, check)
+    ours = {i: our_links[report] for i, report in ours.items()}
+    theirs = {j: their_links[final] for j, final in theirs.items()}
+    through = {i: next(link for link in links if link in theirs[pairs[i]]) for i, links in ours.items() if i in pairs}
+    paid = sum(price[link] for link in through.values())
+    for side in (ours, theirs):  # as good as if no two messages wanted the same partner
+        able = [min(price[link] for link in links) for links in side.values() if links]
+        if (len(through), paid) == (len(able), sum(able)):
+            return
+    groups: tuple[dict, dict] = ({}, {})  # links -> the reports, and the messages, that have them
+    for side, grouped in zip((ours, theirs), groups):
+        for k, links in side.items():
+            if links:
+                grouped.setdefault(links, []).append(k)
+    node: dict[tuple, int] = {}  # side and links -> the node of that group; link ``k`` is node ``k + 2``
+    edges: list[tuple[int, int, int, int]] = []
+    for side, grouped in enumerate(groups):
+        for links, members in grouped.items():
+            group = node[side, links] = len(price) + len(node) + 2
+            most = len(members)
+            edges.append((group, 1, most, 0) if side else (0, group, most, 0))
+            edges.extend([(k + 2, group, most, 0) if side else (group, k + 2, most, price[k]) for k in links])
+    carried = _cheapest_flow(len(price) + len(node) + 2, edges, check)
+    size = sum(amount for edge, amount in zip(edges, carried) if edge[0] == 0)
+    if (size, sum(edge[3] * amount for edge, amount in zip(edges, carried))) == (len(through), paid):
+        return
+    left = {edge[:2]: amount for edge, amount in zip(edges, carried)}
+    kept: set[int] = set()
+    for i, link in through.items():  # a pair stays where the best pairing has one like it
+        ends = (node[0, ours[i]], link + 2), (link + 2, node[1, theirs[pairs[i]]])
+        if left[ends[0]] and left[ends[1]]:
+            kept.add(i)
+            left[ends[0]] -= 1
+            left[ends[1]] -= 1
+        else:
+            del pairs[i]
+    placed: tuple[dict, dict] = ({}, {})  # link -> the reports, and the messages, that are paired through it
+    for side, (grouped, done) in enumerate(zip(groups, (kept, {pairs[i] for i in kept}))):
+        for links, members in grouped.items():
+            free, group = iter([k for k in members if k not in done]), node[side, links]
+            for link in links:
+                amount = left[(link + 2, group) if side else (group, link + 2)]
+                if amount:
+                    placed[side].setdefault(link, []).extend(islice(free, amount))
+    for link, reports in placed[0].items():
+        pairs.update(zip(sorted(reports), sorted(placed[1][link])))
+
+
+def _compact(side: list[_Report], other: list[_Report], alone: int, numbers: dict[object, int]) -> list[_Report]:
+    """The reports of one side with a number for each usage, and with ``alone`` (which must differ between the
+    sides) for every id, text and list of tool calls that the other side does not have. That changes no match,
+    and makes most of the messages that can match nothing of their own alike."""
+    ids, texts, tools = ({"", ()}.union(report[k] for report in other) for k in (1, 2, 3))
+    stranger = (str(alone),)  # no fingerprint of a tool call: those are JSON lists
+    same: dict[_Report, _Report] = {}  # one object for all that are alike, which makes them fast to look up
+    out = []
+    for usage, message_id, text, calls, frame, figures in side:
+        report = _Report(numbers.setdefault(usage, len(numbers)), message_id if message_id in ids else alone,
+                         text if text in texts else alone, calls if calls in tools else stranger, frame, figures)
+        out.append(same.setdefault(report, report))
+    return out
 
 
 def _unrecorded_usage(messages: list, recorded: list[_Report],
@@ -313,9 +460,9 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
     where the others may be: one message id, then the same identified tool calls, then content that only one
     message on each side has, then repeated content, then equal figures alone. Repeated content prefers equal
     figures, then added ones, then corrected ones, but any free message of that content will do: the figures
-    choose which message is left over, never whether a report has one, and no report is left without one that
-    another choice would have given it. A ``usage`` frame that matches no
-    message may be a total of several, so then nothing is added: a count is never taken twice.
+    choose which message is left over, never whether a report has one. ``_pair_best`` then changes those choices
+    where others serve all the reports better. A ``usage`` frame that matches no message may be a total of
+    several, so then nothing is added: a count is never taken twice.
     """
     indexes: list[int] = []
     finals: list[_Report] = []
@@ -327,6 +474,8 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
             if ev is not None:
                 indexes.append(index)
                 finals.append(_report(ev["data"], entry))
+    numbers: dict[object, int] = {}
+    recorded, finals = _compact(recorded, finals, -1, numbers), _compact(finals, recorded, -2, numbers)
     pairs: dict[int, int] = {}  # seen report -> final message
     _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [],
                   in_order=False, check=check)
@@ -334,7 +483,7 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
     _pair_by_figures(recorded, finals, pairs, _call_keys, check)
     _pair_reports(recorded, finals, pairs, _lone_keys(recorded, finals, pairs), in_order=False, check=check)
     _pair_by_figures(recorded, finals, pairs, _message_keys, check)
-    _pair_the_rest(recorded, finals, pairs, fixed, check)
+    _pair_best(recorded, finals, pairs, fixed, check)
     _pair_reports(recorded, finals, pairs, _usage_keys, in_order=True, check=check)
     figures = {final.usage for final in finals}
     if any(report.frame and i not in pairs and report.usage not in figures for i, report in enumerate(recorded)):

@@ -159,9 +159,9 @@ def _idle(inner: OutputSanitizer) -> bool:
 class SwarSanitizer:
     """Feed str or bytes chunks; get back exactly what ``OutputSanitizer`` gives for the same chunks."""
 
-    def __init__(self) -> None:
+    def __init__(self, keep_lines: bool = False) -> None:
         self._lock = threading.Lock()
-        self._inner = OutputSanitizer()
+        self._inner = OutputSanitizer(keep_lines)
         self._pending = b""
 
     def feed(self, chunk: str | bytes | bytearray | memoryview) -> str:

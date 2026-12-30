@@ -350,18 +350,23 @@ class PluginTeardownTests(unittest.TestCase):
             self.assertEqual((result, seen), (('ValueError', first), ['link', 'two', 'one', 'trust.close', done]))
 
     def test_signed_load_refuses_before_opening_and_unwinds_each_step(self):
-        def load(gil=False, backend=True, host_error=None, bind_error=None, gate_error=None):
+        def load(gil=False, backend=True, host_error=None, bind_error=None, gate_error=None,
+                 native=True, name='nt', platform='win32'):
+            # the host is an input here: a simulated-Windows run is neither native Windows nor POSIX
             trust = SimpleNamespace(close=self.note('trust.close'))
             host = SimpleNamespace(close=self.note('host.close'))
-            folder = self.note('load', (None, {}, trust))
+            loaded = (None, {}, trust)
             registry = SimpleNamespace(bind_plugin_host=self.note('bind', bind_error or 3),
                                        set_security=self.note('gate', gate_error))
             with (mock.patch.object(_win32_qos, 'opt_out_win32_ecoqos'),
+                  mock.patch.object(xplug, 'is_native_win32', return_value=native),
+                  mock.patch.object(xplug, 'os', SimpleNamespace(name=name, path=os.path, fspath=os.fspath)),
+                  mock.patch.object(xplug, 'sys', SimpleNamespace(platform=platform, executable='python')),
                   mock.patch.object(signing, 'backend_available', self.note('backend', backend)),
                   mock.patch.object(signing, 'unavailable_reason', return_value='no backend'),
                   mock.patch.object(xplug, 'open_crossos_revocation_store', self.note('store', 'revoked')),
-                  mock.patch.object(xplug, '_load_plugins_win32', folder),
-                  mock.patch.object(xplug, '_load_plugins_posix', folder),
+                  mock.patch.object(xplug, '_load_plugins_win32', self.note('load', loaded)),
+                  mock.patch.object(xplug, '_load_plugins_posix', self.note('load posix', loaded)),
                   mock.patch.object(xplug, 'CrossOSPluginLoaderHost', self.note('host', host_error or host))):
                 status, value = outcome(xplug.load_crossos_signed_plugins, 'cfg', state_dir='state', registry=registry,
                                         gil_probe=SimpleNamespace(gil_enabled=lambda: gil))
@@ -370,6 +375,12 @@ class PluginTeardownTests(unittest.TestCase):
 
         steps = ['backend', 'store', 'load', 'host', 'bind', 'gate']
         self.assertEqual(load(), ('ok', 3, steps))
+        self.assertEqual(load(native=False, name='posix', platform='linux'),
+                         ('ok', 3, ['backend', 'store', 'load posix', 'host', 'bind', 'gate']))
+        for name, platform in (('nt', 'win32'), ('nt', 'linux'), ('posix', 'win32')):  # no kernel ownership check
+            self.assertEqual(load(native=False, name=name, platform=platform), (
+                'Refused', 'platform_unsupported: kernel ownership verification unavailable on simulated platform',
+                ['backend', 'store']), (name, platform))
         status, text, seen = load(gil=True)
         self.assertEqual((status, str(text).partition(':')[0], seen), ('Refused', 'core_poisoned_gil_enabled', []))
         self.assertEqual(load(backend=False), ('Refused', 'plugin_verification_unavailable: no backend', ['backend']))

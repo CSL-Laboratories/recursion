@@ -15,6 +15,10 @@ everything it accepts (O49 is still open; this is not a decision on the digest f
   included. The encoder's ``ensure_ascii`` spelling of DEL (``\\u007f``) is not this form,
   so on everything the form accepts its bytes are the RFC 8785 bytes.
 
+``canonical`` writes a container once for each place that holds it, so a few nested lists that share
+their members can stand for more output than memory holds. It refuses a value of more than
+``_MAX_ITEMS`` items, counted as written.
+
 ``parse`` is the strict reader for bytes that arrive over the protocol: it refuses
 duplicate keys, floats, non-finite numbers, out-of-range integers, non-ASCII text and
 any input that does not round-trip to the identical bytes (an escaped DEL among them).
@@ -37,8 +41,14 @@ CANONICAL_PROFILE_JCS = "rfc8785/v1"
 MAX_INT = 2**53 - 1
 _MIN_INT = -MAX_INT
 _MAX_DEPTH = 32
+_MAX_ITEMS = 2**20  # list items and dict members one ``canonical`` value may write, shared ones counted each time
 _BACKSLASH = 0x5C  # every escape the encoder writes starts with one, and most canonical bytes hold none
 _DEL_ESCAPE = b"\\u007f"  # how ensure_ascii writes DEL; RFC 8785 writes DEL as itself
+
+
+def _type_name(value: object) -> str:
+    """The name of ``value``'s type as ``type`` keeps it; a metaclass can make ``__name__`` raise."""
+    return type.__dict__["__name__"].__get__(type(value))
 
 
 def check_value(value: object, depth: int = 0) -> None:
@@ -68,33 +78,57 @@ def check_value(value: object, depth: int = 0) -> None:
         except RuntimeError:
             raise Refused("noncanonical_value", "changed or unencodable value") from None
         return
-    raise Refused("noncanonical_value", type(value).__name__)
+    raise Refused("noncanonical_value", _type_name(value))
 
 
-def _snapshot(value: object, depth: int = 0) -> object:
+def _bounded(value: object, left: list, depth: int = 0) -> bool:
+    """Refuse a container that writes more than ``left[0]`` items, before ``check_value`` walks it in full.
+
+    False stops the count at a value nested too deep: ``check_value`` walks in this order and refuses there.
+    """
+    if depth > _MAX_DEPTH:
+        return False
+    left[0] -= len(value)
+    if left[0] < 0:
+        raise Refused("noncanonical_value", "too many items")
+    for item in (value.values() if type(value) is dict else value):
+        kind = type(item)
+        if (kind is dict or kind is list or kind is tuple) and not _bounded(item, left, depth + 1):
+            return False
+    return True
+
+
+def _snapshot(value: object, depth: int = 0, left: list | None = None) -> object:
     """A private copy of ``value`` for the C encoder: no caller can reach its containers.
 
     Refuses as ``check_value`` does. An accepted leaf one level down is checked in the loop and kept as
-    it is; anything else is passed down, so every refusal is ``check_value``'s own.
+    it is; anything else is passed down, so every refusal but one is ``check_value``'s own. That one is
+    ``_MAX_ITEMS``: ``left`` holds how many more items this copy may take.
     """
     kind = type(value)
     if depth > _MAX_DEPTH or (kind is not dict and kind is not list and kind is not tuple):
         check_value(value, depth)
         return value
+    if kind is not tuple:
+        value = value.copy()
+    left = [_MAX_ITEMS] if left is None else left
+    left[0] -= len(value)
+    if left[0] < 0:
+        raise Refused("noncanonical_value", "too many items")
     leaf = depth < _MAX_DEPTH
     if kind is dict:
-        out = value.copy()
+        out = value
         for key, item in out.items():
             if type(key) is not str or not key.isascii():
                 raise Refused("noncanonical_value", "key")
             if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
                               or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
-                out[key] = _snapshot(item, depth + 1)
+                out[key] = _snapshot(item, depth + 1, left)
         return out
     return [item if leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
                               or (type(item) is int and _MIN_INT <= item <= MAX_INT))
-            else _snapshot(item, depth + 1)
-            for item in (value.copy() if kind is list else value)]
+            else _snapshot(item, depth + 1, left)
+            for item in value]
 
 
 def _check_private(value: object, depth: int = 0) -> None:
@@ -125,8 +159,11 @@ def _check_private(value: object, depth: int = 0) -> None:
 def _canonical_py(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
+        scalar = type(value) is not dict and type(value) is not list and type(value) is not tuple
+        if not scalar:
+            _bounded(value, [_MAX_ITEMS])
         check_value(value)
-        if type(value) is not dict and type(value) is not list and type(value) is not tuple:
+        if scalar:
             # An exact checked scalar cannot change while it is encoded.
             raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                              allow_nan=False).encode("ascii")
@@ -244,13 +281,15 @@ def _load_nd():
 
 
 def _dispatch(operation, value, profile, fallback):
-    is_v0 = isinstance(profile, str) and profile == CANONICAL_PROFILE_V0
+    if type(profile) is not str:  # a subclass answers ``==`` itself, and could name one form and get the other
+        raise Refused("noncanonical_value", "E_JCS_PROFILE")
+    is_v0 = profile == CANONICAL_PROFILE_V0
     _nd = _load_nd()
     if _nd is None:
         if os.environ.get("RECURSION_NATIVE", "").strip() == "1":
             raise _StrictNativeUnavailable("E_NATIVE_REQUIRED", operation)
         if is_v0: return fallback(value)
-        if isinstance(profile, str) and profile == CANONICAL_PROFILE_JCS:
+        if profile == CANONICAL_PROFILE_JCS:
             raise Refused("noncanonical_value", "E_NATIVE_UNAVAILABLE")
         raise Refused("noncanonical_value", "E_JCS_PROFILE")
     raw, mode = _nd._raw_and_mode()

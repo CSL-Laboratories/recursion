@@ -85,7 +85,7 @@ class BlobRef:
 def make_blob(data) -> BlobRef:
     """A ``BlobRef`` for ``data`` (bytes, or a bytearray or memoryview copied to bytes)."""
     if type(data) is not bytes:
-        if type(data) not in (bytearray, memoryview):
+        if type(data) is not bytearray and type(data) is not memoryview:
             raise TypeError("file content must be bytes, not %s" % type(data).__name__)
         data = bytes(data)
     return BlobRef(hashlib.sha256(data).hexdigest(), len(data), data)
@@ -236,6 +236,14 @@ def _read_fd(fd: int, vname: str, size: int, budget: _Budget) -> bytes:
     return b"".join(chunks)
 
 
+def _settled(fd: int, before, vname: str) -> None:
+    """Refuse a file written while it was read: its bytes may mix two contents of one size."""
+    after = os.fstat(fd)
+    if ((after.st_size, after.st_nlink, after.st_mtime_ns, after.st_ctime_ns)
+            != (before.st_size, before.st_nlink, before.st_mtime_ns, before.st_ctime_ns)):
+        raise CaptureRefused("changed", "%s changed while it was read" % vname)
+
+
 def _child(vdir: str, entry: str) -> str:
     try:
         names.check_component(entry)
@@ -327,7 +335,9 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
                 if now.st_size != info.st_size:
                     raise CaptureRefused("changed", "file size changed before opening")
                 budget.admit(vname, now.st_size)
-                found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
+                data = _read_fd(fd, vname, now.st_size, budget)
+                _settled(fd, now, vname)
+                found[vname] = table.intern(data)
             finally:
                 os.close(fd)
     finally:
@@ -389,10 +399,20 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
                 if now.st_size != info.st_size:
                     raise CaptureRefused("changed", "file size changed before opening")
                 budget.admit(vname, now.st_size)
-                found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
+                data = _read_fd(fd, vname, now.st_size, budget)
+                _settled(fd, now, vname)
+                found[vname] = table.intern(data)
             finally:
                 os.close(fd)
     return identity, found
+
+
+def _nameable(root: str) -> bool:
+    """False for a NUL or a surrogate this host cannot encode: both fail as a ``ValueError``, not an ``OSError``."""
+    try:
+        return "\0" not in root and bool(os.fsencode(root))
+    except UnicodeEncodeError:
+        return False
 
 
 def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file_bytes=MAX_FILE_BYTES,
@@ -402,8 +422,10 @@ def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file
     ``by_fd`` forces the descriptor walk (True) or the path walk (False); by default the descriptor walk
     is taken wherever the platform offers it.
     """
-    if type(root) is not str or not os.path.isabs(root):
+    if type(root) is not str or not os.path.isabs(root) or not _nameable(root):
         raise CaptureRefused("not_directory", "the root must be an absolute str path")
+    if isinstance(exclude, (str, bytes)):  # its characters would each count as a name
+        raise TypeError("exclude holds top-level names as str")
     exclude = tuple(exclude)
     for entry in exclude:
         if type(entry) is not str:

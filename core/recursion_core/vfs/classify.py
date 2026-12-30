@@ -132,8 +132,8 @@ def plan_from_row(row) -> dict:
         if raw == MISSING:
             continue
         if kind is bool:
-            plan[key] = {"true": True, "false": False}.get(raw, raw)
-        elif kind is int:
+            plan[key] = raw == "true" if raw in ("true", "false") else raw
+        elif kind is int and type(raw) is str:  # csv gives None for a short row
             try:
                 plan[key] = int(raw) if raw.isascii() and raw.isdigit() else raw
             except ValueError:

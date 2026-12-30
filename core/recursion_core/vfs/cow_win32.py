@@ -3,16 +3,14 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import tempfile
-import threading
-from collections import defaultdict, deque
 from pathlib import Path, PureWindowsPath
 
 from .cow_substrate import (
-    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD,
-    is_drvfs_path, resolve_confined, verify_sentinel,
+    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD, WarmPool,
+    check_file_count, is_drvfs_path, resolve_confined, verify_sentinel,
 )
+from .guard import abandon_tree, remove_tree
 
 FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344
 
@@ -68,7 +66,8 @@ def _wsl(distro, *args):
     exe = Path(os.environ["SystemRoot"]) / "System32" / "wsl.exe"
     try:
         return subprocess.run([str(exe), "--distribution", distro, "--exec", *args],
-                              capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+                              check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         raise CowRefused("E_COW_TIER_UNAVAILABLE", "WSL command") from exc
 
@@ -123,21 +122,27 @@ class WinWsl2VhdxOverlayBackend:
         local = Path(PureWindowsPath(src).anchor) / root.lstrip("/")
         merged = root + "/merged"
         opts = f"userxattr,lowerdir={lower},upperdir={root}/upper,workdir={root}/work"
+        mounting = False
         try:
             self._run(distro, "/bin/mkdir", root + "/upper", root + "/work", merged)
+            mounting = True
             self._run(distro, "/bin/mount", "-i", "-t", "overlay", "overlay", "-o", opts, merged)
-        except BaseException:
-            for name in ("merged", "work", "upper"):
-                if (local / name).exists():
-                    (local / name).rmdir()
-            local.rmdir()
+        except BaseException as exc:
+            if mounting:  # a timeout or an interrupt can follow a mount that landed
+                try:
+                    self._run(distro, "/bin/umount", merged)
+                except (CowRefused, OSError):
+                    pass  # it never landed; an overlay left mounted never writes to its lower tree
+            abandon_tree(local, exc)
             raise
         return CowHandle(self.tier, src, local / "merged", Isolation.ADVERSARIAL, n_files,
                          meta={"distro": distro, "merged": merged}, _backend=self)
 
     def release(self, h):
-        self._run(h.meta["distro"], "/bin/umount", h.meta["merged"])
-        shutil.rmtree(h.workspace.parent)
+        if not h._detached:  # a retry after a failed removal must not unmount again
+            self._run(h.meta["distro"], "/bin/umount", h.meta["merged"])
+            h._detached = True
+        remove_tree(h.workspace.parent)
 
 
 class WinDevDriveRefsPoolBackend:
@@ -147,7 +152,7 @@ class WinDevDriveRefsPoolBackend:
     def __init__(self, pool_root=None, *, volume_inspector=_volume, duplicate_fn=_duplicate):
         self._root = Path(pool_root) if pool_root is not None else None
         self._volume, self._duplicate = volume_inspector, duplicate_fn
-        self._slots, self._lock = defaultdict(deque), threading.Lock()
+        self._pool = WarmPool()
 
     def probe(self, src=None):
         try:
@@ -160,14 +165,12 @@ class WinDevDriveRefsPoolBackend:
                 raise CowRefused("E_COW_TIER_UNAVAILABLE")
             if self._volume(self._root or src.parent)[1] != dev:
                 raise CowRefused("E_COW_CROSS_VOLUME")
-            with self._lock:
-                count = sum(len(q) for (path, _), q in self._slots.items() if path == src)
-            return ProbeResult(self.tier, True, "win32", kind, True, count)
+            return ProbeResult(self.tier, True, "win32", kind, True, self._pool.count(src))
         except (CowRefused, OSError) as exc:
             return ProbeResult(self.tier, False, "win32", "", True,
                                reason_code=getattr(exc, "code", "E_COW_TIER_UNAVAILABLE"))
 
-    def _make(self, src, n_files):
+    def _make(self, src, n_files, limit=None):
         if src.is_symlink() or not src.is_dir():
             raise CowRefused("E_COW_ESCAPE")
         root = Path(tempfile.mkdtemp(dir=self._root or src.parent))
@@ -176,47 +179,46 @@ class WinDevDriveRefsPoolBackend:
                 raise CowRefused("E_COW_ESCAPE")
             def fail(exc):
                 raise exc
+            found = 0
             for parent, dirs, files in os.walk(src, onerror=fail):
                 rel = Path(parent).relative_to(src)
                 for name in dirs:
                     resolve_confined(src, rel / name)
                     (root / rel / name).mkdir()
+                found += len(files)
+                if limit is not None and found > limit:  # the declared count is only the caller's word
+                    raise CowRefused("E_COW_COLD_REFS")
                 for name in files:
                     path = resolve_confined(src, rel / name)
                     self._duplicate(path, root / rel / name)
         except BaseException as exc:
-            shutil.rmtree(root)
+            abandon_tree(root, exc)
             if isinstance(exc, OSError):
                 raise CowRefused("E_COW_TIER_UNAVAILABLE", "extent duplication failed") from exc
             raise
         return CowHandle(self.tier, src, root, Isolation.ADVERSARIAL, n_files, _backend=self)
 
     def warm(self, src, n_files):
+        check_file_count(n_files)
         result = self.probe(src)
         if not result.available:
             raise CowRefused(result.reason_code)
-        slot = self._make(src, n_files)
-        with self._lock:
-            self._slots[src, n_files].append(slot)
+        self._pool.put(self._make(src, n_files))
 
     def provision(self, src, n_files):
+        check_file_count(n_files)
         result = self.probe(src)
         if not result.available:
             raise CowRefused(result.reason_code)
-        with self._lock:
-            queue = self._slots.get((src, n_files))
-            if queue:
-                return queue.popleft()
+        slot = self._pool.take(src, n_files)
+        if slot is not None:
+            return slot
         if n_files > TIER_FILE_THRESHOLD:
             raise CowRefused("E_COW_COLD_REFS")
-        return self._make(src, n_files)
+        return self._make(src, n_files, TIER_FILE_THRESHOLD)
 
     def release(self, h):
-        shutil.rmtree(h.workspace)
+        remove_tree(h.workspace)
 
     def close(self):
-        with self._lock:
-            queues, self._slots = self._slots, defaultdict(deque)
-        for queue in queues.values():
-            for slot in queue:
-                slot.release()
+        self._pool.close()

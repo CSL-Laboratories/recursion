@@ -54,7 +54,8 @@ def milliseconds(timestamp: object) -> int:
     a minute or second past 59 are refused (the profile has no leap second).
     """
     if type(timestamp) is not str or len(timestamp) != 24 or not _TIMESTAMP.fullmatch(timestamp):
-        raise TimestampRefused(str(timestamp)[:40])
+        # Never str() of what is not text: a huge int, a deep list or a hostile object raises its own error there.
+        raise TimestampRefused(timestamp[:40] if type(timestamp) is str else type(timestamp).__name__)
     if not timestamp.isascii():
         raise TimestampRefused(timestamp)
     try:
@@ -65,6 +66,17 @@ def milliseconds(timestamp: object) -> int:
     hour, minute, second, milli = (int(timestamp[11:13]), int(timestamp[14:16]), int(timestamp[17:19]),
                                    int(timestamp[20:23]))
     return ((days * 24 + hour) * 60 + minute) * 60000 + second * 1000 + milli
+
+
+def _one_of(value, words: tuple) -> bool:
+    """One of the published words, as plain text: a value that only compares equal to one is not that word."""
+    return type(value) is str and value in words
+
+
+def _members(value, names) -> bool:
+    """An object with exactly these members, each name plain text: one that only compares equal is not one of them."""
+    return (type(value) is dict and len(value) == len(names)
+            and all(type(name) is str and name in names for name in value))
 
 
 def _no_line_break(value) -> bool:
@@ -89,9 +101,9 @@ def _revision(value) -> bool:
 
 
 def _approver_problem(value, where: str):
-    if type(value) is not dict or set(value) != {"kind", "id"}:
+    if not _members(value, {"kind", "id"}):
         return where
-    if value["kind"] not in APPROVER_KINDS:
+    if not _one_of(value["kind"], APPROVER_KINDS):
         return where + ".kind"
     if not _id(value["id"], _TOKEN):
         return where + ".id"
@@ -105,9 +117,9 @@ def approver_problem(value: object):
 
 
 def _engine_effect_problem(effect):
-    if type(effect) is not dict or set(effect) != {"kind", "engine", "session_id", "run_id", "tool", "cwd", "input"}:
+    if not _members(effect, {"kind", "engine", "session_id", "run_id", "tool", "cwd", "input"}):
         return "effect"
-    if effect["kind"] != "engine_tool":
+    if not _one_of(effect["kind"], ("engine_tool",)):
         return "effect.kind"
     if not _id(effect["engine"], _ENGINE):
         return "effect.engine"
@@ -126,9 +138,9 @@ def _engine_effect_problem(effect):
 
 def _plugin_effect_problem(effect):
     fields = {"schema", "kind", "plugin_id", "run_id", "connection", "scope", "currency", "amount_minor", "payload"}
-    if type(effect) is not dict or set(effect) != fields:
+    if not _members(effect, fields):
         return "effect"
-    if effect["schema"] != "csl-effect/vNext":
+    if not _one_of(effect["schema"], ("csl-effect/vNext",)):
         return "effect.schema"
     if not _id(effect["kind"], _KIND):
         return "effect.kind"
@@ -138,7 +150,7 @@ def _plugin_effect_problem(effect):
         if type(effect[name]) is not str or not effect[name]:
             return "effect." + name
     scope = effect["scope"]
-    if type(scope) is not dict or set(scope) != {"account", "venue", "contract_family", "adapter", "environment"}:
+    if not _members(scope, {"account", "venue", "contract_family", "adapter", "environment"}):
         return "effect.scope"
     for name, value in scope.items():
         if type(value) is not str or not value:
@@ -154,6 +166,8 @@ def _plugin_effect_problem(effect):
 
 def effect_problem(source: object, effect: object):
     """The first place an effect leaves its source's published effect shape, or ``None``."""
+    if type(source) is not str:
+        return "source"
     if source == "engine_tool":
         return _engine_effect_problem(effect)
     if source == "plugin_effect":
@@ -166,9 +180,9 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
         return where
     for number, item in enumerate(items):
         at = "%s[%d]" % (where, number)
-        if type(item) is not dict or set(item) != set(fields):
+        if not _members(item, fields):
             return at
-        if item["trust"] not in _TRUST:
+        if not _one_of(item["trust"], _TRUST):
             return at + ".trust"
         if label:
             if type(item["label"]) is not str or not 1 <= len(item["label"]) <= 64:
@@ -182,7 +196,7 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
 
 def shape_problem(record: object):
     """The first place ``record`` leaves ``approval.v1``'s shape, or ``None`` when it fits."""
-    if type(record) is not dict or set(record) != _RECORD_FIELD_SET:
+    if not _members(record, _RECORD_FIELD_SET):
         return "fields"
     if not _id(record["approval_id"], _APPROVAL_ID):
         return "approval_id"
@@ -193,9 +207,9 @@ def shape_problem(record: object):
     if not (record["turn_id"] is None or _id(record["turn_id"], _TURN_ID)):
         return "turn_id"
     source = record["source"]
-    if source not in ("engine_tool", "plugin_effect"):
+    if not _one_of(source, ("engine_tool", "plugin_effect")):
         return "source"
-    if record["digest_form"] not in ("rfc8785/v1", "csl-cj/v0"):
+    if not _one_of(record["digest_form"], ("rfc8785/v1", "csl-cj/v0")):
         return "digest_form"
     if not _id(record["digest"], _SHA256):
         return "digest"
@@ -203,24 +217,24 @@ def shape_problem(record: object):
                or _lines_problem(record["rendered"], "rendered", 1, 200, ("text", "trust"), False))
     if problem:
         return problem
-    if record["rendered_form"] != "csl-approval-lines/v0":
+    if not _one_of(record["rendered_form"], ("csl-approval-lines/v0",)):
         return "rendered_form"
     for name in ("requested_at", "expires_at"):
         if not _timestamp(record[name]):
             return name
-    if record["state"] not in STATES:
+    if not _one_of(record["state"], STATES):
         return "state"
     opened = record["opened_by"]
     if type(opened) is not list:
         return "opened_by"
     for number, item in enumerate(opened):
         at = "opened_by[%d]" % number
-        if type(item) is not dict or set(item) != {"principal", "surface", "revision", "at"}:
+        if not _members(item, {"principal", "surface", "revision", "at"}):
             return at
         problem = _approver_problem(item["principal"], at + ".principal")
         if problem:
             return problem
-        if item["surface"] not in SURFACES:
+        if not _one_of(item["surface"], SURFACES):
             return at + ".surface"
         if not _revision(item["revision"]):
             return at + ".revision"
@@ -230,7 +244,7 @@ def shape_problem(record: object):
         problem = _approver_problem(record["answered_by"], "answered_by")
         if problem:
             return problem
-    if record["answer"] not in ("approve", "deny", None):
+    if not (record["answer"] is None or _one_of(record["answer"], ("approve", "deny"))):
         return "answer"
     if not (record["answered_at"] is None or _timestamp(record["answered_at"])):
         return "answered_at"
@@ -270,7 +284,7 @@ def summary_of(record: dict) -> dict:
 
 
 def summary_problem(summary: object):
-    if type(summary) is not dict or set(summary) != set(SUMMARY_FIELDS):
+    if not _members(summary, SUMMARY_FIELDS):
         return "fields"
     probe = dict.fromkeys(RECORD_FIELDS)
     probe.update(summary)
@@ -278,8 +292,8 @@ def summary_problem(summary: object):
                         ("session_id", lambda v: v is None or _id(v, _LOG_ID)),
                         ("run_id", lambda v: v is None or _id(v, _RUN_ID)),
                         ("turn_id", lambda v: v is None or _id(v, _TURN_ID)),
-                        ("source", lambda v: v in ("engine_tool", "plugin_effect")),
-                        ("state", lambda v: v in STATES), ("requested_at", _timestamp), ("expires_at", _timestamp),
+                        ("source", lambda v: _one_of(v, ("engine_tool", "plugin_effect"))),
+                        ("state", lambda v: _one_of(v, STATES)), ("requested_at", _timestamp), ("expires_at", _timestamp),
                         ("revision", _revision)):
         if not check(summary[name]):
             return name
@@ -288,7 +302,7 @@ def summary_problem(summary: object):
 
 def binding_problem(binding: object):
     """The first place a private binding leaves ``approval.v1#/$defs/binding``, or ``None``."""
-    if type(binding) is not dict or set(binding) != {"approval_id", "run_id", "engine", "engine_request_id", "bound_at"}:
+    if not _members(binding, {"approval_id", "run_id", "engine", "engine_request_id", "bound_at"}):
         return "fields"
     if not _id(binding["approval_id"], _APPROVAL_ID):
         return "approval_id"

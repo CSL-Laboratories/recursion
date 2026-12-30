@@ -103,7 +103,7 @@ class PrincipalRegistry:
 
     def _register(self, kind, principal_id, pubkey_b64u, key_alg, override,
                   hardware_backed=False, multisig_group=None):
-        if (_kind(principal_id) != kind or key_alg != "ed25519" or type(hardware_backed) is not bool
+        if (_kind(principal_id) != kind or type(key_alg) is not str or key_alg != "ed25519" or type(hardware_backed) is not bool
                 or multisig_group is not None and type(multisig_group) is not str
                 or override is not None and (type(override) is not str or not override.strip())):
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid principal or key metadata")
@@ -372,7 +372,7 @@ class PrincipalRegistry:
                              params_digest=None, now_ms=None, verifier=None, before_commit=None) -> dict:
         rec, now = self.get_human(principal_id), _now(now_ms)
         if (rec is None or user_presence_attested is not True or type(nonce) is not str
-                or not re.fullmatch(r"[!-~]{1,128}", nonce) or decision not in ("approve", "deny")
+                or not re.fullmatch(r"[!-~]{1,128}", nonce) or type(decision) is not str or decision not in ("approve", "deny")
                 or type(card_digest) is not str or not card_digest.strip()
                 or params_digest is not None and (type(params_digest) is not str or not params_digest.strip())):
             self.refuse(E_CARD_AGENT_APPROVER, "invalid sign-off fields")

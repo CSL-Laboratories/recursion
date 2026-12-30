@@ -26,6 +26,8 @@ CHECKPOINT_INTERVAL_S: float = 60.0
 READER_HOLD_LIMIT_MS: float = 50.0
 DWPD_CEILING: float = 0.01
 DEFAULT_DRIVE_CAPACITY_BYTES: int = 512 * 1024 * 1024 * 1024
+MAX_DRIVE_CAPACITY_BYTES: int = (1 << 63) - 1
+MAX_RING_ENTRIES: int = 1 << 20
 PROHIBITED_FIELD_RE = re.compile(
     r"(?:text|prose|msg|message|comment|note|body|content|prompt|reply|summary|affect|emotion|"
     r"mood|sentiment|feeling|stress|frustrat|anger|valence|arousal|face|voice)", re.IGNORECASE)
@@ -206,7 +208,9 @@ class _Telemetry:
                  write_amplification: float = 1.0, dwpd_ceiling: float = DWPD_CEILING,
                  clock: Callable[[], float] = time.monotonic,
                  on_diagnostic: Callable[[str], None] | None = None):
-        if not all(0 < v < _INF for v in (drive_capacity_bytes, window_days, estimated_page_bytes, write_amplification)):
+        if type(drive_capacity_bytes) is not int or not 1 <= drive_capacity_bytes <= MAX_DRIVE_CAPACITY_BYTES:
+            raise ValueError("invalid drive capacity")
+        if not all(0 < v < _INF for v in (window_days, estimated_page_bytes, write_amplification)):
             raise ValueError("invalid write budget")
         if not 0 <= dwpd_ceiling < _INF:
             raise ValueError("invalid ceiling")
@@ -286,8 +290,9 @@ class NullTelemetry(_Telemetry):
 
     def __init__(self, *, max_ring: int = 1024, **options):
         super().__init__(**options)
-        if max_ring < 1:
-            raise ValueError("empty ring")
+        # An empty ring has no slot to write to, so the smallest usable size is one.
+        if type(max_ring) is not int or not 1 <= max_ring <= MAX_RING_ENTRIES:
+            raise ValueError("invalid ring size")
         self._limit, self._ring, self._next = max_ring, [], 0
         # Accounting is exact up to this many distinct live timestamps. Beyond it, writes can be shed early.
         self._cap = 4096

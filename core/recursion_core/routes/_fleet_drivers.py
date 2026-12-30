@@ -181,25 +181,37 @@ def _reset_from(src: Mapping, msg: Mapping, clock: Callable[[], float],
                 return reset_at
     for holder in holders:
         wait = holder.get("retry_after_s")
-        if _finite_number(wait) and wait > 0:
-            return clock() + float(wait)
+        if _finite_number(wait):
+            now = clock()
+            deadline = now + float(wait)  # a tiny wait can round to now, which is no wait at all
+            if math.isfinite(deadline) and deadline > now:
+                return deadline
     return None
 
 
-def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
-    """Combine two limit signals of one turn without losing a known vendor reset.
+class _BareLimit(dict):
+    """A limit signal that states neither its bucket nor a reset, so it can only repeat another signal.
 
-    The newer signal wins, unless only the older one has a reset, or both name the same bucket and
-    the older reset is later (that bucket stays refused until its last window resets).
+    On its own it is an ordinary connection limit, the default bucket.
+    """
+
+
+def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
+    """Combine two limit signals of one turn; a reset counts only for the bucket it was given for.
+
+    A bare signal adds nothing to another one. A connection-wide limit is never dropped for a model's
+    own limit. One bucket stays refused until its last known window resets. Of two different models the
+    newer signal is the one reported.
     """
     if new is None or old is None:
         return old if new is None else new
-    if old["reset_at"] is None:
+    if isinstance(new, _BareLimit) or isinstance(old, _BareLimit):
+        return old if isinstance(new, _BareLimit) else new
+    if new["scope"] != old["scope"]:
+        return new if new["scope"] == "connection" else old
+    if new["model"] != old["model"] or old["reset_at"] is None:
         return new
-    if new["reset_at"] is None:
-        return old
-    same_bucket = (new["scope"], new["model"]) == (old["scope"], old["model"])
-    return old if same_bucket and old["reset_at"] > new["reset_at"] else new
+    return old if new["reset_at"] is None or old["reset_at"] > new["reset_at"] else new
 
 
 def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
@@ -211,12 +223,14 @@ def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
     elif status != 429 and err_tag not in _LIMIT_ERROR_TAGS:
         return None
     reset_at = _reset_from(src, msg, clock, wall)
-    scope = src.get("scope") if "scope" in src else msg.get("scope")
-    raw_model = src.get("model") if "model" in src else msg.get("model")
+    scope = src.get("scope") if src.get("scope") is not None else msg.get("scope")
+    raw_model = src.get("model") if src.get("model") is not None else msg.get("model")
     bucket_model = raw_model if isinstance(raw_model, str) and raw_model else None
     if scope == "model" and bucket_model is not None:
         return c.limit_signal("model", source, model=bucket_model, reset_at=reset_at)
-    return c.limit_signal("connection", source, reset_at=reset_at)
+    signal = c.limit_signal("connection", source, reset_at=reset_at)
+    bucket_stated = scope is not None and scope != "model"  # "model" without a model id names no bucket
+    return signal if bucket_stated or reset_at is not None else _BareLimit(signal)
 
 
 def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | None,
@@ -247,8 +261,13 @@ def _extract_content_text(content: object) -> list[str]:
     return []
 
 
+def _message_text(message: Mapping) -> str:
+    return "".join(_extract_content_text(message.get("content")))
+
+
 def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
-                        events: list[dict], *, collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
+                        events: list[dict], recorded: list[tuple[str | None, dict]], *,
+                        collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
     if not isinstance(message, Mapping) or message.get("role") != "assistant":
         return False, None
     if collect_text:
@@ -258,6 +277,7 @@ def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, 
         ev = usage_event_from_dict(engine, message["usage"], conn_id, model, span="turn")
         if ev is not None:
             events.append(ev)
+            recorded.append((_message_text(message), ev["data"]))
             got_usage = True
     err_frame: dict | None = None
     if message.get("stopReason") in ("error", "aborted"):
@@ -275,19 +295,83 @@ def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, 
     return got_usage, err_frame
 
 
-def _reconcile_agent_end_text(messages: list, text_parts: list[str]) -> None:
-    """Take the text of every assistant message in ``agent_end`` when it contains all streamed text.
+def _same_report(seen: tuple[str | None, dict], final: tuple[str | None, dict]) -> int:
+    """How surely a recorded usage report is that of a final message: 2 exactly, 1 probably, 0 not."""
+    same_usage = seen[1] == final[1]
+    if seen[0] is None or seen[0] == final[0]:
+        return 2 if same_usage else int(bool(seen[0]))  # one text, corrected figures: still one message
+    return int(same_usage and not (seen[0] and final[0]))
 
-    Streamed text is not repeated; text the stream lacked (all of it, or some messages) is added. A
-    payload that does not contain the streamed text leaves the streamed text as it is.
+
+def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str,
+                      recorded: list[tuple[str | None, dict]]) -> set[int]:
+    """The indexes of the ``agent_end`` messages whose usage no earlier frame reported.
+
+    Reports and messages are aligned in order, best total match first. A ``usage`` frame that matches no
+    message may be a total of several, so then nothing is added: a count is never taken twice.
     """
-    final = "".join(
-        chunk for entry in messages
-        if isinstance(entry, Mapping) and entry.get("role") == "assistant"
-        for chunk in _extract_content_text(entry.get("content"))
-    )
-    if "".join(text_parts) in final:
-        text_parts[:] = [final]
+    finals: list[tuple[int, tuple[str | None, dict]]] = []
+    for index, entry in enumerate(messages):
+        if isinstance(entry, Mapping) and entry.get("role") == "assistant":
+            ev = usage_event_from_dict(engine, entry.get("usage"), conn_id, model, span="turn")
+            if ev is not None:
+                finals.append((index, (_message_text(entry), ev["data"])))
+    fresh = {index for index, _report in finals}
+    i = j = 0
+    while i < len(recorded) and j < len(finals) and _same_report(recorded[i], finals[j][1]) == 2:
+        fresh.discard(finals[j][0])
+        i, j = i + 1, j + 1
+    seen, rest = recorded[i:], finals[j:]
+    best = [[0] * (len(rest) + 1) for _ in range(len(seen) + 1)]
+    for i in reversed(range(len(seen))):
+        for j in reversed(range(len(rest))):
+            score = _same_report(seen[i], rest[j][1])
+            best[i][j] = max(best[i + 1][j], best[i][j + 1], score + best[i + 1][j + 1] if score else 0)
+    i = j = 0
+    while i < len(seen):
+        score = _same_report(seen[i], rest[j][1]) if j < len(rest) else 0
+        if score and best[i][j] == score + best[i + 1][j + 1]:
+            fresh.discard(rest[j][0])
+            i, j = i + 1, j + 1
+        elif j < len(rest) and best[i][j] == best[i][j + 1]:
+            j += 1
+        elif seen[i][0] is None:
+            return set()
+        else:
+            i += 1
+    return fresh
+
+
+def _in_message_order(streamed: list[str], finals: list[str]) -> bool:
+    """Whether every streamed piece is made of whole final messages, in order, whatever messages between
+    them the stream lacked. The last message of a piece may be cut short."""
+    at = 0
+    for piece in streamed:
+        offsets = {0}  # how much of the piece the messages so far can account for
+        while True:
+            if at == len(finals):
+                return False
+            whole = finals[at]
+            at += 1
+            if any(len(piece) - o <= len(whole) and whole.startswith(piece[o:]) for o in offsets):
+                break
+            offsets |= {o + len(whole) for o in offsets if piece.startswith(whole, o)}
+    return True
+
+
+def _reconcile_agent_end_text(messages: list, text_parts: list[str], bounds: list[int]) -> None:
+    """Take the text of every assistant message in ``agent_end`` when it accounts for all streamed text.
+
+    Streamed text is not repeated; text the stream lacked (all of it, or some messages) is added in its
+    place. A payload that does not account for the streamed text leaves that text as it is. ``bounds``
+    holds the positions in ``text_parts`` where a streamed message began or ended.
+    """
+    finals = [text for entry in messages if isinstance(entry, Mapping) and entry.get("role") == "assistant"
+              if (text := _message_text(entry))]
+    edges = [0, *bounds, len(text_parts)]
+    streamed = [piece for a, b in zip(edges, edges[1:]) if (piece := "".join(text_parts[a:b]))]
+    if "".join(streamed) in "".join(finals) or _in_message_order(streamed, finals):
+        text_parts[:] = ["".join(finals)]
 
 
 def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
@@ -315,6 +399,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     msg_delta_seen = False
     turn_msg_seen = False
     text_parts: list[str] = []
+    bounds: list[int] = []  # where in text_parts a streamed message begins or ends
+    recorded: list[tuple[str | None, dict]] = []  # (message text, usage); the text of a usage frame is None
     limit: dict | None = None
     last_error: dict | None = None
     try:
@@ -351,6 +437,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     else:
                         text_parts.extend(_extract_content_text(item.get("content")))
             elif kind == "message_start":
+                bounds.append(len(text_parts))
                 msg_delta_seen = False
             elif kind == "message_update":
                 ev = msg.get("assistantMessageEvent")
@@ -364,9 +451,10 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         limit = _merge_limit(found, limit)
             elif kind == "message_end":
                 got_u, err_f = _consume_pi_message(
-                    engine, msg.get("message"), conn_id, model, text_parts, events,
+                    engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
                     collect_text=not msg_delta_seen, record_usage=True,
                 )
+                bounds.append(len(text_parts))
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
@@ -377,7 +465,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "turn_end":
                 if not turn_msg_seen:
                     got_u, err_f = _consume_pi_message(
-                        engine, msg.get("message"), conn_id, model, text_parts, events,
+                        engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
                         collect_text=not msg_delta_seen, record_usage=True,
                     )
                     usage_seen = usage_seen or got_u
@@ -385,18 +473,19 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         last_error = err_f
                         found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
                         limit = _merge_limit(found, limit)
+                bounds.append(len(text_parts))
                 msg_delta_seen = False
                 turn_msg_seen = False
                 continue
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 if isinstance(messages, list):
-                    _reconcile_agent_end_text(messages, text_parts)
-                    record_usage = not usage_seen  # decided once: each message carries its own usage
-                    for entry in messages:
+                    _reconcile_agent_end_text(messages, text_parts, bounds)
+                    fresh = _unrecorded_usage(engine, messages, conn_id, model, recorded)
+                    for index, entry in enumerate(messages):
                         got_u, err_f = _consume_pi_message(
-                            engine, entry, conn_id, model, text_parts, events,
-                            collect_text=False, record_usage=record_usage,
+                            engine, entry, conn_id, model, text_parts, events, recorded,
+                            collect_text=False, record_usage=index in fresh,
                         )
                         usage_seen = usage_seen or got_u
                         if err_f is not None:
@@ -420,6 +509,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 if ev is not None:
                     usage_seen = True
                     events.append(ev)
+                    recorded.append((None, ev["data"]))
             elif kind in ("rate_limit", "limit"):
                 events.append(c.event("limit", f"{engine}.{kind}", {
                     "status": scalar(msg.get("status")),

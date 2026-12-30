@@ -1,7 +1,8 @@
 """Fleet JSONL driver and breaker bounds: nothing the vendor said is dropped, shortened or misattributed.
 
 * ``agent_end`` keeps the text and usage of every assistant message, without repeating streamed text.
-* A typed 429 keeps the vendor's reset when a later or malformed hint carries none.
+* A typed 429 keeps the vendor's reset when a later or malformed hint carries none, but only for its own
+  bucket: an explicit connection-wide 429 is never dropped for a model's.
 * A further limit on an open connection never shortens the wait already recorded.
 * A model family is a whole word of the model id, not a substring.
 """
@@ -13,7 +14,8 @@ import unittest
 from recursion_core.routes import _fleet_drivers as fd
 from recursion_core.routes import contract as c
 from recursion_core.routes.breaker import ConnectionBreaker
-from recursion_core.routes.tests.fakes import FakeClock, FakeProcess, request
+from recursion_core.routes.service import RouteService
+from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, FakeProcess, request
 
 CONN = "subscription:A"
 
@@ -90,6 +92,62 @@ class AgentEndMessagesTest(DriverCase):
         streamed = [{"type": "message_end", "message": message} for message in messages]
         self.assertEqual(inputs(self.assert_text("ab", *streamed, end)), [10, 30])
 
+    def test_a_message_missing_between_streamed_ones_is_put_in_its_place(self) -> None:
+        def message(*deltas: str) -> list[dict]:
+            return [{"type": "message_start"}, *map(delta, deltas),
+                    {"type": "message_end", "message": assistant("".join(deltas))}]
+
+        streams = {
+            "deltas only": [delta("A1 "), delta("C3")],
+            "one frame": [delta("A1 C3")],
+            "message ends": [{"type": "message_end", "message": assistant(text)} for text in ("A1 ", "C3")],
+            "whole messages": [*message("A", "1 "), *message("C", "3")],
+            "last cut short": [*message("A1 "), {"type": "message_start"}, delta("C")],
+            "first cut short": [{"type": "message_start"}, delta("A"), *message("C3")],
+        }
+        for name, streamed in streams.items():
+            with self.subTest(stream=name):
+                self.assert_text("A1 B2 C3", *streamed, {"type": "agent_end", "messages": [
+                    assistant("A1 "), {"role": "user", "content": "U"}, assistant("B2 "), assistant("C3")]})
+        self.assert_text("ABCDE", delta("B"), delta("D"), {"type": "agent_end", "messages": [
+            assistant(text) for text in "ABCDE"]})
+
+    def test_a_payload_that_lacks_streamed_text_changes_nothing(self) -> None:
+        for name, texts in (("other order", ["C3", "B2 ", "A1 "]), ("no last", ["A1 ", "B2 "]),
+                            ("no first", ["B2 ", "C3"]), ("letters only", ["A", "11", " x", "C", "33"])):
+            with self.subTest(payload=name):
+                self.assert_text("A1 C3", delta("A1 "), delta("C3"),
+                                 {"type": "agent_end", "messages": [assistant(text) for text in texts]})
+
+    def test_usage_the_stream_lacked_is_added_message_by_message(self) -> None:
+        def used(text: str, count: int) -> dict:
+            return assistant(text, usage={"input": count})
+
+        def ended(*messages: dict) -> list[dict]:
+            return [{"type": "message_end", "message": message} for message in messages]
+
+        a, b, d = used("A", 10), used("B", 30), used("D", 50)
+        frame = {"type": "usage", "usage": {"input": 10}}
+        cases = {
+            "first streamed": (ended(a), [a, b], [10, 30]),
+            "middle missing": (ended(a, d), [a, b, d], [10, 50, 30]),
+            "last streamed": (ended(b), [a, b], [30, 10]),
+            "streamed without usage": (ended(assistant("A"), b), [a, b], [30, 10]),
+            "only the new message": (ended(a), [b], [10, 30]),
+            "equal counts": (ended(a), [a, used("B", 10)], [10, 10]),
+            "equal messages": (ended(a), [a, a], [10, 10]),
+            "equal text": (ended(used("A", 30)), [a, used("A", 30)], [30, 10]),
+            "no text": (ended(used("", 10)), [used("", 10), used("", 30)], [10, 30]),
+            "corrected count": (ended(a), [used("A", 12), b], [10, 30]),
+            "usage frame of one message": ([frame], [a, b], [10, 30]),
+            "usage frame of the whole turn": ([{"type": "usage", "usage": {"input": 40}}], [a, b], [40]),
+        }
+        for name, (streamed, messages, expected) in cases.items():
+            with self.subTest(case=name):
+                res = self.drive(*streamed, {"type": "agent_end", "messages": messages})
+                self.assertEqual([ev["data"]["spans"]["turn"]["input_tokens"]["value"]
+                                  for ev in res["events"] if ev["kind"] == "usage"], expected)
+
 
 class LimitResetTest(DriverCase):
     def test_a_later_limit_without_a_reset_keeps_the_known_reset(self) -> None:
@@ -154,6 +212,69 @@ class LimitResetTest(DriverCase):
             with self.subTest(hint=hint):
                 res = self.drive({"type": "error", "status": 429, **hint}, {"type": "turn.completed"})
                 self.assertEqual((res["code"], res["limit"]["reset_at"]), (c.PLAN_LIMIT, None))
+
+
+    def test_a_wait_that_rounds_to_now_does_not_hide_a_usable_one(self) -> None:
+        self.assertEqual(self.clock() + 1e-16, self.clock())
+        for wait_s in (1e-16, 5e-324):
+            with self.subTest(wait_s=wait_s):
+                inner = {"type": "rate_limit", "status": 429, "retry_after_s": wait_s}
+                self.assert_reset(90.0, {"type": "result", "status": "error", "retry_after_s": 90, "error": inner})
+                res = self.drive({"type": "result", "status": "error", "error": inner})
+                self.assertEqual((res["code"], res["limit"]["reset_at"]), (c.PLAN_LIMIT, None))
+
+
+class MixedScopeLimitTest(unittest.TestCase):
+    """Two typed 429s of one turn, driven through ``RouteService``: what is fenced afterwards, and until when."""
+
+    MODEL = {"type": "rate_limit", "status": "rejected", "scope": "model", "model": "m", "retry_after_s": 900}
+    WIDE = {"type": "error", "error": {"type": "rate_limit", "status": 429, "scope": "connection"}}
+    BARE = {"type": "error", "error": {"type": "rate_limit", "status": 429}}
+    ENDS = ({"type": "turn.completed"}, {"type": "agent_end", "messages": []},
+            {"type": "result", "status": "error", "error": "rate_limit"})
+
+    def run_turn(self, *script: dict) -> tuple[dict, dict, float]:
+        """The turn's limit, the next admission of another model, and the time of the turn."""
+        clock = FakeClock()
+        breaker = ConnectionBreaker(clock, cooldown_s=300)
+        adapter = fd.GrokAdapter(FakeLauncher([list(script)], clock), clock, lambda *_: "FAKE-key", {},
+                                 wall_clock=clock)
+        service = RouteService({"grok": adapter}, breaker, clock)
+        res = service.handle(request(engine="grok", model="m", kind="api_key", conn_id="k",
+                                     credential_env="XAI_API_KEY"))
+        self.assertEqual((res["code"], res["breaker_effect"]), (c.PLAN_LIMIT, "opened"), res)
+        self.assertFalse(breaker.admit("api_key:k", "m", "t2")["admitted"])
+        return res["limit"], breaker.admit("api_key:k", "other", "t2"), clock()
+
+    def assert_connection_fenced(self, wait_s: float, reset_s: float | None, *script: dict) -> None:
+        limit, other, now = self.run_turn(*script)
+        reset_at = None if reset_s is None else now + reset_s
+        self.assertEqual((limit["scope"], limit["model"], limit["reset_at"]), ("connection", None, reset_at))
+        self.assertEqual((other["code"], other["retry_at"]), (c.BREAKER_OPEN, now + wait_s))
+
+    def test_an_explicit_connection_limit_is_never_dropped_for_a_model_limit(self) -> None:
+        enveloped = {**self.BARE, "scope": "connection", "error": {**self.BARE["error"], "scope": None}}
+        for end in self.ENDS:
+            for name, pair in (("model first", (self.MODEL, self.WIDE)), ("connection first", (self.WIDE, self.MODEL)),
+                               ("scope on the envelope", (self.MODEL, enveloped))):
+                with self.subTest(end=end["type"], order=name):
+                    # The model's 900 s are not the connection's: that waits for the breaker's own cooldown.
+                    self.assert_connection_fenced(300.0, None, *pair, end)
+
+    def test_a_connection_limit_keeps_its_own_reset(self) -> None:
+        wide = {**self.WIDE, "retry_after_s": 600}
+        for script in ((wide, self.MODEL), (self.MODEL, wide), (wide, self.MODEL, self.WIDE)):
+            for end in self.ENDS:
+                with self.subTest(frames=len(script), end=end["type"]):
+                    self.assert_connection_fenced(600.0, 600.0, *script, end)
+
+    def test_a_repeat_that_names_no_bucket_leaves_the_model_limit_as_it_was(self) -> None:
+        for script in ((self.MODEL, self.BARE), (self.BARE, self.MODEL)):
+            for end in self.ENDS:
+                with self.subTest(first=script[0]["type"], end=end["type"]):
+                    limit, other, now = self.run_turn(*script, end)
+                    self.assertEqual((limit["scope"], limit["model"], limit["reset_at"]), ("model", "m", now + 900.0))
+                    self.assertTrue(other["admitted"])
 
 
 class BreakerCase(unittest.TestCase):

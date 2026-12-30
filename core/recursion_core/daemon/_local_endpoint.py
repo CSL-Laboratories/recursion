@@ -30,7 +30,6 @@ from recursion_core.control_transport.unix import DEFAULT_SOCKET_NAME, _check_so
 
 _WIN32_HELPERS = ("cached_native_allowed_owners", "cached_protected_sddl", "fast_win32_read_verified_endpoint")
 
-
 _endpoint = sys.modules[__name__]
 
 
@@ -55,8 +54,8 @@ ENDPOINT_VERSION = 1
 TRANSPORT_UNIX = "unix"
 TRANSPORT_LOOPBACK_AUTH = "loopback_auth"
 MAX_ENDPOINT_FILE_BYTES = 4096
+_NO_OWNER_CHECK = "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
 
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX_CHARS = frozenset("0123456789abcdef")
 AUTH_CLIENT_DOMAIN = b"recursion-lct-v1:client:"
 AUTH_SERVER_DOMAIN = b"recursion-lct-v1:server:"
@@ -72,6 +71,8 @@ def auth_proof(token_bytes: bytes, domain: bytes, nonce: str) -> str:
 _URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^\[?[^/\\:]*\]?:\d+$")
 _WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+# NUL and every lone surrogate but U+DC80..U+DCFF, which is how Python spells an undecodable POSIX byte.
+_BAD_TEXT = re.compile(r"[\x00\ud800-\udc7f\udd00-\udfff]")
 _ENDPOINT_KEYS = frozenset({"v", "transport", "host", "port", "token", "pid", "started_ns"})
 _VALIDATED_PATH_CACHE: dict[tuple[str, str], str] = {}
 _VALIDATED_PATH_LOCK = threading.Lock()
@@ -93,22 +94,31 @@ def has_unix_transport() -> bool:
 
 def select_transport_kind(transport: str = "auto", *, platform: str | None = None) -> str:
     """Choose ``"unix"`` (POSIX AF_UNIX) or ``"loopback_auth"`` (authenticated 127.0.0.1)."""
-    if transport in (TRANSPORT_UNIX, TRANSPORT_LOOPBACK_AUTH):
+    exact = type(transport) is str  # another type may answer ``==`` itself
+    if exact and transport in (TRANSPORT_UNIX, TRANSPORT_LOOPBACK_AUTH):
         return transport
-    if transport != "auto":
+    if not exact or transport != "auto":
         raise ValueError(f"unknown local transport kind: {transport!r}")
     if platform is not None:
         low = platform.strip().lower()
         if low.startswith("win") or low == "cygwin":
             return TRANSPORT_LOOPBACK_AUTH
-        return TRANSPORT_UNIX if has_unix_transport() else TRANSPORT_LOOPBACK_AUTH
     return TRANSPORT_UNIX if has_unix_transport() else TRANSPORT_LOOPBACK_AUTH
 
 
 def validate_single_name(name: object) -> str:
-    if not isinstance(name, str) or not name or name in (".", "..") or any(c in name for c in "/\\\x00"):
+    """One name below a folder. On Windows ``D:x`` leaves the folder, ``x:y`` is a stream of ``x``, ``NUL`` a device."""
+    text = str.__str__(name) if isinstance(name, str) else ""  # the text held, not what a subclass answers
+    safe = text not in ("", ".", "..") and "/" not in text and "\\" not in text and _BAD_TEXT.search(text) is None
+    if safe and os.name == "nt":
+        from recursion_core.win32 import paths as wpaths
+        try:
+            wpaths.normalize_windows_path("C:\\" + text)
+        except wpaths.Win32Refused:
+            safe = False
+    if not safe:
         raise InsecureSocketPath("endpoint name must be a single safe path component")
-    return name
+    return text
 
 
 def validate_local_path(raw: object, *, label: str = "path") -> str:
@@ -122,22 +132,24 @@ def validate_local_path(raw: object, *, label: str = "path") -> str:
         raw = os.fspath(raw)
     if isinstance(raw, bytes):
         try:
-            raw = raw.decode("utf-8")
+            raw = bytes.decode(raw, "utf-8")
         except UnicodeDecodeError as exc:
             raise InsecureSocketPath(f"local {label} is not UTF-8") from exc
     if not isinstance(raw, str):
         raise RemoteBindRefused(f"remote_bind_refused: {type(raw).__name__} is not a local {label}")
+    raw = str.__str__(raw)  # the text held, not what a subclass answers
     if _URL_SCHEME.match(raw):
         raise RemoteBindRefused(f"remote_bind_refused: URL address refused for local {label}")
-    if (raw.startswith("\\\\") and not raw.startswith("\\\\?\\")) or raw.upper().startswith("\\\\?\\UNC\\"):
+    seen = raw.replace("/", "\\") if os.name == "nt" else raw  # Windows reads //server/share as a UNC path too
+    if (seen.startswith("\\\\") and not seen.startswith("\\\\?\\")) or seen.upper().startswith("\\\\?\\UNC\\"):
         raise RemoteBindRefused(f"remote_bind_refused: UNC network path refused for local {label}")
     if not _WIN_ABS.match(raw) and (_HOST_PORT.match(raw) or _is_host(raw) or _is_bare_ipv6(raw)):
         raise RemoteBindRefused(f"remote_bind_refused: network address refused for local {label}")
-    if not raw or "\x00" in raw:
-        raise InsecureSocketPath(f"local {label} must be non-empty and contain no NUL bytes")
+    if not raw or _BAD_TEXT.search(raw):
+        raise InsecureSocketPath(f"local {label} must be non-empty and contain no NUL bytes or lone surrogates")
     if not (os.path.isabs(raw) or _WIN_ABS.match(raw) or raw.startswith("\\\\?\\")):
         raise InsecureSocketPath(f"local {label} must be absolute")
-    if type(raw) is str and len(raw) <= 512:
+    if len(raw) <= 512:
         key = (raw, label)
         with _VALIDATED_PATH_LOCK:
             if key not in _VALIDATED_PATH_CACHE and len(_VALIDATED_PATH_CACHE) >= _VALIDATED_PATH_MAX:
@@ -179,7 +191,7 @@ def parse_endpoint_payload(raw: bytes) -> dict[str, Any]:
     if type(port) is not int or not (1 <= port <= 65535):
         raise InsecureSocketPath("endpoint descriptor port invalid")
     token = doc["token"]
-    if type(token) is not str or _HEX64.fullmatch(token) is None:
+    if not is_lower_hex(token, 64):
         raise InsecureSocketPath("endpoint descriptor token invalid")
     if type(doc["pid"]) is not int or doc["pid"] <= 0:
         raise InsecureSocketPath("endpoint descriptor pid invalid")
@@ -204,6 +216,8 @@ def _write_all_fd(fd: int, payload: bytes, *, sync: bool = True) -> None:
     view = memoryview(payload)
     while view:
         written = os.write(fd, view)
+        if written <= 0:  # no progress is an error, never an endless loop
+            raise OSError(errno.EIO, "short write")
         view = view[written:]
     if sync:
         os.fsync(fd)
@@ -276,9 +290,7 @@ def _win32_real_api(api: object | None):
     if api is not None:
         return api, wpaths, False
     if not is_native_win32():
-        raise PlatformNotSupported(
-            "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
-        )
+        raise PlatformNotSupported(_NO_OWNER_CHECK)
     from recursion_core.win32 import _api as wapi
 
     return wapi.Api(), wpaths, True
@@ -295,6 +307,8 @@ def win32_open_verified_dir(
         root, names = wpaths.split_root(wpaths.normalize_windows_path(directory))
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
+    except OSError as exc:
+        raise InsecureSocketPath(f"directory_unavailable:{type(exc).__name__}") from None
     if not names:
         raise InsecureSocketPath("cannot use a drive root as a control endpoint directory")
 
@@ -316,8 +330,8 @@ def win32_open_verified_dir(
             raise InsecureSocketPath("not_a_directory")
         for part in names[:-1]:
             child = walk_open(handle, part)
-            real.release_handle(handle)
-            handle = child
+            previous, handle = handle, child  # the child is held first: a failed release cannot strand it
+            real.release_handle(previous)
             if handle is None:
                 raise InsecureSocketPath("endpoint_dir_missing")
             seen = folder_probe(handle)
@@ -368,31 +382,30 @@ def win32_read_verified_endpoint(
         fast = _endpoint.fast_win32_read_verified_endpoint(directory, leaf, parse_endpoint_payload, MAX_ENDPOINT_FILE_BYTES)
         if fast is not None:
             return fast
-    real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
     from recursion_core.win32 import paths as wpaths
 
-    allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
+    real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
     file_h: object | None = None
     try:
+        allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
         if not is_native:
             raise PlatformNotSupported("platform_unsupported: injected fake Win32 backend cannot read OS file bytes")
         import msvcrt
         from recursion_core.win32 import _api as wapi
 
-        status, fh = wapi._nt_open(
+        status, file_h = wapi._nt_open(
             dir_h, leaf,
             wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
             wapi.FILE_OPEN,
             wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
             share=wapi.FILE_SHARE_ALL,
         )
-        if fh is None:
+        if file_h is None:
             if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
                 raise InsecureSocketPath("endpoint_missing")
             if status == wapi.STATUS_FILE_IS_A_DIRECTORY:
                 raise InsecureSocketPath("endpoint_not_a_file")
             raise InsecureSocketPath(f"endpoint_open_failed:0x{status:08X}")
-        file_h = fh
         seen = real.describe(file_h)
         if seen.is_reparse:
             raise InsecureSocketPath("reparse_point")
@@ -427,6 +440,7 @@ def win32_read_verified_endpoint(
 def win32_write_endpoint(
     directory: str, leaf: str, payload: bytes, *, api: object | None = None,
 ) -> tuple[int, int]:
+    leaf = validate_single_name(leaf)
     tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     real, dir_h, _sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     if not is_native:
@@ -466,27 +480,15 @@ def win32_write_endpoint(
         created_tmp = False
         return ident
     except wpaths.Win32Refused as exc:
-        if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
         raise InsecureSocketPath(f"win32_endpoint_refused:{exc.reason}") from None
     except OSError as exc:
-        if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
         raise InsecureSocketPath(f"endpoint_write_failed:{type(exc).__name__}") from None
-    except BaseException:
+    finally:
         if fh is not None:
             real.release_handle(fh)
         if created_tmp:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-        raise
-    finally:
         real.release_handle(dir_h)
 
 
@@ -511,19 +513,18 @@ def win32_unlink_owned_file(
     from recursion_core.win32 import _api as wapi
     from recursion_core.win32 import paths as wpaths
 
-    allowed_owners = win32_allowed_owners(real, sid, is_native=True)
     file_h: object | None = None
     try:
-        _status, fh = wapi._nt_open(
+        allowed_owners = win32_allowed_owners(real, sid, is_native=True)
+        _status, file_h = wapi._nt_open(
             dir_h, leaf,
             wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
             wapi.FILE_OPEN,
             wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
             share=wapi.FILE_SHARE_ALL,
         )
-        if fh is None:
+        if file_h is None:
             return False
-        file_h = fh
         seen = real.describe(file_h)
         if (
             seen.is_reparse
@@ -560,13 +561,15 @@ def win32_unlink_owned_file(
 def win32_acquire_endpoint_lock(
     directory: str, lock_leaf: str, *, api: object | None = None,
 ) -> tuple[Any, object]:
-    real, dir_h, sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     from recursion_core.win32 import paths as wpaths
 
-    allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
+    lock_leaf = validate_single_name(lock_leaf)
+    real, dir_h, sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     opened: object | None = None
+    held: object | None = None
     try:
         try:
+            allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
             opened = real.open_lock(dir_h, lock_leaf, sddl)
         finally:
             real.release_handle(dir_h)
@@ -586,23 +589,32 @@ def win32_acquire_endpoint_lock(
             held = real.lock(opened)
         except wpaths.SharingViolation:
             raise InsecureSocketPath("endpoint lock is held: another server is starting or live") from None
-        return real, held
+        if real.links(held) != 1:  # 0: unlinked before it was locked, so the next server would lock another file
+            raise InsecureSocketPath("lock_hard_linked")
+        temporary, opened = opened, None
+        real.release_handle(temporary)
+        locked, held = held, None
+        return real, locked
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_lock_refused:{exc.reason}") from None
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_lock_failed:{type(exc).__name__}") from None
     finally:
-        if opened is not None:
-            real.release_handle(opened)
+        try:
+            if held is not None:  # never returned: a lock nobody can release would refuse every later start
+                real.release_handle(held)
+        finally:
+            if opened is not None:
+                real.release_handle(opened)
 
 
 # -- POSIX owner-only helpers for loopback_auth and Unix endpoint verification ------------------------
 
 def posix_open_verified_dir(directory: str, *, create: bool) -> int:
     if not hasattr(os, "geteuid") or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
-        raise PlatformNotSupported(
-            "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
-        )
+        raise PlatformNotSupported(_NO_OWNER_CHECK)
+    if not directory.startswith("/"):  # a Windows path is relative here: it would name a folder below the cwd
+        raise InsecureSocketPath("local directory must be absolute")
     _check_socket_ancestors(directory)
     if create:
         try:
@@ -638,7 +650,8 @@ def posix_read_verified_endpoint(path: str) -> tuple[dict[str, Any], tuple[int, 
     directory, leaf = os.path.dirname(path), validate_single_name(os.path.basename(path))
     dir_fd = posix_open_verified_dir(directory, create=False)
     try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        # O_NONBLOCK: a FIFO at this name is refused below, never waited on.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(leaf, flags, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -670,6 +683,7 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
     These ephemeral files are replaced on every boot and unlinked at shutdown,
     so we skip both file fsync (``sync=False``) and parent directory fsync.
     """
+    leaf = validate_single_name(leaf)
     tmp_name = f".{leaf}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     dir_fd = posix_open_verified_dir(directory, create=True)
     created = False
@@ -687,39 +701,44 @@ def posix_write_endpoint(directory: str, leaf: str, payload: bytes) -> tuple[int
         os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         created = False
         return ident
-    except BaseException:
+    except OSError as exc:
+        raise InsecureSocketPath(f"endpoint_write_failed:{type(exc).__name__}") from None
+    finally:
         if created:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
-        raise
-    finally:
         os.close(dir_fd)
 
 
 def posix_acquire_endpoint_lock(directory: str, lock_leaf: str) -> int:
     if fcntl is None:
         raise PlatformNotSupported("platform_unsupported: fcntl.flock unavailable")
+    lock_leaf = validate_single_name(lock_leaf)
     dir_fd = posix_open_verified_dir(directory, create=True)
     try:
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        try:
-            fd = os.open(lock_leaf, flags, 0o600, dir_fd=dir_fd)
-        except OSError as exc:
-            raise InsecureSocketPath(f"endpoint_lock_failed:{type(exc).__name__}") from None
+        fd = os.open(lock_leaf, flags, 0o600, dir_fd=dir_fd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
                 raise InsecureSocketPath("endpoint_lock_not_ours")
+            if st.st_nlink > 1:  # its other name may be any file of ours: not one to chmod or to lock
+                raise InsecureSocketPath("endpoint_hard_linked")
             if st.st_mode & 0o077:
                 os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise InsecureSocketPath("endpoint lock is held: another server is starting or live") from None
+            now = os.lstat(lock_leaf, dir_fd=dir_fd)  # replaced before it was locked: the next server locks another
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                raise InsecureSocketPath("endpoint_lock_not_ours")
             return fd
         except BaseException:
             os.close(fd)
             raise
+    except OSError as exc:
+        raise InsecureSocketPath(f"endpoint_lock_failed:{type(exc).__name__}") from None
     finally:
         os.close(dir_fd)
 
@@ -763,9 +782,7 @@ def check_local_endpoint(path: str | os.PathLike[str], *, api: object | None = N
         doc, ident = win32_read_verified_endpoint(validated, api=api)
         return {**doc, "path": validated, "endpoint_identity": ident}
     if not hasattr(os, "geteuid"):
-        raise PlatformNotSupported(
-            "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
-        )
+        raise PlatformNotSupported(_NO_OWNER_CHECK)
     try:
         st = os.lstat(validated)
     except FileNotFoundError:

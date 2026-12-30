@@ -16,6 +16,10 @@ units and an opaque ``payload``. The gate never interprets the payload.
   digest from the effect presented, requires an approved, unexpired, unused approval for
   exactly that digest, and consumes it. A second use is refused (replay).
 
+The clock answers an exact ``int``; anything else, or a clock that raises, is ``clock_invalid`` and nothing is done.
+Without a store, a deadline any ``request``, ``decide``, ``take`` or ``run_state`` found passed ends that approval for
+good, whichever approval the call was about: a clock set back later revives none.
+
 A veto is final for that intent (CSL-743; the owner's decision on csl-research #1161 item
 5): once the operator vetoes an approval, ``request`` refuses the same effect digest
 with ``approval_vetoed``, without drawing it or storing anything. A still-pending
@@ -162,6 +166,7 @@ SAYS = {
     "record_invalid": "This action could not be kept as an approval record, or its saved record could not be "
                       "read, so nothing was done. Ask for the action again; if it is refused again, its details "
                       "do not fit an approval record.",
+    "clock_invalid": "The clock could not be read as a time, so nothing was done. Set the system clock, then try again.",
     "store_unavailable": "The approval store could not be written, so nothing was done. Try again later.",
     "store_failed": "The approval store failed, so nothing was done, and it refuses everything until it is "
                     "opened again. Open the store again, then try again.",
@@ -177,7 +182,7 @@ SAYS = {
 
 def words_for(code: str) -> str | None:
     """The plain sentence a person reads for a gate state or refusal code, or ``None`` for another code."""
-    return SAYS.get(code)
+    return SAYS.get(code) if type(code) is str else None
 
 
 def _durable():
@@ -264,9 +269,8 @@ def effect_digest(effect: object) -> str:
 
 
 def _run_key(run_id: object) -> tuple[type, object] | None:
-    try: hash(run_id)
-    except TypeError: return None
-    return (type(run_id), run_id)
+    kind = type(run_id)  # exact: another type's own __hash__ or __eq__ would run while the gate's lock is held
+    return (kind, run_id) if kind is str or kind is int or kind is bool else None
 
 
 def _run_of(record: dict):
@@ -345,6 +349,27 @@ class ApprovalGate:
         ended, on the committing thread: a lock held around it would still be held while they run, so a
         subscriber that asked this gate anything would wait on the lock for ever, and the gate with it."""
         return contextlib.nullcontext() if self._store is not None else self._lock
+
+    def _now(self) -> int:
+        """The clock as an exact int: no deadline ever comes for one that reads NaN."""
+        try:
+            now = self._clock()
+        except Exception:
+            raise Refused("clock_invalid") from None
+        if type(now) is not int:
+            raise Refused("clock_invalid")
+        return now
+
+    @contextlib.contextmanager
+    def _held_now(self):
+        """The lock, and the clock read under it. On the way out every approval that reading found past its
+        deadline is ended, so a clock set back later revives none."""
+        with self._lock:
+            now = self._now()
+            try:
+                yield now
+            finally:
+                self._sweep(now)
 
     def _index_run(self, run_id: object, approval_id: str, requested_at: int, seq: int) -> None:
         if (key := _run_key(run_id)) is None: return
@@ -434,7 +459,7 @@ class ApprovalGate:
             if digest in self._vetoed:
                 raise Refused("approval_vetoed")
             approval_id = "apr_" + secrets.token_hex(16)
-            now = self._clock()
+            now = self._now()
             self._sweep(now)
             self._seq += 1
             run_id = effect["run_id"]
@@ -459,13 +484,17 @@ class ApprovalGate:
 
     def decide(self, approval_id: str, digest: str, credential: object, approve: bool) -> str:
         principal = self._authenticate(credential)
-        if principal != OPERATOR:
+        if type(principal) is not str or principal != OPERATOR:
             raise Refused("approval_requires_operator")
         if type(approve) is not bool:
             raise Refused("decision_invalid")
+        if type(approval_id) is not str:
+            raise Refused("approval_unknown")
+        if type(digest) is not str:  # a subclass answers ``!=`` itself, and could agree with any digest
+            raise Refused("approval_digest_mismatch")
         if self._store is not None:
             return self._decide_kept(approval_id, digest, approve)
-        with self._lock:
+        with self._held_now() as now:
             item = self._approvals.get(approval_id)
             if item is None:
                 raise Refused("approval_unknown")
@@ -475,7 +504,7 @@ class ApprovalGate:
                 raise Refused("approval_already_decided")
             if item.digest != digest:
                 raise Refused("approval_digest_mismatch")
-            if self._clock() >= item.expires_at:
+            if now >= item.expires_at:
                 self._retire(approval_id, item, "expired")
                 raise Refused("approval_expired")
             if approve:
@@ -494,9 +523,11 @@ class ApprovalGate:
         """Consume the approval for exactly this effect. One use only."""
         raw = check_effect(effect)
         digest = hashlib.sha256(raw).hexdigest()
+        if type(approval_id) is not str:
+            raise Refused("approval_required")
         if self._store is not None:
             return self._take_kept(approval_id, raw, digest)
-        with self._lock:
+        with self._held_now() as now:
             item = self._approvals.get(approval_id)
             if item is None:
                 raise Refused("approval_required")
@@ -508,7 +539,7 @@ class ApprovalGate:
                 raise Refused("approval_expired")
             if item.state != "approved":
                 raise Refused("approval_not_granted", item.state)
-            if self._clock() >= item.expires_at:
+            if now >= item.expires_at:
                 self._retire(approval_id, item, "expired")
                 raise Refused("approval_expired")
             # Approved before another approval for this digest was vetoed: not usable.
@@ -520,7 +551,10 @@ class ApprovalGate:
     def is_vetoed(self, digest: str) -> bool:
         """Whether the operator vetoed this digest. The core's commit section asks it again
         after ``take``, so a veto acknowledged before the commit refuses it (R4-1). With a store,
-        the store is asked, so a veto made through any gate on it counts."""
+        the store is asked, so a veto made through any gate on it counts. A digest that is not plain text
+        is refused, never answered ``False``: it could name a vetoed digest and hash as another."""
+        if type(digest) is not str:
+            raise Refused("approval_digest_mismatch")
         with self._held():
             if self._store is not None:
                 return self._in_store(lambda tx: self._vetoed_in(tx, digest))
@@ -533,7 +567,7 @@ class ApprovalGate:
         approved and not yet ended, used or refused."""
         with self._held():
             if self._store is None:
-                now = self._clock()
+                now = self._now()
                 self._sweep(now)
                 if (key := _run_key(run_id)) is None or (found := self._newest_in_memory(key)) is None:
                     return None
@@ -638,7 +672,7 @@ class ApprovalGate:
             approval_id = "apr-" + secrets.token_hex(16)
 
             def work(tx):
-                now = self._clock()  # read holding the store: a request that waited for it keeps its whole window
+                now = self._now()  # read holding the store: a request that waited for it keeps its whole window
                 # Before any record or draw: a digest refused through any gate on this store, or through the
                 # queue, is refused here and nothing is written.
                 if self._vetoed_in(tx, digest):
@@ -677,7 +711,7 @@ class ApprovalGate:
         rows, _, timestamp_of, _, _ = _durable()
         with self._held():
             def work(tx):
-                now = self._clock()  # read holding the store: a decide that waited for it meets the deadline as it is
+                now = self._now()  # read holding the store: a decide that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)
                 if held is None:
                     return "approval_unknown", None
@@ -705,7 +739,7 @@ class ApprovalGate:
         rows = _durable()[0]
         with self._held():
             def work(tx):
-                now = self._clock()  # read holding the store: a take that waited for it meets the deadline as it is
+                now = self._now()  # read holding the store: a take that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)  # one found past its deadline is ended here, for good
                 if held is None:
                     return ("approval_required",)
@@ -739,7 +773,7 @@ class ApprovalGate:
             return None
 
         def work(tx):
-            now = self._clock()  # read holding the store: a run that waited for it is told where it stands now
+            now = self._now()  # read holding the store: a run that waited for it is told where it stands now
             newest = None
             # Exact case-sensitive substring match on canonical JSON text: no SQL wildcard expansion.
             needle = '"run_id":' + canonical(run_id).decode("utf-8")

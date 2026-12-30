@@ -88,7 +88,7 @@ class ConfigIdentityTests(_Case):
     def test_a_fallback_cannot_pass_for_the_configured_account(self):
         # Billed to "other-account", which no login names.
         limits = _fallback(id=Same("other-account"))
-        self.refused("bad_config", _load, lambda c: c["default"].update(limits=limits))
+        self.refused("fallback_not_a_login", _load, lambda c: c["default"].update(limits=limits))
         routes = copy.deepcopy(ROUTES)
         routes["claude_code"]["route"]["limits"] = limits
         self.refused("fallback_not_a_login", _load, routes=routes)

@@ -5,6 +5,8 @@
 * A ``str`` subclass went through unchanged: an unhashable one raised TypeError, and an enum member formatted as
   ``Kind.SUBSCRIPTION`` in the connection key, so an open breaker on that login did not refuse it.
 * ``result``, ``limit_signal``, ``vendor_reset`` and ``read_message`` took numbers no float can hold.
+* A refused ``request_id`` that claims to be a ``str`` came back in the ``request_invalid`` result, which then
+  raised TypeError in ``json.dumps``.
 """
 
 from __future__ import annotations
@@ -125,6 +127,44 @@ class EngineRefusalTests(unittest.TestCase):
         self.assertEqual((out["code"], out["detail"]), (c.ENGINE_UNKNOWN, "nope"))
 
 
+class RefusedRequestIdTests(unittest.TestCase):
+    def setUp(self):
+        clock = FakeClock(NOW)
+        self.launcher = FakeLauncher()
+        adapter = ClaudeCodeAdapter(self.launcher, clock, lambda _conn, _name: "", {})
+        self.service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock)
+
+    def assert_refused(self, req, detail):
+        out = self.service.handle(req)
+        prepared, finish = self.service.prepare_in_process(req)
+        self.assertIsNone(finish)
+        for name, res in (("handle", out), ("prepare_in_process", prepared)):
+            with self.subTest(entry=name):
+                self.assertIs(type(res["request_id"]), str)
+                self.assertEqual(json.loads(json.dumps(res, allow_nan=False)),
+                                 c.result("", c.REQUEST_INVALID, detail=detail))
+        self.assertEqual(self.launcher.calls, [])
+
+    def test_a_spoofed_request_id_is_not_returned(self):
+        self.assert_refused(dict(request(), request_id=Spoof()), "request_id")
+
+    def test_a_spoofed_request_id_with_another_bad_field(self):
+        self.assert_refused(dict(request(), contract="nope", request_id=Spoof()), "contract")
+
+    def test_other_non_strings(self):
+        for index, rid in enumerate((None, True, 1, NAN, UNPRINTABLE, b"r1", ["r1"], nested())):
+            with self.subTest(index=index):
+                self.assert_refused(dict(request(), request_id=rid), "request_id")
+
+    def test_result_keeps_only_an_exact_string(self):
+        self.assertEqual(c.result("r1", None)["request_id"], "r1")
+        for index, rid in enumerate((Spoof(), Unhashable("r1"), Kind.SUBSCRIPTION, None, 1, UNPRINTABLE)):
+            with self.subTest(index=index):
+                out = c.result(rid, c.REQUEST_INVALID)
+                self.assertIs(type(out["request_id"]), str)
+                self.assertEqual(json.loads(json.dumps(out))["request_id"], "")
+
+
 class RequestTextTests(unittest.TestCase):
     def assert_invalid(self, req, detail):
         with self.assertRaises(c.RouteError) as caught:
@@ -202,6 +242,25 @@ class ClockTests(unittest.TestCase):
         readings = iter((NOW, NAN))
         self.assertIsNone(c.vendor_reset(NOW + 60.0, lambda: next(readings), lambda: NOW))
 
+    def test_vendor_reset_checks_every_reading(self):
+        for index, bad in enumerate((-INF, INF, NAN, -UNPRINTABLE, UNPRINTABLE, True, False, FloatSubclass(1.0), None,
+                                     Spoof())):
+            for position in range(3):  # clock, wall, clock again
+                samples = [100.0, 1000.0, 100.0]
+                samples[position] = bad
+                clock, wall = iter((samples[0], samples[2])), iter((samples[1],))
+                with self.subTest(index=index, position=position):
+                    self.assertIsNone(c.vendor_reset(1060.0, lambda: next(clock), lambda: next(wall)))
+
+    def test_vendor_reset_with_usable_readings(self):
+        for first, wall, second, expected in ((100.0, 1000.0, 101.0, 160.0), (100, 1000, 101, 160.0),
+                                              (100.0, 1000.0, 160.0, None)):
+            readings = iter((first, second))
+            self.assertEqual(c.vendor_reset(1060, lambda: next(readings), lambda: wall), expected)
+
+    def test_vendor_reset_when_finite_readings_overflow(self):
+        self.assertIsNone(c.vendor_reset(1.7e308, lambda: 0.0, lambda: -1.7e308))
+
     def read(self, deadline_at, now=NOW):
         reader = Reader()
         adapter = RouteAdapter(FakeLauncher(), lambda: now, lambda _conn, _name: "", {})
@@ -219,6 +278,15 @@ class ClockTests(unittest.TestCase):
         for index, now in enumerate((HUGE, -HUGE, NAN, INF, -INF)):
             with self.subTest(index=index):
                 self.assertEqual(self.read(NOW, now), ("deadline", []))
+
+    def test_an_integer_deadline_and_an_integer_clock(self):
+        for index, now in enumerate((-UNPRINTABLE, UNPRINTABLE, -HUGE, HUGE, True, False)):
+            with self.subTest(index=index):
+                self.assertEqual(self.read(5, now), ("deadline", []))
+        largest = int(1.7e308)  # both readings fit a float, what is left does not
+        self.assertEqual(self.read(largest, -largest), ("deadline", []))
+        self.assertEqual(self.read(1.7e308, -1.7e308), ("deadline", []))
+        self.assertEqual(self.read(5, 2), ({}, [3]))
 
     def test_a_real_deadline_still_waits_for_what_is_left(self):
         self.assertEqual(self.read(NOW + 5.0), ({}, [5.0]))

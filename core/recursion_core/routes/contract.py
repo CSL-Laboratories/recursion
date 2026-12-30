@@ -205,18 +205,19 @@ def vendor_reset(epoch: object, clock: Callable[[], float], wall: Callable[[], f
 
     ``clock`` is the breaker and deadline clock and may be monotonic. ``wall`` reads Unix epoch
     seconds (``time.time``). The same function for both leaves the number unchanged, which is what
-    the fakes do. A value that is not a ``finite_number``, a clock reading no float can hold, or a
+    the fakes do. A value or a reading of either clock that is not a ``finite_number``, or a
     reset that is already past on ``clock``, becomes None so the breaker uses its own cooldown
     instead of treating a real epoch as eight days away.
     """
 
     if not finite_number(epoch):
         return None
-    try:
-        translated = clock() + (float(epoch) - wall())
-        return translated if math.isfinite(translated) and translated > clock() else None
-    except OverflowError:
+    now, unix = clock(), wall()
+    if not (finite_number(now) and finite_number(unix)):
         return None
+    translated = now + (float(epoch) - unix)
+    later = clock()
+    return translated if finite_number(translated) and finite_number(later) and translated > later else None
 
 
 def limit_signal(scope: str, source: str, *, model: str | None = None, reset_at: float | None = None) -> dict:
@@ -241,6 +242,8 @@ def result(request_id: str, code: str | None, *, text: str = "", limit: dict | N
            events: list | None = None, detail: str = "", retry_at: float | None = None) -> dict:
     if code is not None and code not in CODES:
         raise ValueError(code)
+    if type(request_id) is not str:  # a refused request's own id reaches here: a result stays strict JSON
+        request_id = ""
     if not finite_number(retry_at):  # as a signal's reset_at: a result stays strict JSON
         retry_at = None
     return {

@@ -362,19 +362,22 @@ class GitContinuationTests(unittest.TestCase):
 class NulRootTests(unittest.TestCase):
     def test_a_nul_in_any_root_is_an_install_refusal(self) -> None:
         home = os.path.abspath(os.sep)
-        for field, roots in (
-            ("home", layout.Roots(home=home + "a\0b")),
-            ("home", layout.Roots(home="\0")),
-            ("state_home", layout.Roots(home=home, state_home=home + "a\0b")),
-            ("state_home", layout.Roots(home=home, state_home="\0")),
+        walk, no_walk = layout._directory_root, lambda path: path
+        # The home's own walk refuses a NUL in the home, and does so before it asks for POSIX, so the answer is the
+        # same on both systems. A NUL in the state home is refused before the walk, so it needs no walk at all.
+        for kind, start, walks, roots in (
+            ("root", "a root path ", (walk,), layout.Roots(home=home + "a\0b")),
+            ("root", "a root path ", (walk,), layout.Roots(home="\0")),
+            ("roots", "state_home ", (walk, no_walk), layout.Roots(home=home, state_home=home + "a\0b")),
+            ("roots", "state_home ", (walk, no_walk), layout.Roots(home=home, state_home="\0")),
         ):
-            # The home's own walk needs POSIX. Without it the answer must be the same on both systems.
-            for walk in (layout._directory_root, lambda path: path):
-                with self.subTest(roots=roots), mock.patch.object(layout, "_directory_root", walk):
+            for used in walks:
+                with self.subTest(roots=roots), mock.patch.object(layout, "_directory_root", used):
                     with self.assertRaises(InstallRefused) as caught:
                         layout.owned_paths(roots)
-                    self.assertEqual(caught.exception.kind, "roots")
-                    self.assertTrue(caught.exception.detail.startswith(field + " "), caught.exception.detail)
+                    self.assertEqual(caught.exception.kind, kind)
+                    self.assertTrue(caught.exception.detail.startswith(start), caught.exception.detail)
+                    self.assertIn("NUL byte", caught.exception.detail)
                     self.assertNotIn("\0", str(caught.exception))
 
     def test_other_roots_are_still_accepted(self) -> None:

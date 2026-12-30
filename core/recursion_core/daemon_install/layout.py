@@ -82,9 +82,8 @@ def owned_paths(roots: Roots) -> Owned:
         raise InstallRefused("roots")
     if roots.state_home is not None and type(roots.state_home) is not str:
         raise InstallRefused("roots")
-    for field, value in vars(roots).items():  # the os calls below raise a bare ValueError on a NUL
-        if type(value) is str and "\0" in value:
-            raise InstallRefused("roots", f"{field} has a NUL byte in it, which no path can hold")
+    if roots.state_home is not None and "\0" in roots.state_home:  # realpath raises a bare ValueError on a NUL
+        raise InstallRefused("roots", "state_home has a NUL byte in it, which no path can hold")
     home = _directory_root(roots.home)
     unit_dir = os.path.join(home, ".config", "systemd", "user")
     chosen = chosen_state_home(home, roots.state_home)
@@ -232,6 +231,9 @@ def _directory_root(path: object) -> str:
     folders to. Where ``os.geteuid`` is absent the walk is not started: ``platform_unsupported``.
     """
 
+    if type(path) is str:  # before the platform check, so every platform gives a NUL the same answer
+        if "\x00" in path:  # os.lstat answers this with a ValueError, not an OSError
+            raise InstallRefused("root", "a root path holds a NUL byte, which names no folder")
     _refuse_without_geteuid()
     if type(path) is not str or not os.path.isabs(path):
         raise InstallRefused("relative_path", "a root is an absolute path")

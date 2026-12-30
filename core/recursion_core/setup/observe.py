@@ -66,7 +66,7 @@ _LOGIN = {
     "codex": ["codex", "login", "status"],
 }
 _RECORD_NAME = "record.json"
-# One logical line of git config. A backslash joins the next line to a value, never to a comment.
+# One logical line of git config. A backslash joins the next line to a value (data, so no header or key), not a comment.
 _GIT_LINE = re.compile(r'(?:[^\\"#;\n]|\\[\s\S]|"(?:[^\\"\n]|\\[\s\S])*+"?)*+[^\n]*\n?')
 
 
@@ -411,15 +411,14 @@ def _allow_git(data: bytes):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    section = ""
-    name_present = email_present = False
-    for line in _GIT_LINE.findall(text.replace("\r\n", "\n")):  # git ends a line at LF or CRLF only
-        stripped = line.strip()
-        if stripped[:1] in ("", "#", ";"):
-            continue
-        if (header := _git_section(stripped)) is not None:
-            section = header
-            continue
+    section, name_present, email_present = "", False, False
+    text = "\n".join(line.split("\n", 1)[0] for line in _GIT_LINE.findall(text.replace("\r\n", "\n")))
+    for line in text.split("\n"):  # git ends a line at LF; a lone CR parts headers and keys, but is data in a value
+        for stripped in map(str.strip, line.split("\r")):
+            if (header := _git_section(stripped)) is not None:
+                section = header
+            if stripped and (header is None or "#" in stripped or ";" in stripped):
+                break  # a key or a comment owns the rest of the line
         if section != "user" or "=" not in stripped:
             continue
         key = stripped.split("=", 1)[0].strip().lower()

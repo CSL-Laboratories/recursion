@@ -50,7 +50,7 @@ import weakref
 import zlib
 from typing import Callable, NamedTuple
 
-from recursion_core.events import _turnlog_state as _S
+from recursion_core.events import _turnlog_state as _S, _wire_fast as _W
 from recursion_core.events import db as D
 from recursion_core.events import turn_codec as C
 
@@ -484,27 +484,27 @@ class TurnLog:
 
     # -- appending
 
-    def _prepare(self, turn) -> _Prepared:
+    def _owned(self, turn) -> dict:
+        """The turn checked as a record and read back from its canonical text: the reference of ``_W.owned``."""
         if not isinstance(turn, dict):
             raise TurnLogRefusal('turn_not_an_object')
         if any(not isinstance(key, str) for key in turn):
             raise TurnLogRefusal('key_not_text')
-        unknown = set(turn) - _TURN_KEYS
+        unknown, missing = set(turn) - _TURN_KEYS, _TURN_KEYS - set(turn)
         if unknown:
             raise TurnLogRefusal('unknown_field:' + sorted(unknown)[0])
-        missing = _TURN_KEYS - set(turn)
         if missing:
             raise TurnLogRefusal('missing_field:' + sorted(missing)[0])
         try:
             C.validate_record(dict(turn, seq=1, at='2000-01-01T00:00:00.000Z', refs={}))
-            turn = C._strict_loads(C.canonical(turn))
+            return C._strict_loads(C.canonical(turn))
         except (C.TurnFrameError, ValueError, TypeError, RecursionError) as exc:
             raise TurnLogRefusal(getattr(exc, 'reason', 'turn_invalid')) from None
-        turn_id, payload = turn['turn_id'], turn['payload']
-        if not isinstance(payload, dict):
-            raise TurnLogRefusal('payload_not_an_object')
-        inline, refs, blobs = {}, {}, []
-        for name, value in payload.items():
+
+    def _prepare(self, turn) -> _Prepared:
+        turn = (plain := _W.owned(turn)) or self._owned(turn)   # plain: None for a refusal or an unusual type
+        turn_id, inline, refs, blobs = turn['turn_id'], {}, {}, []
+        for name, value in turn['payload'].items():
             big = isinstance(value, str) and len(value.encode('utf-8')) >= self._threshold
             if big and not (turn['kind'] == 'approval.close' and name == 'approval'):
                 data = value.encode('utf-8')
@@ -514,12 +514,12 @@ class TurnLog:
             else:
                 inline[name] = value
         body = {'kind': turn['kind'], 'payload': inline, 'refs': refs}
-        probe = dict(body, seq=1, turn_id=turn_id, at='2000-01-01T00:00:00.000Z')
         try:
-            C.validate_record(probe)
+            if plain is None:                   # ``owned`` has checked all of it, the size of each text included
+                C.validate_record(dict(body, seq=1, turn_id=turn_id, at='2000-01-01T00:00:00.000Z'))
         except C.TurnFrameError as exc:
             raise TurnLogRefusal(exc.reason) from None
-        return _Prepared(turn_id, body, C.canonical(body), tuple(blobs))
+        return _Prepared(turn_id, body, _W.canonical(body), tuple(blobs))
 
     def append_turn(self, turn, *, ticket: EffectTicket | None = None) -> int:
         """Append one turn (``turn_id``, ``kind``, ``payload``); returns its seq. A retry of a kept turn_id with

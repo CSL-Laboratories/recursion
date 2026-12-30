@@ -47,7 +47,8 @@ Ending stdin never stops a run: admitted calls finish and are answered, and the 
 reads fd 0 and writes fd 1 and fd 2 directly (`stdio.py`): nothing is buffered in `sys.stdout` or
 `sys.stderr`, so a client that stops reading, or closes stderr, ends the process with its status, not
 with a failed final flush (120). Once the last answer is out it waits at most 2 s for stderr to take the
-remaining diagnostics, so a client that never reads stderr does not keep it alive.
+remaining diagnostics, so a client that never reads stderr does not keep it alive. After an interrupt or a
+failed read of stdin it does not wait for calls in flight, and the answers already queued get at most 2 s too.
 
 ## The wire
 

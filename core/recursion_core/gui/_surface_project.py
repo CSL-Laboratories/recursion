@@ -15,9 +15,10 @@ import json
 import math
 import re
 
-from ..shown_address import shown_address
-from . import surface_ir as _ir
-from . import surface_render_plan as _srp
+from recursion_core.gui import _text_scan
+from recursion_core.gui import surface_ir as _ir
+from recursion_core.gui import surface_render_plan as _srp
+from recursion_core.shown_address import shown_address
 
 __all__ = [
     "admit_document_with_digest",
@@ -27,11 +28,6 @@ __all__ = [
     "render_plain_admitted",
 ]
 
-# Printable ASCII excluding backslash (0x5C): every char in 0x20..0x7E except '\' is unconditionally
-# displayable and <= 0x7E, so surface_ir.escape_text(text, ascii_only=...) is the identity function.
-_CLEAN_ASCII_RE = re.compile(r"\A[\x20-\x5B\x5D-\x7E]*\Z")
-# Printable ASCII (0x20..0x7E): NFKC is identity and every code point is displayable.
-_PRINTABLE_ASCII_RE = re.compile(r"\A[\x20-\x7E]*\Z")
 # Fast prefilter matching any leading word of surface_ir.S0_PHRASES on lowercased ASCII text.
 _S0_HINT_RE = re.compile(r"approved|air|confined|host|sandboxed|trusted|s0")
 # Printable ASCII excluding '<' (0x3C), '>' (0x3E), and '\' (0x5C): surface_render_plan.text_span is identity.
@@ -81,7 +77,7 @@ def _guard_text_fast(value, path: str, *, max_len: int = 1024, allow_empty: bool
     n = len(value)
     if n > max_len or (not allow_empty and n == 0):
         raise _ir.AdmissionError(f"{path}: text length outside 1..{max_len}")
-    if _PRINTABLE_ASCII_RE.match(value) is None:
+    if _text_scan.PRINTABLE_ASCII.fullmatch(value) is None:
         return _ir.guard_text(value, path, max_len=max_len, allow_empty=allow_empty, chrome=chrome)
     folded = value.lower()
     if _ir._UNSAFE.search(folded):
@@ -346,7 +342,7 @@ def _layout_fast(w, width, m, theme):
 
 
 def _fast_escape(text: str, *, ascii_only: bool = False) -> str:
-    if _CLEAN_ASCII_RE.match(text) is not None:
+    if _text_scan.CLEAN_ASCII.fullmatch(text) is not None:
         return text
     return _ir.escape_text(text, ascii_only=ascii_only)
 

@@ -127,15 +127,16 @@ class NtLiveEnvironTests(unittest.TestCase):
     """``parent=None``: the builder reads the environment the process was started with."""
 
     CORE = Path(policy.__file__).resolve().parents[2]
-    CHILD = ("import json, sys; sys.path.insert(0, sys.argv[1]); from recursion_core.child_env import policy; "
-             "env = policy._build_nt_child_env('claude_code', home=sys.argv[2], auth_mode='subscription', route=None, "
+    CHILD = ("import json, os, sys; sys.path.insert(0, sys.argv[1]); from recursion_core.child_env import policy; "
+             "exec(sys.argv[3]); env = policy._build_nt_child_env('claude_code', home=sys.argv[2], "
+             "auth_mode='subscription', route=None, "
              "parent=None, overrides=None); print(json.dumps([env.to_dict(), env.dropped]))")
 
-    def live(self, planted: dict) -> tuple[dict, list]:
-        """The (environment, dropped names) a process started with only ``planted`` builds from ``parent=None``."""
+    def live(self, planted: dict, change: str = "") -> tuple[dict, list]:
+        """The (environment, dropped names) a process started with only ``planted`` builds after running ``change``."""
         if "nt" not in sys.modules:  # bytes: a C locale could not encode the names
             planted = {name.encode(): value.encode() for name, value in planted.items()}
-        proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", "-c", self.CHILD, str(self.CORE), HOME],
+        proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", "-c", self.CHILD, str(self.CORE), HOME, change],
                               env=planted, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
         self.assertEqual(0, proc.returncode, ascii(proc.stderr[-2000:]))
         env, dropped = json.loads(proc.stdout)
@@ -165,6 +166,57 @@ class NtLiveEnvironTests(unittest.TestCase):
             live = policy._nt_live_environ(environ)
         self.assertEqual({f"COM{LONG_S}PEC": "planted", "SYSTEMROOT": "real", f"SY{ST_LIGATURE}EMROOT": "planted",
                           "PATH": "new", "TEMP": "t", "TMP": "set", f"{LONG_S}HELL": "planted", "SHELL": "set"}, live)
+
+    def test_an_ascii_name_set_since_the_start_wins_over_a_look_alike(self) -> None:
+        alias = f"Sy{ST_LIGATURE}emRoot"
+        write, forget = "os.environ['SYSTEMROOT'] = 'alt'", "os.environ.pop('SYSTEMROOT', None); "
+        real = "SystemRoot" if "nt" in sys.modules else "SYSTEMROOT"  # a POSIX name has one spelling only
+        cases = (("overwrite", {alias: "alt", real: "first"}, write),
+                 ("overwrite, look-alike last", {real: "first", alias: "alt"}, write),
+                 ("delete and set, both", {alias: "alt", real: "first"}, forget + write),
+                 ("delete and set, look-alike only", {alias: "alt"}, forget + write),
+                 ("set twice", {alias: "alt", real: "first"}, "os.environ['SYSTEMROOT'] = 'x'; " + write))
+        for label, planted, change in cases:
+            with self.subTest(label):
+                env, dropped = self.live(planted, change)
+                self.assertEqual("alt", env.get("SystemRoot"))
+                self.assertIn(alias.translate(policy._NT_UPPER), dropped)
+        env, _ = self.live({alias: "alt", real: "first"}, forget)
+        self.assertNotIn("SystemRoot", env)
+
+    def test_a_look_alike_that_arrives_with_a_reload_is_not_inherited(self) -> None:
+        alias, reloads = f"Sy{ST_LIGATURE}emRoot", hasattr(os, "reload_environ")  # os.reload_environ is new in 3.14
+        change = (f"os.putenv({alias!a}, 'planted'); os.putenv('COMSPEC', 'real'); "
+                  "getattr(os, 'reload_environ', lambda: None)()")
+        env, dropped = self.live({"TEMP": "t"}, change)
+        self.assertEqual((None, "real" if reloads else None, "t"),
+                         (env.get("SystemRoot"), env.get("ComSpec"), env["TEMP"]))
+        self.assertEqual(reloads, alias.translate(policy._NT_UPPER) in dropped)
+
+    def test_names_are_read_again_where_the_runtime_can(self) -> None:
+        alias = f"Sy{ST_LIGATURE}emRoot"
+        shown = alias.translate(policy._NT_UPPER)
+        block = {alias: "planted", "Path": "old", "PATH": "new", "Unseen": "x"}  # Unseen: os.putenv and no reload
+        fake = types.SimpleNamespace(environ={"SystemRoot": "stale"}, _create_environ=lambda: dict(block))
+        environ = os._Environ({"SYSTEMROOT": "planted", "PATH": "new", "GONE": "x"}, str.upper, str, str, str)
+        with mock.patch.dict(sys.modules, {"nt": fake}):
+            self.assertEqual({shown: "planted", "PATH": "new"}, policy._nt_live_environ(environ))
+            block["SYSTEMROOT"] = "planted"  # now a real name too, with the same value
+            self.assertEqual({shown: "planted", "SYSTEMROOT": "planted", "PATH": "new"}, policy._nt_live_environ(environ))
+            block.update({alias: "changed", "SYSTEMROOT": "real"})  # os.environ still holds the look-alike's old value
+            self.assertEqual({shown: "changed", "SYSTEMROOT": "real", "PATH": "new"}, policy._nt_live_environ(environ))
+
+    def test_without_a_second_read_another_value_object_is_a_new_setting(self) -> None:
+        alias = f"Sy{ST_LIGATURE}emRoot"
+        shown = alias.translate(policy._NT_UPPER)
+        planted, again = ("".join(("al", tail)) for tail in ("t", "t"))
+        self.assertIsNot(planted, again)
+        for started in ({alias: planted, "SystemRoot": "first"}, {"SystemRoot": "first", alias: planted}, {alias: planted}):
+            for value, want in ((again, "alt"), (planted, started.get("SystemRoot"))):
+                with self.subTest(names=ascii(list(started)), new=value is again), \
+                        mock.patch.dict(sys.modules, {"nt": types.SimpleNamespace(environ=started)}):
+                    live = policy._nt_live_environ(os._Environ({"SYSTEMROOT": value}, str.upper, str, str, str))
+                    self.assertEqual((want, "alt"), (live.get("SYSTEMROOT"), live[shown]))
 
     def test_changes_made_through_os_environ_are_seen(self) -> None:
         with mock.patch.dict(os.environ, {"TEMP": "patched", "UNLISTED": "a=b"}, clear=True):

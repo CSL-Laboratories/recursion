@@ -679,24 +679,30 @@ def _nt_refuse_ambiguous(mapping: Mapping) -> None:
 
 
 def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
-    """A copy of ``os.environ`` under the names this process was started with, ASCII letters uppercased.
+    """A copy of ``os.environ`` under the names Windows holds, ASCII letters uppercased.
 
-    CPython makes ``os.environ`` from ``nt.environ`` with ``str.upper``, which turns U+017F, U+00DF and U+FB06 into
-    ASCII letters; ``nt.environ`` keeps the names. ``os.environ`` still decides what was changed or removed since.
+    CPython fills ``os.environ`` through ``str.upper``, which turns U+017F, U+00DF and U+FB06 into ASCII letters.
+    3.14 can read the process's names and values again: they are taken from there for the names ``os.environ`` has.
+    Before 3.14 only the start is known (``nt.environ``). ``os.environ`` holds the value objects of the start, so any
+    other object was set since, under the uppercase name; a start value's own object set again counts as unchanged.
     A plain mapping in the place of ``os.environ``, or a host without ``nt`` (a simulated one), is copied as it is.
     """
 
     held, nt = dict(environ), os.sys.modules.get("nt")
     if nt is None or not isinstance(environ, os._Environ):
         return held
+    read = getattr(nt, "_create_environ", None)
     out: dict[str, str] = {}
-    started: set[tuple[str, str]] = set()
-    for name, value in nt.environ.items():
+    unchanged: set[str] = set()
+    for name, value in (nt.environ if read is None else read()).items():
         seen, fold = name.upper(), name.translate(_NT_UPPER)
-        started.add((seen, value))
-        if seen in held and (fold not in out or held[seen] == value):  # two ASCII spellings: the one os.environ kept
+        same = seen in held and (held[seen] is value if read is None else held[seen] == value)
+        if same or (seen in held and fold not in out):  # two ASCII spellings: the one os.environ kept
             out[fold] = value
-    out.update(item for item in held.items() if item not in started)  # set through os.environ since the start
+        if same:
+            unchanged.add(seen)
+    if read is None:
+        out.update(item for item in held.items() if item[0] not in unchanged)
     return out
 
 

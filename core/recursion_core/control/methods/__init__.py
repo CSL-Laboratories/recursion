@@ -392,7 +392,7 @@ def canonical_text(value, depth: int = 0) -> str:
         return 'true'
     if value is False:
         return 'false'
-    if type(value) in (int, float):
+    if type(value) is int or type(value) is float:
         return _number(value)
     if isinstance(value, str):
         return _string(value)

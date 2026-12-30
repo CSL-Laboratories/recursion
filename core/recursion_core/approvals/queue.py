@@ -438,7 +438,7 @@ class ApprovalQueue:
         approval_id = self._mint()
         if type(source) is not str or source not in self._deadlines:
             raise ApprovalRefused("source")
-        if type(display) not in (list, tuple) or any(type(item) is not dict for item in display):
+        if type(display) is not list and type(display) is not tuple or any(type(d) is not dict for d in display):
             raise ApprovalRefused("display")
         record = model.new_request(approval_id=approval_id, source=source, effect=effect, session_id=session_id,
                                    run_id=run_id, turn_id=turn_id, requested_at=timestamp_of(now),
@@ -505,7 +505,7 @@ class ApprovalQueue:
         (finite and at most ``threading.TIMEOUT_MAX``; zero or less returns at once). Anything else is refused
         ``timeout`` before anything is read.
         """
-        if timeout is not None and (type(timeout) not in (int, float)
+        if timeout is not None and (type(timeout) is not int and type(timeout) is not float
                                     or not -math.inf < timeout <= threading.TIMEOUT_MAX):
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
         with self._lock:

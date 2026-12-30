@@ -90,7 +90,7 @@ def parse_capabilities(raw: Any) -> tuple[frozenset[str] | None, str | None]:
             items = [item.strip() for item in parsed if item.strip()]
         else:
             items = [part.strip() for part in text.split(",") if part.strip()]
-    elif type(raw) in (list, tuple):
+    elif type(raw) is list or type(raw) is tuple:
         if any(type(item) is not str for item in raw):
             return None, "capabilities sequence must hold strings"
         items = [item.strip() for item in raw if item.strip()]

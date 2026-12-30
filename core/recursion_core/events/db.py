@@ -397,21 +397,31 @@ _LANE = re.compile(r'[a-z][a-z0-9_]{0,31}')
 def _check_value(value, depth: int = 0) -> None:
     if depth > MAX_DEPTH:
         raise ValueError('value_too_deep')
-    if value is None or isinstance(value, (bool, int, str)):
-        return
-    if isinstance(value, float):
-        return                      # a value that is not finite is refused by the serialiser
     if isinstance(value, dict):
         for key, inner in value.items():
             if not isinstance(key, str):
                 raise TypeError('an object key is text')
             _check_value(inner, depth + 1)
-        return
-    if isinstance(value, list):
+    elif isinstance(value, list):
         for inner in value:
             _check_value(inner, depth + 1)
-        return
-    raise TypeError(f'not a JSON value: {type(value).__name__}')
+    elif value is not None and not isinstance(value, (bool, int, str, float)):
+        raise TypeError(f'not a JSON value: {type(value).__name__}')    # the serialiser refuses a non-finite float
+
+
+_TEXT, _LEAVES = frozenset({str}), frozenset({str, int, float, bool, type(None)})
+
+
+def _plain(value, depth: int = 0) -> bool:
+    """Whether every type in ``value`` is exactly a JSON one, within MAX_DEPTH; False leaves it to _check_value."""
+    kind = type(value)
+    if kind is dict and _TEXT.issuperset(map(type, value)):
+        value = value.values()
+    elif kind is not list:
+        return kind in _LEAVES
+    if depth >= MAX_DEPTH or _LEAVES.issuperset(map(type, value)):
+        return depth < MAX_DEPTH
+    return all([type(inner) in _LEAVES or _plain(inner, depth + 1) for inner in value])
 
 
 def _wire(value) -> str:
@@ -420,12 +430,14 @@ def _wire(value) -> str:
     equals what was written and belongs to the reader. A tuple, a set or any other object is refused. A text
     with a lone surrogate is refused when it is written: SQLite's binding cannot encode it (UnicodeEncodeError,
     a ValueError), and the transaction it was in is rolled back by its block."""
-    _check_value(value)
+    if not _plain(value):
+        _check_value(value)
     return _dumps(value)
 
 
-# Only the options are shared. Each encode builds its own circular-reference markers.
-_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+# Only the options are shared. A checked value is at most MAX_DEPTH deep: no encode needs circular markers.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False,
+                            check_circular=False)
 
 
 def _dumps(value) -> str:
@@ -472,21 +484,21 @@ _TYPE_RULES = {
     'effect.outcome_unknown': (_CORE, 'trusted', ()),
 }
 _REQUIRED = ('session_id', 'run_id', 'turn_id', 'type', 'source', 'trust', 'payload')
-_OPTIONAL = ('causation_id', 'correlation_id', 'command_id')
+_OPTIONAL = (('causation_id', _TOKEN), ('correlation_id', _TOKEN), ('command_id', _COMMAND_ID))
+_FIELDS = frozenset(_REQUIRED) | {key for key, _pattern in _OPTIONAL}
 
 
-def _envelope(event) -> dict:
-    """The event as it will be stored, less ``seq`` and ``time``; ValueError or TypeError when it breaks a rule
-    of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
+def _checked(event) -> dict:
+    """A shallow copy of the event; ValueError or TypeError when it breaks a rule of the envelope. A caller never
+    supplies ``seq`` or ``time``: the helper assigns both."""
     if not isinstance(event, dict):
         raise TypeError('an event is an object')
     event = dict.copy(event)
     for key in ('seq', 'time'):
         if key in event:
             raise ValueError(f'assigned_by_the_store:{key}')
-    unknown = set(event) - set(_REQUIRED) - set(_OPTIONAL)
-    if unknown:
-        raise ValueError(f'unknown_field:{sorted(unknown)[0]}')
+    if not _FIELDS.issuperset(event):
+        raise ValueError(f'unknown_field:{sorted(set(event) - _FIELDS)[0]}')
     missing = [key for key in _REQUIRED if key not in event]
     if missing:
         raise ValueError(f'missing_field:{missing[0]}')
@@ -516,10 +528,38 @@ def _envelope(event) -> dict:
             raise ValueError(f'{key}_required_for:{kind}')
     if not isinstance(event['payload'], dict):
         raise TypeError('a payload is an object')
-    for key, pattern in (('causation_id', _TOKEN), ('correlation_id', _TOKEN), ('command_id', _COMMAND_ID)):
+    for key, pattern in _OPTIONAL:
         if key in event and (not isinstance(event[key], str) or not pattern.fullmatch(event[key])):
             raise ValueError(f'{key}_invalid')
-    return json.loads(_wire(event))          # an owned copy, checked as a stored value
+    return event
+
+
+def _envelope(event) -> dict:
+    """The event as it will be stored, less ``seq`` and ``time``: an owned copy, checked as a stored value."""
+    return json.loads(_wire(_checked(event)))
+
+
+def _row(event) -> tuple:
+    """(log, the stored text up to its seq, from there to its time, and after it): the text ``_dumps`` writes of
+    ``_envelope``'s record. Every field but the payload is a checked ASCII token: only the payload is serialised."""
+    event = _checked(event)
+    if not _plain(event):
+        event = _envelope(event)             # an unusual type is refused, or made plain
+    body = _dumps({'payload': event['payload']})[1:-1]
+    log, run, turn = event['session_id'], event['run_id'], event['turn_id']
+    ids = ''.join([f'"{key}":"{event[key]}",' for key in ('causation_id', 'command_id', 'correlation_id') if key in event])
+    run, turn = 'null' if run is None else f'"{run}"', 'null' if turn is None else f'"{turn}"'
+    return (log, f'{{{ids}{body},"run_id":{run},"seq":', f',"session_id":"{log}","source":"{event["source"]}","time":"',
+            f'","trust":"{event["trust"]}","turn_id":{turn},"type":"{event["type"]}"}}')
+
+
+def _insert(run, clock, kept: list, log: str, before_seq: str, before_time: str, tail: str) -> int:
+    """Add one ``_row`` to its log with ``run`` (a store's or a transaction's) and its text to ``kept``; its seq."""
+    (highest,), = run('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?', (log,))
+    text = f'{before_seq}{highest + 1}{before_time}{_timestamp(clock())}{tail}'
+    run('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, highest + 1, text))
+    kept.append(text)
+    return highest + 1
 
 
 def _receipt_key(tenant, method, command_id) -> None:
@@ -576,18 +616,7 @@ class Transaction:
         read from the log itself and the event is ONE insert, so an append that fails writes nothing: a caller
         that catches the failure and goes on leaves no hole."""
         self._use()
-        record = _envelope(event)
-        log = record['session_id']
-        (highest,), = self._run('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?', (log,))
-        seq = highest + 1
-        record['seq'] = seq
-        record['time'] = _timestamp(self._store._clock())
-        # ``record`` is _envelope's own decoded copy, already checked as a stored value, plus an int seq and an
-        # ASCII time: the check is not walked again, and the text is _wire's own (the same _dumps).
-        text = _dumps(record)
-        self._run('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, seq, text))
-        self._events.append(text)
-        return seq
+        return _insert(self._run, self._store._clock, self._events, *_row(event))
 
     def receipt_get(self, tenant, method, command_id):
         """None, or ``Receipt(payload_digest, answer)``; the answer is the caller's own copy."""
@@ -956,10 +985,7 @@ class EventStore:
         self._admit(rank)
         try:
             with self._guard:
-                if self._closed:
-                    raise StoreError('store_closed')
-                if self._failed is not None:
-                    raise StoreError('store_failed')
+                self._refuse_closed_or_failed()
                 self._open_count += 1
             try:
                 self._statement('BEGIN IMMEDIATE')
@@ -1010,6 +1036,13 @@ class EventStore:
         except BaseException:
             self._rollback()
             raise
+        self._commit_once()
+        self._commits += 1
+        if tx._events:
+            with self._publish_guard:
+                self._pending.append(tuple(tx._events))
+
+    def _commit_once(self) -> None:
         try:
             self._conn.execute('COMMIT')
         except BaseException as exc:
@@ -1020,10 +1053,6 @@ class EventStore:
             if not isinstance(exc, Exception):
                 raise                           # an interruption stays itself; the store is failed all the same
             raise CommitUnknown('commit_outcome_unknown') from exc
-        self._commits += 1
-        if tx._events:
-            with self._publish_guard:
-                self._pending.append(tuple(tx._events))
 
     def _rollback(self, counted: bool = True) -> None:
         if counted:
@@ -1088,7 +1117,7 @@ class EventStore:
         rank = self._rank(priority)
         if isinstance(events, (str, bytes, dict)):
             raise TypeError('events is a list of events')
-        records = [_envelope(event) for event in events]     # checked here: a malformed event never fails a group
+        records = [_row(event) for event in events]          # checked here: a malformed event never fails a group
         if not records:
             return ()
         if in_transaction():
@@ -1157,22 +1186,8 @@ class EventStore:
             try:
                 self._statement('BEGIN IMMEDIATE')
                 began = True
-                outcomes = []
-                for item in group:
-                    seqs = []
-                    for record in item.records:
-                        record = dict(record)
-                        log = record['session_id']
-                        (highest,), = self._query('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?',
-                                                  (log,))
-                        record['seq'] = highest + 1
-                        record['time'] = _timestamp(self._clock())
-                        text = _dumps(record)
-                        self._query('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)',
-                                    (log, highest + 1, text))
-                        tx._events.append(text)
-                        seqs.append(highest + 1)
-                    outcomes.append(tuple(seqs))
+                outcomes = [tuple([_insert(self._query, self._clock, tx._events, *row) for row in item.records])
+                            for item in group]
             except BaseException:
                 self._rollback(counted=began)
                 raise
@@ -1222,7 +1237,8 @@ class EventStore:
             raise StoreError('read_in_transaction')
         slot = getattr(self._readers, 'slot', None)
         if slot is None:
-            self._refuse_closed_or_failed()
+            with self._guard:
+                self._refuse_closed_or_failed()
             try:
                 slot = _Reader(self._reader_connect())
             except sqlite3.Error as exc:        # _reader_connect has let its connection go already
@@ -1239,10 +1255,7 @@ class EventStore:
                 raise StoreError('store_closed')
             self._readers.slot = slot
         with self._guard:
-            if self._closed or slot.conn is None:
-                raise StoreError('store_closed')
-            if self._failed is not None:
-                raise StoreError('store_failed')
+            self._refuse_closed_or_failed()      # only close() lets go of a slot's connection
             slot.busy = True
         try:
             return slot.conn.execute(sql, params).fetchall()
@@ -1260,12 +1273,11 @@ class EventStore:
                 slot.release()
                 slot.conn = None
 
-    def _refuse_closed_or_failed(self) -> None:
-        with self._guard:
-            if self._closed:
-                raise StoreError('store_closed')
-            if self._failed is not None:
-                raise StoreError('store_failed')
+    def _refuse_closed_or_failed(self) -> None:      # the caller holds the guard
+        if self._closed:
+            raise StoreError('store_closed')
+        if self._failed is not None:
+            raise StoreError('store_failed')
 
     def _reader_connect(self):
         if self._CHECK_SQLITE_WAL_BUG:
@@ -1357,10 +1369,7 @@ class EventStore:
         digest = hashlib.sha256(ddl.encode('utf-8')).hexdigest()
         with self._lock:
             with self._guard:
-                if self._closed:
-                    raise StoreError('store_closed')
-                if self._failed is not None:
-                    raise StoreError('store_failed')
+                self._refuse_closed_or_failed()
                 if lane in self._declared:
                     raise StoreError('declared_once')
             _HELD.store = self
@@ -1412,16 +1421,7 @@ class EventStore:
             if rules.misnamed and isinstance(exc, sqlite3.DatabaseError):
                 raise StoreError(f'table_not_named_for_lane:{rules.misnamed[0]}') from exc
             raise
-        try:
-            conn.execute('COMMIT')
-        except BaseException as exc:
-            self._fail(exc, 'commit_outcome_unknown')
-            with contextlib.suppress(Exception):
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
-            if not isinstance(exc, Exception):
-                raise                           # an interruption stays itself; the store is failed all the same
-            raise CommitUnknown('commit_outcome_unknown') from exc
+        self._commit_once()
         return frozenset(added)
 
     # -- closing

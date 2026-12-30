@@ -8,21 +8,26 @@ key, or stands for far more work than its size. The signature verdict is simulat
 from __future__ import annotations
 
 import enum
+import importlib
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from recursion_core.plugin_security import _signature_policy as policy
+from recursion_core.control import recovery
 from recursion_core.plugin_security import approval, authority, breaker
 from recursion_core.plugin_security.canonical import (
-    CANONICAL_PROFILE_JCS, CANONICAL_PROFILE_V0, MAX_INT, canonical, parse,
+    CANONICAL_PROFILE_JCS, CANONICAL_PROFILE_V0, MAX_INT, canonical, check_value, parse,
 )
 from recursion_core.plugin_security.errors import Refused
 from recursion_core.plugin_security.tests.support import effect, profile, scope_of, temp_dir
 
+# The package exports a function named ``canonical`` over the submodule attribute.
+canonical_module = importlib.import_module("recursion_core.plugin_security.canonical")
 CORE = Path(__file__).resolve().parents[3]
 CONN, RUN, PLUGIN = "conn-a", "7", "demo.plugin"
 
@@ -180,6 +185,12 @@ class BreakerTests(_Base):
                 self.assertIs(self.breaker.tripped(connection), False)
         self.assertIs(self.breaker.tripped(CONN), True)
 
+    def test_the_connection_refusal_has_a_recovery_row(self) -> None:
+        code = self.refused("invalid_connection", self.breaker.tripped, 7).code
+        row = recovery.lookup(code)
+        self.assertEqual((row["code"], row["audience_hint"]), (code, recovery.OPERATOR))
+        self.assertIn("connection id", row["summary"])
+
     def test_a_lease_length_cannot_answer_its_own_range_check(self) -> None:
         for name, bad in (("nan", AlwaysInRange("nan")), ("negative", AlwaysInRange(-5.0)), ("zero", AlwaysInRange(0))):
             with self.subTest(lease=name), self.assertRaises(ValueError):
@@ -256,6 +267,107 @@ class CanonicalTests(_Base):
                 self.assertEqual(self.refused("noncanonical_value", canonical, 1, profile=form).detail, "E_JCS_PROFILE")
                 self.assertEqual(self.refused("noncanonical_value", parse, b"1", profile=form).detail, "E_JCS_PROFILE")
         self.assertEqual(canonical(1, profile=CANONICAL_PROFILE_V0), b"1")
+
+
+def flat(count: int) -> bytes:
+    return b"[" + b",".join([b"0"] * count) + b"]"
+
+
+def fan(levels: int) -> list:
+    """Few containers that stand for ``2 ** levels`` leaves."""
+    node: list = []
+    for _ in range(levels):
+        node = [node, node]
+    return node
+
+
+def in_thread(call) -> None:
+    """Run ``call`` to its end in a second thread, so the change lands at one known point of the first."""
+    thread = threading.Thread(target=call)
+    thread.start()
+    thread.join(10)
+    if thread.is_alive():
+        raise AssertionError("the second thread did not finish")
+
+
+class ItemLimitTests(_Base):
+    """``canonical``, ``check_value`` and ``parse`` stop at the same item."""
+
+    def too_many(self, call, *args) -> None:
+        self.assertEqual(self.refused("noncanonical_value", call, *args).detail, "too many items")
+
+    def test_parse_and_canonical_agree_at_the_real_limit(self) -> None:
+        limit = canonical_module._MAX_ITEMS
+        self.assertEqual(limit, 1_048_576)
+        raw = flat(limit)
+        value = parse(raw)
+        self.assertEqual(len(value), limit)
+        self.assertEqual(canonical(value), raw)
+        value.append(0)
+        self.too_many(canonical, value)
+        self.too_many(parse, flat(limit + 1))
+
+    def test_every_shape_is_counted_the_same_way(self) -> None:
+        shared = [1, 2]
+        for name, at, over in (
+                ("list", [0] * 8, [0] * 9),
+                ("dict", {str(n): n for n in range(8)}, {str(n): n for n in range(9)}),
+                ("nested", {"a": [1, 2, {"b": None}], "c": [[]]}, {"a": [1, 2, {"b": None}], "c": [[0, 0]]}),
+                ("shared", [shared, shared, 0, 0], [shared, shared, shared]),
+                ("tuple", ((1, 2, 3), (4, 5, 6)), ((1, 2, 3), (4, 5, 6, 7)))):
+            with self.subTest(shape=name):
+                raw = canonical(over)  # written under the real limit, so ``parse`` meets it whole
+                with mock.patch.object(canonical_module, "_MAX_ITEMS", 8):
+                    check_value(at)
+                    self.assertEqual(canonical(parse(canonical(at))), canonical(at))
+                    for call, value in ((check_value, over), (canonical, over), (parse, raw)):
+                        self.too_many(call, value)
+
+    def test_the_callers_containers_are_read_once(self) -> None:
+        live, real = {"a": [1.5]}, canonical_module._snapshot
+        def snapshot(value, depth=0, left=None):
+            if depth:
+                return real(value, depth, left)
+            in_thread(lambda: live.update(a=[1]))  # 1.5 is refused if anything read ``live`` before this
+            copied = real(value)
+            in_thread(lambda: live.update(a=fan(12), b=2.5))  # and this if anything reads it afterwards
+            return copied
+
+        with (mock.patch.object(canonical_module, "_MAX_ITEMS", 8),
+              mock.patch.object(canonical_module, "_snapshot", snapshot)):
+            self.assertEqual(canonical(live), b'{"a":[1]}')
+        self.assertIn("b", live)
+
+    def test_a_container_replaced_before_the_copy_is_still_counted(self) -> None:
+        live, real, visited = {"a": [1]}, canonical_module._snapshot, []
+
+        def snapshot(value, depth=0, left=None):
+            if not visited:
+                in_thread(lambda: live.update(a=fan(12)))
+            visited.append(depth)
+            return real(value, depth, left)
+
+        with (mock.patch.object(canonical_module, "_MAX_ITEMS", 8),
+              mock.patch.object(canonical_module, "_snapshot", snapshot)):
+            self.too_many(canonical, live)
+        self.assertGreater(len(visited), 1)
+        self.assertLessEqual(len(visited), 8 + 1)  # the value itself, then at most one visit for each item
+
+    def test_a_value_that_grows_while_it_is_checked_is_refused_at_the_limit(self) -> None:
+        for call in (check_value, canonical):
+            live, real, visited = [[0], 0], check_value, []
+
+            def growing(value, depth=0):
+                visited.append(depth)
+                if len(visited) < 200:  # without a limit the walk would end only here
+                    in_thread(lambda: live.append(0))
+                return real(value, depth)
+
+            with (self.subTest(call=call.__name__), mock.patch.object(canonical_module, "_MAX_ITEMS", 8),
+                  mock.patch.object(canonical_module, "check_value", growing)):
+                self.too_many(call, live)
+                self.assertGreater(len(visited), 1)
+                self.assertLessEqual(len(visited), 8 + 1)
 
 
 class SignaturePolicyTests(_Base):

@@ -17,7 +17,8 @@ everything it accepts (O49 is still open; this is not a decision on the digest f
 
 ``canonical`` writes a container once for each place that holds it, so a few nested lists that share
 their members can stand for more output than memory holds. It refuses a value of more than
-``_MAX_ITEMS`` items, counted as written.
+``_MAX_ITEMS`` items, counted as written; ``check_value`` and ``parse`` hold the same limit, so ``parse``
+never returns a value ``canonical`` would refuse to write.
 
 ``parse`` is the strict reader for bytes that arrive over the protocol: it refuses
 duplicate keys, floats, non-finite numbers, out-of-range integers, non-ASCII text and
@@ -41,7 +42,7 @@ CANONICAL_PROFILE_JCS = "rfc8785/v1"
 MAX_INT = 2**53 - 1
 _MIN_INT = -MAX_INT
 _MAX_DEPTH = 32
-_MAX_ITEMS = 2**20  # list items and dict members one ``canonical`` value may write, shared ones counted each time
+_MAX_ITEMS = 2**20  # list items and dict members one value may hold as written, shared ones counted each time
 _BACKSLASH = 0x5C  # every escape the encoder writes starts with one, and most canonical bytes hold none
 _DEL_ESCAPE = b"\\u007f"  # how ensure_ascii writes DEL; RFC 8785 writes DEL as itself
 
@@ -52,7 +53,7 @@ def _type_name(value: object) -> str:
 
 
 def check_value(value: object, depth: int = 0) -> None:
-    """Raise ``Refused('noncanonical_value')`` unless ``value`` fits the form."""
+    """Raise ``Refused('noncanonical_value')`` unless ``value`` fits the form, ``_MAX_ITEMS`` included."""
     if depth > _MAX_DEPTH:
         raise Refused("noncanonical_value", "too deep")
     if value is None or type(value) is bool:
@@ -65,56 +66,65 @@ def check_value(value: object, depth: int = 0) -> None:
         if value.isascii():
             return
         raise Refused("noncanonical_value", "non-ASCII text")
-    if type(value) is list or type(value) is tuple:
-        for item in value:
-            check_value(item, depth + 1)
-        return
-    if type(value) is dict:
-        try:
-            for key, item in value.items():
-                if type(key) is not str or not key.isascii():
-                    raise Refused("noncanonical_value", "key")
-                check_value(item, depth + 1)
-        except RuntimeError:
-            raise Refused("noncanonical_value", "changed or unencodable value") from None
+    if type(value) is list or type(value) is tuple or type(value) is dict:
+        _check_items(value, depth, [_MAX_ITEMS])
         return
     raise Refused("noncanonical_value", _type_name(value))
 
 
-def _bounded(value: object, left: list, depth: int = 0) -> bool:
-    """Refuse a container that writes more than ``left[0]`` items, before ``check_value`` walks it in full.
+def _check_items(value: object, depth: int, left: list) -> None:
+    """``check_value`` for a container the caller may still hold; ``left`` holds how many more items it may visit.
 
-    False stops the count at a value nested too deep: ``check_value`` walks in this order and refuses there.
+    Each item is counted as it is reached, not by ``len`` beforehand: another thread can make a list longer
+    while it is walked.
     """
     if depth > _MAX_DEPTH:
-        return False
+        raise Refused("noncanonical_value", "too deep")
+    is_dict = type(value) is dict
+    try:
+        for item in (value.items() if is_dict else value):
+            left[0] -= 1
+            if left[0] < 0:
+                raise Refused("noncanonical_value", "too many items")
+            if is_dict:
+                key, item = item
+                if type(key) is not str or not key.isascii():
+                    raise Refused("noncanonical_value", "key")
+            if type(item) is list or type(item) is tuple or type(item) is dict:
+                _check_items(item, depth + 1, left)
+            else:
+                check_value(item, depth + 1)
+    except RuntimeError:
+        raise Refused("noncanonical_value", "changed or unencodable value") from None
+
+
+def _take(value: object, left: list) -> None:
+    """Count every item of a private container against ``left``, before any of them is visited."""
     left[0] -= len(value)
     if left[0] < 0:
         raise Refused("noncanonical_value", "too many items")
-    for item in (value.values() if type(value) is dict else value):
-        kind = type(item)
-        if (kind is dict or kind is list or kind is tuple) and not _bounded(item, left, depth + 1):
-            return False
-    return True
 
 
 def _snapshot(value: object, depth: int = 0, left: list | None = None) -> object:
     """A private copy of ``value`` for the C encoder: no caller can reach its containers.
 
-    Refuses as ``check_value`` does. An accepted leaf one level down is checked in the loop and kept as
-    it is; anything else is passed down, so every refusal but one is ``check_value``'s own. That one is
-    ``_MAX_ITEMS``: ``left`` holds how many more items this copy may take.
+    The one read of a caller's containers: each is copied in one step, and only the copy is counted and checked, so
+    no change by another thread gets work past ``_MAX_ITEMS``. ``left`` holds how many more items this copy may
+    take. Refuses as ``check_value`` does. An accepted leaf one level down is checked in the loop and kept as
+    it is; anything else is passed down.
     """
     kind = type(value)
     if depth > _MAX_DEPTH or (kind is not dict and kind is not list and kind is not tuple):
         check_value(value, depth)
         return value
-    if kind is not tuple:
-        value = value.copy()
     left = [_MAX_ITEMS] if left is None else left
-    left[0] -= len(value)
-    if left[0] < 0:
-        raise Refused("noncanonical_value", "too many items")
+    if kind is list:
+        value = value[:left[0] + 1]  # one item over is enough to refuse, however long the list is by now
+    elif kind is dict:
+        if len(value) > left[0]:  # not worth a copy
+            raise Refused("noncanonical_value", "too many items")
+        value = value.copy()
+    _take(value, left)
     leaf = depth < _MAX_DEPTH
     if kind is dict:
         out = value
@@ -131,16 +141,19 @@ def _snapshot(value: object, depth: int = 0, left: list | None = None) -> object
             for item in value]
 
 
-def _check_private(value: object, depth: int = 0) -> None:
+def _check_private(value: object, depth: int = 0, left: list | None = None) -> None:
     """``check_value`` for a value this module has just decoded and holds alone.
 
-    No caller can reach its containers, so they are walked in place, not copied. An accepted leaf one
-    level down is checked in the loop; anything else is passed down, so every refusal is ``check_value``'s.
+    No caller can reach its containers, so they are walked in place, not copied, and counted against
+    ``_MAX_ITEMS`` as ``_snapshot`` counts them. An accepted leaf one level down is checked in the loop;
+    anything else is passed down.
     """
     kind = type(value)
     if depth > _MAX_DEPTH or (kind is not dict and kind is not list):
         check_value(value, depth)
         return
+    left = [_MAX_ITEMS] if left is None else left
+    _take(value, left)
     leaf = depth < _MAX_DEPTH
     if kind is dict:
         for key, item in value.items():
@@ -148,21 +161,22 @@ def _check_private(value: object, depth: int = 0) -> None:
                 raise Refused("noncanonical_value", "key")
             if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
                               or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
-                _check_private(item, depth + 1)
+                _check_private(item, depth + 1, left)
         return
     for item in value:
         if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
                           or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
-            _check_private(item, depth + 1)
+            _check_private(item, depth + 1, left)
 
 
 def _canonical_py(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
         scalar = type(value) is not dict and type(value) is not list and type(value) is not tuple
-        if not scalar:
-            _bounded(value, [_MAX_ITEMS])
-        check_value(value)
+        # ``_snapshot`` alone reads a caller's container, and once. A replaced ``check_value`` (see
+        # ``_dispatch``) is still given the caller's value first.
+        if scalar or check_value is not _ORIG_CHECK_VALUE:
+            check_value(value)
         if scalar:
             # An exact checked scalar cannot change while it is encoded.
             raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
@@ -170,10 +184,10 @@ def _canonical_py(value: object) -> bytes:
             if _BACKSLASH in raw and raw.find(_DEL_ESCAPE) >= 0:  # DEL: see _as_written
                 raw = _as_written(value)
             return raw
-        # A caller can mutate its containers after check_value on a free-threaded build, and the C
-        # encoder must never walk a container another thread can change: encode a private copy. Then
-        # validate the captured bytes too, using a private decoded value; do not validate the caller's
-        # live object again or recurse through parse.
+        # Another thread can change a caller's containers at any time, so nothing learned by walking them
+        # holds afterwards, and the C encoder must never walk one: count, check and encode one private
+        # copy. Then validate the captured bytes too, using a private decoded value; do not read the
+        # caller's live object again or recurse through parse.
         private = _snapshot(value)
         raw = json.dumps(private, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                          allow_nan=False).encode("ascii")

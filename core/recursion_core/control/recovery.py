@@ -1713,12 +1713,12 @@ CATALOGUE = {
             "say:Nothing to do.",
         ),
     ),
+    "invalid_connection": (
+        _O, "The connection id is not one the breaker can record.",
+        ("K18", "say:Use a connection id of letters, digits, dot, dash or underscore."),
+    ),
     "invalid_model_version": (
-        _O,
-        "The model version is not one the breaker can record.",
-        (
-            "K18",
-        ),
+        _O, "The model version is not one the breaker can record.", ("K18",),
     ),
     "probe_lease_held": (
         _O,

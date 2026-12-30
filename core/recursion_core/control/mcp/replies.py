@@ -35,7 +35,9 @@ that raises is a failed write (OUTPUT FAILURE) and the thread never ends with an
 it gives the queue's diagnostics at most ``timeout`` seconds (``DiagnosticQueue.close``;
 ``DIAGNOSTIC_DRAIN_S`` unless given; ``None`` is no limit), so a log that has stopped taking events does not
 hold it. It starts the threads if ``start`` was never called, so answers
-offered before it are still written.
+offered before it are still written. Only a session that ends because reading failed gives the answers a
+limit (``write_timeout``): when it passes, the answers behind the write under way are discarded, and the
+thread ends once that write does.
 """
 
 from __future__ import annotations
@@ -44,7 +46,7 @@ import collections
 import threading
 from collections.abc import Callable
 
-from .diagnostics import DIAGNOSTIC_DRAIN_S, DiagnosticQueue, check_seconds
+from .diagnostics import DIAGNOSTIC_DRAIN_S, DiagnosticQueue, check_seconds, join_ending
 from .framing import FrameWriter, encode
 
 MAX_PENDING_REPLY_BYTES = 1024 * 1024
@@ -128,6 +130,9 @@ class ReplyQueue:
                 while not self._pending and not self._closing and not self._lost:
                     self._cond.wait()
                 if self._lost or not self._pending:
+                    self._pending.clear()  # close gave up before the first of them was begun
+                    self._bytes = 0
+                    self._cond.notify_all()
                     return
                 data, message = self._pending[0]
                 size = len(data)
@@ -147,16 +152,21 @@ class ReplyQueue:
                     self._bytes = 0
                 self._cond.notify_all()
 
-    def close(self, timeout: float | None = DIAGNOSTIC_DRAIN_S) -> bool:
+    def close(self, timeout: float | None = DIAGNOSTIC_DRAIN_S, *, write_timeout: float | None = None) -> bool:
         """Wait until every answer taken has been written (or discarded), with no limit: an answer is never
-        dropped. Then give the queue's diagnostics at most ``timeout`` seconds (``None``: no limit); ``True``
-        when nothing of theirs is left (delivered, or discarded by a log that failed)."""
+        dropped, unless ``write_timeout`` seconds are given and pass first. Then give the queue's diagnostics
+        at most ``timeout`` seconds (``None``: no limit); ``True`` when nothing of theirs is left (delivered,
+        or discarded by a log that failed)."""
 
         check_seconds(timeout, "timeout")  # before anything changes
+        check_seconds(write_timeout, "write_timeout")
         self.start()  # a queue never started still writes what it took
         with self._cond:
-            while self._pending:
-                self._cond.wait()
+            written = self._cond.wait_for(lambda: not self._pending, write_timeout)
+            if not written:  # the write under way may never end: its thread ends with it, writing no more
+                self._lost = True
             self._closing = True
             self._cond.notify_all()
+        if written:
+            join_ending(self._thread)
         return self._diagnostics.close(timeout=timeout)

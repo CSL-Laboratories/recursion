@@ -3,6 +3,8 @@
 * No other pairing has more pairs, and none as large corrects or adds fewer figures.
 * A figure the vendor never gave is not invented, so it can still be added later.
 * An answer that is ready only after the deadline is not an answer; a limit or an error found by then is.
+* A limit outranks a refused login, and a refused login any other error, whichever frames they come in; a frame states
+  its limit once, when it is read.
 """
 
 from __future__ import annotations
@@ -316,6 +318,28 @@ class LateTest(unittest.TestCase):
                         self.assertGreater(res["limit"]["reset_at"], clock())
                         self.assertEqual(breaker.admit("api_key:k", "m", "t2")["code"], c.BREAKER_OPEN)
 
+    def test_a_limit_that_resets_before_the_turn_ends_gets_the_cooldown(self) -> None:
+        """The reset is 90 s after the limit was read, and the turn ends later: the breaker waits its own 300 s."""
+        limit = {**self.LIMIT, "retry_after_s": 90}
+        for count, ended in ((63, 125.0), (64, 126.0), (65, 127.0)):
+            with self.subTest(messages=count):
+                messages = [limit, *(said(i + 2) for i in range(count - 1))]
+                start = FakeClock()()
+                res, breaker, clock = self.handle([{"type": "agent_end", "messages": messages}],
+                                                  count + 30.0, read_s=1.0)
+                until = start + ended + 300.0
+                self.assertEqual((res["code"], clock()), (c.PLAN_LIMIT, start + ended))
+                self.assertEqual((res["limit"]["reset_at"], res["retry_at"]), (start + 90.0, until))
+                notice = res["limit_notice"]
+                self.assertEqual((notice["code"], notice["scope"], notice["reset_at"]),
+                                 (c.PLAN_LIMIT, "connection", until))
+                self.assertEqual(notice["choices"], [{"action": "wait", "until": until}, {"action": "cancel"}])
+                clock.advance(299.0)
+                refused = breaker.admit("api_key:k", "m", "t2")
+                self.assertEqual((refused["code"], refused["retry_at"]), (c.BREAKER_OPEN, until))
+                clock.advance(1.0)
+                self.assertTrue(breaker.admit("api_key:k", "m", "t2")["admitted"])
+
     def test_a_limit_or_an_error_is_found_before_the_messages_are_reconciled(self) -> None:
         for count in (255, 256, 257):  # reconciling looks at the deadline before the 256th message
             for first, code, state in ((self.LIMIT, c.PLAN_LIMIT, "open"), (self.LOGIN, c.AUTH_FAILED, None),
@@ -383,6 +407,135 @@ class LateTest(unittest.TestCase):
                 self.assertEqual(self.handle([said_so, end], 10.0, last_line_s=10.0)[0]["code"], c.DEADLINE_EXCEEDED)
                 limited = {"type": "message_end", "message": self.LIMIT}
                 self.assertEqual(self.handle([limited, end], 10.0, last_line_s=10.0)[0]["code"], c.PLAN_LIMIT)
+
+
+class FrameTest(unittest.TestCase):
+    """What the error frames of one turn come to together, and when the limit that one of them states resets."""
+
+    LIMIT = {"error": "rate_limit", "status": 429}
+    LOGIN = {"error": "unauthorized", "status": 401}
+    OTHER = {"error": "engine_error"}
+    RANKED = ((LIMIT, c.PLAN_LIMIT), (LOGIN, c.AUTH_FAILED), (OTHER, c.ENGINE_ERROR))  # the surest first
+    handle = LateTest.handle
+
+    @staticmethod
+    def failed(kind: str, stop: str = "error", **fields) -> dict:
+        return {"type": kind, "message": {"role": "assistant", "content": [], "stopReason": stop, **fields}}
+
+    def outcome(self, *script: dict) -> tuple[str | None, str]:
+        """The code a turn ends with, and the state it leaves the breaker in."""
+        res, breaker, _clock = self.handle(list(script), 10.0)
+        return res["code"], breaker.state("api_key:k")
+
+    def reset_at(self, *script: dict) -> float:
+        """When the limit of a turn resets, on a clock that starts at 20 and moves 1 s each time it is read."""
+        now = [20.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        res = fd.drive_jsonl_turn("pi", FakeProcess(script), request(engine="pi", model="m"), 500.0, [],
+                                  clock=clock, wall_clock=lambda: now[0])
+        self.assertEqual(res["code"], c.PLAN_LIMIT)
+        return res["limit"]["reset_at"]
+
+    def test_a_turn_end_can_state_a_surer_error_than_its_message(self) -> None:
+        end = {"type": "agent_end"}
+        answer = {"type": "message_end", "message": said(3)}
+        for name, first, last, expected in (
+            ("limit after login", self.failed("message_end", **self.LOGIN), self.LIMIT, (c.PLAN_LIMIT, "open")),
+            ("login after abort", self.failed("message_end", "aborted"), self.LOGIN, (c.AUTH_FAILED, "closed")),
+            ("limit after answer", answer, self.LIMIT, (c.PLAN_LIMIT, "open")),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.outcome(first, self.failed("turn_end", **last), end), expected)
+
+    def test_a_turn_end_adds_only_the_error_to_a_message_already_read(self) -> None:
+        last = {"type": "turn_end", "message": {**said(3), "stopReason": "error", **self.LIMIT}}
+        res = self.handle([{"type": "message_end", "message": said(3)}, last, {"type": "agent_end"}], 10.0)[0]
+        self.assertEqual((res["code"], [ev["kind"] for ev in res["events"]].count("usage")), (c.PLAN_LIMIT, 1))
+
+    def test_a_frame_states_its_reset_once(self) -> None:
+        for hints, expected in (({"retry_after_s": 90}, 112.0), ({"resets_at": 24.5, "retry_after_s": 90}, 24.5)):
+            limit = {**self.LIMIT, **hints}
+            message, turn = self.failed("message_end", **limit), self.failed("turn_end", **limit)
+            for name, script in {
+                "error": [{"type": "error", **limit}],
+                "result": [{"type": "result", **limit}],
+                "result without a tag": [{"type": "result", "status": 429, **hints}],
+                "message": [message],
+                "turn": [turn],
+                "message and the turn that repeats it": [message, turn],
+            }.items():
+                with self.subTest(name, hints=hints):
+                    self.assertEqual(self.reset_at(*script), expected)
+        turn = [self.failed(kind, **self.LIMIT, retry_after_s=90) for kind in ("message_end", "turn_end")]
+        self.assertGreater(self.reset_at(*turn, *turn), 112.0)  # the next turn states a limit of its own
+
+    def test_a_result_with_an_error_code_is_not_an_answer(self) -> None:
+        login = {"type": "error", **self.LOGIN}
+        for tag, code in (*((tag, c.PLAN_LIMIT) for tag in sorted(fd._LIMIT_ERROR_TAGS)),
+                          *((tag, c.AUTH_FAILED) for tag in sorted(fd._AUTH_ERROR_TAGS)),
+                          *((tag, c.ENGINE_ERROR) for tag in sorted(fd._SAFE_ERROR_TAGS))):
+            for more in ({}, {"status": "ok"}, {"subtype": "success", "is_error": False, "error": None}):
+                with self.subTest(tag=tag, more=more):
+                    result = {"type": "result", "code": tag, "result": "ok", **more}
+                    state = "open" if code == c.PLAN_LIMIT else "closed"
+                    self.assertEqual(self.outcome(result), (code, state))
+                    after = c.PLAN_LIMIT if code == c.PLAN_LIMIT else c.AUTH_FAILED
+                    self.assertEqual(self.outcome(login, result), (after, state))
+        for code in (None, "", "ok", "success", 0, 200, ["rate_limit"], {"rate_limit": 1}):  # not an error code
+            with self.subTest(code=code):
+                self.assertEqual(self.outcome({"type": "result", "code": code, "result": "ok"}), (None, "closed"))
+
+    def test_what_an_error_object_lacks_is_read_from_its_envelope(self) -> None:
+        login = {"type": "error", **self.LOGIN}
+        for name, frame, code in (
+            ("null status", {"status": 429, "error": {"type": "engine_error", "status": None}}, c.PLAN_LIMIT),
+            ("no status", {"status": 429, "error": {"type": "engine_error"}}, c.PLAN_LIMIT),
+            ("null tag", {"code": "rate_limit", "error": {"type": None, "code": None}}, c.PLAN_LIMIT),
+            ("null login status", {"status": 401, "error": {"type": "engine_error", "status": None}}, c.AUTH_FAILED),
+            ("own status", {"status": 429, "error": {"type": "engine_error", "status": 500}}, c.ENGINE_ERROR),
+            ("own tag", {"code": "rate_limit", "error": {"type": "engine_error"}}, c.ENGINE_ERROR),
+        ):
+            for kind in ("error", "result"):
+                with self.subTest(name, kind=kind):
+                    script = [{"type": kind, **frame}, {"type": "agent_end"}]
+                    self.assertEqual(self.outcome(*script)[0], code)
+                    after = c.PLAN_LIMIT if code == c.PLAN_LIMIT else c.AUTH_FAILED
+                    self.assertEqual(self.outcome(login, *script)[0], after)
+
+    def test_the_surest_error_wins_in_any_frames_and_any_order(self) -> None:
+        def forms(fields: dict) -> dict[str, list[dict]]:
+            """The frames that can state an error before the last one."""
+            return {
+                "error": [{"type": "error", **fields}],
+                "update": [{"type": "message_update", "assistantMessageEvent": {"type": "error", **fields}}],
+                "message": [self.failed("message_end", **fields)],
+                "turn": [{"type": "message_end", "message": said(3)}, self.failed("turn_end", **fields)],
+            }
+
+        def finals(fields: dict) -> dict[str, list[dict]]:
+            """The last frames of a turn that can state an error."""
+            tag, status = fields["error"], fields.get("status")
+            return {
+                **{name: [*frames, {"type": "agent_end"}] for name, frames in forms(fields).items()},
+                "agent": [{"type": "agent_end", "messages": [self.failed("", **fields)["message"]]}],
+                "result": [{"type": "result", **fields}],
+                "result code": [{"type": "result", "code": tag}],
+                "result envelope": [{"type": "result", "status": status,
+                                     "error": {"type": "engine_error", "status": None}}],
+            }
+
+        for i, (early, _code) in enumerate(self.RANKED):
+            for j, (late, _code) in enumerate(self.RANKED):
+                code = self.RANKED[min(i, j)][1]
+                for first, start in forms(early).items():
+                    for last, end in finals(late).items():
+                        with self.subTest(early=early["error"], first=first, late=late["error"], last=last):
+                            self.assertEqual(self.outcome(*start, *end),
+                                             (code, "open" if code == c.PLAN_LIMIT else "closed"))
 
 
 if __name__ == "__main__":

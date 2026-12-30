@@ -25,6 +25,7 @@ Pure standard library; no I/O. The clock is injected (``VirtualClock`` in tests)
 from __future__ import annotations
 
 import collections
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -110,6 +111,11 @@ class FrameScheduler:
             raise ValueError("cost_ns_per_op must be a positive integer or None")
         if isinstance(quantum, bool) or not isinstance(quantum, int) or quantum <= 0:
             raise ValueError("quantum must be a positive integer")
+        if cost_ns_per_op is not None and cost_ns_per_op > period_ns:  # no op would ever fit: every lane would starve
+            raise ValueError("cost_ns_per_op must fit in period_ns")
+        # None would keep every frame for the life of the process.
+        if isinstance(history, bool) or not isinstance(history, int) or not 0 <= history <= sys.maxsize:
+            raise ValueError("history must be a non-negative integer")
         self.period_ns = period_ns
         self.cost_ns_per_op = cost_ns_per_op
         self._clock = clock or time.monotonic_ns
@@ -146,12 +152,24 @@ class FrameScheduler:
         self.slices: collections.deque[tuple[str, object, int, int]] = collections.deque(maxlen=history)
         self.on_patch: Callable[[], None] | None = None
 
+    def _now(self) -> int:
+        """One reading of the clock. A NaN kept as the last slot would compare false with every later slot,
+        so the budget would never open again: a reading that is not a finite number is refused instead."""
+
+        now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("the clock must give a number of nanoseconds")
+        try:
+            return int(now)
+        except (OverflowError, ValueError):
+            raise ValueError("the clock must give a finite number of nanoseconds") from None
+
     # -- offers (any thread) --------------------------------------------------------------------
     def _open(self, epoch: int | None) -> int | None:
         """The epoch an offer joins, or None when the fence refuses it. Called under the lock."""
 
         chosen = self.active if epoch is None else epoch
-        if chosen is None or chosen != self.active or chosen <= self._retired_up_to:
+        if isinstance(chosen, bool) or not isinstance(chosen, int) or chosen != self.active or chosen <= self._retired_up_to:
             self.refused += 1
             return None
         return chosen
@@ -235,6 +253,8 @@ class FrameScheduler:
         return _RetiredEpochs(self)
 
     def retired(self, epoch: int) -> bool:
+        if isinstance(epoch, bool) or not isinstance(epoch, int):  # True is not epoch 1
+            return False
         with self._lock:
             return 1 <= epoch <= self._retired_up_to
 
@@ -266,9 +286,12 @@ class FrameScheduler:
         return None
 
     def run_frame(self) -> int:
-        """Run one frame's work in the current slot; returns the ops spent."""
+        """Run one frame's work in the current slot; returns the ops spent.
 
-        start = self._clock()
+        A clock that steps back by one slot (jitter at a boundary) stays in the slot it left, with what that
+        slot has spent. One that steps back further opens a new slot, or nothing would run until it caught up."""
+
+        start = self._now()
         slot = start // self.period_ns
         if self._last_slot is None:
             self.slots_elapsed += 1
@@ -277,6 +300,10 @@ class FrameScheduler:
             self.slots_elapsed += slot - self._last_slot
             self.skipped += slot - self._last_slot - 1
             self._slot_spent = 0
+        elif slot < self._last_slot - 1:
+            self.slots_elapsed += 1
+            self._slot_spent = 0
+            self._last_slot = slot
         self._last_slot = slot if self._last_slot is None else max(slot, self._last_slot)
         deadline = (slot + 1) * self.period_ns
         spent = 0
@@ -290,14 +317,16 @@ class FrameScheduler:
                 remaining = work.total - work.offset
                 unspent_ops = max(0, self.budget_ops - self._slot_spent - spent)
                 if self.cost_ns_per_op:
-                    time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
+                    try:
+                        time_left_ops = max(0, (deadline - self._now()) // self.cost_ns_per_op)
+                    except BaseException:  # the clock failed, not the work: it waits at its lane's head
+                        self._put_back(work)
+                        raise
                 else:
                     time_left_ops = remaining
                 share = min(remaining, self.quantum, unspent_ops, time_left_ops)
                 if share <= 0:  # nothing more fits this frame: the work waits at its lane's head
-                    with self._lock:
-                        if work.epoch > self._retired_up_to:
-                            self._lanes[work.lane].appendleft(work)
+                    self._put_back(work)
                     break
                 start_at = work.offset
                 with self._idle:
@@ -315,24 +344,30 @@ class FrameScheduler:
                 spent += share
                 self.slices.append((work.lane, work.key, start_at, share))
                 if work.offset < work.total:
-                    with self._lock:
-                        if work.epoch > self._retired_up_to:
-                            self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
+                    self._put_back(work)  # continuation: the lane's head, offset kept
         finally:
             self._slot_spent += spent
-            end = self._clock()
-            self.attempts += 1
-            if end > deadline:
-                self.late += 1
-            self.frame_ops.append(spent)
-            self.frame_patches.append(self._frame_patch_count)
+            late = False
+            try:
+                late = self._now() > deadline
+            finally:  # the frame ran, so it is counted even when the clock fails at its end
+                with self._lock:  # one step for stats(), which any thread may call
+                    self.attempts += 1
+                    self.late += late
+                    self.frame_ops.append(spent)
+                    self.frame_patches.append(self._frame_patch_count)
         return spent
+
+    def _put_back(self, work: Work) -> None:
+        with self._lock:
+            if work.epoch > self._retired_up_to:
+                self._lanes[work.lane].appendleft(work)
 
     def stats(self) -> dict:
         """The counters, as a ``hz120.frames.v1`` sidecar carries them (less the results binding)."""
 
-        ops = list(self.frame_ops)
-        return {"period_ns": self.period_ns, "budget_ops": self.budget_ops, "attempts": self.attempts,
-                "slots_elapsed": self.slots_elapsed, "late": self.late, "skipped": self.skipped,
-                "refused": self.refused, "dropped": self.dropped, "tokens": self.tokens,
-                "coalesced": self.coalesced, "patches": self.patches, "frame_ops": ops}
+        with self._lock:  # a frame may end on another thread while the ops are copied
+            return {"period_ns": self.period_ns, "budget_ops": self.budget_ops, "attempts": self.attempts,
+                    "slots_elapsed": self.slots_elapsed, "late": self.late, "skipped": self.skipped,
+                    "refused": self.refused, "dropped": self.dropped, "tokens": self.tokens,
+                    "coalesced": self.coalesced, "patches": self.patches, "frame_ops": list(self.frame_ops)}

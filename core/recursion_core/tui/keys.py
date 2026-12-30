@@ -13,7 +13,11 @@ sequence split between two reads decodes as if it had come in one. It yields:
 - one ``Paste`` for a bracketed paste (``ESC [200~`` ... ``ESC [201~``), whatever it holds.
 
 CSI (``ESC [``) and SS3 (``ESC O``) sequences are parsed by their grammar; one that names no key here
-(focus reports, device answers, unknown function keys) is dropped, never read as ``esc`` or as text.
+(focus reports, device answers, unknown function keys) is dropped, never read as ``esc`` or as text. The
+Linux console's ``ESC [ [ A`` to ``ESC [ [ E`` are ``f1`` to ``f5``. A terminal's string answers (OSC, DCS
+and APC: a colour, a title, a version) are dropped whole too, up to their BEL or ``ESC \\``: their text is
+not typed. They start like ``alt+]``, ``alt+P`` and ``alt+_``, so only the characters an answer starts with
+make one (``_STRING_START``); the same wait that ends a lone ESC ends one that never finishes.
 
 A lone ESC cannot be told apart from the start of a sequence until a short wait passes with nothing
 after it. The decoder does not keep time: ``waiting`` says that it holds such a start, and the caller
@@ -35,10 +39,14 @@ PASTE_CAP = 65_536  # characters of one paste that are kept; the rest are counte
 MAX_SEQ = 64  # parameter characters of one CSI or SS3 sequence; a longer one is dropped whole
 
 _PASTE_START, _PASTE_END = "200", "\x1b[201~"
-_GROUND, _ESC, _CSI, _SS3, _SKIP, _PASTE = range(6)
+_GROUND, _ESC, _CSI, _SS3, _SKIP, _PASTE, _INTRO, _STRING, _STRING_ESC = range(9)
+# What follows ESC ], ESC P and ESC _ in an answer: an OSC number or a title report (l, L), a DCS parameter or
+# intermediate character, and kitty's graphics answer (G).
+_STRING_START = {"]": frozenset("0123456789lL"), "P": frozenset(map(chr, range(0x20, 0x40))), "_": frozenset("G")}
 
 _CSI_FINAL = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
               "P": "f1", "Q": "f2", "R": "f3", "S": "f4"}
+_LINUX_FINAL = {"A": "f1", "B": "f2", "C": "f3", "D": "f4", "E": "f5"}  # after ESC [ [
 _SS3_FINAL = {**_CSI_FINAL, "M": "enter"}
 _TILDE = {"1": "home", "2": "insert", "3": "delete", "4": "end", "5": "pageup", "6": "pagedown", "7": "home",
           "8": "end", "11": "f1", "12": "f2", "13": "f3", "14": "f4", "15": "f5", "17": "f6", "18": "f7",
@@ -91,6 +99,8 @@ def _modified(base: str | None, mod: str) -> str | None:
 def _csi_name(params: str, final: str) -> str | None:
     """``ESC [ params final`` as a key name, or None for a sequence that names no key here."""
 
+    if params.startswith("["):
+        return _LINUX_FINAL.get(final) if params == "[" else None
     if final == "Z":
         return "shift+tab" if params == "" else None
     parts = params.split(";")
@@ -124,7 +134,7 @@ class KeyDecoder:
     def waiting(self) -> bool:
         """It holds an ESC or an unfinished sequence that a short wait may complete."""
 
-        return self._state in (_ESC, _CSI, _SS3, _SKIP)
+        return self._state not in (_GROUND, _PASTE)
 
     @property
     def in_paste(self) -> bool:
@@ -152,13 +162,16 @@ class KeyDecoder:
 
     def timeout(self) -> list[Key]:
         """The short wait after an ESC ended with nothing more: a lone ESC is ``esc``; ``ESC [`` and
-        ``ESC O`` alone are ``alt+[`` and ``alt+O``; a longer unfinished sequence is dropped."""
+        ``ESC O`` alone are ``alt+[`` and ``alt+O`` (``ESC ]``, ``ESC P`` and ``ESC _`` likewise); a longer
+        unfinished sequence is dropped."""
 
         out: list[Key] = []
         if self._state == _ESC:
             out.append("esc")
         elif self._state in (_CSI, _SS3) and self._seq == "":
             out.append("alt+[" if self._state == _CSI else "alt+O")
+        elif self._state == _INTRO:
+            out.append("alt+" + self._seq)
         if self.waiting:
             if not out:
                 self.discarded += 1
@@ -191,6 +204,8 @@ class KeyDecoder:
                 self._state, self._seq = _CSI, ""
             elif ch == "O":
                 self._state, self._seq = _SS3, ""
+            elif ch in _STRING_START:
+                self._state, self._seq = _INTRO, ch
             elif ch == "\x1b":  # ESC ESC: the first is a lone Esc; the second may start a sequence
                 out.append("esc")
             else:
@@ -200,9 +215,35 @@ class KeyDecoder:
                     out.append(_alt(key))
                 else:  # ESC and a character that is no key
                     self.discarded += 1
+        elif st == _INTRO:
+            intro, self._seq = self._seq, ""
+            if ch in _STRING_START[intro]:
+                self._state = _STRING  # its text is not kept
+            else:  # the Alt key after all; the character is read on its own
+                self._state = _GROUND
+                out.append("alt+" + intro)
+                self._step(ch, out)
+        elif st == _STRING:
+            if ch == "\x1b":
+                self._state = _STRING_ESC
+            elif ch in "\x07\x9c":  # BEL or the one-character ST ends it
+                self._state = _GROUND
+                self.discarded += 1
+            elif ch < " ":  # any other control breaks it off and is read on its own (Ctrl-C still quits)
+                self._state = _GROUND
+                self.discarded += 1
+                self._step(ch, out)
+        elif st == _STRING_ESC:
+            self.discarded += 1
+            self._state = _GROUND
+            if ch != "\\":  # not ST: that ESC started something else
+                self._state = _ESC
+                self._step(ch, out)
         elif st in (_CSI, _SS3, _SKIP):
             o = ord(ch)
-            if 0x20 <= o <= 0x3F:  # parameter and intermediate characters
+            if st == _CSI and ch == "[" and self._seq == "":  # the Linux console's F1 to F5
+                self._seq = ch
+            elif 0x20 <= o <= 0x3F:  # parameter and intermediate characters
                 if st != _SKIP:
                     self._seq += ch
                     if len(self._seq) > MAX_SEQ:

@@ -28,6 +28,15 @@ from recursion_core.tui.sanitize import cell_width
 COMPACT_AFTER = 1024  # dropped entries kept before the lists are compacted
 
 
+def _whole(name: str, value: object) -> int:
+    """``value`` when it is an integer. NaN, infinities, fractions and booleans are refused before anything
+    changes: ``keep_last(nan)`` would otherwise drop every entry."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
 def row_height(text: str, width: int) -> int:
     """``len(wrap(text, width))``, without making the rows for ASCII text."""
 
@@ -47,7 +56,7 @@ def row_height(text: str, width: int) -> int:
 
 class RowIndex:
     def __init__(self, width: int = 80) -> None:
-        self._width = max(1, int(width))
+        self._width = max(1, _whole("width", width))
         self._texts: list[str] = []  # by absolute entry; entries before ``_base`` were dropped
         self._heights: list[int] = []
         self._tree: list[int] = [0]  # 1-based Fenwick tree over ``_heights``
@@ -69,7 +78,7 @@ class RowIndex:
         return self._width
 
     def set_width(self, width: int) -> None:
-        width = max(1, int(width))
+        width = max(1, _whole("width", width))
         if width != self._width:
             self._width = width
             self._stale = True
@@ -128,8 +137,9 @@ class RowIndex:
         texts = list(texts)
         if len(texts) > len(self) + 64:  # a large batch: one O(N) build beats N appends
             self._refresh()
+            heights = [row_height(text, self._width) for text in texts]  # a bad text raises before any is added
             self._texts.extend(texts)
-            self._heights.extend(row_height(text, self._width) for text in texts)
+            self._heights.extend(heights)
             self._build()
             self._total = sum(self._heights[self._base:])
             return
@@ -151,7 +161,7 @@ class RowIndex:
     def keep_last(self, count: int) -> None:
         """Drop entries from the front so that at most ``count`` stay (the pane's deque dropped them)."""
 
-        extra = len(self) - max(0, count)
+        extra = len(self) - max(0, _whole("count", count))
         if extra <= 0:
             return
         self._anchor = None
@@ -204,6 +214,7 @@ class RowIndex:
     def first_row(self, entry: int) -> int:
         """The exact 0-based display row live entry ``entry`` starts on."""
 
+        entry = _whole("entry", entry)
         self._refresh()
         if not 0 <= entry < len(self):
             raise IndexError("no such entry")
@@ -212,6 +223,7 @@ class RowIndex:
     def locate(self, row: int) -> tuple[int, int]:
         """``(entry, row within it)`` of 0-based display row ``row``."""
 
+        row = _whole("row", row)
         self._refresh()
         if not 0 <= row < self._total:
             raise IndexError("no such row")
@@ -253,11 +265,12 @@ class RowIndex:
     def project(self, offset: int, rows: int, width: int) -> tuple[list[tuple[int, int]], list[str]]:
         """``rows`` display rows from 0-based display row ``offset`` at ``width``: their ids and their texts."""
 
+        offset, rows = _whole("offset", offset), _whole("rows", rows)
         self.set_width(width)
         self._refresh()
         before = self.ops
-        offset = max(0, min(int(offset), self._total))
-        rows = max(0, min(int(rows), self._total - offset))
+        offset = max(0, min(offset, self._total))
+        rows = max(0, min(rows, self._total - offset))
         if not rows:
             self.last_ops = 0
             return [], []

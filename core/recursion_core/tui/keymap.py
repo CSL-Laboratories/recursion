@@ -365,12 +365,15 @@ class Keymap:
         a binding another client adds meanwhile cannot break it (review 2 of #404, DeepSeek L5)."""
 
         merged: dict[tuple[str, ...], str] = {}
+        starts: set[tuple[str, ...]] = set()  # every prefix of a merged sequence: this runs on every key
         with self._lock:
             for context in VIEWS.get(focus, (focus,)):
                 for seq, action in self.bindings.get(context, {}).copy().items():
-                    if any(seq[:len(s)] == s or s[:len(seq)] == seq for s in merged):
+                    prefixes = [seq[:n] for n in range(len(seq) + 1)]
+                    if seq in starts or any(p in merged for p in prefixes):
                         continue  # shadowed by the focused context
                     merged[seq] = action
+                    starts.update(prefixes)
         return merged
 
     def feed(self, key: str, focus: str) -> str | Pending | Unbound | None:
@@ -419,6 +422,9 @@ def load(text: str, base: Keymap | None = None) -> Keymap:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         km.notes.append(f"binding file not used: not TOML ({exc})")
+        return km
+    except (RecursionError, ValueError) as exc:  # nested too deep, or an integer past Python's digit limit
+        km.notes.append(f"binding file not used: could not be parsed ({type(exc).__name__})")
         return km
     problem = _file_refusal(doc, km.leader)
     if problem:

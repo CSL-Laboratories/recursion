@@ -59,6 +59,7 @@ PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"  # bracketed paste mode (xter
 READ_BYTES = 4096
 MAX_CONTINUATION_READS = 64
 MAX_KEYMAP_BYTES = 1 << 20
+MAX_COLUMNS, MAX_LINES = 4096, 4096  # a frame holds every cell, so a size past any real display is cut to this
 FLAGS = {"--plain": "plain", "--screen-reader": "plain", "--no-alt-screen": "no_alt_screen", "--no-color": "no_color",
          "--print-keys": "print_keys"}
 USAGE = ("usage: recursion-tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] "
@@ -145,18 +146,22 @@ def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
             for line in stdin:
                 yield line
 
-    app.open()
-    flush()
-    for raw in commands():
-        line = raw.strip()
-        if line.removeprefix("/") in ("q", "quit", "exit"):
-            break
-        if line:
-            app.sync_conditions()  # a condition that appeared with time alone is said before the answer
-            app.command(line)
-            flush()
-    if not app.closed:
-        app.close()
+    try:
+        app.open()
+        flush()
+        for raw in commands():
+            line = raw.strip()
+            if line.removeprefix("/") in ("q", "quit", "exit"):
+                break
+            if line:
+                app.sync_conditions()  # a condition that appeared with time alone is said before the answer
+                app.command(line)
+                flush()
+    except KeyboardInterrupt:
+        pass  # Ctrl-C while a command runs closes, as it does while a line is read
+    finally:  # input that is not text, or a failed command, still closes the app
+        if not app.closed:
+            app.close()
     flush()
     return 0
 
@@ -195,8 +200,12 @@ class Tty:
             pass
         else:
             if size.columns > 0 and size.lines > 0:
-                return size
-        return shutil.get_terminal_size()
+                return self._bounded(size)
+        return self._bounded(shutil.get_terminal_size())  # COLUMNS and LINES may hold any number
+
+    @staticmethod
+    def _bounded(size: os.terminal_size) -> os.terminal_size:
+        return os.terminal_size((min(size.columns, MAX_COLUMNS), min(size.lines, MAX_LINES)))
 
     @contextlib.contextmanager
     def cbreak(self):
@@ -390,16 +399,22 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
     finally:
         # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
         # takes no event after close, so close is the last event whatever that thread does next.
-        if sched is not None:
-            sched.stop()
-        loop.shutdown()
-        if not app.closed:
-            app.close()
-        write(PASTE_OFF)
-        if alt_screen:
-            write("\x1b[?25h\x1b[?1049l")
-        else:
-            write(painter.end(reader.new_lines()))
+        # The terminal has its own mode back here, so a second Ctrl-C is a real SIGINT and can land in any of
+        # these waits: whatever is raised, the app closes and the screen is put back.
+        try:
+            if sched is not None:
+                sched.stop()
+            loop.shutdown()
+        finally:
+            try:
+                if not app.closed:
+                    app.close()
+            finally:
+                write(PASTE_OFF)
+                if alt_screen:
+                    write("\x1b[?25h\x1b[?1049l")
+                else:
+                    write(painter.end(reader.new_lines()))
     if alt_screen:  # also after the screen hung up: stderr may be another stream that still works (a log file)
         err = stderr or sys.stderr
         try:

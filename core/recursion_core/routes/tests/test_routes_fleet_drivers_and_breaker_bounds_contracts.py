@@ -12,11 +12,14 @@ from __future__ import annotations
 import json
 import random
 import time
+import tracemalloc
 import unittest
+from itertools import combinations
 
 from recursion_core.routes import _fleet_drivers as fd
 from recursion_core.routes import _fleet_reconcile as fr
 from recursion_core.routes import contract as c
+from recursion_core.routes.base import Deadline
 from recursion_core.routes.breaker import ConnectionBreaker
 from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, FakeProcess, request
@@ -425,6 +428,94 @@ class RepeatedReportTest(DriverCase):
                 got = self.inputs(messages[1:], messages)
                 self.assertLess(time.perf_counter() - started, 20.0)  # a generous bound: the step count is the test
                 self.assertEqual(got, [*range(2, size + 1), 1])
+
+
+class ReconcileBoundsTest(DriverCase):
+    """The pairing is as large as it can be, and neither time, memory nor the deadline is the vendor's to spend."""
+
+    LENGTHS = [*("a" * size for size in range(1, 257)), "b", "Z", "FINAL"]
+    PIECE = "a" * 32896 + "Z"
+    call, inputs = staticmethod(RepeatedReportTest.call), RepeatedReportTest.inputs
+
+    def test_a_report_never_takes_the_only_message_another_can_have(self) -> None:
+        def said(count: int, message_id: str = "", **extra) -> dict:
+            return assistant("ok", usage={"input": count, **extra}, **({"id": message_id} if message_id else {}))
+
+        plain, named = said(30), said(30, "a")
+        cases = {
+            "equal figures": ([plain, named], [said(30, "b", output=2), plain], [30, 30]),
+            "other order": ([named, plain], [plain, said(30, "b", output=2)], [30, 30]),
+            "corrected": ([plain, said(10, "a")], [said(30, "b", output=2), plain], [30, 10]),
+            "one left over": ([plain, named], [said(12, "c"), said(30, "b", output=2), plain], [30, 30, 12]),
+        }
+        for name, (streamed, messages, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.inputs(streamed, messages), expected)
+        # A report without its tool call fits either message; the one with a call fits only its own.
+        first, other = (self.call(name, "T", usage={"input": 30, **extra}) for name, extra in
+                        (("call-1", {}), ("call-2", {"output": 2})))
+        cut, corrected = assistant("T", usage={"input": 30}), self.call(None, "T", usage={"input": 9})
+        self.assertEqual(self.inputs([cut, first], [first, other]), [30, 30])
+        self.assertEqual(self.inputs([cut, corrected], [self.call(None, "T", usage={"input": 30}), other]), [30, 9])
+
+    def test_added_figures_come_before_corrected_ones(self) -> None:
+        thirty = {"input": 30}
+        for given in ({**thirty, "output": 2}, {**thirty, "output": 0}, {**thirty, "reasoning": 3}):
+            for added in ({"reasoning": 0}, {"reasoning": 5}, {"output": 4}, {"cacheRead": 0}):
+                if not set(given) & set(added):
+                    with self.subTest(given=given, added=added):
+                        seen, other, final = (assistant("ok", usage={**given, **more})
+                                              for more in ({}, {"input": 12}, added))
+                        self.assertEqual(self.inputs([seen], [other, final]), [30, 12])
+        call = [self.call(usage=usage) for usage in ({"input": 12}, {**thirty, "output": 2}, thirty)]
+        self.assertEqual(self.inputs([call[2], call[2]], call), [30, 30, 12])
+
+    def test_a_message_goes_to_the_report_that_knows_more_of_it(self) -> None:
+        less, more, *messages = (assistant("ok", usage=usage) for usage in (
+            {"input": 30}, {"input": 30, "output": 2},
+            {"input": 30, "output": 2, "cacheRead": 5}, {"input": 12}, {"input": 30, "output": 9}))
+        self.assertEqual(self.inputs([less, more], messages), [30, 30, 12])
+
+    def test_messages_of_many_lengths_are_placed_fast(self) -> None:
+        for unit in ("a", "\u4e00", "ab"):
+            finals, piece = ([text.replace("a", unit) for text in side] for side in (self.LENGTHS, [self.PIECE]))
+            for text, expected in ((piece[0], True), (piece[0][:-1] + "Y", False)):
+                with self.subTest(unit=ascii(unit), found=expected):
+                    took = []
+                    for _ in range(3):  # the best of three: another process may take the processor
+                        started = time.perf_counter()
+                        self.assertEqual(fr._in_message_order([(text, False)], finals), expected)
+                        took.append(time.perf_counter() - started)
+                    self.assertLess(min(took), 0.1)
+
+    def test_reconciling_stops_at_the_deadline(self) -> None:
+        used = [assistant("ok", usage={"input": i + 1}) for i in range(2000)]
+        for name, first, messages in (("text", delta(self.PIECE), [*map(assistant, self.LENGTHS)]),
+                                      ("usage", {"type": "message_end", "message": used[-1]}, used)):
+            script = [first, {"type": "agent_end", "messages": messages}]
+            with self.subTest(work=name):
+                ticks = iter(range(10 ** 6))  # each look at the clock takes a second; reading the frames takes two
+                with self.assertRaises(Deadline):
+                    fd.drive_jsonl_turn("pi", FakeProcess(script), request(engine="pi", model="m"), 8.0, [],
+                                        clock=lambda: float(next(ticks)), wall_clock=self.clock)
+
+    def test_partial_reports_do_not_multiply_the_memory(self) -> None:
+        names = ("input", "output", "reasoning", "cacheRead", "cacheWrite", "cost_usd")
+        streamed = [{name: 1 for name in some} for size in range(1, 7) for some in combinations(names, size)]
+        messages = [assistant("ok", usage={name: 10 + 7 * i + k for k, name in enumerate(names)}) for i in range(512)]
+
+        def read(raw: object) -> dict | None:
+            return fd.usage_event_from_dict("pi", raw, CONN, "m")
+
+        seen = [fr._report(read(usage)["data"], assistant("ok")) for usage in streamed]
+        tracemalloc.start()
+        try:
+            left = fr._unrecorded_usage(messages, seen, read)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((len(seen), len(left)), (63, 512 - 63))
+        self.assertLess(peak, 15 * 2 ** 20)
 
 
 class LimitResetTest(DriverCase):

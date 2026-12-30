@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
@@ -135,6 +136,11 @@ def _read_raw_line(process, deadline_at: float, clock: Callable[[], float]) -> s
         return process.read_line(remaining)
     except ReadTimeout:
         raise Deadline() from None
+
+
+def _check_deadline(deadline_at: float, clock: Callable[[], float]) -> None:
+    if clock() >= deadline_at:
+        raise Deadline()
 
 
 def _read_json_object(process, deadline_at: float, clock: Callable[[], float]) -> dict | None:
@@ -396,9 +402,10 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 if isinstance(messages, list):
-                    _reconcile_agent_end_text(messages, text_parts, bounds)
+                    check = partial(_check_deadline, deadline_at, clock)
+                    _reconcile_agent_end_text(messages, text_parts, bounds, check)
                     fresh = _unrecorded_usage(
-                        messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model))
+                        messages, recorded, lambda raw: usage_event_from_dict(engine, raw, conn_id, model), check)
                     for index, entry in enumerate(messages):
                         got_u, err_f = _consume_pi_message(
                             engine, entry, conn_id, model, text_parts, events, recorded,

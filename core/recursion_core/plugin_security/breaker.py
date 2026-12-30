@@ -94,7 +94,8 @@ def create_breaker_store(path: str) -> None:
 class ConnectionBreaker:
     def __init__(self, store_path: str, *, clock: Callable[[], float] = time.monotonic,
                  probe_lease_seconds: float = 300.0) -> None:
-        if (isinstance(probe_lease_seconds, bool) or not isinstance(probe_lease_seconds, (int, float))
+        # Exact types: a subclass answers the range comparison itself.
+        if ((type(probe_lease_seconds) is not int and type(probe_lease_seconds) is not float)
                 or not 0 < probe_lease_seconds <= sys.float_info.max):
             raise ValueError("probe_lease_seconds must be a finite positive number")
         # ``open_store`` checks the store, opens it (WAL as created, ``synchronous=FULL``, a 30 s busy
@@ -206,6 +207,8 @@ class ConnectionBreaker:
                 deadline = now + self._lease_seconds
                 if not math.isfinite(deadline):
                     raise ValueError("probe deadline must be finite")
+                if deadline <= now:  # the lease rounded away beside this clock: it would be handed out expired
+                    raise ValueError("probe deadline must be after the clock")
                 # A trip written before the probes table existed starts at revision zero.
                 self._db.execute("INSERT OR IGNORE INTO probes (connection, revision) VALUES (?, 0)", (connection,))
                 revision, owner, issued, expires = self._db.execute(
@@ -247,22 +250,29 @@ class ConnectionBreaker:
         return self._db.execute("SELECT 1 FROM tripped WHERE connection=?", (connection,)).fetchone() is not None
 
     def tripped(self, connection: str) -> bool:
+        if type(connection) is not str:  # SQLite reads the integer 7 as the connection "7"
+            raise Refused("invalid_connection")
+        if not _ID.fullmatch(connection):
+            return False  # ``report`` refuses it, so no trip can name it; SQLite cannot even take a surrogate
         with self._lock:
             return self._is_tripped(connection)
 
     def check(self, run_id: str, connection: str, plugin_id: str) -> dict:
         """Refuse an effect from a faulted, mismatched or unowned run, or a tripped connection.
 
-        Returns the run's bound provider and model version for the authority profile.
+        Returns the run's bound provider and model version for the authority profile. Each id is an exact
+        ``str``: SQLite reads the integer 7 as the run ``"7"``, and a ``str`` subclass answers ``!=`` itself.
+        A value that is not one names no run, owner or connection, and has that refusal's code.
         """
+        _check_id(run_id, "run_unknown")
         with self._lock:
             bound = self._db.execute("SELECT connection, plugin_id, provider, model_version FROM runs"
                                      " WHERE run_id=?", (run_id,)).fetchone()
             if bound is None:
                 raise Refused("run_unknown")
-            if bound[1] != plugin_id:
+            if type(plugin_id) is not str or bound[1] != plugin_id:
                 raise Refused("run_not_owned")
-            if bound[0] != connection:
+            if type(connection) is not str or bound[0] != connection:
                 raise Refused("run_connection_mismatch")
             if self._db.execute("SELECT 1 FROM faulted WHERE run_id=?", (run_id,)).fetchone():
                 raise Refused("run_faulted")

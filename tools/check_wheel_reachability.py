@@ -3,7 +3,8 @@
 
 Reads [tool.uv.build-backend] wheel-exclude from pyproject.toml, collects every shipped .py file
 under core/recursion_core/, computes AST import reachability from the eight live runtime entrypoints,
-and exits 1 if any shipped module is unreachable, unparseable, or missing. Stdlib only; no network.
+and exits 1 if any shipped module is unreachable, unparseable, or missing, or 2 if the package cannot
+be read completely (including any unreadable directory). Stdlib only; no network.
 
 Usage: python -X utf8 -B tools/check_wheel_reachability.py [--repo DIR] [--json]
 """
@@ -220,6 +221,11 @@ class WheelReachabilityReport(NamedTuple):
         }
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    """Fail closed: os.walk skips unreadable directories unless its onerror callback raises."""
+    raise OSError(f"unreadable package directory: {exc}") from exc
+
+
 def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS) -> WheelReachabilityReport:
     """Read pyproject.toml wheel-exclude and verify AST reachability of all shipped .py files."""
     repo_abs = os.path.abspath(repo_dir)
@@ -231,7 +237,7 @@ def scan_repo(repo_dir: str, entrypoints: tuple[str, ...] = DEFAULT_ENTRYPOINTS)
     if not os.path.isdir(pkg_abs):
         raise FileNotFoundError(f"package directory not found: {pkg_abs}")
     core_lead, sources = core_abs.rstrip("/\\") + os.sep, {}
-    for base, dirs, files in os.walk(pkg_abs):
+    for base, dirs, files in os.walk(pkg_abs, onerror=_raise_walk_error):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         rel_dir = base[len(core_lead):].replace(os.sep, "/")
         for name in sorted(files):

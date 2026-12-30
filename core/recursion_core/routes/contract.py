@@ -242,8 +242,7 @@ def result(request_id: str, code: str | None, *, text: str = "", limit: dict | N
            events: list | None = None, detail: str = "", retry_at: float | None = None) -> dict:
     if code is not None and code not in CODES:
         raise ValueError(code)
-    if type(request_id) is not str:  # a refused request's own id reaches here: a result stays strict JSON
-        request_id = ""
+    request_id = _exact_text(request_id) or ""  # a refused request's own id reaches here: stays strict JSON
     if not finite_number(retry_at):  # as a signal's reset_at: a result stays strict JSON
         retry_at = None
     return {

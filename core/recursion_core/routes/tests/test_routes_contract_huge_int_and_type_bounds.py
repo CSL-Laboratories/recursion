@@ -6,7 +6,7 @@
   ``Kind.SUBSCRIPTION`` in the connection key, so an open breaker on that login did not refuse it.
 * ``result``, ``limit_signal``, ``vendor_reset`` and ``read_message`` took numbers no float can hold.
 * A refused ``request_id`` that claims to be a ``str`` came back in the ``request_invalid`` result, which then
-  raised TypeError in ``json.dumps``.
+  raised TypeError in ``json.dumps``. A real ``str`` subclass is an id: its plain text comes back.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import unittest
 from recursion_core.routes import ClaudeCodeAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
 from recursion_core.routes.base import Deadline, RouteAdapter
+from recursion_core.routes.engines import opencode
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, claude_limit, claude_ok, request
 
 HUGE = 10 ** 400
@@ -30,6 +31,10 @@ class Kind(str, enum.Enum):
     """Equal to its text, but an f-string shows ``Kind.SUBSCRIPTION``."""
 
     SUBSCRIPTION = "subscription"
+
+
+class ID(str):
+    pass
 
 
 class Unhashable(str):
@@ -156,13 +161,45 @@ class RefusedRequestIdTests(unittest.TestCase):
             with self.subTest(index=index):
                 self.assert_refused(dict(request(), request_id=rid), "request_id")
 
-    def test_result_keeps_only_an_exact_string(self):
-        self.assertEqual(c.result("r1", None)["request_id"], "r1")
-        for index, rid in enumerate((Spoof(), Unhashable("r1"), Kind.SUBSCRIPTION, None, 1, UNPRINTABLE)):
+    def test_result_returns_only_an_exact_string(self):
+        cases = (("r1", "r1"), (ID("trace-7"), "trace-7"), (Unhashable("r1"), "r1"),
+                 (Kind.SUBSCRIPTION, "subscription"), (ID(""), ""), (Spoof(), ""), (None, ""), (1, ""),
+                 (UNPRINTABLE, ""))
+        for index, (rid, expected) in enumerate(cases):
             with self.subTest(index=index):
                 out = c.result(rid, c.REQUEST_INVALID)
                 self.assertIs(type(out["request_id"]), str)
-                self.assertEqual(json.loads(json.dumps(out))["request_id"], "")
+                self.assertEqual(json.loads(json.dumps(out))["request_id"], expected)
+
+    def test_every_entry_point_returns_the_same_id(self):
+        clock = FakeClock(NOW)
+        launcher = FakeLauncher([claude_limit(NOW + 600)], clock)
+        adapter = ClaudeCodeAdapter(launcher, clock, lambda _conn, _name: "", {})
+        prepared = []
+        adapter.prepare_run = lambda *args: prepared.append(args)  # makes prepare_in_process ask the breaker
+        service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock)
+        self.assertEqual(service.handle(request())["code"], c.PLAN_LIMIT)  # opens the login's breaker
+        parser = opencode.Parser(connection_id="subscription:login-A", model=None, clock=clock)
+        parser.end(0)
+
+        for rid, expected, code in ((ID("trace-7"), "trace-7", c.BREAKER_OPEN), (Spoof(), "", c.REQUEST_INVALID)):
+            req = dict(request(), request_id=rid)
+            in_process, finish = service.prepare_in_process(req)
+            self.assertIsNone(finish)
+            for name, res, wanted in (("handle", service.handle(req), code), ("prepare_in_process", in_process, code),
+                                      ("route_result", parser.route_result(rid), None)):
+                with self.subTest(entry=name, expected=expected):
+                    self.assertEqual(res["code"], wanted)
+                    self.assertIs(type(res["request_id"]), str)
+                    self.assertEqual(json.loads(json.dumps(res, allow_nan=False))["request_id"], expected)
+        self.assertEqual((len(launcher.calls), prepared), (1, []))
+
+        validated = c.validate_request(dict(request(), request_id=ID("trace-7")))
+        self.assertIs(type(validated["request_id"]), str)
+        self.assertEqual(json.loads(json.dumps(validated))["request_id"], "trace-7")
+        with self.assertRaises(c.RouteError) as caught:
+            c.validate_request(dict(request(), request_id=Spoof()))
+        self.assertEqual((caught.exception.code, caught.exception.detail), (c.REQUEST_INVALID, "request_id"))
 
 
 class RequestTextTests(unittest.TestCase):

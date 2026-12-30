@@ -6,6 +6,7 @@ Python standard library only; pure 7-bit ASCII, zero external network calls.
 from __future__ import annotations
 
 import collections
+import hashlib
 import hmac
 import json
 import sys
@@ -20,6 +21,39 @@ from recursion_core.workspace._flight_schema import (
 from recursion_core.workspace._types import BUNDLE_SCHEMA
 
 __all__ = ["BoundedSummaryCache", "estimate_summary_entry_bytes", "parse_summary_bytes"]
+
+
+def _stream_index_fingerprint(
+    index: dict[str, tuple[int, int | None, int, int, int]],
+) -> str | None:
+    """Hash a locked store index, or defer to the original join for unusual inputs."""
+    # Check before sorting so only the fallback invokes custom comparisons.
+    keys = list(index)
+    for key in keys:
+        if type(key) is not str:
+            return None
+    keys.sort()
+    digest = hashlib.sha256()
+    update = digest.update
+    separator = b""
+    try:
+        for key in keys:
+            entry = index[key]
+            if type(entry) is not tuple:
+                return None
+            gen, seq, mtime, size, ino = entry
+            if (
+                type(gen) is not int or (seq is not None and type(seq) is not int)
+                or type(mtime) is not int or type(size) is not int or type(ino) is not int
+            ):
+                return None
+            update(b"%b%b:%d:%d:%d" % (separator, key.encode("ascii"), size, mtime, ino))
+            separator = b"\n"
+    except ValueError:
+        # Wrong tuple length, integer conversion limit, or UnicodeEncodeError.
+        # Only the join can reproduce the full input and absolute error offsets.
+        return None
+    return digest.hexdigest()[:16]
 
 
 def parse_summary_bytes(

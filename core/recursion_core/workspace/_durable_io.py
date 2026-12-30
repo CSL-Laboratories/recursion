@@ -101,6 +101,15 @@ def fsync_or_taint(fd: int, *, latch: TaintLatch) -> None:
             ) from err
 
 
+def _fsync_directory(directory: str | Path, latch: TaintLatch) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    dirfd = os.open(directory, flags)
+    try:
+        fsync_or_taint(dirfd, latch=latch)
+    finally:
+        os.close(dirfd)
+
+
 @functools.cache
 def _move_file():
     import ctypes
@@ -164,12 +173,7 @@ def replace_atomic(src, dst, *, latch: TaintLatch, budget_s: float = REPLACE_BUD
             latch.check_writable()
     # Publication already succeeded. Never retry the rename on a directory error.
     if os.name != "nt":
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-        dirfd = os.open(os.path.dirname(dst_s) or ".", flags)
-        try:
-            fsync_or_taint(dirfd, latch=latch)
-        finally:
-            os.close(dirfd)
+        _fsync_directory(os.path.dirname(dst_s) or ".", latch)
     return ReplaceReport(attempts, waited, last_winerror)
 
 
@@ -185,11 +189,25 @@ def _invalid_constant(token):
     raise ValueError("non-finite ledger number")
 
 
+def _ensure_ledger_parent(parent: Path, latch: TaintLatch) -> None:
+    missing = []
+    if os.name != "nt":
+        directory = parent
+        while directory != directory.parent and not directory.exists():
+            missing.append(directory)
+            directory = directory.parent
+
+    parent.mkdir(parents=True, exist_ok=True)
+    # Persist each observed missing entry, even if another writer won the mkdir race.
+    for directory in reversed(missing):
+        _fsync_directory(directory.parent, latch)
+
+
 @contextlib.contextmanager
 def locked_ledger(path: Path, latch: TaintLatch):
     """Serialize read-modify-replace across processes on a stable sibling inode."""
     latch.check_writable()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_ledger_parent(path.parent, latch)
     flags = os.O_CREAT | os.O_RDWR | _PRIVATE_FLAGS
     fd = os.open(path.with_name(path.name + ".lock"), flags, 0o600)
     win_locked = False
@@ -243,10 +261,14 @@ def publish_ledger(path: Path, state: dict, latch: TaintLatch, *, sync, replace)
         except FileExistsError:
             continue
     try:
-        with os.fdopen(fd, "w", encoding="ascii") as stream:
-            json.dump(state, stream, allow_nan=False, separators=(",", ":"))
-            stream.flush()
-            sync(stream.fileno(), latch=latch)
+        # Keep ownership of the descriptor even if stream construction fails.
+        try:
+            with os.fdopen(fd, "w", encoding="ascii", closefd=False) as stream:
+                json.dump(state, stream, allow_nan=False, separators=(",", ":"))
+                stream.flush()
+                sync(fd, latch=latch)
+        finally:
+            os.close(fd)
         replace(tmp, path, latch=latch)
     except BaseException:
         with contextlib.suppress(OSError):

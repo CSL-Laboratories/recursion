@@ -210,7 +210,8 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     The ACE must be an allow (``A``) for ``sid``, not inherited (``ID``), not
     inherit-only (``IO``, which grants nothing on this object), and its rights
     must be exactly full access (``FA`` or ``0x1f01ff``). A read-only or any
-    narrower ACE is not user-only in this sense and is repaired.
+    narrower ACE is not user-only in this sense and is repaired. Both object
+    GUID fields must be empty: a plain allow ACE has neither.
     """
 
     if not sddl or _SID.fullmatch(sid) is None:
@@ -223,8 +224,8 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     parts = section[1][1:-1].split(";")
     if len(parts) != 6:
         return False
-    ace_type, ace_flags, rights, _object, _inherit, account = parts
-    if ace_type != "A":
+    ace_type, ace_flags, rights, object_guid, inherit_object_guid, account = parts
+    if ace_type != "A" or object_guid != "" or inherit_object_guid != "":
         return False
     codes = _flag_codes(ace_flags)
     if "ID" in codes or "IO" in codes or "BAD" in codes:

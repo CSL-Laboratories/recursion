@@ -45,7 +45,6 @@ Limit signal (the only thing that can trip a connection's breaker)::
 from __future__ import annotations
 
 import math
-import sys
 from collections.abc import Callable, Collection, Mapping
 
 CONTRACT_VERSION = "recursion.route/v0"
@@ -98,14 +97,19 @@ def finite_number(value: object) -> bool:
     """True for an exact ``int`` or ``float`` that a float can hold. Never raises.
 
     Types are compared by identity: ``isinstance`` believes a ``__class__`` property, and
-    ``in (int, float)`` believes a metaclass ``__eq__``. An int is compared with the float range, not
-    converted, so a JSON integer such as ``10**400`` is refused here instead of raising
-    ``OverflowError``. A bool is not a number.
+    ``in (int, float)`` believes a metaclass ``__eq__``. An int is converted, not compared with the
+    float range, so the answer is ``math.isfinite``'s: ``10**400`` overflows and is refused, while an
+    int just past the largest float rounds down to it and is kept. A caller that picks the latest of
+    several resets with ``math.isfinite`` would otherwise have its pick refused here. A bool is not a
+    number.
     """
 
-    if type(value) is int:
-        return abs(value) <= sys.float_info.max
-    return type(value) is float and math.isfinite(value)
+    if not (type(value) is int or type(value) is float):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 class RouteError(Exception):

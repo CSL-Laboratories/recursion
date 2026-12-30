@@ -28,6 +28,10 @@ from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, claude_li
 HUGE = 10 ** 400
 NAN, INF = float("nan"), float("inf")
 FLOAT_MAX = sys.float_info.max
+PAST_MAX = int(FLOAT_MAX) + 1                 # above the largest float, but rounds down to it: usable
+LAST_ROUNDED = int(FLOAT_MAX) + 2 ** 970 - 1  # the largest int that still rounds down to it
+FIRST_OVERFLOW = LAST_ROUNDED + 1             # half a unit in the last place above it: OverflowError
+MAX_OPEN_S = 8 * 24 * 3600.0                  # the breaker's cap on one open interval
 NOW = 1_000_000.0
 CONNECTION = "subscription:login-A"
 # Past every supported parser's limit. The limit is a call count on 3.12 and 3.13 and the C stack on 3.14, so
@@ -84,12 +88,12 @@ class Epoch(enum.IntEnum):
 
 def overflowing():
     """Finite integers outside the float range: each raised ``OverflowError`` before."""
-    return (HUGE, -HUGE, 2 ** 1024, -(2 ** 1024), 10 ** 309)
+    return (HUGE, -HUGE, 2 ** 1024, -(2 ** 1024), 10 ** 309, FIRST_OVERFLOW, -FIRST_OVERFLOW)
 
 
 def unusable():
     """Every value that is not an exact, finite, float-sized number."""
-    return (*overflowing(), int(FLOAT_MAX) + 1, -int(FLOAT_MAX) - 1, NAN, -NAN, INF, -INF, True, False, None,
+    return (*overflowing(), NAN, -NAN, INF, -INF, True, False, None,
             "2000000", b"2000000", [], {}, (2_000_000,), 2_000_000j, object(), int, float,
             decimal.Decimal("sNaN"), decimal.Decimal("NaN"), decimal.Decimal("Infinity"),
             decimal.Decimal(2_000_000), fractions.Fraction(2_000_000), Spoof(), Raises(2_000_000),
@@ -110,10 +114,20 @@ class FiniteNumberTests(unittest.TestCase):
 
     def test_exact_numbers_in_range_are_accepted(self):
         for value in (0, -1, 1, 2 ** 63, 0.0, -0.0, 5e-324, NOW, FLOAT_MAX, -FLOAT_MAX,
-                      int(FLOAT_MAX), -int(FLOAT_MAX)):
+                      int(FLOAT_MAX), -int(FLOAT_MAX), PAST_MAX, -PAST_MAX, LAST_ROUNDED, -LAST_ROUNDED):
             with self.subTest(value=label(value)):
                 self.assertIs(c.finite_number(value), True)
                 self.assertTrue(math.isfinite(float(value)))
+
+    def test_it_agrees_with_math_isfinite_on_every_exact_number(self):
+        """The Codex adapter picks a window with ``math.isfinite``: a stricter answer here loses its pick."""
+        for value in (*overflowing(), PAST_MAX, -PAST_MAX, LAST_ROUNDED, -LAST_ROUNDED, FLOAT_MAX, 0, NOW, NAN, INF):
+            try:
+                expected = math.isfinite(value)
+            except OverflowError:
+                expected = False
+            with self.subTest(value=label(value)):
+                self.assertIs(c.finite_number(value), expected)
 
 
 class VendorResetTests(unittest.TestCase):
@@ -155,14 +169,14 @@ class VendorResetTests(unittest.TestCase):
                 self.assertIs(type(got), float)
 
     def test_past_and_present_resets_are_none(self):
-        for epoch in (NOW, int(NOW), NOW - 1, 0, -1, -FLOAT_MAX, -int(FLOAT_MAX)):
+        for epoch in (NOW, int(NOW), NOW - 1, 0, -1, -FLOAT_MAX, -int(FLOAT_MAX), -PAST_MAX):
             with self.subTest(epoch=label(epoch)):
                 self.assertIsNone(self.reset(epoch))
 
     def test_the_largest_float_sized_values_stay_finite(self):
-        for epoch in (FLOAT_MAX, int(FLOAT_MAX)):
+        for epoch in (FLOAT_MAX, int(FLOAT_MAX), PAST_MAX, LAST_ROUNDED):
             with self.subTest(epoch=label(epoch)):
-                self.assertTrue(math.isfinite(self.reset(epoch)))
+                self.assertEqual(self.reset(epoch), FLOAT_MAX)
 
     def test_a_translation_that_overflows_is_none(self):
         self.assertIsNone(c.vendor_reset(FLOAT_MAX, self.clock, lambda: -FLOAT_MAX))
@@ -208,7 +222,7 @@ class SiblingNumberTests(unittest.TestCase):
 
     def test_event_scalars_stay_strict_json(self):
         for index, value in enumerate(unusable()):
-            if type(value) in (bool, str):
+            if type(value) is bool or type(value) is str:  # ``in`` would skip Spoof: its type equals everything
                 continue
             with self.subTest(index=index, value=label(value)):
                 self.assertIsNone(scalar(value))
@@ -268,6 +282,34 @@ class AdapterRunTests(unittest.TestCase):
         result = self.service("codex", CodexAdapter, codex_script(limits=limits)).handle(request(engine="codex"))
         self.assertEqual(result["code"], c.PLAN_LIMIT)
         self.assertIsNone(result["limit"]["reset_at"])
+
+    def assert_fenced_until(self, resets, reset_at, until):
+        """Two exhausted Codex windows, in both orders: refused up to ``until``, then one probe."""
+        for first, second in (resets, resets[::-1]):
+            with self.subTest(primary=label(first), secondary=label(second)):
+                limits = {"primary": {"usedPercent": 100, "resetsAt": first},
+                          "secondary": {"usedPercent": 100, "resetsAt": second}}
+                service = self.service("codex", CodexAdapter, codex_script(limits=limits))
+                result = service.handle(request(engine="codex"))
+                self.assertEqual((result["code"], result["breaker_effect"]), (c.PLAN_LIMIT, "opened"))
+                self.assertEqual(result["limit"]["reset_at"], reset_at)
+                self.assertEqual(result["limit_notice"]["reset_at"], until)
+                clock = self.launcher.clock
+                for now in (NOW + 15.0, until - 1.0):  # 15 s is this breaker's own cooldown: the early retry
+                    clock.now = now
+                    refused = self.breaker.admit(CONNECTION, "m", "t2")
+                    self.assertEqual((refused["code"], refused["retry_at"]), (c.BREAKER_OPEN, until))
+                clock.now = until
+                self.assertTrue(self.breaker.admit(CONNECTION, "m", "t2")["admitted"])
+
+    def test_codex_mixed_windows_skip_a_reset_no_float_can_hold(self):
+        for value in (HUGE, FIRST_OVERFLOW):
+            self.assert_fenced_until((value, NOW + 30), NOW + 30, NOW + 30)
+
+    def test_codex_mixed_windows_never_reopen_before_the_real_reset(self):
+        """The adapter picks the larger reset; refusing it here would retry on the cooldown, before NOW + 3600."""
+        for value in (PAST_MAX, LAST_ROUNDED):
+            self.assert_fenced_until((value, NOW + 3600), FLOAT_MAX, NOW + MAX_OPEN_S)
 
 
 class OperatorHost:

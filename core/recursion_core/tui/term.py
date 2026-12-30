@@ -62,7 +62,8 @@ READ_BYTES = 4096
 MAX_CONTINUATION_READS = 64
 MAX_KEYMAP_BYTES = 1 << 20
 MAX_TRIES, MAX_TRY_S = 1000, 1.0  # a closing step cut short this often, for this long, interrupts itself
-CLOSE_LAYERS = 32  # nested tries at closing: one is lost to each interrupt that comes just as it begins
+CLOSE_LAYERS = 256  # nested tries at closing: one is lost to each interrupt that comes just as it begins
+HANDOFF_S = 1.0  # the longest wait for one of the loop's own threads to begin closing: many of its ticks
 MAX_COLUMNS, MAX_LINES = 4096, 4096  # a frame holds every cell, so a size past any real display is cut to this
 FLAGS = {"--plain": "plain", "--screen-reader": "plain", "--no-alt-screen": "no_alt_screen", "--no-color": "no_color",
          "--print-keys": "print_keys"}
@@ -343,10 +344,11 @@ class _uninterrupted:  # noqa: N801 - used like a function
 
     Python runs signal handlers on the main thread only, so the steps get a thread of their own, which no Ctrl-C
     can cut short, and the caller waits for it, again after each interrupt. ``reserve`` starts that thread ahead of
-    time, so that the end of the TUI does not hang on whether the host still gives one. It is asked for once. When
-    the host gives none, for whatever reason, another thread may ``stand_in`` for it: one that calls ``serve`` when
-    ``due`` says so. With no such thread either, the steps run in the caller's, and one that an interrupt cuts short
-    there is made again, until each has ended.
+    time; it is asked for once, and is only a help. When the host gives none, for whatever reason, other threads
+    may ``stand_in`` for it: any that call ``serve`` when ``due`` says so, and the first to come runs the steps. They
+    may all be held up, even by what only the steps let go of, so they have ``patience`` seconds to come. After
+    that, or with no such thread, the steps run in the caller's, and one that an interrupt cuts short there is made
+    again, until each has ended.
 
     The caller hands over and waits with single calls in C. ``Event.set`` and ``Event.wait`` are Python code: an
     interrupt inside them can leave their lock held or let go twice, and the other thread stuck on it."""
@@ -357,6 +359,7 @@ class _uninterrupted:  # noqa: N801 - used like a function
         self._gate.acquire()  # let go when the thread has run the steps
         self._asked, self._worker = False, None
         self._runner: dict[str, int] = {}  # the one thread that runs the steps
+        self._patience, self._wake = 0.0, None  # of the threads that stand in, when there are any
 
     def reserve(self) -> bool:
         """Ask the host for the thread, the first time; whether there is one."""
@@ -371,17 +374,23 @@ class _uninterrupted:  # noqa: N801 - used like a function
             self._worker = worker  # not when start() was cut short: it may come late to the steps, or never
         return self._worker is not None
 
-    def stand_in(self, worker: threading.Thread) -> None:
-        self._worker = self._worker or worker
+    def stand_in(self, patience: float, wake: Callable[[object], object]) -> None:
+        """The threads that stand in have ``patience`` seconds to come; ``wake(None)``, a call in C, gets one going."""
+
+        self._patience, self._wake = patience, wake
+
+    def stands_in(self) -> bool:
+        return self._wake is not None
 
     def due(self) -> bool:
-        return not self._go.empty()
+        return self.stands_in() and not self._go.empty()
 
     def serve(self) -> None:
-        """Wait until the steps are due, and run them, unless the caller had to do without this thread."""
+        """Wait until the steps are due, and run them, unless another thread does."""
 
-        self._go.get()
+        self._go.put(self._go.get())  # there for the next one too
         if self._runs_here():
+            self._worker = threading.current_thread()
             try:
                 self._run()
             finally:
@@ -390,6 +399,16 @@ class _uninterrupted:  # noqa: N801 - used like a function
     def _runs_here(self) -> bool:
         me = threading.get_ident()
         return self._runner.setdefault("ident", me) == me  # one call in C, with the same answer when asked again
+
+    def _left_to_caller(self) -> bool:
+        if self._worker is not None:  # it is there for this alone, or has begun
+            return False
+        until = time.monotonic() + self._patience
+        if self.stands_in():
+            self._wake(None)
+        while not self._runner and time.monotonic() < until:
+            time.sleep(0.001)
+        return self._runs_here()  # from here on it is too late for the others: they run no step
 
     def _run(self) -> None:
         step, tries, since = None, 0, 0.0
@@ -424,7 +443,7 @@ class _uninterrupted:  # noqa: N801 - used like a function
                 try:
                     self.reserve()
                     self._go.put(True)
-                    if self._worker is None and self._runs_here():
+                    if self._left_to_caller():
                         self._run()
                     else:
                         self._gate.acquire()
@@ -541,21 +560,31 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
             ending.append(painter.end(reader.new_lines()))
         write(ending[0])
 
-    # A loop that started no thread has no paint to fence off, and these two may run on the main thread then: an
-    # interrupt could leave a lock that they take held, for the next try to wait on. (None: a loop that keeps no list.)
-    threads: list[threading.Thread] | None = getattr(loop, "_threads", None)
+    threads: list[threading.Thread] | None = getattr(loop, "_threads", None)  # None: a loop that keeps no list
+    halted = threading.Event()
+    halted.set()
+
+    def lockless() -> bool:
+        """The step runs on the main thread, where an interrupt could leave a lock held, for the next try to wait on."""
+
+        return threads is not None and threading.current_thread() is threading.main_thread()
 
     def fence() -> None:
-        if threads != []:
+        if not lockless():  # else halt() does for both: every paint holds the loop's lock
             sched.stop()
 
     def halt() -> None:
-        if threads == []:
-            for lane in loop._lanes.values():  # ends a worker whose start was cut short before it was listed
+        if lockless():  # what shutdown() does, but it takes no lock
+            loop._halt = halted
+            while loop._paint_lock.locked():  # a paint under way ends first; a later one finds the loop halted
+                time.sleep(0.001)
+            for lane in loop._lanes.values():  # also ends a worker whose start was cut short before it was listed
                 lane.put(None)
+            for t in threads:
+                t.join(0 if t is loop._lane_threads.get("stop") and app.pending_stops else loop.join_timeout_s)
             return
         if threads:
-            me = threading.current_thread()  # the loop's own, when it stands in: it paints no more, and ends after this
+            me = threading.current_thread()  # one of the loop's own, when it stands in: it ends after this
             threads[:] = [t for t in threads if t is not me]
         loop.shutdown()
 
@@ -571,36 +600,38 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         steps.append(leave_inline)
     closing = _uninterrupted(*steps)
 
-    def lend_loop() -> None:
-        """Have the loop's own thread close the TUI: at its first tick after closing is due, or when it ended before."""
+    # The loop's own threads may have to close the TUI: its worker for requests, once woken, or the one that paints, at
+    # its next tick; or either when it ends. Whether they have to is known only once they run, so all get the means. The
+    # worker for Stops is not woken: a Stop asked for just now is still sent.
+    def size_until_due() -> tuple[int, int]:
+        if closing.due():
+            raise _Due
+        return size()
 
-        run = loop.run
-
-        def size_until_due() -> tuple[int, int]:
-            if closing.due():
-                raise _Due
-            return size()
-
-        def run_and_close(_loop: Loop) -> None:
+    def lent(work: Callable[..., None]) -> Callable[..., None]:
+        def run_and_close(_loop: Loop, *args) -> None:
             try:
                 with contextlib.suppress(_Due):
-                    run()
+                    work(*args)
             finally:
-                closing.serve()
+                if closing.stands_in():
+                    closing.serve()
 
-        loop.run, loop._size = run_and_close.__get__(loop), size_until_due
+        return run_and_close.__get__(loop)
+
+    if threads is not None:
+        loop.run, loop._lane, loop._size = lent(loop.run), lent(loop._lane), size_until_due
 
     def session() -> None:
         try:
-            if not closing.reserve():  # before the terminal is touched: closing it must not need one more thread
-                lend_loop()
             if alt_screen:
                 write("\x1b[?1049h\x1b[?25l")
             mode.enter_context(terminal.cbreak())
             write(PASTE_ON)
             loop.start()
-            if threads:
-                closing.stand_in(threads[-1])
+            # Only now: where the host gives three threads they are the loop's, and closing does without a fourth.
+            if not closing.reserve() and threads:
+                closing.stand_in(min(loop.join_timeout_s, HANDOFF_S), loop._lanes["other"].put)
             while not app.closed:
                 key = terminal.read_key(min(0.01, idle_s) if app.closing else idle_s)
                 if key:

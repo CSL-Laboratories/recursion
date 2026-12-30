@@ -62,12 +62,14 @@ class VirtualClock:
 
 
 class Work:
-    """One piece of work in a lane: ``total`` ops, ``offset`` of them done, in epoch ``epoch``."""
+    """One piece of work in a lane: ``total`` ops, ``offset`` of them done, in epoch ``epoch``. ``patch`` marks the
+    scheduler's own viewport patch: comparing ``run`` to tell would call the ``__eq__`` of a caller's object."""
 
-    __slots__ = ("lane", "key", "total", "offset", "epoch", "run")
+    __slots__ = ("lane", "key", "total", "offset", "epoch", "run", "patch")
 
-    def __init__(self, lane: str, key: object, total: int, epoch: int, run: Run) -> None:
+    def __init__(self, lane: str, key: object, total: int, epoch: int, run: Run, *, patch: bool = False) -> None:
         self.lane, self.key, self.total, self.offset, self.epoch, self.run = lane, key, total, 0, epoch, run
+        self.patch = patch
 
 
 class _RetiredEpochs:
@@ -101,7 +103,8 @@ class FrameScheduler:
     ``offer`` and ``note_token`` may be called from any thread; ``run_frame`` runs on the presenting thread.
     The work callables run outside the scheduler's lock, so one may offer more work; ``run_frame`` called while
     a frame is under way (from a callable, say) does nothing. What the scheduler lets go of, it lets go outside
-    its lock too: the last reference to a key or a callable may run a finalizer that calls back in here."""
+    its lock too: the last reference to a key or a callable may run a finalizer that calls back in here. Nor does
+    it compare, hash or convert a caller's object under the lock: its own methods may call back in just the same."""
 
     def __init__(self, period_ns: int = SLOT_NS_120HZ, cost_ns_per_op: int | None = None,
                  clock: Callable[[], int] | None = None, *, budget_ops: int | None = None,
@@ -172,7 +175,7 @@ class FrameScheduler:
         """The epoch an offer joins, or None when the fence refuses it. Called under the lock."""
 
         chosen = self.active if epoch is None else epoch
-        if not isinstance(chosen, bool) and isinstance(chosen, int):
+        if type(chosen) is not bool and issubclass(type(chosen), int):  # isinstance() may ask the object itself
             chosen = int.__index__(chosen)  # a plain int: a subclass may answer any comparison as it likes
             if chosen == self.active and chosen > self._retired_up_to:
                 return chosen
@@ -184,6 +187,7 @@ class FrameScheduler:
 
         if lane not in self._lanes:
             raise ValueError(f"unknown lane {lane!r}")
+        lane = LANES[LANES.index(lane)]  # a plain str: a subclass may hash and compare as it likes
         if isinstance(ops, bool) or not isinstance(ops, int) or ops <= 0:
             raise ValueError("ops must be a positive integer")
         with self._lock:
@@ -205,7 +209,7 @@ class FrameScheduler:
                 self.coalesced += 1
                 return True
             self._patch_pending = True
-            self._lanes[VIEWPORT].append(Work(VIEWPORT, "patch", 1, chosen, self._patch))
+            self._lanes[VIEWPORT].append(Work(VIEWPORT, "patch", 1, chosen, self._patch, patch=True))
             return True
 
     def _patch(self, _offset: int, _count: int) -> None:
@@ -281,7 +285,7 @@ class FrameScheduler:
         for name in LANES:
             lane = self._lanes[name]
             while lane:
-                if lane[0].run == self._patch and self._frame_patch_count:
+                if lane[0].patch and self._frame_patch_count:
                     break  # tokens received during painting belong to the next frame
                 work = lane.popleft()
                 if work.epoch <= self._retired_up_to:  # stopped while queued

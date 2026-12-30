@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 from dataclasses import dataclass
 from fractions import Fraction
 from statistics import NormalDist
+
+_SUBNORMAL_SHIFT = -(sys.float_info.min_exp - sys.float_info.mant_dig)
 
 DEFAULT_RESAMPLES = 10_000
 MIN_RESAMPLES = 1_000
@@ -227,13 +230,37 @@ def clustered_bootstrap_interval(values: dict, cluster_of: dict, *, resamples: i
     return _percentile(means, alpha)
 
 
+def _float_to_scaled_int(value: float) -> int:
+    num, den = value.as_integer_ratio()
+    return num << (_SUBNORMAL_SHIFT - (den.bit_length() - 1))
+
+
 def leave_one_cluster_out(values: dict, cluster_of: dict) -> dict:
-    """The suite mean with each cluster left out in turn."""
-    names = sorted({cluster_of[t] for t in values})
+    """The suite mean with each cluster left out in turn, in O(N + C log C) time for N tasks and C clusters.
+
+    One pass accumulates the sums, then the cluster names are sorted. Each value is first converted to
+    binary64 by float(); the sums of those binary64 values are exact integers, and each mean is rounded
+    once. Exactness is relative to the converted values, not to an original Fraction or Decimal."""
+    if not values:
+        return {}
+    cluster_sums: dict = {}
+    cluster_counts: dict = {}
+    total = 0
+    total_count = 0
+    for task_id, value in values.items():
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError(f"non-finite value for task {task_id!r}: {value!r}")
+        scaled = _float_to_scaled_int(num)
+        cluster = cluster_of[task_id]
+        cluster_sums[cluster] = cluster_sums.get(cluster, 0) + scaled
+        cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
+        total += scaled
+        total_count += 1
     out = {}
-    for name in names:
-        kept = [float(v) for t, v in values.items() if cluster_of[t] != name]
-        out[name] = sum(kept) / len(kept) if kept else None
+    for name in sorted(cluster_sums):
+        remaining = total_count - cluster_counts[name]
+        out[name] = (total - cluster_sums[name]) / (remaining << _SUBNORMAL_SHIFT) if remaining else None
     return out
 
 

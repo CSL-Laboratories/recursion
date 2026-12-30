@@ -24,7 +24,11 @@ Scoring.
 * Intervals resample tasks (eval/passk.py). A clustered interval and leave-one-cluster-out appear
   when the tasks come from two or more clusters.
 * Tokens and cost: sums over the trials that report a value, with the count of trials that do not.
-  An unknown value is never added as 0.
+  An unknown value is never added as 0. Cost is also summed per cost_unit; the scalar sum_of_known
+  and cost_per_resolved are given only when all known costs share one compatible unit. Cost sums are
+  exact (PROTOCOL.md, "Scoring"): an integer when a whole total is not a finite binary64, null when a
+  fractional total exceeds sys.float_info.max; cost_per_resolved is rounded once from the exact total.
+* Output: the JSON carries every value as computed, never rounded for display (PROTOCOL.md, "Scoring").
 """
 from __future__ import annotations
 
@@ -166,19 +170,86 @@ def _ran(record: dict) -> list:
     return [t for t in record["trials"] if t["error"]["class"] != "not_run"]
 
 
+_COST_SHIFT = passk._SUBNORMAL_SHIFT
+# sys.float_info.max as an integer multiple of 2**-1074: (2**53 - 1) << (1023 - 52 + 1074).
+_MAX_BINARY64_SCALED = passk._float_to_scaled_int(sys.float_info.max)
+
+
+def _scaled_cost(value) -> int:
+    """The cost as an exact integer multiple of 2**-1074 (every finite binary64 is one)."""
+    if type(value) is int:
+        return value << _COST_SHIFT
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"non-finite cost: {value!r}")
+    return passk._float_to_scaled_int(num)
+
+
+def _scaled_ratio(scaled: int, divisor: int = 1) -> float | None:
+    """scaled / (divisor * 2**1074) rounded once to binary64, or None when its exact magnitude exceeds
+    sys.float_info.max. The bound is checked on integers before dividing: a value just past the maximum
+    would otherwise round back to it."""
+    if abs(scaled) > _MAX_BINARY64_SCALED * divisor:
+        return None
+    return scaled / (divisor << _COST_SHIFT)
+
+
+def _sum_costs(values: list) -> tuple[int | float | None, int]:
+    """The exact total and its scaled integer: int sums stay int; a total with a float term is the
+    nearest binary64, unless it is whole and not a finite binary64 (then the exact int) or fractional
+    with an exact magnitude above sys.float_info.max (then None, so a report never carries an infinity)."""
+    scaled = sum(_scaled_cost(v) for v in values)
+    if all(type(v) is int for v in values):
+        return sum(values), scaled
+    nearest = _scaled_ratio(scaled)
+    whole, rest = divmod(scaled, 1 << _COST_SHIFT)
+    if rest == 0 and nearest != whole:
+        return whole, scaled
+    return nearest, scaled
+
+
 def usage_totals(record: dict) -> dict:
     trials = _ran(record)
     out = {}
-    for key in (*record_mod.TOKEN_FIELDS, "cost"):
+    for key in record_mod.TOKEN_FIELDS:
         known = [t["usage"][key] for t in trials if t["usage"][key] is not None]
         out[key] = {"sum_of_known": sum(known) if known else None, "known": len(known),
                     "unknown": len(trials) - len(known)}
+    costs_by_unit: dict[str, list] = {}
+    known_costs = 0
+    unitless_known = 0
+    for trial in trials:
+        value = trial["usage"]["cost"]
+        if value is None:
+            continue
+        known_costs += 1
+        unit = trial["usage"]["cost_unit"]
+        if isinstance(unit, str) and unit:
+            costs_by_unit.setdefault(unit, []).append(value)
+        else:
+            unitless_known += 1
+    by_unit = {}
+    scaled_by_unit = {}
+    for unit, vals in sorted(costs_by_unit.items()):
+        total, scaled_by_unit[unit] = _sum_costs(vals)
+        by_unit[unit] = {"sum_of_known": total, "known": len(vals)}
+    single_unit = next(iter(by_unit)) if len(by_unit) == 1 and unitless_known == 0 else None
+    cost_sum = by_unit[single_unit]["sum_of_known"] if single_unit is not None else None
+    out["cost"] = {
+        "sum_of_known": cost_sum,
+        "known": known_costs,
+        "unknown": len(trials) - known_costs,
+        "by_unit": by_unit,
+    }
     out["cost_units"] = sorted({t["usage"]["cost_unit"] for t in trials if t["usage"]["cost_unit"]})
     out["cost_bases"] = sorted({t["usage"]["cost_basis"] for t in trials})
     resolved = sum(1 for t in trials if t["grade"]["verdict"] == "resolved")
     cost = out["cost"]
-    out["cost_per_resolved"] = (cost["sum_of_known"] / resolved
-                                if resolved and cost["unknown"] == 0 and cost["sum_of_known"] is not None else None)
+    out["cost_per_resolved"] = (
+        _scaled_ratio(scaled_by_unit[single_unit], resolved)
+        if resolved and cost["unknown"] == 0 and single_unit is not None
+        else None
+    )
     return out
 
 
@@ -317,16 +388,6 @@ def compare(a: dict, b: dict, *, resamples: int = passk.DEFAULT_RESAMPLES, seed:
     return out
 
 
-def _round(value, places=4):
-    if isinstance(value, float):
-        return round(value, places)
-    if isinstance(value, dict):
-        return {k: _round(v, places) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_round(v, places) for v in value]
-    return value
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m eval.analyze", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -340,7 +401,8 @@ def main(argv=None) -> int:
     out = {"summaries": [summarize(r, resamples=args.resamples, seed=args.seed) for r in loaded]}
     if len(loaded) == 2:
         out["paired"] = compare(loaded[0], loaded[1], resamples=args.resamples, seed=args.seed)
-    json.dump(_round(out), sys.stdout, indent=1, sort_keys=True, allow_nan=False)
+    # Every value as computed, never rounded for display (PROTOCOL.md, "Scoring", output).
+    json.dump(out, sys.stdout, indent=1, sort_keys=True, allow_nan=False)
     sys.stdout.write("\n")
     return 0
 

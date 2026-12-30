@@ -64,6 +64,7 @@ class SessionsService:
         self.control = None
         self.control_registry = None
         self._bridge: DaemonSessionsBridge | None = None
+        self._wired: tuple[Any, ...] = ()  # the orchestrator callbacks of the attached bridge
 
     @property
     def ready(self) -> bool:
@@ -92,16 +93,39 @@ class SessionsService:
         except BaseException:
             if self._bridge is bridge:
                 self._release()
+            else:
+                self._discard(bridge)
             raise
+        if self._bridge is not bridge:  # stopped, or started again, from inside attach on this thread
+            self._discard(bridge)
+            return
+        orch = self.orchestrator
         with self._lock:
-            if self._bridge is bridge:  # not stopped or started again from inside attach, on this thread
-                self._ready = True
+            self._wired = (
+                orch._starter, orch._turn_starter, orch._stopper, orch._session_stopper, orch._refresh_hook)
+            self._ready = True
+
+    def _discard(self, bridge: DaemonSessionsBridge) -> None:
+        """Take back what bridge registered after the detach that ran inside its own attach.
+
+        attach goes on after such a detach, and a second detach does nothing for a bridge that says it is
+        detached. Detaching also unwires the orchestrator, so a bridge attached in between is wired again.
+        """
+
+        bridge._attached = True
+        bridge.detach()
+        if self._bridge is not None:
+            orch = self.orchestrator
+            for setter, callback in zip((orch.set_starter, orch.set_turn_starter, orch.set_stopper,
+                                         orch.set_session_stopper, orch.set_refresh_hook), self._wired):
+                setter(callback)
 
     def _release(self) -> None:
         with self._lock:
             bridge, self._bridge = self._bridge, None
             self._ready = False
             self.store = self.control = self.control_registry = None
+            self._wired = ()
         if bridge is not None:
             bridge.detach()
 

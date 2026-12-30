@@ -17,8 +17,19 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
-from recursion_core.sessions._session_budgets import carried_result, session_page, status_reply, turn_view
+from recursion_core.sessions._session_budgets import (
+    await_reply,
+    begin_stop,
+    id_runs_another,
+    mark_same_session,
+    session_page,
+    settle_subagent_stop,
+    status_reply,
+    stop_confirmed,
+    turn_view,
+)
 from recursion_core.sessions.store import (
+    MAX_MESSAGE_BYTES,
     MAX_THREAD_INBOX,
     SESSION_STATUSES,
     TERMINAL_SESSION_STATUSES,
@@ -38,6 +49,8 @@ AWAIT_REFRESH_INTERVAL_S = 0.025
 DEFAULT_RECV_LIMIT = 64
 # The codes that say a command took effect. A refusal never carries one, whoever names it.
 ACCEPTED_CODES = frozenset({"ok", "start_unconfirmed", "stopped", "ended", "pending"})
+# What a route policy may not call its refusal: those, and what control/recovery.py SUCCESS renders as OK.
+RESERVED_CODES = ACCEPTED_CODES | {"started"}
 
 if TYPE_CHECKING:
     Starter = Callable[[dict[str, Any]], Any]
@@ -66,11 +79,11 @@ def _timeout_ms(value: object, default: int) -> int:
     return value
 
 
-def _reason(value: object, default: str) -> str:
+def _reason(value: object, default: Any, *, allow_empty: bool = False, max_bytes: int | None = None) -> Any:
     """value when it is text a reply can carry, else default."""
 
     try:
-        return strict_text(value, field="detail")
+        return strict_text(value, field="detail", allow_empty=allow_empty, max_bytes=max_bytes)
     except SessionError:
         return default
 
@@ -166,16 +179,12 @@ class CrossFamilyOrchestrator:
         if verdict is None:
             return
         if type(verdict) is str and verdict:
-            raise SessionError("launch_refused", verdict)
-        if (
-            isinstance(verdict, tuple)
-            and len(verdict) == 2
-            and type(verdict[0]) is str
-            and verdict[0]
-            and verdict[0] not in ACCEPTED_CODES
-            and type(verdict[1]) is str
-        ):
-            raise SessionError(verdict[0], verdict[1])
+            verdict = ("launch_refused", verdict)
+        code, detail = verdict if isinstance(verdict, tuple) and len(verdict) == 2 else (None, None)
+        code = _reason(code, None, max_bytes=MAX_MESSAGE_BYTES)
+        detail = _reason(detail, None, allow_empty=True, max_bytes=MAX_MESSAGE_BYTES)
+        if code is not None and code not in RESERVED_CODES and detail is not None:
+            raise SessionError(code, detail)
         raise SessionError("launch_refused", "route_policy_invalid")
 
     def register_root_thread(
@@ -247,8 +256,8 @@ class CrossFamilyOrchestrator:
                         session_id, prompt, expected_revision=expected_revision, metadata=meta, expected_stop_gen=stop_gen,
                     )
                     meta = checked_metadata(meta)  # detached: what was accepted here is what is recorded below
-                    keys = [data.get(name) for name in ("client_key", "client_request_id", "command_id")]
-                    client_key = next((key for key in keys if type(key) is str and key), None)
+                    keys = (_reason(data.get(name), None) for name in ("client_key", "client_request_id", "command_id"))
+                    client_key = next((key for key in keys if key is not None), None)
                     try:
                         launched = self._turn_starter({
                             "session_id": ses_preview.session_id, "thread_id": ses_preview.thread_id,
@@ -343,63 +352,44 @@ class CrossFamilyOrchestrator:
     def _stop_descendants(self, thread_id: str, stopper: Stopper | None = None) -> tuple[list[str], list[str]]:
         """Stop every active descendant subagent in thread_id truthfully.
 
-        stopper stands in once a detach has removed the wired one: without it, the children not yet
-        reached would be reported stopped while their runs go on.
+        stopper is the one the Stop began with. A detach may have unwired it since, and without it the
+        children not yet reached would be reported stopped while their runs go on.
         """
 
         active = self.store.descendant_subagents(thread_id, active_only=True)
         # Stop deepest leaves first so child trees wind down cleanly.
         active.sort(key=lambda sub: (-sub.depth, sub.created_at, sub.subagent_id))
-        stopped_ids: list[str] = []
-        pending_ids: list[str] = []
+        ids: dict[str, list[str]] = {"stopped": [], "stopping": []}
         for sub in active:
-            confirmed = True
-            stopper = self._stopper or stopper
-            if stopper is not None:
-                try:
-                    verdict = stopper(sub)
-                except Exception:  # noqa: BLE001 - unconfirmed stop is pending, never stopped
-                    confirmed = False
-                else:
-                    if isinstance(verdict, Mapping):
-                        code = verdict.get("code")
-                        if code not in ("stopped", "ended", None):
-                            confirmed = False
-            try:
-                if confirmed:
-                    final = self.store.complete_subagent(sub.subagent_id, status="stopped", error=None)
-                    if final.status == "stopped":
-                        stopped_ids.append(sub.subagent_id)
-                else:
-                    final = self.store.mark_subagent_stopping(sub.subagent_id)
-                    if final.status == "stopping":
-                        pending_ids.append(sub.subagent_id)
-            except SessionError:  # finished and evicted meanwhile; the rest of the cascade still runs
-                continue
-        return stopped_ids, pending_ids
+            left, ask = None, sub
+            while ask is not None:  # again when its launch bound a run id while the stopper was asked
+                left, ask = settle_subagent_stop(self.store, ask, stop_confirmed(stopper or self._stopper, ask))
+            if left is not None:
+                ids[left].append(sub.subagent_id)
+        return ids["stopped"], ids["stopping"]
 
     def stop_thread(self, thread_id: str) -> dict[str, Any]:
         """Propagate a truthful cascading Stop to thread_id and all active descendants."""
 
-        stopper, session_stopper = self._stopper, self._session_stopper  # a detach may unwire them midway
+        return self._stop_thread(thread_id, self._stopper, self._session_stopper)
+
+    def _stop_thread(
+        self, thread_id: str, stopper: Stopper | None, session_stopper: SessionStopper | None,
+    ) -> dict[str, Any]:
+        """stop_thread with the callbacks its caller read before anything could wait: a detach may unwire them."""
+
         try:
             self.refresh(thread_id if type(thread_id) is str else None)
-            root_tid = self.store.mark_thread_stopping(thread_id)
-            ses = self.store.get_session_by_thread(root_tid)
-            is_root = thread_id == root_tid
-            already_ended = False
-            if is_root and ses is not None:
-                if ses.status in TERMINAL_SESSION_STATUSES:
-                    already_ended = True
-                else:
-                    self.store.mark_session_status(ses.session_id, "stopping")
+            root_tid, ses, identity = begin_stop(self.store, thread_id)
+            own = ses if thread_id == root_tid else None  # a Stop of a child's thread leaves the session alone
+            already_ended = own is not None and own.status in TERMINAL_SESSION_STATUSES
             stopped_ids, pending_ids = self._stop_descendants(thread_id, stopper)
-            parent_pending = False
-            parent_stopped_any = False
-            session_stopper = self._session_stopper or session_stopper
-            if is_root and ses is not None and session_stopper is not None:
+            parent_pending = parent_stopped_any = False
+            session_stopper = session_stopper or self._session_stopper
+            # Only a finished session is evicted, so one whose id is in use again has nothing left to stop.
+            if own is not None and session_stopper is not None and not id_runs_another(self.store, own, identity):
                 try:
-                    verdict = session_stopper(ses)
+                    verdict = session_stopper(own)
                 except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
                     parent_pending = True
                 else:
@@ -409,42 +399,35 @@ class CrossFamilyOrchestrator:
                             parent_pending = True
                         elif code == "stopped" and verdict.get("stopped_runs"):
                             parent_stopped_any = True
-            if is_root and ses is not None:
+            with self.store._lock:
+                # A child stopped before its run id was known is stopping again if the daemon left that run pending.
+                subs = [self.store.get_subagent(sub_id) for sub_id in stopped_ids]
+                reopened = [sub.subagent_id for sub in subs if sub is not None and sub.status == "stopping"]
+                stopped_ids = [sub_id for sub_id in stopped_ids if sub_id not in reopened]
+                pending_ids += reopened
                 if pending_ids or parent_pending:
-                    if ses.status != "stopping":
-                        self.store.mark_session_status(ses.session_id, "stopping")
-                elif not already_ended or parent_stopped_any or stopped_ids:
-                    self.store.mark_session_status(ses.session_id, "stopped")
-            if pending_ids or parent_pending:
-                return {
-                    "code": "pending",
-                    "thread_id": thread_id,
-                    "root_thread_id": root_tid,
-                    "session_id": ses.session_id if ses is not None else None,
-                    "stopped_subagents": stopped_ids,
-                    "pending_subagents": pending_ids,
-                }
-            if already_ended and not stopped_ids and not parent_stopped_any:
-                return {
-                    "code": "ended",
-                    "thread_id": thread_id,
-                    "root_thread_id": root_tid,
-                    "session_id": ses.session_id if ses is not None else None,
-                    "stopped_subagents": [],
-                    "pending_subagents": [],
-                }
+                    code = "pending"
+                    if own is not None and own.status != "stopping":
+                        mark_same_session(self.store, own, identity, "stopping")
+                elif already_ended and not stopped_ids and not parent_stopped_any:
+                    code = "ended"
+                else:
+                    code = "stopped"
+                    if own is not None:
+                        mark_same_session(self.store, own, identity, "stopped")
             return {
-                "code": "stopped",
+                "code": code,
                 "thread_id": thread_id,
                 "root_thread_id": root_tid,
                 "session_id": ses.session_id if ses is not None else None,
                 "stopped_subagents": stopped_ids,
-                "pending_subagents": [],
+                "pending_subagents": pending_ids,
             }
         except SessionError as err:
             return err.answer()
 
     def session_stop(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        wired = self._stopper, self._session_stopper  # before the refresh: a detach during it unwires them
         try:
             data = _mapping(params)
             if "session_id" in data and data["session_id"] is not None:
@@ -453,11 +436,11 @@ class CrossFamilyOrchestrator:
                 rec = self.store.get_session(sid)
                 if rec is None:
                     return {"code": "session_unknown", "session_id": sid}
-                return self.stop_thread(rec.thread_id)
+                return self._stop_thread(rec.thread_id, *wired)
             if "thread_id" in data and data["thread_id"] is not None:
                 tid = strict_text(data["thread_id"], field="thread_id")
                 self.refresh(tid)
-                return self.stop_thread(tid)
+                return self._stop_thread(tid, *wired)
             raise SessionError("request_invalid", "session_id")
         except SessionError as err:
             return err.answer()
@@ -516,10 +499,10 @@ class CrossFamilyOrchestrator:
                 "target_engine": rec.target_engine, "family": rec.target_family,
                 "target_family": rec.target_family, "role": rec.role, "prompt": rec.prompt, "depth": rec.depth,
             }
-            spawn_detail, stopper = None, self._stopper
-            if self._starter is not None:
+            spawn_detail, stopper, starter = None, self._stopper, self._starter
+            if starter is not None:
                 try:
-                    launched = self._starter(launch_payload)
+                    launched = starter(launch_payload)
                 except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
                     return self._fail_launch(rec, type(exc).__name__)
                 except BaseException as exc:  # an interrupt goes on, but not with the slot still taken
@@ -566,7 +549,7 @@ class CrossFamilyOrchestrator:
         stopper is the one wired when the launch began, for a child whose launch outlives a detach.
         """
 
-        stopper = self._stopper or stopper
+        stopper = stopper or self._stopper
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
         if type(child_run_id) is not str or not child_run_id:
             child_run_id = None
@@ -574,12 +557,7 @@ class CrossFamilyOrchestrator:
         rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
         if rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id):
             if stopper is not None and rec.child_run_id:
-                try:
-                    verdict = stopper(rec)
-                    confirmed = not isinstance(verdict, Mapping) or verdict.get("code") in ("stopped", "ended", None)
-                except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
-                    confirmed = False
-                if confirmed:
+                if stop_confirmed(stopper, rec):
                     rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
                 else:
                     rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
@@ -589,7 +567,7 @@ class CrossFamilyOrchestrator:
             error = launched.get("error")
             rec = self.store.complete_subagent(
                 rec.subagent_id, status=status, result=launched.get("result"),
-                error=None if error is None else _reason(error, "invalid_error"),
+                error=None if error is None else _reason(error, "invalid_error", allow_empty=True),
                 allow_from_stopping=(status != "completed"),
             )
         elif launched.get("unconfirmed"):
@@ -607,7 +585,7 @@ class CrossFamilyOrchestrator:
 
         detail = (exc.detail or exc.code) if isinstance(exc, SessionError) else type(exc).__name__
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
-        stopper = self._stopper or stopper
+        stopper = stopper or self._stopper
         self._fail_launch(rec, detail)  # even when it was evicted, what was launched still has to be stopped
         bound = self.store.get_subagent(rec.subagent_id)
         if bound is None:  # binding could not check the run id, so look for another agent holding it here
@@ -674,26 +652,7 @@ class CrossFamilyOrchestrator:
                     "target_engine": rec.target_engine,
                     "target_family": rec.target_family,
                 }
-            result, cut = carried_result(rec)
-            return {
-                "code": "ok",
-                "subagent_id": rec.subagent_id,
-                "parent_run_id": rec.parent_run_id,
-                "parent_thread_id": rec.parent_thread_id,
-                "child_thread_id": rec.child_thread_id,
-                "root_thread_id": rec.root_thread_id,
-                "parent_engine": rec.parent_engine,
-                "parent_family": rec.parent_family,
-                "target_engine": rec.target_engine,
-                "target_family": rec.target_family,
-                "role": rec.role,
-                "depth": rec.depth,
-                "status": rec.status,
-                "result": result,
-                "error": rec.error,
-                "completed_at": rec.completed_at,
-                **cut,
-            }
+            return await_reply(rec)
         except SessionError as err:
             return err.answer()
 

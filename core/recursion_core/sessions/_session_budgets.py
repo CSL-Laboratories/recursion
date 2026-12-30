@@ -1,4 +1,4 @@
-"""Size and retention budgets for the session store and the replies built from it.
+"""Size and retention budgets for the session store, the replies built from it, and the records of a Stop.
 
 A control reply is one JSON frame of at most 1 MiB (control_transport.framing). A reply that
 does not fit is refused after its handler ran, so an answer is cut here, before it is sent.
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable, Mapping
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -16,7 +17,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import Any
 
-    from recursion_core.sessions.store import SessionRecord, SessionStore, SubagentRecord, ThreadMessage
+    from recursion_core.sessions.store import (
+        SessionRecord,
+        SessionStore,
+        SubagentRecord,
+        ThreadMessage,
+    )
+
+from recursion_core.control._integrity import loads as _strict_loads
 
 MAX_METADATA_BYTES = 64 * 1024
 MAX_METADATA_DEPTH = 64
@@ -33,10 +41,16 @@ _WIRE = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=Fa
 
 
 def wire_size(value: object) -> int:
-    """UTF-8 bytes of value as compact JSON; 0 when no frame can carry it, whatever its size."""
+    """UTF-8 bytes of value as compact JSON; 0 when no frame can carry it, whatever its size.
+
+    The text is read back by the rules the frame's reader applies: {1: 2, "1": 3} encodes, but as one key
+    twice, and the reader refuses the whole frame for it.
+    """
 
     try:
-        return len(_WIRE.encode(value).encode("utf-8"))
+        text = _WIRE.encode(value)
+        _strict_loads(text)
+        return len(text.encode("utf-8"))
     except (TypeError, ValueError, RecursionError):
         return 0
 
@@ -128,12 +142,33 @@ def take_messages(inbox: deque[ThreadMessage], limit: int) -> list[ThreadMessage
     return out
 
 
-def carried_result(sub: SubagentRecord) -> tuple[Any, dict[str, Any]]:
-    """Return (a copy of sub's result, {}), or (None, the truncation marker) when no reply can carry it."""
+_AWAIT_FIELDS = (
+    "subagent_id", "parent_run_id", "parent_thread_id", "child_thread_id", "root_thread_id", "parent_engine",
+    "parent_family", "target_engine", "target_family", "role", "depth", "status", "result", "error", "completed_at",
+)
+_NONE_WHEN_CUT = frozenset({"result", "error", "completed_at"})
 
-    if 0 < wire_size(sub.result) <= WIRE_BUDGET_BYTES - ENVELOPE_BYTES:
-        return copy.deepcopy(sub.result), {}
-    return None, {"truncated_fields": ["result"]}
+
+def await_reply(sub: SubagentRecord) -> dict[str, Any]:
+    """The subagent.await answer for a finished sub, cut until one frame can carry the whole of it.
+
+    A field no frame can carry goes first, then the largest ones, so a long role or error costs a small result
+    nothing. truncated_fields names what was cut: a cut result or error is None, a cut role or id is empty.
+    """
+
+    fields = {name: getattr(sub, name) for name in _AWAIT_FIELDS}
+    sizes = {name: wire_size(value) for name, value in fields.items()}
+    cut = {name for name, size in sizes.items() if not size}
+    while sum(sizes.values()) > WIRE_BUDGET_BYTES - ENVELOPE_BYTES:
+        largest = max(sizes, key=sizes.__getitem__)
+        cut.add(largest)
+        sizes[largest] = 0
+    for name in cut:
+        fields[name] = None if name in _NONE_WHEN_CUT else ""
+    if "result" not in cut:
+        fields["result"] = copy.deepcopy(sub.result)
+    marker = {"truncated_fields": [name for name in _AWAIT_FIELDS if name in cut]} if cut else {}
+    return {"code": "ok", **fields, **marker}
 
 
 def _fit_subagents(subs: Sequence[SubagentRecord], sizes: Sequence[int], left: int) -> list[dict[str, Any]]:
@@ -173,6 +208,76 @@ def status_reply(rec: SessionRecord, subs: Sequence[SubagentRecord]) -> dict[str
         "code": "ok", "session": session, "subagents": _fit_subagents(subs, sizes, budget - used),
         "subagents_truncated": True, "subagent_count": len(subs),
     }
+
+
+# -- what a Stop records ----------------------------------------------------------------------------
+def stop_confirmed(stopper: Callable[[SubagentRecord], Any] | None, sub: SubagentRecord) -> bool:
+    """Ask stopper to stop sub. True when nothing of it runs on; an error is unconfirmed, never stopped."""
+
+    if stopper is None:
+        return True
+    try:
+        verdict = stopper(sub)
+    except Exception:  # noqa: BLE001 - unconfirmed stop is pending, never stopped
+        return False
+    return not isinstance(verdict, Mapping) or verdict.get("code") in ("stopped", "ended", None)
+
+
+def begin_stop(store: SessionStore, thread_id: str) -> tuple[str, SessionRecord | None, object]:
+    """Flag thread_id as stopping, and its session too when it is a live session's root thread.
+
+    Returns (the root thread, its session as it was before, the session's identity). Ids can be used again once a
+    session is evicted; its agent table is made once per session, so that object tells it from a later one.
+    """
+
+    with store._lock:
+        root_tid = store.mark_thread_stopping(thread_id)
+        ses = store.get_session_by_thread(root_tid)
+        if ses is not None and thread_id == root_tid and ses.session_id not in store._terminal_sessions:
+            store.mark_session_status(ses.session_id, "stopping")
+        return root_tid, ses, store._thread_agents[root_tid]
+
+
+def mark_same_session(store: SessionStore, ses: SessionRecord, identity: object, status: str) -> None:
+    """Set ses's status, unless it was evicted: then its id is nobody's, or another session's."""
+
+    with store._lock:
+        if store._thread_agents.get(ses.thread_id) is identity:
+            store.mark_session_status(ses.session_id, status)
+
+
+def id_runs_another(store: SessionStore, ses: SessionRecord, identity: object) -> bool:
+    """True when ses was evicted and a later session under its id has runs, which a stopper told that id would stop."""
+
+    with store._lock:
+        now = store._sessions.get(ses.session_id)
+        return (now is not None and store._thread_agents.get(now.thread_id) is not identity
+                and bool(store._root_aliases.get(now.thread_id)))
+
+
+def settle_subagent_stop(
+    store: SessionStore, asked: SubagentRecord, confirmed: bool,
+) -> tuple[str | None, SubagentRecord | None]:
+    """Record the verdict a stopper gave about asked, a snapshot that may be stale by now.
+
+    Returns (the state the verdict left, or None when it changed nothing, None). A child whose run id was bound
+    after the snapshot was not what the stopper confirmed: (None, its record), to be asked about again, unless
+    its launch already recorded that the daemon's own Stop is pending, which then stands.
+    """
+
+    with store._lock:
+        now = store.get_subagent(asked.subagent_id)
+        if now is None:  # finished and evicted meanwhile
+            return None, None
+        if confirmed and now.completed_at is None and now.child_run_id != asked.child_run_id:
+            if now.status != "stopping":
+                return None, now
+            confirmed = False
+        if confirmed:
+            wanted, final = "stopped", store.complete_subagent(asked.subagent_id, status="stopped", error=None)
+        else:
+            wanted, final = "stopping", store.mark_subagent_stopping(asked.subagent_id)
+        return (wanted if final.status == wanted else None), None
 
 
 # -- terminal session retention (the caller holds the store's lock) ---------------------------------

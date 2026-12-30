@@ -6,8 +6,10 @@ tree. When it left any held directory unchecked, a clean exit runs one full ``ve
 close and raises if a directory moved, so nothing read under the guard is accepted without that check.
 """
 
+import errno
 import functools
 import os
+import stat
 import threading
 from contextlib import AbstractContextManager
 
@@ -15,6 +17,40 @@ from contextlib import AbstractContextManager
 def _win_handle_supported() -> bool:
     import ctypes
     return os.name == "nt" and hasattr(ctypes, "WinDLL")
+
+
+def plain_path(info, path) -> bool:
+    """True when ``path``, whose ``lstat`` is ``info``, is no link, junction or other reparse point."""
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    return not os.path.islink(path) and not (isjunction is not None and isjunction(path))
+
+
+def identity(path):
+    """The device and inode of what ``path`` names now, or ``None`` when it names nothing."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def same_file(path, expected) -> None:
+    """Raise ``OSError`` unless ``path`` still names the file whose ``identity`` was ``expected``."""
+    found = identity(path)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "the file is gone", path)
+    if found != expected:
+        raise OSError(errno.ESTALE, "another file took its place", path)
+
+
+def discard(path) -> None:
+    """Unlink ``path``. Windows refuses a read-only file, so that is cleared first; the caller puts it back."""
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if not mode & stat.S_IWRITE:
+        os.chmod(path, mode | stat.S_IWRITE)
+    os.remove(path)
 
 
 def _child_prefix(prefix: str) -> str:
@@ -99,6 +135,14 @@ class PathGuard(AbstractContextManager):
             self.paths.pop(path, None)
             api.CloseHandle(handle)
             raise
+
+    def unpin(self, path):
+        """Let go of one held directory, so that a rollback can remove it. Its ancestors stay held."""
+        with self._lock:
+            handle = self.handles.pop(path, None)
+            if handle is not None:
+                self._by_final.pop(self.paths.pop(path), None)
+                _api().CloseHandle(handle)
 
     def verify(self):
         if not self.enabled:

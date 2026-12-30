@@ -126,7 +126,8 @@ def _hex(value, pattern: re.Pattern, what: str) -> str:
 
 
 def _ttl_ms(ttl_s) -> int:
-    if type(ttl_s) not in (int, float) or not math.isfinite(ttl_s) or not 0 < ttl_s <= MAX_TTL_S:
+    # Compared, never converted: NaN and inf fail the range, and an int too large for a float does not raise.
+    if (type(ttl_s) is not int and type(ttl_s) is not float) or not 0 < ttl_s <= MAX_TTL_S:
         raise BrokerRefused("bad_ttl", f"ttl_s is a finite number above 0 and at most {MAX_TTL_S}")
     ttl_ms = int(round(ttl_s * 1000))
     if ttl_ms < 1:
@@ -261,7 +262,9 @@ class CapabilityBroker:
 
     def _now_ms(self) -> int:
         now = self._clock()
-        if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
+        # In range before it is multiplied: a time past U64 milliseconds could overflow, or sign a grant that
+        # ``check`` refuses. NaN, inf and an int too large for a float are out of range without a conversion.
+        if (type(now) is not int and type(now) is not float) or not 0 <= now <= U64 // 1000:
             raise BrokerRefused("bad_clock", "the clock gave no finite time")
         return math.floor(now * 1000)
 

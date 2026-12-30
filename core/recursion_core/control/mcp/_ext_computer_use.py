@@ -253,6 +253,16 @@ class ComputerUseBridge:
         }
 
     def _check_breaker(self, params: Mapping[str, Any], effect: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        # The call and its effect may each name a run: neither name hides the other, and a name that
+        # is present but is not an exact non-empty str is refused, breaker or not, never read as absent.
+        runs: list[str | None] = []
+        conns: list[str | None] = []
+        for source in (params, {} if effect is None else effect):
+            run_id, conn = source.get("run_id"), source.get("connection")
+            if "run_id" in source and (type(run_id) is not str or not run_id):
+                return _invalid_answer("run_id_invalid", "run_id must be a non-empty string")
+            runs.append(run_id)
+            conns.append(conn if type(conn) is str and conn else None)
         with self._lock:
             breaker, default_conn = self._breaker, self._connection
         if breaker is None:
@@ -260,16 +270,15 @@ class ComputerUseBridge:
         try:
             if breaker.tripped(default_conn):
                 return _scope_deny("connection_tripped", f"connection {default_conn} is tripped")
-            run_id, conn = params.get("run_id"), params.get("connection")
-            if effect is not None:
-                if effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
-                    return _scope_deny("effect_plugin_mismatch", "effect plugin_id must match recursion.computer_use")
-                run_id, conn = effect.get("run_id"), effect.get("connection")
-            eff_conn = conn if type(conn) is str and conn else default_conn
-            if type(run_id) is str and run_id:
-                breaker.check(run_id, eff_conn, COMPUTER_USE_PLUGIN_ID)
-            elif eff_conn != default_conn and breaker.tripped(eff_conn):
-                return _scope_deny("connection_tripped", f"connection {eff_conn} is tripped")
+            if effect is not None and effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
+                return _scope_deny("effect_plugin_mismatch", "effect plugin_id must match recursion.computer_use")
+            call_conn = conns[0] or conns[1] or default_conn
+            effect_conn = conns[1] or (default_conn if runs[1] else call_conn)
+            for run_id, conn in dict.fromkeys(((runs[0], call_conn), (runs[1] or runs[0], effect_conn))):
+                if run_id is not None:
+                    breaker.check(run_id, conn, COMPUTER_USE_PLUGIN_ID)
+                elif conn != default_conn and breaker.tripped(conn):
+                    return _scope_deny("connection_tripped", f"connection {conn} is tripped")
         except SecurityRefused as exc:
             return _scope_deny(exc.code, exc.detail)
         return None

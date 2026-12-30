@@ -83,7 +83,7 @@ def parse_capabilities(raw: Any) -> tuple[frozenset[str] | None, str | None]:
         if text.startswith("["):
             try:
                 parsed = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):  # nesting past the JSON reader's depth is invalid too
                 return None, "capabilities JSON array is invalid"
             if type(parsed) is not list or any(type(item) is not str for item in parsed):
                 return None, "capabilities JSON array must hold strings"
@@ -609,14 +609,8 @@ class PluginToolRegistry:
 
     @staticmethod
     def _deny(reason: str, detail: str = "") -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "code": "scope_refused",
-            "reason": reason,
-            "errors": ext_errors("plugin_refused", reason),
-        }
-        if detail:
-            out["detail"] = detail
-        return out
+        out = {"code": "scope_refused", "reason": reason, "errors": ext_errors("plugin_refused", reason)}
+        return {**out, "detail": detail} if detail else out
 
     def _check_live_host_permissions(self, entry: RegisteredPluginTool) -> dict[str, Any] | None:
         if not entry.host_managed:
@@ -641,6 +635,16 @@ class PluginToolRegistry:
     def _check_breaker(
         self, entry: RegisteredPluginTool, params: Mapping[str, Any], effect: Mapping[str, Any] | None,
     ) -> dict[str, Any] | None:
+        # The call and its effect may each name a run: neither name hides the other, and a name that is present
+        # but is not an exact non-empty str is refused, with or without a breaker, never read as absent.
+        runs: list[str | None] = []
+        conns: list[str | None] = []
+        for source in (params, {} if effect is None else effect):
+            run_id, conn = source.get("run_id"), source.get("connection")
+            if "run_id" in source and (type(run_id) is not str or not run_id):
+                return {"code": "request_invalid", "reason": "run_id_invalid", "detail": "run_id must be a non-empty string"}
+            runs.append(run_id)
+            conns.append(conn if type(conn) is str and conn else None)
         breaker = self._breaker
         if breaker is None:
             return None
@@ -648,16 +652,15 @@ class PluginToolRegistry:
             # Always check the tool's own bound connection so omitting connection never skips a trip.
             if breaker.tripped(entry.connection):
                 return self._deny("connection_tripped", f"connection {entry.connection} is tripped")
-            run_id, connection = params.get("run_id"), params.get("connection")
-            if effect is not None:
-                if effect.get("plugin_id") != entry.plugin_id:
-                    return self._deny("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
-                run_id, connection = effect.get("run_id"), effect.get("connection")
-            eff_conn = connection if type(connection) is str and connection else entry.connection
-            if type(run_id) is str and run_id:
-                breaker.check(run_id, eff_conn, entry.plugin_id)
-            elif eff_conn != entry.connection and breaker.tripped(eff_conn):
-                return self._deny("connection_tripped", f"connection {eff_conn} is tripped")
+            if effect is not None and effect.get("plugin_id") != entry.plugin_id:
+                return self._deny("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
+            call_conn = conns[0] or conns[1] or entry.connection
+            effect_conn = conns[1] or (entry.connection if runs[1] else call_conn)
+            for run_id, conn in dict.fromkeys(((runs[0], call_conn), (runs[1] or runs[0], effect_conn))):
+                if run_id is not None:
+                    breaker.check(run_id, conn, entry.plugin_id)
+                elif conn != entry.connection and breaker.tripped(conn):
+                    return self._deny("connection_tripped", f"connection {conn} is tripped")
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
         return None
@@ -706,10 +709,7 @@ class PluginToolRegistry:
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
         if self._refuse_if_gil_enabled("on_plugin_call"):
-            return self._deny(
-                "core_poisoned_gil_enabled",
-                "plugin execution requires free-threaded Python (-X gil=0)",
-            )
+            return self._deny("core_poisoned_gil_enabled", "plugin execution requires free-threaded Python (-X gil=0)")
 
         entry: RegisteredPluginTool | None = None
         mcp_name, plugin_id, tool_name = params.get("mcp_name"), params.get("plugin_id"), params.get("tool_name")
@@ -772,10 +772,7 @@ class PluginToolRegistry:
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
         if self._refuse_if_gil_enabled("on_plugin_call"):
-            return self._deny(
-                "core_poisoned_gil_enabled",
-                "plugin execution requires free-threaded Python (-X gil=0)",
-            )
+            return self._deny("core_poisoned_gil_enabled", "plugin execution requires free-threaded Python (-X gil=0)")
 
         try:
             encoded_str = _RESULT_ENCODER.encode(raw_result)

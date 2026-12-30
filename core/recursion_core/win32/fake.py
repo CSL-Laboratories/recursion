@@ -41,6 +41,15 @@ from recursion_core.win32.paths import (
 _TREE_LOCK = threading.RLock()
 
 
+def _upcase(name: str) -> str:
+    """The key of a name: one character upcased to one, where the pair maps back, close to the table of Windows.
+
+    ``str.casefold`` would make one name of ``ss`` and U+00DF, or of ``k`` and U+212A, which are two on NTFS.
+    """
+
+    return "".join(up if len(up := ch.upper()) == 1 and up.lower() == ch else ch for ch in name)
+
+
 class _Object:
     def __init__(self, is_dir: bool, is_reparse: bool, owner: str | None, dacl: str | None,
                  links: int = 1, local: bool = True) -> None:
@@ -62,8 +71,8 @@ class _Object:
     def child(self, name: str) -> _Object | None:
         """The child of that name, compared without case as Windows names are."""
 
-        folded = name.casefold()
-        return next((obj for key, obj in self.children.items() if key.casefold() == folded), None)
+        wanted = _upcase(name)
+        return next((obj for key, obj in self.children.items() if _upcase(key) == wanted), None)
 
 
 class RecordingFake:
@@ -115,15 +124,21 @@ class RecordingFake:
             self._attach(path, _Object(is_dir, is_reparse, owner, dacl, links, local))
 
     def move(self, path: str, to: str) -> None:
-        """Rename the object at ``path`` to ``to``; handles already open on it stay bound to it."""
+        """Rename the object at ``path`` to ``to``; handles already open on it stay bound to it.
+
+        A refused move leaves both objects where they were: the names and the locks are checked first.
+        """
 
         with _TREE_LOCK:
             parent, name = self._parent(path)
-            key = next(key for key in parent.children if key.casefold() == name.casefold())
-            obj = parent.children[key]
-            if obj.exclusive:
+            obj = parent.child(name)
+            if obj is None:
+                raise FileNotFoundError(path)
+            folder, target = self._parent(to)
+            replaced = folder.child(target)
+            if obj.exclusive or (replaced is not None and replaced.exclusive):
                 raise SharingViolation(path)
-            del parent.children[key]
+            del parent.children[next(key for key, child in parent.children.items() if child is obj)]
             self._attach(to, obj)
 
     def open_handles(self) -> list[str]:
@@ -254,7 +269,7 @@ class RecordingFake:
             self.tree[root] = obj
             return
         parent, name = self._parent(path)
-        for key in [key for key in parent.children if key.casefold() == name.casefold()]:
+        for key in [key for key in parent.children if _upcase(key) == _upcase(name)]:
             del parent.children[key]
         parent.children[name] = obj
 

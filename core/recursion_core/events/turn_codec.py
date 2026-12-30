@@ -107,10 +107,24 @@ def _check_at(text) -> None:
         raise TurnFrameError('at_not_a_time')
 
 
-def _check_value(value, depth: int) -> None:
+def _charge(budget: list, cost: int) -> None:
+    budget[0] -= cost
+    if budget[0] < 0:
+        raise TurnFrameError('frame_too_large')
+
+
+def _check_value(value, depth: int, budget: list) -> None:
+    """``budget`` holds the canonical bytes the values of one record may still need, counted at least one for each
+    value and each character. A small graph of shared containers is refused before it is written out. Each value is
+    charged as it is visited: a container subclass may yield, here and to the encoder, more than it stores."""
     if depth > MAX_DEPTH:
         raise TurnFrameError('value_too_deep')
-    if value is None or isinstance(value, (bool, str)):
+    _charge(budget, 1)
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, str):
+        if depth > 1:                   # a field's own text may become a side-blob, outside the frame
+            _charge(budget, str.__len__(value))
         return
     if isinstance(value, int):
         if not -MAX_SEQ - 1 <= value <= MAX_SEQ:
@@ -124,11 +138,12 @@ def _check_value(value, depth: int) -> None:
         for key, inner in value.items():
             if not isinstance(key, str):
                 raise TurnFrameError('key_not_text')
-            _check_value(inner, depth + 1)
+            _charge(budget, str.__len__(key))
+            _check_value(inner, depth + 1, budget)
         return
     if isinstance(value, list):
         for inner in value:
-            _check_value(inner, depth + 1)
+            _check_value(inner, depth + 1, budget)
         return
     raise TurnFrameError('not_a_json_value')
 
@@ -174,8 +189,9 @@ def validate_record(record) -> None:
             raise TurnFrameError('field_name_invalid')
     if set(payload) & set(refs):
         raise TurnFrameError('field_inline_and_ref')
+    budget = [MAX_LENGTH]
     for value in payload.values():
-        _check_value(value, 1)
+        _check_value(value, 1, budget)
     for ref in refs.values():
         _check_ref(ref)
 
@@ -239,16 +255,33 @@ def _lz4_frame_decompress(body: bytes, length: int) -> bytes:
     return _lz4_native.decompress_frame_lz4(body, length)
 
 
-def encode_frame(record, prev_digest: bytes, codec: int = CODEC_ZLIB) -> bytes:
-    """The TBW1 frame of ``record`` chained to the frame whose digest is ``prev_digest``."""
+def _checked_record(data: bytes) -> dict:
+    record = _strict_loads(data)
     validate_record(record)
-    if not isinstance(prev_digest, bytes) or len(prev_digest) != 32:
+    if canonical(record) != data:
+        raise TurnFrameError('not_canonical')
+    return record
+
+
+def encode_frame(record, prev_digest: bytes, codec: int = CODEC_ZLIB) -> bytes:
+    """The TBW1 frame of ``record`` chained to the frame whose digest is ``prev_digest``.
+
+    The checks that count are made on the written bytes, as ``decode_frame`` makes them: a subclass that answers
+    a check one way and is written another, a surrogate pair that joins into a second copy of a key, or a record
+    changed by another thread is refused here, not when the kept frame is read back."""
+    validate_record(record)
+    if type(prev_digest) is not bytes or len(prev_digest) != 32:
         raise TurnFrameError('prev_digest_invalid')
-    if (record['seq'] == 1) != (prev_digest == GENESIS):
-        raise TurnFrameError('genesis_mismatch')
-    data = canonical(record)
+    if type(codec) is not int:
+        raise TurnFrameError('codec_unknown')
+    try:
+        data = canonical(record)
+    except (TypeError, ValueError, RecursionError, RuntimeError):
+        raise TurnFrameError('not_a_json_value') from None
     if len(data) > MAX_LENGTH:
         raise TurnFrameError('frame_too_large')
+    if (_checked_record(data)['seq'] == 1) != (prev_digest == GENESIS):
+        raise TurnFrameError('genesis_mismatch')
     if codec == CODEC_ZLIB:
         body = zlib.compress(data, 6)
     elif codec == CODEC_LZ4:
@@ -277,7 +310,11 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
     """The record of a frame that is whole, checksummed, canonical and chained to ``expected_prev``."""
     if not isinstance(frame, (bytes, bytearray, memoryview)):
         raise TurnFrameError('frame_not_bytes')
-    frame = bytes(frame)
+    if type(frame) is not bytes:        # the buffer itself, which frame_digest reads, not a subclass's __bytes__
+        try:
+            frame = memoryview(frame).tobytes()
+        except ValueError:              # a released view
+            raise TurnFrameError('frame_not_bytes') from None
     if len(frame) < HEADER_SIZE:
         raise TurnFrameError('frame_truncated')
     magic, codec, length, crc, prev = _HEADER.unpack_from(frame)
@@ -285,6 +322,8 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
         raise TurnFrameError('frame_magic')
     if length > MAX_LENGTH:
         raise TurnFrameError('frame_too_large')
+    if type(expected_prev) is not bytes:
+        raise TurnFrameError('predecessor_mismatch')
     if prev != expected_prev:
         raise TurnFrameError('predecessor_mismatch')
     data = _decompress(codec, frame[HEADER_SIZE:], length)
@@ -292,10 +331,7 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
         raise TurnFrameError('frame_length_mismatch')
     if zlib.crc32(data) != crc:
         raise TurnFrameError('crc_mismatch')
-    record = _strict_loads(data)
-    validate_record(record)
-    if canonical(record) != data:
-        raise TurnFrameError('not_canonical')
+    record = _checked_record(data)
     if (record['seq'] == 1) != (prev == GENESIS):
         raise TurnFrameError('genesis_mismatch')
     return record

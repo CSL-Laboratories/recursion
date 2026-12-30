@@ -263,6 +263,41 @@ class InstallFlagTests(unittest.TestCase):
             f"grep -ri --ind x . ; pip install {PIN}", f'pip install --prefix "./build -final/" {PIN}',
             f"pip install -- {PIN}", f"PIP_PRE='0' pip install {PIN}", f"py -3.14 -m pip install {PIN}")
 
+    def test_uvx_index_find_links_and_constraint_options_are_refused(self):
+        self.assert_refused(*(f"{tool} {flag} {PIN}" for tool in ("uvx", "UVX.exe", "/opt/uv/uvx", "uv tool run")
+                              for flag in ("-i x", "-ix", "-f ./w", "-c pins.txt", "-cpins.txt", "-qi x", "-qc pins.txt",
+                                           "--index-url x", "--constraints pins.txt")))
+        self.assert_refused(f"uvx --from {PIN} -i x tool", f"uvx -q --python 3.14 -c pins.txt {PIN}",
+                            f"sudo -u ci uvx -i x {PIN}", f"env -S 'uvx -c pins.txt' {PIN}", f"uv run uvx -f ./w {PIN}",
+                            f"echo ready && uvx -i x {PIN}")
+
+    def test_an_installer_started_by_uvx_or_by_uv_as_a_module_is_checked(self):
+        for start in ("uvx", "uvx --", "uvx -qp 3.14", "uvx --lfs", "uvx --no-index", "uvx --from pip", "uv run --only-dev",
+                      "python -m uv run", "python -m uv run --", "python -Im uv tool run --", "py -muv run -- uvx"):
+            for pip in ("pip", "pip@25.0", "'pip==25.0'", "python -m pip", "uv pip"):
+                self.assert_refused(*(f"{start} {pip} install {flag} {PIN}" for flag in ("-i x", "-f ./w", "-c pins.txt")))
+                self.assert_accepted(f"{start} {pip} install -U {PIN}")
+
+    def test_constraint_files_are_refused_in_every_spelling(self):
+        for tool in ("pip install", "python -m pip install", "uv pip install", "uv tool install", "uv add"):
+            self.assert_refused(*(f"{tool} {flag} {PIN}" for flag in (
+                "-c pins.txt", "-cpins.txt", "-qc pins.txt", "-qqcpins.txt", "-Uc pins.txt", '-""c pins.txt', "-\\c pins.txt")))
+        for end in range(len("--c"), len("--constraints") + 1):
+            option = "--constraints"[:end]
+            self.assert_refused(f"pip install {option} pins.txt {PIN}", f"pip install {option.upper()}=pins.txt {PIN}")
+        self.assert_refused(f"xargs pip install --constr pins.txt {PIN}")
+        for name in ("PIP_CONSTRAINT", "UV_CONSTRAINT"):
+            self.assert_refused(f"{name}=pins.txt pip install {PIN}", f"export {name}='pins.txt'; uv pip install {PIN}",
+                                f"env {name}=pins.txt uvx {PIN}", f"$env:{name} = 'pins.txt'; pip install {PIN}")
+
+    def test_c_options_that_name_no_constraint_file_pass(self):
+        self.assert_accepted(
+            f"uvx {PIN}", f"uvx --from {PIN} tool -i", f"uvx --python 3.14 {PIN} -c settings.toml", f"uvx -- {PIN} -f -i -c",
+            f"pip install {PIN} && python -c 'print(1)'", f"pip install {PIN} && uv run python -c 'print(1)'",
+            f"pip install {PIN} && python -m uv run python -c 1", f"pip install {PIN} && python -m uv run -- pytest -f -c a",
+            f"pip install -C a=b --config-settings a=b --compile --cache-dir ./c {PIN}", f"uv pip install -pcpython3.12 {PIN}",
+            f"pip install --prefix ./my--constraint-dir {PIN}", f"bash -c 'pip install {PIN}' ; pip install {PIN}")
+
     def test_other_manifest_fields_are_checked_as_well(self):
         for fields in ({"publisher": 'Example --p""re'}, {"actuator_entitlements": {"k": ["pip install --ind x"]}}):
             with self.assertRaises(prep.SigningPrepError) as caught:
@@ -272,7 +307,8 @@ class InstallFlagTests(unittest.TestCase):
 
     def test_long_input_stays_fast(self):
         for text in (f"pip install --prefix {'./a' * 20000} {PIN}", f"pip install {'-q ' * 20000}{PIN}",
-                     "echo " + '\\"a b\\" ' * 5000 + "; pip install " + PIN):
+                     "echo " + '\\"a b\\" ' * 5000 + "; pip install " + PIN,
+                     *(chain * 5000 + PIN for chain in ("uvx ", "python -m uv run ", "python -m uv run -- "))):
             started = time.monotonic()
             prep._check_pre_flag(text)
             self.assertLess(time.monotonic() - started, 5)

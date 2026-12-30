@@ -215,21 +215,23 @@ _PEP440 = re.compile(
 )
 _PRE_FLAG = re.compile(
     r"(?<![\w-])(?:--(?:pre(?:release)?|extra-index(?:-u(?:rl?)?)?|index(?:-u(?:rl?)?)?"
-    r"|default-index|find-links?|config-file)(?![\w-])"
+    r"|default-index|find-links?|config-file|cons(?:t(?:r(?:a(?:i(?:n(?:ts?)?)?)?)?)?)?)(?![\w-])"
     r"|PIP_PRE\s*=\s*(?!['\"]?(?:0|false|no|off)['\"]?(?:\s|$))\S+"
     r"|UV_PRERELEASE\s*=\s*(?!['\"]?disallow['\"]?(?:\s|$))\S+"
-    r"|(?:PIP_(?:(?:EXTRA_)?INDEX_URL|FIND_LINKS|CONFIG_FILE)"
-    r"|UV_(?:DEFAULT_INDEX|(?:EXTRA_)?INDEX(?:_URL)?|FIND_LINKS|CONFIG_FILE))\s*=)",
+    r"|(?:PIP_(?:(?:EXTRA_)?INDEX_URL|FIND_LINKS|CONFIG_FILE|CONSTRAINT)"
+    r"|UV_(?:DEFAULT_INDEX|(?:EXTRA_)?INDEX(?:_URL)?|FIND_LINKS|CONFIG_FILE|CONSTRAINT))\s*=)",
     re.I,
 )
 _PIP_CMD = re.compile(r"(?:pip(?:\d+(?:\.\d+)*)?|uv)(?:\.exe)?", re.ASCII | re.IGNORECASE)
 _PY_CMD = re.compile(r"(?:pyw?|python(?:\d+(?:\.\d+)*)?(?:t?w?|wt)?(?:-(?:32|64|arm64))?(?:_d)?)(?:\.exe)?", re.ASCII | re.IGNORECASE)
 _PY_MODULE = re.compile(r"-[bBdEhiIOPqRsSuvVx]*m(.*)", re.DOTALL)  # -m, or a cluster such as -Im
-_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
+_ENV_ASSIGN = re.compile(r"(?!(?:pip\d*|uv)==)[a-z_][a-z0-9_]*=", re.ASCII | re.IGNORECASE)  # not uvx pip==25.0
 _SHELL_PREFIX = frozenset({"if", "then", "elif", "else", "do", "while", "until", "coproc", "!", "{"})
 # pip accepts any unambiguous prefix of a long option, and an ambiguous one is refused with it.
 _BANNED_LONG = ("--prerelease", "--extra-index-url", "--index-url", "--pypi-url", "--default-index",
-                "--find-links", "--requirements", "--config-file")
+                "--find-links", "--requirements", "--config-file", "--constraints")
+_SHORT_C = re.compile(r"-[^-CPbptw]*c")  # -c, or a cluster that reaches it before an option that takes a value
+_VALUE_CLUSTER = re.compile(r"-[Umnqsv]+[CPbpw]")  # such as -qp, whose value is the next token
 _ESCAPED_OPT = re.compile(r"[\\^$]*-")
 _WRAP_OPTS = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
@@ -291,23 +293,25 @@ _UV_BOOL_OPTS = frozenset(
     "--managed-python --no-managed-python --no-python-downloads --exact --active "
     "--no-editable --no-default-groups --no-workspace --gui-script --no-env-file "
     "--no-progress --preview --no-preview --no-installer-metadata --compile-bytecode "
-    "--no-compile-bytecode --no-sources --no-build -n -s --script -m --module -h -V".split()
+    "--no-compile-bytecode --no-sources --no-build -n -s --script -m --module -h -V "
+    "--lfs --no-index --no-binary --only-dev --system-certs --help --version".split()
 )
 
 
 def _uv_opt_step(cmd: Sequence[str], pos: int) -> int:
     tok = cmd[pos]
-    if "=" in tok or tok in _UV_BOOL_OPTS or (not tok.startswith("--") and len(tok) > 2):
+    if "=" in tok or tok in _UV_BOOL_OPTS or (
+            not tok.startswith("--") and len(tok) > 2 and not _VALUE_CLUSTER.fullmatch(tok)):
         return pos + 1
     return pos + 2 if pos + 1 < len(cmd) and not cmd[pos + 1].startswith("-") else pos + 1
 
 
-def _banned_opt(tok: str) -> bool:
-    """Match a prefix of a banned long option, or a short cluster that holds -i, -f or -r."""
+def _banned_opt(tok: str, short_c: bool = True) -> bool:
+    """Match a prefix of a banned long option, or a short cluster that holds -i, -f, -r or -c."""
     if tok.startswith("--"):
         name = tok.split("=", 1)[0].lower()
         return len(name) > 2 and any(opt.startswith(name) for opt in _BANNED_LONG)
-    return tok.startswith("-") and any(ch in tok for ch in "ifr")
+    return tok.startswith("-") and (any(ch in tok for ch in "ifr") or short_c and _SHORT_C.match(tok) is not None)
 
 
 def _env_split_has_short_flag(val: str, tail: Sequence[str], depth: int) -> bool:
@@ -352,56 +356,45 @@ def _skip_wrapper(cmd: Sequence[str], idx: int, depth: int) -> tuple[int, bool]:
 
 def _cmd_has_installer_short_flag(cmd: Sequence[str], depth: int = 0) -> bool:
     cmd = [re.sub(r"[\\^$]", "", tok) if _ESCAPED_OPT.match(tok) else tok for tok in cmd]
-    idx = 0
+    idx, swept = 0, False
+    until_dashes = lambda at: cmd[at:[*cmd, "--"].index("--", at)]
     while idx < len(cmd):
         idx, flagged = _skip_wrapper(cmd, idx, depth)
-        if flagged:
-            return True
-        if idx >= len(cmd):
-            return False
-        leaf = cmd[idx].rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if flagged: return True
+        if idx >= len(cmd): return False
+        # Drop the version that uvx accepts on a tool name, as in pip@25.0 or pip==25.0.
+        leaf = re.split(r"[\s@=<>~!\[]", cmd[idx].rsplit("/", 1)[-1].rsplit("\\", 1)[-1])[0]
         base = leaf.lower().removesuffix(".exe")
-        args_start = -1
-        if base == "uv":
-            j = idx + 1
-            while j < len(cmd) and cmd[j].startswith("-"):
-                if cmd[j] == "--": return False
-                if _banned_opt(cmd[j]): return True
-                j = _uv_opt_step(cmd, j)
-            if j >= len(cmd): return False
-            sub, k = cmd[j].lower(), j + 1
-            if sub == "tool" and k < len(cmd) and cmd[k].lower() == "run": sub, k = "run", k + 1
-            if sub == "run":
-                while k < len(cmd):
-                    tok = cmd[k]
-                    if tok == "--": idx = k + 1; break
-                    if _banned_opt(tok): return True
-                    if tok.startswith("-"): k = _uv_opt_step(cmd, k); continue
-                    idx = k; break
-                else:
-                    return False
-                continue
-            args_start = k
+        if base in ("uv", "uvx"):
+            sub, k = "run", idx + 1  # uvx is "uv tool run"
+            if base == "uv":
+                while k < len(cmd) and cmd[k].startswith("-"):
+                    if cmd[k] == "--": return False
+                    if _banned_opt(cmd[k]): return True
+                    k = _uv_opt_step(cmd, k)
+                if k >= len(cmd): return False
+                sub, k = cmd[k].lower(), k + 1
+                if sub == "tool" and k < len(cmd) and cmd[k].lower() == "run": sub, k = "run", k + 1
+            if sub != "run": return any(map(_banned_opt, until_dashes(k)))
+            while k < len(cmd) and cmd[k].startswith("-") and cmd[k] != "--":
+                if _banned_opt(cmd[k]): return True
+                k = _uv_opt_step(cmd, k)
+            idx = k + (cmd[k:k + 1] == ["--"])
         elif _PIP_CMD.fullmatch(leaf):
-            args_start = idx + 1
+            return any(map(_banned_opt, until_dashes(idx + 1)))
         elif _PY_CMD.fullmatch(leaf):
-            j = idx + 1
-            while j < len(cmd):
-                tok = cmd[j]
-                if module := _PY_MODULE.fullmatch(tok):
-                    at = j if module[1] else j + 1
-                    if _PIP_CMD.fullmatch(module[1] or "".join(cmd[at:at + 1])): args_start = at + 1
-                    break
-                if tok.startswith("-"):
-                    j += 2 if tok in ("-X", "-W", "-c") and j + 1 < len(cmd) else 1
-                    continue
-                break
-        if args_start < 0:
+            j, module = idx + 1, None
+            while j < len(cmd) and not (module := _PY_MODULE.fullmatch(cmd[j])) and cmd[j].startswith("-"):
+                j += 2 if cmd[j] in ("-X", "-W", "-c") else 1
+            if not module: return False
+            if module[1]: cmd[j] = module[1]
+            idx = j if module[1] else j + 1
+            if not _PIP_CMD.fullmatch("".join(cmd[idx:idx + 1])): return False
+            # Read the module as its own command next, so that a -c of a child such as python passes here.
+            if not swept and any(_banned_opt(tok, False) for tok in until_dashes(idx + 1)): return True
+            swept = True
+        else:
             return False
-        for tok in cmd[args_start:]:
-            if tok == "--": break
-            if _banned_opt(tok): return True
-        return False
     return False
 
 

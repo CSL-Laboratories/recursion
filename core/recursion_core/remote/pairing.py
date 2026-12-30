@@ -57,7 +57,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from .rights import METHOD_RIGHTS, RIGHTS, RightsRefused, key_rights
+from recursion_core.remote.rights import METHOD_RIGHTS, RIGHTS, RightsRefused, key_rights
 
 # Settled pairing values of csl-research record 20261115-csl238-harness-dr-09-phone-pairing-01.
 # One block, and the only place these numbers are named. A pairing lasts at most 30 days, and
@@ -149,10 +149,12 @@ def split_grant(scopes: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]
 
 
 def finite_number(value: object) -> bool:
-    """True for an int or a float (never a bool) that is finite as a float; never raises.
+    """True for an int or a float that is finite as a float; never raises.
 
-    An int too large for a float (``10**400``) makes ``math.isfinite`` raise ``OverflowError``: it is not one."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    The type is compared by identity: a bool, a ``Decimal``, a subclass or a look-alike (``__class__``, a
+    metaclass ``__eq__``) is not one, and none of its own code runs. An int too large for a float
+    (``10**400``) makes ``math.isfinite`` raise ``OverflowError``: it is not one."""
+    if type(value) is not int and type(value) is not float:
         return False
     try:
         return math.isfinite(value)

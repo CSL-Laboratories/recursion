@@ -98,14 +98,15 @@ from recursion_core.control_transport.unix import UnixControlClient, refuse_remo
 from recursion_core.hostos import RuntimeDirRefused
 from recursion_core.shown_address import shown_address
 
-from .codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER, RELAY_OP_PREFIX,
-                    RELAY_VERSION, UNAVAILABLE, Message, RefusedFrame, ascii_text, copyable_id, daemon_reply, fitted,
-                    frame_refusal, read_message, relay_error, relay_error_of, write_message)
-from .codec import HELLO_MAX_FRAME_BYTES
-from .pairing import DEVICE_SCOPES, PairingRefused, device_scopes
+from recursion_core.remote.codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER,
+                                         RELAY_OP_PREFIX, RELAY_VERSION, UNAVAILABLE, Message, RefusedFrame,
+                                         ascii_text, copyable_id, daemon_reply, fitted, frame_refusal, read_message,
+                                         relay_error, relay_error_of, write_message)
+from recursion_core.remote.codec import HELLO_MAX_FRAME_BYTES
+from recursion_core.remote.pairing import DEVICE_SCOPES, PairingRefused, device_scopes
 from recursion_core.remote.relay_store import (KeyWindow, RefusalRecord, RelayStateRefused, relay_folder,
                                                window_time)
-from .rights import NEEDS_ALL, key_rights, needs
+from recursion_core.remote.rights import NEEDS_ALL, key_rights, needs
 
 # What the client asks sshd to run; under a forced command it arrives as SSH_ORIGINAL_COMMAND.
 RELAY_COMMAND = "recursiond relay"

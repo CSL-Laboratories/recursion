@@ -11,6 +11,7 @@ import json
 import math
 import os
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +25,44 @@ HUGE = 10 ** 400  # an int that no float holds: float() and math.isfinite() rais
 NOT_FINITE = (math.nan, math.inf, -math.inf, HUGE, -HUGE)
 BAD_TIMES = NOT_FINITE + (True, None, "1000")
 FAR = 1e12
+
+
+class _EqualToAll(type):
+    """A metaclass whose classes equal every type, so ``type(value) in (int, float)`` is true of them."""
+
+    def __eq__(cls, other: object) -> bool:
+        return True
+
+    __hash__ = type.__hash__
+
+
+class Spoof(metaclass=_EqualToAll):
+    """Passes for the float 1000.0 in ``==``, ``isinstance`` and ``math.isfinite``, and is past no deadline."""
+
+    __class__ = float  # type: ignore[assignment]
+    __hash__ = object.__hash__
+
+    def __float__(self) -> float:
+        return 1000.0
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        return False
+
+    def __lt__(self, other: object) -> bool:
+        return False
+
+    __le__ = __gt__ = __ge__ = __lt__
+
+
+class SubFloat(float):
+    """A float by inheritance only: its comparisons could be its own."""
+
+
+NOT_EXACT = (Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN"), Decimal("sNaN"), Decimal("10"), Spoof(),
+             SubFloat(1000.0))
 
 
 class Refusals(unittest.TestCase):
@@ -207,6 +246,58 @@ class DeviceBookTests(Refusals):
                 self.assertEqual(book.connect("dev_other", "c1").code, "connection_exists")
                 self.clock.now = 5030.0
                 self.assertTrue(book.connect("dev_other", "c1").ok)
+
+    def test_a_keep_is_an_exact_int_or_float_before_it_is_compared(self) -> None:
+        for bad in NOT_EXACT + (SubFloat("inf"), True, False):
+            with self.subTest(kind=type(bad).__name__, text=str(bad)[:9]):
+                self.refused("setting_invalid", DeviceBook, revoked_connection_keep_s=bad)
+        self.assertEqual(DeviceBook(revoked_connection_keep_s=float("inf")).revoked_connection_keep_s, math.inf)
+
+    def test_every_bad_clock_lists_a_device_as_expired(self) -> None:
+        book = DeviceBook(clock=self.clock)
+        book.add(self.grant(), expires_at=FAR)
+        for now in BAD_TIMES + (False,) + NOT_EXACT:
+            with self.subTest(kind=type(now).__name__, text=str(now)[:9]):
+                self.clock.now = now
+                self.assertEqual([row["state"] for row in book.list()], ["expired"])
+        self.clock.now = 1001.0
+        self.assertEqual([row["state"] for row in book.list()], ["active"])
+
+    def test_every_bad_clock_admits_nothing(self) -> None:
+        book = DeviceBook(clock=self.clock)
+        book.add(self.grant(), expires_at=FAR)
+        self.assertTrue(book.connect("dev_phone", "c1").ok)
+        before = book._devices["dev_phone"]
+        calls = {"admit": lambda: book.admit("dev_phone", "read"), "peek": lambda: book.peek("dev_phone", "read"),
+                 "connect": lambda: book.connect("dev_phone", "c2"),
+                 "check_connection": lambda: book.check_connection("c1", "read")}
+        for now in BAD_TIMES + (False,) + NOT_EXACT:
+            self.clock.now = now
+            for name, call in calls.items():
+                with self.subTest(call=name, kind=type(now).__name__, text=str(now)[:9]):
+                    decision = call()
+                    self.assertEqual((decision.ok, decision.code), (False, "device_expired"))
+            with self.subTest(call="add", kind=type(now).__name__, text=str(now)[:9]):
+                self.refused("bad_clock", book.add, self.grant("dev_new"), expires_at=FAR)
+        self.assertIs(book._devices["dev_phone"], before)  # no refused call moved the unused bound
+        self.clock.now = 1001.0
+        self.assertTrue(book.check_connection("c1", "read").ok)
+
+    def test_a_clock_of_another_type_stops_no_revocation_and_no_cancel(self) -> None:
+        for now in NOT_EXACT:
+            with self.subTest(kind=type(now).__name__, text=str(now)[:9]):
+                self.clock.now = 1000.0
+                offers = OfferBook(clock=self.clock)
+                offer = offers.issue(scopes=("read",), label="phone")
+                book = DeviceBook(clock=self.clock)
+                book.add(self.grant(), expires_at=FAR)
+                self.assertTrue(book.connect("dev_phone", "c1").ok)
+                self.clock.now = now
+                self.assertTrue(offers.cancel(offer.offer_id))
+                self.assertEqual(book.revoke("dev_phone"), ("c1",))
+                self.assertEqual([row["state"] for row in book.list()], ["revoked"])
+                self.assertIs(type(book._devices["dev_phone"].revoked_at), float)
+                self.assertEqual(book.check_connection("c1", "read").code, "device_revoked")
 
 
 class KeyWindowTests(unittest.TestCase):

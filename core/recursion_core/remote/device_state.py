@@ -87,7 +87,8 @@ class DeviceRecord:
         """What a list shows: no secret is held here, and none is shown."""
         if self.revoked_at is not None:
             state = "revoked"
-        elif now >= self.expires_at or pairing_lapsed(self.paired_at, self.last_accepted_at, now):
+        elif (not finite_number(now) or now >= self.expires_at
+                or pairing_lapsed(self.paired_at, self.last_accepted_at, now)):
             state = "expired"
         else:
             state = "active"
@@ -130,8 +131,11 @@ class DeviceBook:
 
     def __post_init__(self) -> None:
         keep = self.revoked_connection_keep_s
-        # Infinity is taken (it never forgets, as None); any other value must be finite as a float.
-        if keep is not None and keep != math.inf and (not finite_number(keep) or keep < 0):
+        # The float infinity is taken (it never forgets, as None); any other value must be finite as a float.
+        # The type is checked before the value: Decimal("Infinity") equals math.inf, and comparing
+        # Decimal("sNaN") raises decimal.InvalidOperation.
+        never = keep is None or (type(keep) is float and keep == math.inf)
+        if not never and (not finite_number(keep) or keep < 0):
             raise PairingRefused("setting_invalid", "revoked_connection_keep_s is None (never forget) or a "
                                  "number of seconds, 0 or more")
 
@@ -316,7 +320,8 @@ class DeviceBook:
         if record.revoked_at is not None:
             return Admission(False, "device_revoked"), None, None
         now = self.clock()
-        if now >= record.expires_at or pairing_lapsed(record.paired_at, record.last_accepted_at, now):
+        if (not finite_number(now) or now >= record.expires_at
+                or pairing_lapsed(record.paired_at, record.last_accepted_at, now)):
             return Admission(False, "device_expired"), None, None
         if scope == MANAGE:
             return Admission(False, "scope_refused", "pairing never grants manage"), None, None

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
-from recursion_core.sessions.subagents import CrossFamilyOrchestrator
+from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
 
 __all__ = [
     "DaemonSessionsBridge",
@@ -48,10 +48,6 @@ SERVICE_NAME = "sessions"
 
 _ORCHESTRATORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-_TRANSIENT_REFUSALS = frozenset(
-    {"request_invalid", "session_unknown", "scope_refused", "busy", "conflict", "start_failed"}
-)
 
 
 class SessionsService:
@@ -79,36 +75,39 @@ class SessionsService:
             self._start(context)
 
     def _start(self, context) -> None:
-        prev_bridge = None
-        new_bridge = None
+        self._release()  # first, so a start that fails below leaves no earlier bridge wired
+        store = getattr(context, "store", None)
+        control = getattr(context, "control", None)
+        registry = getattr(context, "control_registry", None)
+        bridge = None
+        if control is not None or registry is not None:
+            bridge = DaemonSessionsBridge(self.orchestrator, control=control, control_registry=registry)
         with self._lock:
-            prev_bridge, self._bridge = self._bridge, None
-            self.store = getattr(context, "store", None)
-            self.control = getattr(context, "control", None)
-            self.control_registry = getattr(context, "control_registry", None)
-            if self.control is not None or self.control_registry is not None:
-                new_bridge = DaemonSessionsBridge(
-                    self.orchestrator,
-                    control=self.control,
-                    control_registry=self.control_registry,
-                )
-                self._bridge = new_bridge
-            self._ready = True
-        if prev_bridge is not None:
-            prev_bridge.detach()
-        if new_bridge is not None:
-            new_bridge.attach()
+            self.store, self.control, self.control_registry = store, control, registry
+            self._bridge, self._ready = bridge, bridge is None
+        if bridge is None:
+            return
+        try:
+            bridge.attach()
+        except BaseException:
+            if self._bridge is bridge:
+                self._release()
+            raise
+        with self._lock:
+            if self._bridge is bridge:  # not stopped or started again from inside attach, on this thread
+                self._ready = True
+
+    def _release(self) -> None:
+        with self._lock:
+            bridge, self._bridge = self._bridge, None
+            self._ready = False
+            self.store = self.control = self.control_registry = None
+        if bridge is not None:
+            bridge.detach()
 
     def stop(self, context=None) -> None:
         with self._lifecycle_lock:
-            with self._lock:
-                bridge, self._bridge = self._bridge, None
-                self._ready = False
-                self.store = None
-                self.control = None
-                self.control_registry = None
-            if bridge is not None:
-                bridge.detach()
+            self._release()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)
@@ -135,7 +134,7 @@ def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
 
     def wrapped(_ctx, params: dict[str, Any]) -> dict[str, Any]:
         answer = fn(params)
-        if answer.get("code") in _TRANSIENT_REFUSALS:
+        if answer.get("code") not in ACCEPTED_CODES:  # nothing took effect: no receipt may replay it
             raise NotAccepted(answer)
         return answer
 

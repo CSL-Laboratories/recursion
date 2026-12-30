@@ -128,6 +128,14 @@ def take_messages(inbox: deque[ThreadMessage], limit: int) -> list[ThreadMessage
     return out
 
 
+def carried_result(sub: SubagentRecord) -> tuple[Any, dict[str, Any]]:
+    """Return (a copy of sub's result, {}), or (None, the truncation marker) when no reply can carry it."""
+
+    if 0 < wire_size(sub.result) <= WIRE_BUDGET_BYTES - ENVELOPE_BYTES:
+        return copy.deepcopy(sub.result), {}
+    return None, {"truncated_fields": ["result"]}
+
+
 def _fit_subagents(subs: Sequence[SubagentRecord], sizes: Sequence[int], left: int) -> list[dict[str, Any]]:
     """Keep subs within left bytes: active first, then latest finished; bodies go before entries do."""
 
@@ -141,11 +149,11 @@ def _fit_subagents(subs: Sequence[SubagentRecord], sizes: Sequence[int], left: i
             slim = _fields(subs[i])
             slim.update(prompt="", result=None, truncated_fields=["prompt", "result"])
             size = wire_size(slim) + 1
-            if size <= left:
+            if 1 < size <= left:  # a size of 1 is its comma alone: no frame can carry the rest
                 kept[i], slim_sizes[i] = slim, size
                 left -= size
         for i, size in slim_sizes.items():
-            if sizes[i] - size <= left:
+            if sizes[i] > 1 and sizes[i] - size <= left:
                 kept[i] = subs[i].to_dict()
                 left -= sizes[i] - size
     return [kept[i] for i in sorted(kept)]
@@ -159,7 +167,7 @@ def status_reply(rec: SessionRecord, subs: Sequence[SubagentRecord]) -> dict[str
     total = sum(sizes)
     # Neither list can push the other out: subagents hold at most half unless the session leaves more.
     session, used = session_view(rec, budget - min(total, budget // 2))
-    if total <= budget - used:
+    if total <= budget - used and 1 not in sizes:  # one body no frame can carry would lose the whole reply
         return {"code": "ok", "session": session, "subagents": [sub.to_dict() for sub in subs]}
     return {
         "code": "ok", "session": session, "subagents": _fit_subagents(subs, sizes, budget - used),

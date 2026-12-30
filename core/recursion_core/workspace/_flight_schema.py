@@ -108,7 +108,7 @@ _SECRET_KEY_WORDS = frozenset({
     "APIKEY",
     "PASS",
 })
-_URL_CRED_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_URL_CRED_RE = re.compile(r"://\S*@")
 _BEARER_VALUE_RE = re.compile(r"(?i)^\s*(?:bearer|basic)\s+\S+")
 
 _RECORD_KEYS = frozenset({

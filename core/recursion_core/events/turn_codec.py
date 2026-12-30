@@ -67,6 +67,7 @@ LZ4_LASTLITERALS = 5
 LZ4_MFLIMIT = 12
 LZ4_MAX_OFFSET = 65535
 _LZ4_HASH_MUL = 2654435761
+_LZ4_MAX_STEP = 16384
 _LZ4_U32 = struct.Struct('<I').unpack_from
 _NATIVE_LZ4_MAX_BYTES = 1 << 20
 
@@ -304,10 +305,9 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
 
 
 def _lz4_length(out: bytearray, value: int) -> None:
-    while value >= 255:
-        out.append(255)
-        value -= 255
-    out.append(value)
+    full, rest = divmod(value, 255)
+    out += b'\xff' * full
+    out.append(rest)
 
 
 def _lz4_sequence(out: bytearray, literals: bytes, offset: int, match_length: int) -> None:
@@ -328,6 +328,24 @@ def _lz4_last(out: bytearray, literals: bytes) -> None:
     if lit >= 15:
         _lz4_length(out, lit - 15)
     out += literals
+
+
+def _lz4_extend(src: bytes, ref: int, ip: int, length: int, limit: int) -> int:
+    """Grow a match of ``length`` bytes between ``ref`` and ``ip`` as far as it goes before ``limit``.
+
+    Both slices are read from the finished input, never from decoder output, so a match that overlaps itself
+    (offset < length) compares exactly as it would byte by byte."""
+    room, step = limit - ip, 32
+    while length < room:
+        step = min(step, room - length)
+        left = src[ref + length:ref + length + step]
+        right = src[ip + length:ip + length + step]
+        if left != right:
+            diff = int.from_bytes(left, 'little') ^ int.from_bytes(right, 'little')
+            return length + (((diff & -diff).bit_length() - 1) >> 3)
+        length += step
+        step = min(step * 2, _LZ4_MAX_STEP)
+    return length
 
 
 def lz4_block_compress(src: bytes) -> bytes:
@@ -358,8 +376,11 @@ def lz4_block_compress(src: bytes) -> bytes:
             ip -= 1
             ref -= 1
         length = 4
-        while ip + length < match_limit and src[ref + length] == src[ip + length]:
+        near = min(match_limit, ip + 16)    # most matches are short: a slice costs more than a few bytes
+        while ip + length < near and src[ref + length] == src[ip + length]:
             length += 1
+        if length == 16:
+            length = _lz4_extend(src, ref, ip, length, match_limit)
         _lz4_sequence(out, src[anchor:ip], ip - ref, length)
         ip += length
         anchor = ip

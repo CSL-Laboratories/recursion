@@ -227,6 +227,7 @@ class _Telemetry:
         # budget. Retain no field values in the accounting queue.
         self._writes: list[tuple[float, int]] = []
         self._head = self._charged = 0
+        self._quantum = 0.0
 
     def _diagnose(self, code):
         self.diagnostics.append(code)
@@ -257,8 +258,8 @@ class _Telemetry:
                 raise PlaneAError(E_DWPD_CEILING)
             self._insert(table, fields, now)
             self._charged += 1
-            if self._writes and self._writes[-1][0] == now:
-                self._writes[-1] = now, self._writes[-1][1] + 1
+            if self._writes and 0 <= now - self._writes[-1][0] <= self._quantum:
+                self._writes[-1] = self._writes[-1][0], self._writes[-1][1] + 1
             else:
                 self._writes.append((now, 1))
 
@@ -283,6 +284,8 @@ class NullTelemetry(_Telemetry):
         self._limit = max_ring
         self._ring = []
         self._next = 0
+        # Nothing reaches disk here, so 4096 time buckets per window are exact enough.
+        self._quantum = self._days * 86400 / 4096
         self._diagnose(E_PLANE_A_NO_ENCRYPTION)
 
     def _insert(self, table, fields, now):

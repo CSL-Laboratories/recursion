@@ -1,18 +1,18 @@
 """Mechanical decisions first, independent review second, calibrated votes last."""
 from __future__ import annotations
 
-import math
-import threading
+import heapq, math, sys, threading
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations, islice
 
 E_ARB_DEBATE = "E_ARB_DEBATE"
 E_ARB_ALARM_CEILING = "E_ARB_ALARM_CEILING"
 E_ARB_PANEL_INVALID = "E_ARB_PANEL_INVALID"
 E_ARB_CARA_UNGROUNDED = "E_ARB_CARA_UNGROUNDED"
 ALARM_RATE_CEILING_PER_AGENT_HR = 0.12
+MAX_ALARMS, MAX_JUDGE_POOL = 65536, 32
 
 # Verdicts emitted by eval/scorecard/sequential_savi.py. Only PASS and FAIL decide a candidate.
 _SAVI_VERDICTS = ("PASS", "FAIL", "CONTINUE", "ROLLBACK", "REGRESSION",
@@ -69,6 +69,10 @@ def request_debate_round(*args, **kwargs):
 multi_round_revision = request_debate_round
 
 
+def _finite(value):
+    return (type(value) is int or type(value) is float) and abs(value) <= sys.float_info.max
+
+
 def mutual_information(xs, ys) -> float:
     """Empirical mutual information on the same sequence of historical tasks."""
     if not xs or len(xs) != len(ys):
@@ -81,7 +85,7 @@ def mutual_information(xs, ys) -> float:
 
 
 def judge_weight(p: float) -> float:
-    if not math.isfinite(p):
+    if not _finite(p):
         raise ArbitrationError(E_ARB_PANEL_INVALID, "nonfinite accuracy")
     clipped = max(0.55, min(0.95, p))
     return math.log(clipped / (1.0 - clipped))
@@ -89,33 +93,22 @@ def judge_weight(p: float) -> float:
 
 def select_panel(judges: Sequence[JudgeProfile], *, tau_mi: float = 0.25, min_judges: int = 3,
                  max_judges: int = 5) -> tuple[JudgeProfile, ...]:
-    if (not 3 <= min_judges <= max_judges <= 5 or not math.isfinite(tau_mi) or tau_mi < 0
+    # The panel search visits every subset of up to five judges, so the pool is bounded.
+    judges = tuple(islice(judges, MAX_JUDGE_POOL + 1))
+    if (not 3 <= min_judges <= max_judges <= 5 or not _finite(tau_mi) or tau_mi < 0 or len(judges) > MAX_JUDGE_POOL
+            or any(type(j.judge_id) is not str or any(type(v) is not int for v in j.historical_verdicts) for j in judges)
             or len({j.judge_id for j in judges}) != len(judges)):
         raise ArbitrationError(E_ARB_PANEL_INVALID)
     judges = tuple(j for j in judges if len(set(j.historical_verdicts)) >= 2)
     ordered = sorted(judges, key=lambda j: (-judge_weight(j.accuracy), j.judge_id))
-    compatible = set()
-    for a, b in combinations(ordered, 2):
-        if mutual_information(a.historical_verdicts, b.historical_verdicts) <= tau_mi:
-            compatible.add((a.judge_id, b.judge_id))
-
-    # Search compatible subsets. Taking only the best individual judge first
-    # could exclude the only viable panel.
-    def search(pool, needed):
-        if not needed:
-            return ()
-        for i, judge in enumerate(pool):
-            if len(pool) - i < needed:
-                break
-            rest = [other for other in pool[i + 1:] if (judge.judge_id, other.judge_id) in compatible]
-            tail = search(rest, needed - 1)
-            if tail is not None:
-                return (judge, *tail)
-
+    compatible = {(a.judge_id, b.judge_id) for a, b in combinations(ordered, 2)
+                  if mutual_information(a.historical_verdicts, b.historical_verdicts) <= tau_mi}
+    # Search compatible subsets, best judges first. Taking only the best individual
+    # judge first could exclude the only viable panel.
     for size in range(min(max_judges, len(ordered)), min_judges - 1, -1):
-        panel = search(ordered, size)
-        if panel:
-            return panel
+        for panel in combinations(ordered, size):
+            if all((a.judge_id, b.judge_id) in compatible for a, b in combinations(panel, 2)):
+                return panel
     raise ArbitrationError(E_ARB_PANEL_INVALID, "insufficient independent judges")
 
 
@@ -129,16 +122,18 @@ def score_pairwise(artifacts, panel, votes, *, tau_mi=0.25) -> ArbitrationResult
     for vote in votes:
         a, b = vote.cand_a, vote.cand_b
         key = vote.judge_id, frozenset((a, b))
-        if vote.judge_id not in weights or a == b or a not in artifacts or b not in artifacts or key in seen:
+        if (vote.judge_id not in weights or a == b or a not in artifacts or b not in artifacts
+                or key in seen or vote.winner_ab not in (a, b) or vote.winner_ba not in (a, b)):
             raise ArbitrationError(E_ARB_PANEL_INVALID, "invalid or duplicate judge pair")
-        if not vote.quoted_spans or any(
+        # A str is a sequence of letters, and nearly any letter occurs in an artifact.
+        if type(vote.quoted_spans) is str or not vote.quoted_spans or any(
                 not isinstance(span, str) or not span.strip() or span not in artifacts[a] and span not in artifacts[b]
                 for span in vote.quoted_spans):
             discarded += 1
             continue
         seen.add(key)
         weight = weights[vote.judge_id]
-        if vote.winner_ab == vote.winner_ba and vote.winner_ab in (a, b):
+        if vote.winner_ab == vote.winner_ba:
             winner = vote.winner_ab
             loser = b if winner == a else a
             wins[winner].append(weight)
@@ -217,14 +212,15 @@ def independent_review(task, artifact, reviewer, *, candidate_id=None, peer_verd
     if peer_verdicts is not None or max_rounds != 1 or rounds != 1:
         request_debate_round()
     review = reviewer(task, artifact)
-    if isinstance(review, (OracleResult, ArbitrationResult)):
-        winner = review.winner_id if isinstance(review, ArbitrationResult) else (
-            (review.candidate_id or candidate_id) if review.passed else None)
-        return ArbitrationResult(2, winner if review.decisive else None, review.decisive, ())
-    if isinstance(review, dict):
-        decisive = review.get("decisive") is True
-        return ArbitrationResult(2, review.get("winner_id", candidate_id) if decisive else None, decisive, ())
-    return ArbitrationResult(2, candidate_id if review is True else None, review is True, ())
+    decisive, winner = review is True, candidate_id
+    if isinstance(review, OracleResult):
+        review = _validated_oracle(review, None)
+        decisive, winner = review.decisive, (review.candidate_id or candidate_id) if review.passed else None
+    elif isinstance(review, ArbitrationResult):
+        decisive, winner = review.decisive is True, review.winner_id
+    elif isinstance(review, dict):
+        decisive, winner = review.get("decisive") is True, review.get("winner_id", candidate_id)
+    return ArbitrationResult(2, winner if decisive else None, decisive, ())
 
 
 def arbitrate(task, artifacts, *, oracles=(), reviewer=None, judges=(), votes=(), tau_mi=0.25,
@@ -244,7 +240,7 @@ def arbitrate(task, artifacts, *, oracles=(), reviewer=None, judges=(), votes=()
                 del remaining[candidate]
                 eliminated.add(candidate)
                 continue
-            if result.winner_id not in remaining:
+            if type(result.winner_id) is not str or result.winner_id not in remaining:
                 raise ArbitrationError(E_ARB_PANEL_INVALID, "unknown candidate")
             return result
         if not remaining:
@@ -262,13 +258,17 @@ class FairArbitrationScheduler:
     """
 
     def __init__(self, *, clock=None):
-        self._lock = threading.Lock()
+        # The clock and a finalizer can call back into the scheduler.
+        self._lock = threading.RLock()
         self._round = 0
         self._waiting = {}
         self._alarms = []
         self._clock = clock
 
     def enqueue(self, agent_id, priority=0):
+        # min(8, nan) is 8, and pop_next answers None for an empty queue.
+        if type(agent_id) is not str or not agent_id or type(priority) is not int:
+            raise ArbitrationError(E_ARB_PANEL_INVALID, "exact agent and whole priority required")
         with self._lock:
             start, old_bonus = self._waiting.get(agent_id, (self._round, 0))
             bonus = max(old_bonus, min(8, priority))
@@ -278,30 +278,30 @@ class FairArbitrationScheduler:
         with self._lock:
             if not self._waiting:
                 return None
-
-            def order(agent):
-                start, bonus = self._waiting[agent]
-                effective = self._round - start + bonus
-                return -effective, start
-
-            chosen = min(self._waiting, key=order)
+            # The current round adds the same age to everyone, so the earliest adjusted start is the oldest.
+            chosen = min(self._waiting, key=lambda agent: (self._waiting[agent][0] - self._waiting[agent][1],
+                                                           self._waiting[agent][0]))
             del self._waiting[chosen]
             self._round += 1
             return chosen
 
     def record_alarm(self, agent_id, at_s):
-        if not math.isfinite(at_s):
+        if type(agent_id) is not str or not _finite(at_s):
             raise ArbitrationError(E_ARB_ALARM_CEILING)
         with self._lock:
-            self._alarms.append((agent_id, at_s))
+            # Past the bound, keep the latest alarms.
+            (heapq.heappushpop if len(self._alarms) >= MAX_ALARMS else heapq.heappush)(self._alarms, (at_s, agent_id))
 
     def check_alarm_rate(self, n_agents, window_s=3600.0) -> float:
-        if n_agents <= 0 or window_s <= 0 or not math.isfinite(window_s):
+        # Every comparison with NaN is false, so a NaN rate would pass the ceiling.
+        if type(n_agents) is not int or not 0 < n_agents < 2**53 or not _finite(window_s) or window_s <= 0:
             raise ArbitrationError(E_ARB_ALARM_CEILING, "invalid alarm window")
         with self._lock:
-            now = self._clock() if self._clock else max((t for _, t in self._alarms), default=0)
-            count = sum(now - window_s < t <= now for _, t in self._alarms)
+            now = self._clock() if self._clock else max((t for t, _ in self._alarms), default=0)
+            count = sum(now - window_s < t <= now for t, _ in self._alarms)
             rate = count * 3600.0 / (n_agents * window_s)
-            if rate > ALARM_RATE_CEILING_PER_AGENT_HR:
+            # A full history that starts inside the window has lost alarms from it.
+            if (rate > ALARM_RATE_CEILING_PER_AGENT_HR or not _finite(now)
+                    or len(self._alarms) >= MAX_ALARMS and self._alarms[0][0] > now - window_s):
                 raise ArbitrationError(E_ARB_ALARM_CEILING)
             return rate

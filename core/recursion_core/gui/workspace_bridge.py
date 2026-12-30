@@ -53,7 +53,7 @@ ENGINE_META = {
     "cursor": ("Cursor", "cursor", "Cursor"), "pi": ("Pi", "multi", "Multi-provider"),
     "hermes": ("Hermes", "nous", "Nous"),
 }
-LIVE_STATES = frozenset({"starting", "running", "stop_pending", "pending"})
+LIVE_STATES = frozenset({"starting", "running", "stop_pending", "pending", "unknown"})
 UNSUPPORTED = frozenset({"method_unknown", "unsupported"})
 MAX_PROMPT = 32768
 MAX_CONTEXT = 98304
@@ -497,16 +497,19 @@ class WorkspaceBridge:
         with self._lock:
             rows = [dict(r) for r in self._runs.values()]
         for row in rows:
+            row.pop("awaiting_result", None)
             row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
         return rows
 
     def _bridged_view(self, session) -> dict:
         turns = [dict(t) for t in session["turns"]]
+        live = False
         with self._lock:
             for turn in turns:
-                seen = self._runs.get(turn.get("run_id") or "")
-                turn["state"] = seen.get("state") if seen else turn.get("state")
-        live = any(t.get("state") in LIVE_STATES for t in turns)
+                seen = self._runs.get(turn.get("run_id") or "", turn)
+                turn["state"] = seen.get("state")
+                if turn["state"] in LIVE_STATES or (turn["state"] == "ended" and seen.get("awaiting_result")):
+                    live = True
         return {**{k: v for k, v in session.items() if k not in ("turns", "_turn_seq")}, "turns": turns,
                 "state": "live" if live else "idle"}
 
@@ -686,10 +689,7 @@ class WorkspaceBridge:
             return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
         streamed = self._ingest_stream(run_id, run.get("output"))
         result = run.get("result") if type(run.get("result")) is dict else None
-        text, widgets = (
-            self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
-            if result else ("", [])
-        )
+        text, widgets = self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
         if not text:
             if widgets:
                 text, _ = extract_documents(streamed["text"])
@@ -698,15 +698,17 @@ class WorkspaceBridge:
                     {"text": streamed["text"]}, params.get("viewport"), session_id=run_id,
                 )
         state = run.get("state") if type(run.get("state")) is str else "unknown"
-        done = state not in LIVE_STATES
-        self._note_run(run_id, state=state, engine=run.get("engine") if type(run.get("engine")) is str else None)
-        if done and text:
+        awaiting_result = state == "ended" and result is None  # Process exit can precede result.json.
+        live = state in LIVE_STATES or awaiting_result
+        self._note_run(run_id, state=state, awaiting_result=awaiting_result,
+                       engine=run.get("engine") if type(run.get("engine")) is str else None)
+        if not live and text:
             self._keep_answer(run_id, text)
         trace = {k: v for k, v in run.items() if k != "output"}
         if result is not None:
             trace["result"] = {k: v for k, v in result.items() if k != "text"}
         observed = run.get("observed") if type(run.get("observed")) is dict else {}
-        return {"code": "ok", "run_id": run_id, "state": state, "live": not done, "text": text,
+        return {"code": "ok", "run_id": run_id, "state": state, "live": live, "text": text,
                 "tools": streamed["tools"], "widgets": widgets, "usage": usage_of(result, streamed),
                 "result": None if result is None else {k: result.get(k) for k in ("status", "code", "detail")},
                 "observed": observed.get("state"), "stream_lines": streamed["lines"],
@@ -716,7 +718,7 @@ class WorkspaceBridge:
         with self._lock:
             for session in self._sessions.values():
                 for turn in session["turns"]:
-                    if turn.get("run_id") == run_id and turn.get("answer") is None:
+                    if turn.get("run_id") == run_id:
                         turn["answer"] = text[:MAX_ANSWER_KEPT]
                         return
 

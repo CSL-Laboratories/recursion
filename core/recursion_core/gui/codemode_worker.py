@@ -5,7 +5,8 @@ bytecode writes) with an environment from ``child_env.build_child_env``: on Wind
 ``SYSTEMROOT``, ``COMSPEC``, ``TEMP`` and ``TMP`` and drops every other parent name; elsewhere it is
 the POSIX allowlist with a private temp root. Parent and child speak length-prefixed JSON frames
 (4-byte big-endian length, then canonical ASCII JSON) over the child's stdin and stdout; every frame
-is bounded on both sides. The child stays warm between cells.
+is bounded on both sides. The child stays warm between cells. Every request carries a fresh ``req_id``
+and its reply must carry the same one; any other frame costs the child its life and is never delivered.
 
 The parent owns the deadline. A cell that has not answered within ``deadline_s`` gets its child
 killed and reaped, the reader thread joined and the pipes closed; the reply is ``DEADLINE_EXCEEDED``
@@ -108,23 +109,29 @@ def _read(stream, limit):
     return json.loads(data.decode("ascii"))
 
 
-def _outcome_frame(outcome, held):
-    return {"op": "outcome", "payload": outcome.payload.decode("ascii"),
-            "payload_sha256": outcome.payload_sha256, "receipt": outcome.receipt,
-            "widget": outcome.widget, "refused": outcome.refused, "spans": held}
+def _outcome_frame(outcome, held, req_id=None):
+    frame = {"op": "outcome", "payload": outcome.payload.decode("ascii"),
+             "payload_sha256": outcome.payload_sha256, "receipt": outcome.receipt,
+             "widget": outcome.widget, "refused": outcome.refused, "spans": held}
+    if req_id is not None:
+        frame["req_id"] = req_id
+    return frame
 
 
-def _write_outcome(stream, outcome, held, limit=MAX_RESPONSE_BYTES):
+def _write_outcome(stream, outcome, held, limit=MAX_RESPONSE_BYTES, req_id=None):
     # Raw result limits and JSON wire limits differ: escaping can double a span.
     # Keep the full result budget, but refuse deterministically if its frame cannot fit.
-    frame = _outcome_frame(outcome, held)
+    frame = _outcome_frame(outcome, held, req_id)
     if len(_frame_bytes(frame)) > limit:
-        frame = _outcome_frame(refused_outcome("RESPONSE_BYTES"), [])
+        frame = _outcome_frame(refused_outcome("RESPONSE_BYTES"), [], req_id)
     _write(stream, frame, limit)
 
 
-def _validated_outcome(reply):
-    """Validate the whole wire schema before exposing any child data or storing spans."""
+def _validated_outcome(reply, req_id=None):
+    """Validate the whole wire schema before exposing any child data or storing spans.
+
+    With a ``req_id`` the frame must carry exactly that id; without one it must carry none.
+    """
     def require(ok):
         if not ok:
             raise ValueError("invalid outcome frame")
@@ -136,8 +143,11 @@ def _validated_outcome(reply):
     def natural(value):
         return type(value) is int and 0 <= value <= _MAX_COUNT
 
-    require(type(reply) is dict and set(reply) == {
-        "op", "payload", "payload_sha256", "receipt", "widget", "refused", "spans"})
+    keys = {"op", "payload", "payload_sha256", "receipt", "widget", "refused", "spans"}
+    if req_id is not None:
+        keys.add("req_id")
+    require(type(reply) is dict and set(reply) == keys)
+    require(req_id is None or (type(reply["req_id"]) is str and reply["req_id"] == req_id))
     require(reply["op"] == "outcome")
     require(type(reply["payload"]) is str and reply["payload"].isascii())
     payload = reply["payload"].encode("ascii")
@@ -191,6 +201,7 @@ class CodeModeWorker:
         self._reader = None
         self._frames = None
         self._home = None
+        self._timer = None  # the send watchdog; set before it starts, cleared only once it has stopped
         self.kills = 0
         self.starts = 0
         self.last_returncode = None
@@ -213,10 +224,12 @@ class CodeModeWorker:
         return None if proc is None else proc.pid
 
     def _ensure(self) -> None:
-        # A frame nobody asked for (or the reader's end mark) means this child cannot answer in step.
-        if self._proc is not None and self._proc.poll() is None and self._frames.empty():
+        # A frame nobody asked for (or the reader's end mark) means this child cannot answer in step, and
+        # a watchdog still held means an interrupted send whose cleanup was itself interrupted.
+        if (self._proc is not None and self._timer is None and self._proc.poll() is None
+                and self._frames.empty()):
             return
-        if self._proc is not None:
+        if self._proc is not None or self._timer is not None:
             self._reap(kill=True)
         try:
             self._start()
@@ -272,17 +285,17 @@ class CodeModeWorker:
             with suppress(OSError):
                 proc.kill()  # closes the pipe's read end, which ends a blocked write
 
-        timer = threading.Timer(deadline_s, expire)
-        timer.daemon = True
-        timer.start()
         try:
+            # Held on self first: an interrupt anywhere from here on leaves it for _reap and close to stop.
+            self._timer = threading.Timer(deadline_s, expire)
+            self._timer.daemon = True
+            self._timer.start()
             proc.stdin.write(_LEN.pack(len(data)) + data)
             proc.stdin.flush()
         except (OSError, ValueError):
             lost = True
         finally:
-            timer.cancel()
-            timer.join()
+            self._stop_timer()
         if expired.is_set():
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
@@ -290,7 +303,22 @@ class CodeModeWorker:
             return "DEADLINE_EXCEEDED"
         return "WORKER_LOST" if lost else None
 
+    def _stop_timer(self) -> None:
+        timer = self._timer
+        if timer is None:
+            return
+        timer.cancel()  # a thread that is only now starting sees this and ends at once
+        for _ in range(10):
+            try:
+                timer.join(timeout=10)
+                break
+            except RuntimeError:  # start() was interrupted: its thread is about to run, or never will
+                time.sleep(0.01)
+        self._timer = None
+
     def _reap(self, *, kill: bool) -> None:
+        with suppress(Exception):
+            self._stop_timer()
         proc, self._proc = self._proc, None
         reader, self._reader = self._reader, None
         home, self._home = self._home, None
@@ -347,8 +375,9 @@ class CodeModeWorker:
         child_budget = {name: getattr(budget, name) for name in CellBudget.__slots__}
         # The child's own deadline is only a backstop; the parent's clock below decides.
         child_budget["deadline_s"] = min(budget.deadline_s + _CHILD_SLACK_S, 3600)
-        request = {"op": "run", "source": source, "inputs": inputs, "day": day, "budget": child_budget,
-                   "grant": sorted(grant.capabilities)}
+        req_id = os.urandom(16).hex()  # not a counter: a child cannot write the next id ahead of time
+        request = {"op": "run", "req_id": req_id, "source": source, "inputs": inputs, "day": day,
+                   "budget": child_budget, "grant": sorted(grant.capabilities)}
         try:
             data = canonical_json(request, "INPUT_INVALID")
         except Exception:
@@ -371,7 +400,7 @@ class CodeModeWorker:
                 self._reap(kill=True)
                 return refused_outcome("DEADLINE_EXCEEDED", day=day)
             try:
-                outcome, held = _validated_outcome(reply)
+                outcome, held = _validated_outcome(reply, req_id)
             except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, _Refusal):
                 self._reap(kill=True)
                 return refused_outcome("WORKER_LOST", day=day)
@@ -407,6 +436,9 @@ def _serve() -> None:
             return
         if type(request) is not dict or request.get("op") != "run":
             return
+        req_id = request.get("req_id")
+        if type(req_id) is not str:
+            return
         budget = CellBudget(**request["budget"])
         grant = HostGrant(capabilities=frozenset(request["grant"]))
         outcome = run_cell(request["source"], request["inputs"], grant=grant, tools={}, budget=budget,
@@ -416,4 +448,4 @@ def _serve() -> None:
             raw = spans.get(span["sha256"])
             if raw is not None:
                 held.append([span["sha256"], raw.decode("ascii")])
-        _write_outcome(stdout, outcome, held)
+        _write_outcome(stdout, outcome, held, req_id=req_id)

@@ -2,6 +2,7 @@
 
 * An own login store with a part that cannot be listed or read refuses: a link out could be hidden there.
 * A route home whose ``.config`` (or another store's parent) cannot be read refuses: a store could be there.
+* One failed lookup of a store, at any point of ``check_route``, refuses: no second look can call it absent.
 * ``argv[0]`` is the program's name and never binds a model.
 * ``nous_proxy_doctor`` never raises on, or reads letter by letter, a bad ``interactive_users``.
 * A wrong type or an unreadable package file is the module's own refusal, never a raw exception.
@@ -14,12 +15,14 @@ login store, provider or network is touched and nothing launches.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import shutil
 import stat
 import tempfile
 import types
 import unittest
+from collections import UserDict
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +44,7 @@ from recursion_core.subscription_routes import (
     measure_package_pin,
     nous_proxy_doctor,
     policy,
+    validated_launch,
     wrapper_pin,
 )
 
@@ -206,6 +210,12 @@ class UnreadableOwnStoreTests(_StoreCase):
 
         with mock.patch.object(os, "lstat", fake_lstat), mock.patch.object(os.path, "realpath", fake_realpath):
             self.assertUnreadable()
+        # realpath hides one failed read of the link and gives the link's own path back: it still leads out.
+        passes = iter([item, str(self.root / "operator")])
+        with mock.patch.object(os, "lstat", fake_lstat), mock.patch.object(
+                os.path, "realpath", lambda p, *a, **k: next(passes) if str(p) == item else real_realpath(p, *a, **k)):
+            self.assertEqual(self.refusal(SubscriptionRouteRefused, self.check).cause,
+                             "own_store_links_outside_route_home")
 
 
 class _PosixOs:
@@ -287,6 +297,40 @@ class UnreadableRouteHomeTests(_StoreCase):
         with self.failing("lstat", self.home / ".local"):
             self.assertCause("own_store_unreadable", ".local/share/opencode")
 
+    @contextlib.contextmanager
+    def one_error(self, path: Path, nth: int):
+        """Only the ``nth`` lookup of ``path`` fails, as EIO; ``lexists`` is a lookup that hides the error."""
+
+        real, seen = os.lstat, []
+        def fake(name, *args, **kwargs):
+            if os.path.normcase(str(name)) == os.path.normcase(path):
+                seen.append(name)
+                if len(seen) == nth:
+                    raise OSError(errno.EIO, "Input/output error")
+            return real(name, *args, **kwargs)
+
+        def lexists(name):
+            with contextlib.suppress(OSError):
+                return bool(fake(name))
+            return False
+        with mock.patch.object(os, "lstat", fake), mock.patch.object(os.path, "lexists", lexists):
+            yield seen
+
+    def test_one_transient_error_on_any_lookup_of_a_store_refuses_the_route(self) -> None:
+        env = {**BASE, "HOME": str(self.home)}
+        keyed = (API_KEY_PROFILE, {**env, "OPENAI_API_KEY": FAKE})
+        for entry, (profile, child) in ((".config/claude", keyed), (".config/claude", (SIGN_IN_PROFILE, env)),
+                                        (".config/opencode", keyed)):
+            args, store = ("opencode", profile, child), self.home / entry
+            self.value(check_route, *args, route_home=str(self.home))  # absent: taken
+            store.mkdir()
+            for nth in range(1, 5):
+                with self.subTest(entry=entry, auth=profile["auth"], nth=nth), self.one_error(store, nth) as seen:
+                    exc = self.refusal(SubscriptionRouteRefused, check_route, *args, route_home=str(self.home))
+                    if nth == 1 or len(seen) >= nth:  # the error was met
+                        self.assertEqual((exc.cause, exc.detail), ("own_store_unreadable", entry))
+            store.rmdir()
+
 
 class ProgramNameTests(_Case):
     def test_the_program_name_never_binds_a_model(self) -> None:
@@ -351,6 +395,13 @@ class InteractiveUsersTests(_Case):
                 self.assertTrue(record["warnings"][0].startswith("host users unknown"))
                 self.assertNotIn(FAKE, repr(record))
         self.assertFalse(self.value(nous_proxy_doctor, 5, interactive_users=5)["ok"])
+
+        class Name(str):
+            __hash__ = None
+        for users, count in (([Name("abc")], 1), ((Name("abc"), 5), 1), (["eve", Name("abc")], 2)):
+            warnings = self.warnings(users, current=Name("u"))
+            self.assertEqual(len(warnings), count, warnings)
+            self.assertTrue(warnings[-1].startswith("host users unknown"), warnings)
         # A good list reads as before.
         self.assertEqual(self.warnings(["u", ""]), ())
         self.assertEqual(self.warnings([]), ())
@@ -412,6 +463,22 @@ class TypedEnvRefusalTests(_Case):
         for env in (None, 5, "HOME", [5], {**BASE, 5: "x"}, {**BASE, None: "x"}):
             with self.subTest(env=env):
                 self.assertEqual(self.refusal(EnvRefused, launch_env, env, route_home=HOME).cause, "value_malformed")
+
+    def test_launch_env_takes_a_mapping_or_text_pairs_and_no_other_shape(self) -> None:
+        def failing(*_self):
+            yield ("HOME", HOME)
+            raise OSError(errno.EIO, FAKE)
+
+        mapping, pairs = (type("Failing", (base,), {"__iter__": failing}) for base in (UserDict, list))
+        for env in ("", b"", [], (), ["ab"], ("ab",), [("HOME",)], [("HOME", HOME, "x")], [("HOME", 5)],
+                    [(5, "x")], [{"a", "b"}], iter(BASE.items()), failing(), mapping(BASE), pairs(["ab"])):
+            with self.subTest(env=type(env).__name__):
+                exc = self.refusal(EnvRefused, launch_env, env, route_home=HOME)
+                self.assertEqual((exc.cause, exc.__context__), ("value_malformed", None))
+        with mock.patch.object(validated_launch, "build_child_env") as build:
+            for env in (BASE, tuple(BASE.items()), list(BASE.items())):  # RouteDecision's snapshot is the tuple
+                self.value(launch_env, env, route_home=HOME)
+                self.assertEqual(build.call_args.kwargs["parent"], {"PATH": BASE["PATH"]})
 
 
 class UnreadablePackageFileTests(_Scratch):

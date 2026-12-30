@@ -45,8 +45,27 @@ def _blocked_secret(name: str) -> bool:
     return upper in _TOKEN_NAMES
 
 
+def _snapshot(child_env: object) -> dict[str, str] | None:
+    """A copy of a mapping, or of the (name, value) text pairs ``RouteDecision.child_env`` holds. None for any
+    other value, for no pairs at all, and for one that fails while it is read."""
+
+    try:
+        if isinstance(child_env, Mapping):
+            checked = dict(child_env)
+            return checked if all(isinstance(name, str) for name in checked) else None
+        if not isinstance(child_env, (tuple, list)):
+            return None
+        pairs = list(child_env)
+        if not pairs or not all(isinstance(pair, (tuple, list)) and len(pair) == 2
+                                and all(isinstance(part, str) for part in pair) for pair in pairs):
+            return None
+        return dict(pairs)
+    except Exception:  # the caller's own iterator or lookup failed; its error can carry a value
+        return None
+
+
 def launch_env(
-    child_env: Mapping[str, str],
+    child_env: Mapping[str, str] | Sequence[tuple[str, str]],
     *,
     route_home: str,
     credential_env: str = "",
@@ -59,11 +78,8 @@ def launch_env(
     in the parent process is not in ``child_env`` and is not read from ``os.environ``.
     """
 
-    try:
-        checked = dict(child_env)
-    except (TypeError, ValueError):  # not a mapping
-        checked = None
-    if checked is None or not all(isinstance(name, str) for name in checked):
+    checked = _snapshot(child_env)
+    if checked is None:
         raise EnvRefused(None, "value_malformed")
     if not isinstance(credential_env, str) or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         raise EnvRefused(None, "route_key_malformed")

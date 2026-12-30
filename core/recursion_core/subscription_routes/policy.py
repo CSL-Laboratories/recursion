@@ -497,7 +497,7 @@ def _check_subscription(
     # login, or a Claude provider plugin, was not inspected (open for the owner). A .hermes that holds only
     # Recursion's own adopt switch has nothing uninspected in it and gets no flag.
     flags += tuple(f"own_login_store_not_inspected:{entry}" for entry in own
-                   if os.path.lexists(os.path.join(route_home, entry))
+                   if _store_mode(engine, os.path.join(route_home, entry), entry) is not None
                    and not (engine == "hermes" and entry == ".hermes" and _hermes_dir_is_only_ours(engine, route_home)))
     return _finish(engine, label, "", flags, "subscription", allowed[label], engine_config, model, env, wrapper,
                    checked)
@@ -584,7 +584,7 @@ def _check_home(
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
         raise SubscriptionRouteRefused(engine, "route_home_not_private")
     for entry in CLAUDE_STORE_ENTRIES:
-        if os.path.lexists(os.path.join(route_home, entry)):  # presence only; never opened or read
+        if _store_mode(engine, os.path.join(route_home, entry), entry) is not None:  # presence only; never opened
             raise SubscriptionRouteRefused(engine, "claude_store_in_route_home", entry)
     # Check the store's parent components even when the leaf is absent.
     # Otherwise .config -> an operator directory can expose unrelated stores.
@@ -594,7 +594,6 @@ def _check_home(
             path = os.path.join(path, part)
             if stat.S_ISLNK(_store_mode(engine, path, entry) or 0):
                 raise SubscriptionRouteRefused(engine, "own_store_is_link", os.path.relpath(path, route_home))
-        _store_mode(engine, os.path.join(route_home, entry), entry)  # lexists reads "cannot tell" as "absent"
     for entry in ENGINE_STORE_ENTRIES:
         if entry in own:
             _check_own_store(engine, route_home, real, entry)
@@ -603,7 +602,7 @@ def _check_home(
             continue  # the adopt switch an earlier launch in this home wrote, and nothing else
         if engine == "hermes" and entry == ".hermes" and _hermes_dir_is_empty(route_home):
             continue  # an empty real .hermes counts as absent on an API-key Hermes route only
-        if os.path.lexists(os.path.join(route_home, entry)):  # presence only; never opened or read
+        if _store_mode(engine, os.path.join(route_home, entry), entry) is not None:  # presence only, as above
             raise SubscriptionRouteRefused(engine, "engine_store_in_route_home", entry)
 
 
@@ -658,7 +657,8 @@ def _check_own_store(engine: str, route_home: str, real_home: str, entry: str) -
                 item = os.path.join(top, name)
                 if not stat.S_ISLNK(_store_mode(engine, item, entry) or 0):
                     continue
-                target = os.path.realpath(item)  # stops at a part it cannot read, which _store_mode then refuses
+                # A pass leaves a part it cannot read unresolved: the second resolves it, or _store_mode refuses it.
+                target = os.path.realpath(os.path.realpath(item))
                 if not _within(target, real_home):
                     raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
                 if stat.S_ISDIR(_store_mode(engine, target, entry) or 0):

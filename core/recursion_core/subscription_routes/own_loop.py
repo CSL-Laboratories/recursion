@@ -285,7 +285,8 @@ HOST_USERS_MALFORMED = ("host users unknown: interactive_users is not a list of 
 
 def _other_users(current_user: object, interactive_users: object) -> tuple[tuple[str, ...], bool]:
     """The other accounts' names, and whether the whole list could be read. One text is not a list of names
-    (it would be read letter by letter), and an entry that is not text names no account. Never raises."""
+    (it would be read letter by letter), and an entry that is not exactly ``str`` names no account: a subclass
+    can fail to hash, compare or sort. Never raises."""
 
     if isinstance(interactive_users, (str, bytes, bytearray)):
         return (), False
@@ -293,8 +294,9 @@ def _other_users(current_user: object, interactive_users: object) -> tuple[tuple
         users = list(interactive_users)
     except Exception:  # not iterable, or an iterator that fails part way
         return (), False
-    names = {user for user in users if isinstance(user, str) and user and user != current_user}
-    return tuple(sorted(names)), all(isinstance(user, str) for user in users)
+    current = current_user if type(current_user) is str else None
+    names = {user for user in users if type(user) is str and user and user != current}
+    return tuple(sorted(names)), all(type(user) is str for user in users)
 
 
 def nous_proxy_doctor(

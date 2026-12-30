@@ -57,7 +57,7 @@ def decode_signature_bytes(raw: bytes | None, *, label: str = "") -> str | None:
     if raw is None:
         return None
     prefix = f"{label}: " if label else ""
-    if not isinstance(raw, (bytes, bytearray)):
+    if type(raw) is not bytes and type(raw) is not bytearray:  # a subclass's ``__bytes__`` can give other bytes
         raise Refused("signature_invalid", prefix + "signature is not bytes")
     try:
         text = bytes(raw).decode("ascii")
@@ -77,8 +77,9 @@ def enforce_signature_policy(*, policy: str, signature_present: bool, trust_stat
     """Refuse execution under ``policy`` given the verifier's ``trust_state`` and ``reason``.
 
     ``signature_missing`` when ``REQUIRE_SIGNED`` meets no signature; ``signature_invalid``
-    (the verifier's reason in the detail) for every other refusal. ``CLASSIFY_ONLY`` never
-    refuses.
+    (the verifier's reason in the detail) for every other refusal, a verdict that is not an
+    exact ``bool`` and two exact ``str`` among them: a ``str`` subclass with its own hash is
+    missed by the set of refused reasons. ``CLASSIFY_ONLY`` never refuses.
     """
     validate_signature_policy(policy)
     if policy == CLASSIFY_ONLY:
@@ -87,14 +88,16 @@ def enforce_signature_policy(*, policy: str, signature_present: bool, trust_stat
     def _detail(msg: str) -> str:
         return f"{label}: {msg}" if label else msg
 
+    if type(signature_present) is not bool or type(trust_state) is not str or type(reason) is not str:
+        raise Refused("signature_invalid", _detail("the verifier's verdict is malformed"))
+    if policy == REQUIRE_SIGNED and not signature_present:
+        raise Refused("signature_missing", _detail("manifest.sig is required"))
+    if reason in _ALWAYS_REFUSED_REASONS:
+        raise Refused("signature_invalid", _detail(reason))
     if policy == REQUIRE_SIGNED:
-        if not signature_present:
-            raise Refused("signature_missing", _detail("manifest.sig is required"))
         if trust_state != "signed":
             raise Refused("signature_invalid", _detail(reason))
         return
     # ALLOW_MISSING
-    if reason in _ALWAYS_REFUSED_REASONS:
-        raise Refused("signature_invalid", _detail(reason))
     if signature_present and trust_state != "signed":
         raise Refused("signature_invalid", _detail(reason))

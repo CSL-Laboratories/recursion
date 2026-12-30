@@ -143,8 +143,7 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
     public = base64.urlsafe_b64encode(key.public_key().public_bytes_raw()).decode().rstrip("=")
     proposer = dict(principal_id="agent:wire", principal_kind="agent", key_alg="ed25519", pubkey_b64u=public)
     cid = str(int.from_bytes(os.urandom(8), "big"))
-    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None,
-                tool=action, cwd=None, input=params)
+    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None, tool=action, cwd=None, input=params)
     digest = effect_card.bound_call_digest("engine_tool", call)
     card = dict(schema=EFFECT_CARD_SCHEMA, canon=effect_card.CANON_PROFILE, proposer=proposer, card_id=cid,
                 issued_at_ms=time.time_ns() // 1_000_000 if issued_at_ms is None else issued_at_ms,
@@ -163,9 +162,8 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
 
 def record_wire_telemetry(plane, table="pa_event", **fields):
     from recursion_core.events import split_plane
-    if isinstance(plane, split_plane.PlaneAWriteHandle):
-        return plane.record(table, **fields)
-    return plane.record_telemetry(table, **fields)
+    record = plane.record if isinstance(plane, split_plane.PlaneAWriteHandle) else plane.record_telemetry
+    return record(table, **fields)
 
 
 def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
@@ -252,12 +250,10 @@ class AnchoredBinary:
     def verify_unchanged(self):
         try:
             current = os.fstat(self._file.fileno())
-            if (not os.path.samestat(self._identity, current)
-                    or not os.path.samestat(os.lstat(self.path), current)):
-                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
             # A read-only sharing mode excludes other writers for the lifetime
             # of the Windows handle. Unlocked descriptors also need a content check.
-            if self.fd is None or self.digest == self._hash():
+            if (os.path.samestat(self._identity, current) and os.path.samestat(os.lstat(self.path), current)
+                    and (self.fd is None or self.digest == self._hash())):
                 return
         except (OSError, ValueError) as exc:
             raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
@@ -295,8 +291,7 @@ def verify_override_approval(override_card, approval, *, expected_action: str, e
             return value.canonical
         return cards.jcs_bytes(value) if isinstance(value, dict) else value
 
-    if (not trusted_proposers or not trusted_approvers
-            or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
+    if not trusted_proposers or not trusted_approvers or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate)):
         raise ValueError("pinned authorities and replay ledger required")
     now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     card = cards.verify(raw(override_card), trusted_proposers=trusted_proposers)
@@ -384,6 +379,11 @@ def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> d
     raise WireAdmissionError(E_WIRE_ADMISSION, "unknown schema")
 
 
+def _is_number(value: object) -> bool:
+    # Identity, not membership: a metaclass __eq__ can equal any type.
+    return type(value) is int or type(value) is float
+
+
 def _savi_pass(record, alpha):
     fields = {"schema", "gate", "verdict", "e_value_str", "candidate_id", "e_value", "e_plus"}
     if (not isinstance(record, Mapping) or not set(record) <= fields or record.get("schema") != SAVI_DECISION_SCHEMA
@@ -396,13 +396,13 @@ def _savi_pass(record, alpha):
     except (ValueError, OverflowError):
         return False
     return (math.isfinite(value) and repr(value) == record["e_value_str"] and value >= 1.0 / alpha
-            and all(type(record[k]) in (int, float) and record[k] == value for k in ("e_value", "e_plus") if k in record))
+            and all(_is_number(record[k]) and record[k] == value for k in ("e_value", "e_plus") if k in record))
 
 
 def _validate_crossover_inputs(agent_count, alpha):
     if type(agent_count) is not int or agent_count <= 0:
         raise WireAdmissionError(E_WIRE_ADMISSION)
-    if type(alpha) not in (int, float) or not 0 < alpha < 1 or not math.isfinite(alpha):
+    if not _is_number(alpha) or not 0 < alpha < 1:
         raise WireAdmissionError(E_WIRE_CROSSOVER, "invalid alpha")
 
 
@@ -417,6 +417,9 @@ def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alp
 
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
+    # A finite negative timeout polls once. The float bounds refuse NaN, -inf and an int no float can hold.
+    if timeout is not None and not (_is_number(timeout) and -sys.float_info.max <= timeout <= threading.TIMEOUT_MAX):
+        raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid timeout")
     return wake_event.wait(timeout), 0
 
 
@@ -460,7 +463,7 @@ class FleetAdmissionController:
 
     def _cwnd(self, val):
         val = self._quota_broker.cwnd_sum() if self._quota_broker is not None else val
-        if type(val) not in (int, float) or val < 0 or val > sys.float_info.max or not math.isfinite(val):
+        if not _is_number(val) or not 0 <= val <= sys.float_info.max:
             raise WireAdmissionError(E_WIRE_BACKPRESSURE, "nonfinite cwnd_sum")
         return int(val)
 
@@ -505,8 +508,7 @@ class FleetAdmissionController:
             cap = self._t_max if t_max is None else t_max
             with self._state_lock:
                 cur_queued, cur_inflight = len(self._queue), len(self._active)
-            if (type(cap) is not int or not 1 <= cap <= self._t_max
-                    or cur_queued >= self._q_max or cur_inflight >= cap):
+            if type(cap) is not int or not 1 <= cap <= self._t_max or cur_queued >= self._q_max or cur_inflight >= cap:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             limit = min(cap, self._cwnd(cwnd_sum))
             if self.queued >= self._q_max or cur_inflight >= limit:

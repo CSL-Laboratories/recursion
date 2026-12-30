@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping
 
@@ -158,6 +159,12 @@ def _error_fields(msg: Mapping) -> tuple[str | None, object, str | None, Mapping
     return (raw_tag if isinstance(raw_tag, str) else None), status, (text if isinstance(text, str) else None), msg
 
 
+def _finite_number(value: object) -> bool:
+    # Identity, not membership: a metaclass __eq__ can equal any type. The range refuses NaN, inf and huge ints.
+    t = type(value)
+    return (t is int or t is float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
 def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
                           clock: Callable[[], float], wall: Callable[[], float]) -> dict | None:
     err_tag, status, _text, src = _error_fields(msg)
@@ -171,8 +178,8 @@ def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
         reset_epoch = _first_present(msg, "resets_at", "resetsAt")
     retry_after = src.get("retry_after_s") if "retry_after_s" in src else msg.get("retry_after_s")
     if reset_epoch is not None:
-        reset_at = c.vendor_reset(reset_epoch, clock, wall)
-    elif type(retry_after) in (int, float) and math.isfinite(retry_after) and retry_after > 0:
+        reset_at = c.vendor_reset(reset_epoch, clock, wall) if _finite_number(reset_epoch) else None
+    elif _finite_number(retry_after) and retry_after > 0:
         reset_at = clock() + float(retry_after)
     else:
         reset_at = None

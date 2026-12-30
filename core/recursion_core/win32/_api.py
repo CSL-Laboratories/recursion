@@ -253,7 +253,7 @@ _DEV_SIZE = ctypes.sizeof(_FILE_FS_DEVICE_INFORMATION)
 
 class _Scratch(threading.local):
     def __init__(self) -> None:
-        self.open_depth = 1  # ctypes buffer allocation can itself trigger an audit hook.
+        self.open_depth = self.sec_depth = self.vol_depth = 1  # ctypes buffer allocation can itself trigger an audit hook.
         self.us = _UNICODE_STRING()
         self.name_buf = ctypes.create_string_buffer(512)
         self.name_mv = memoryview(self.name_buf).cast("B")
@@ -266,7 +266,7 @@ class _Scratch(threading.local):
         self.sd_len = ctypes.c_ulong(0)
         self.read_buf = ctypes.create_string_buffer(65536)
         self.read_n = wintypes.DWORD(0)
-        self.info_depth = self.read_depth = self.open_depth = 0
+        self.info_depth = self.read_depth = self.sec_depth = self.vol_depth = self.open_depth = 0
 
 
 _TLS = _Scratch()
@@ -670,13 +670,16 @@ class Api:
         return self._read_security(handle)
 
     def local_volume(self, handle: object) -> bool:
-        info, status_block = (_TLS.dev, _TLS.iosb) if _NATIVE_WIN32_DLLS else (_FILE_FS_DEVICE_INFORMATION(), _IO_STATUS_BLOCK())
-        status = _ntdll.NtQueryVolumeInformationFile(
-            handle, ctypes.byref(status_block), ctypes.byref(info), _DEV_SIZE, FileFsDeviceInformation,
-        )
-        if status >= 0x80000000:
-            raise _status_error(status, "NtQueryVolumeInformationFile")
-        return not (info.Characteristics & (FILE_REMOTE_DEVICE | FILE_REMOVABLE_MEDIA)) and info.DeviceType == FILE_DEVICE_DISK
+        use_tls = _NATIVE_WIN32_DLLS and _TLS.vol_depth == 0
+        try:
+            if use_tls: _TLS.vol_depth = 1  # Held until the verdict: a reentrant query must not overwrite dev.
+            info, status_block = (_TLS.dev, _TLS.iosb) if use_tls else (_FILE_FS_DEVICE_INFORMATION(), _IO_STATUS_BLOCK())
+            status = _ntdll.NtQueryVolumeInformationFile(
+                handle, ctypes.byref(status_block), ctypes.byref(info), _DEV_SIZE, FileFsDeviceInformation)
+            if status >= 0x80000000: raise _status_error(status, "NtQueryVolumeInformationFile")
+            return not (info.Characteristics & (FILE_REMOTE_DEVICE | FILE_REMOVABLE_MEDIA)) and info.DeviceType == FILE_DEVICE_DISK
+        finally:
+            if use_tls: _TLS.vol_depth = 0
 
     def lock(self, handle: object) -> object:
         held = self._again(
@@ -732,17 +735,18 @@ class Api:
 
     def _read_security(self, handle: object) -> tuple[str, str]:
         if _NATIVE_WIN32_DLLS:
-            s = _TLS
-            st = _ntdll.NtQuerySecurityObject(
-                handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                s.sd_buf, 512, ctypes.byref(s.sd_len),
-            )
-            if st == 0 and s.sd_len.value >= _SD_MIN_LENGTH:
-                raw_nt = s.sd_buf[:s.sd_len.value]
-                if raw_nt[3] & _SELF_RELATIVE_FLAG:
-                    cached = _SD_CACHE.get(raw_nt)
-                    if cached is not None:
-                        return cached
+            use_tls = _TLS.sec_depth == 0
+            try:
+                if use_tls: _TLS.sec_depth = 1  # Held until the copy: a reentrant read must not overwrite sd_buf.
+                buf, size = (_TLS.sd_buf, _TLS.sd_len) if use_tls else (ctypes.create_string_buffer(512), ctypes.c_ulong(0))
+                st = _ntdll.NtQuerySecurityObject(
+                    handle, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, buf, 512, ctypes.byref(size))
+                raw_nt = buf[:size.value] if st == 0 and size.value >= _SD_MIN_LENGTH else b""
+            finally:
+                if use_tls: _TLS.sec_depth = 0
+            if raw_nt and raw_nt[3] & _SELF_RELATIVE_FLAG:
+                cached = _SD_CACHE.get(raw_nt)
+                if cached is not None: return cached
         owner = ctypes.c_void_p()
         sd = ctypes.c_void_p()
         err = _advapi32.GetSecurityInfo(

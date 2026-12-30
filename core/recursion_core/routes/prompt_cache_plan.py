@@ -69,6 +69,7 @@ _DATA_KEYS = frozenset({"default", "const", "enum", "examples", "example"})
 # Keys whose values map names of the caller's choosing to schemas: such a name is never read as a keyword.
 _SCHEMA_MAPS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
 _MAX_DEPTH = 64
+_BAD_TYPE = "block holds an unsupported value type; use exact str, int, float, bool or None, in lists or mappings"
 
 
 class HeaderRefused(ValueError):
@@ -375,7 +376,7 @@ def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
         if not _plain(body):
-            raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+            raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
             continue
         if kind == "history":
@@ -427,7 +428,7 @@ def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
         if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if not _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
             raise ValueError(f"unsupported head block kind {kind!r}")
     if not system: raise ValueError("a request needs its system block")
@@ -559,13 +560,13 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
             history_cache, previous, added = None, None, hist_list
     for record in added:
         if not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
-        if not _plain(record): raise ValueError("a 'history' block holds text that is not a plain str")
+        if not _plain(record): raise ValueError(f"a 'history' {_BAD_TYPE}")
     tail, counters = {}, {}
     for block in tail_list:
         if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
             raise ValueError("a block is a (kind, body) pair")
         kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} block holds text that is not a plain str")
+        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
         if not _add_tail_block(kind, body, tail, counters): raise ValueError(f"unknown tail block kind {kind!r}")
     if counters: tail["counters"] = counters
     prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=added, tail=tail, epoch=eff_epoch)

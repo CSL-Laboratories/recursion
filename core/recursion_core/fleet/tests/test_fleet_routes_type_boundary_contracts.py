@@ -197,11 +197,13 @@ class WireAdmissionTests(unittest.TestCase):
     def test_idle_wait_timeout(self):
         event = threading.Event()
         event.set()   # so a timeout that is wrongly taken returns at once
-        for bad in (SpoofFloat(0.0), SpoofInt(0), SpoofObject(), True, NAN, INF, HUGE, "1"):
+        for bad in (*not_numbers(1.0), SpoofFloat(0.0), SpoofInt(0)):
             with self.subTest(bad=repr(bad)[:40]):
                 self.refused(wire.E_WIRE_BACKPRESSURE, wire.blocking_idle_wait, event, bad)
-        for good in (None, 0, 0.01, threading.TIMEOUT_MAX, -1, -HUGE):
+        for good in (None, 0, 0.01, threading.TIMEOUT_MAX, -1, -0.5, -1e308):
             self.assertEqual(wire.blocking_idle_wait(event, good), (True, 0))
+        for poll in (0, -1, -0.5, -1e308):   # a finite negative timeout does not wait
+            self.assertEqual(wire.blocking_idle_wait(threading.Event(), poll), (False, 0))
 
 
 class FleetDriverTests(unittest.TestCase):
@@ -359,6 +361,18 @@ class PromptPlanTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan.partition([self.system, ("fact", ("k", value))])
         self.assertTrue(plan._plain({"a": [1, 1.5, True, None, "x"], "b": ("y", {"c": None})}))
+
+    def test_an_unsupported_type_is_named_as_one(self):
+        head = plan.compile_head([self.system])
+        for bad in (Decimal("1.5"), b"x", {1}, SpoofInt(1), SpoofStr("x")):
+            for kind, call in (
+                    ("fact", lambda: plan.partition([self.system, ("fact", ("k", bad))])),
+                    ("fact", lambda: plan.compile_head([self.system, ("fact", ("k", [bad]))])),
+                    ("history", lambda: plan.partition_with_head(head, [{"n": bad}])),
+                    ("turn", lambda: plan.partition_with_head(head, (), [("turn", {"n": bad})]))):
+                with self.subTest(bad=type(bad).__name__, kind=kind), self.assertRaisesRegex(
+                        ValueError, f"^a '{kind}' block holds an unsupported value type; use exact str, int"):
+                    call()
 
     def test_snapshot_detaches_only_plain_records(self):
         for value in (SpoofStr("x"), SpoofInt(1), SpoofFloat(1.0), SpoofList([1]), SpoofTuple([1]), SpoofDict(a=1),

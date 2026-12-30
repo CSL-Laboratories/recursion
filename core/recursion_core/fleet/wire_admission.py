@@ -423,7 +423,9 @@ def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alp
 
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
-    if timeout is not None and not (_is_number(timeout) and timeout <= threading.TIMEOUT_MAX):
+    # A finite negative timeout polls once. The float bounds refuse NaN, -inf and an int no float can hold.
+    if timeout is not None and not (
+            _is_number(timeout) and -sys.float_info.max <= timeout <= threading.TIMEOUT_MAX):
         raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid timeout")
     return wake_event.wait(timeout), 0
 

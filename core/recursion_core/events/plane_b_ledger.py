@@ -27,6 +27,8 @@ SCAI_PREDICATE_TYPE = "https://in-toto.io/attestation/scai/attribute-report/v0.3
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 NONHUMAN_PRINCIPAL_RE = re.compile(r"^(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}$")
 _ZERO = bytes(32)
+_MAX_ENVELOPE = 262144
+_MAX_LINE = _MAX_ENVELOPE + 4096  # The envelope and the fields around it. A seal line is far shorter.
 _ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
 _SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
 _BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
@@ -140,23 +142,28 @@ def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[
     if not isinstance(envelope, Mapping) or set(envelope.keys()) != {"payloadType", "payload", "signatures"}:
         raise _EnvelopeShapeError("unexpected envelope keys")
     try:
-        sigs = envelope["signatures"]
-        if (envelope["payloadType"] != expected_payload_type or type(envelope["payload"]) is not str
-                or not isinstance(sigs, list) or len(sigs) != 2):
+        # Read each field once: the caller can change its containers between a check and a use.
+        payload_type, text, sigs = envelope["payloadType"], envelope["payload"], envelope["signatures"]
+        if (type(payload_type) is not str or payload_type != expected_payload_type or type(text) is not str
+                or not isinstance(sigs, list) or len(sigs := list(sigs)) != 2):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
+        votes = []
         for sig in sigs:
-            if (not isinstance(sig, Mapping) or set(sig.keys()) != {"keyid", "sig"}
-                    or type(sig["keyid"]) is not str or type(sig["sig"]) is not str):
+            if not isinstance(sig, Mapping) or set(sig.keys()) != {"keyid", "sig"}:
                 raise _EnvelopeShapeError("unexpected signature keys")
-        payload = _decode(envelope["payload"])
+            votes.append((name := sig["keyid"], raw := sig["sig"]))
+            if type(name) is not str or type(raw) is not str:
+                raise _EnvelopeShapeError("unexpected signature keys")
+        payload = _decode(text)
         msg = dsse_pae(expected_payload_type, payload)
-        a, b = (sig["keyid"] for sig in sigs)
+        a, b = (name for name, _ in votes)
         if a == b or not all(NONHUMAN_PRINCIPAL_RE.fullmatch(p) for p in (a, b)):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        if signing.key_id(key_registry[a]) == signing.key_id(key_registry[b]):
+        keys = key_registry[a], key_registry[b]
+        if signing.key_id(keys[0]) == signing.key_id(keys[1]):
             raise PlaneBError(E_PLANE_B_THRESHOLD, "one key cannot supply two votes")
-        for sig in sigs:
-            if not signing.verify(key_registry[sig["keyid"]], _decode(sig["sig"]).hex(), msg):
+        for key, (_, raw) in zip(keys, votes):
+            if not signing.verify(key, _decode(raw).hex(), msg):
                 raise PlaneBError(E_PLANE_B_THRESHOLD)
         return a, b, payload
     except (KeyError, ValueError, TypeError, signing.Refused) as err:
@@ -164,7 +171,9 @@ def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[
 
 
 def verify_prefix_continuity(parent_bytes: bytes, current_bytes: bytes) -> None:
-    if not current_bytes.startswith(parent_bytes):
+    # bytes.startswith also takes a tuple, which is no prefix: (x, b"") would answer for any log.
+    if (type(parent_bytes) is not bytes or type(current_bytes) is not bytes
+            or not current_bytes.startswith(parent_bytes)):
         raise PlaneBError(E_PLANE_B_TRUNCATED, "prefix changed")
 
 
@@ -396,10 +405,10 @@ class PlaneBLedger(AbstractContextManager):
             # caller concurrently changes nested signature dictionaries.
             encoded = _encode(dict(dsse_envelope))
             envelope = json.loads(encoded)
-        except (TypeError, ValueError) as err:
+        except (TypeError, ValueError, RecursionError, RuntimeError) as err:
             raise PlaneBError(E_PLANE_B_THRESHOLD) from err
         a, b, _ = verify_dsse_threshold(envelope, self._keys)
-        if len(encoded) > 262144:
+        if len(encoded) > _MAX_ENVELOPE:
             raise PlaneBError(E_PLANE_B_OVERSIZE)
         ts = time.time_ns() // 1_000_000 if created_ms is None else created_ms
         if type(ts) is not int or not -(1 << 63) <= ts < 1 << 63:
@@ -438,7 +447,10 @@ class PlaneBLedger(AbstractContextManager):
     def _lines(self, offset):
         with suppress(FileNotFoundError), self.log_path.open("rb") as stream:
             stream.seek(offset)
-            yield from stream
+            while raw := stream.readline(_MAX_LINE + 1):
+                if len(raw) > _MAX_LINE:
+                    raise _broken("oversized record")
+                yield raw
 
     def _begin_write(self, *, force_audit=False, bundles=None):
         # Reserve the writer slot before sampling either the index or the JSONL length.
@@ -476,7 +488,9 @@ class PlaneBLedger(AbstractContextManager):
                         raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
                     gap |= seq != last + 1
                     digest = hashlib.sha256(raw).digest()
-                    damaged |= row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw
+                    # true and 1.0 equal the index's 1, so the tuple comparison below cannot tell them apart.
+                    damaged |= (row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw
+                                or type(row["created_ms"]) is not int)
                     try:
                         a, b, _ = verify_dsse_threshold(row["dsse"], self._keys)
                         damaged |= entry != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE,

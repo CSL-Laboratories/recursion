@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64, contextvars, errno, hashlib, json, os, re, shutil, socket, stat, struct, sys, tempfile, threading, time
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -318,7 +319,14 @@ def _line(event, run_id):
     return _compact({"payloadType": _PT, "payload": _b64(_compact(statement)), "signatures": []}) + b"\n"
 
 
+def _event_list(events):
+    # Iterating one event or one text yields its keys or characters: a seal over those would attest to nothing.
+    _check(not isinstance(events, (Mapping, str, bytes, bytearray, memoryview)), "events must be a sequence of events")
+    return events
+
+
 def _event_data(events, run_id):
+    _event_list(events)
     try:
         return b"".join(_line(event, run_id) for event in (() if events is None else events))
     except ComplianceExportError:
@@ -559,6 +567,16 @@ def _verify_dsse(envelope, public, registry, available, *, ci=False, allow_unsig
     return body, names, deferred
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    _check(len(obj) == len(pairs), "duplicate key")
+    return obj
+
+
+def _refuse_constant(token):
+    raise ValueError(token)
+
+
 def _verify_evidence(files, manifest, seal, registry, allow_unsigned, *, _allow_unverified=False):
     root_hash, public = manifest["trusted_root_sha256"], _read_root(parse(files[_ROOT]))
     available = signing.backend_available()
@@ -570,8 +588,10 @@ def _verify_evidence(files, manifest, seal, registry, allow_unsigned, *, _allow_
     ci_hash = None
     if evidence != envelope:
         ci_body, _, _ = _verify_dsse(evidence, public, registry, available, ci=True, _internal=_allow_unverified)
-        statement = json.loads(ci_body)
+        # A repeated key reads differently in another parser: the signers and this check must mean one statement.
+        statement = json.loads(ci_body, object_pairs_hook=_unique_object, parse_constant=_refuse_constant)
         _check(statement["_type"] == _STATEMENT and statement["subject"] and statement["predicateType"]
+               and isinstance(statement["subject"], list) and isinstance(statement["predicateType"], str)
                and isinstance(statement["predicate"], dict), "CI statement")
         ci_hash = _sha(files[_PROVENANCE])
     expected = _statement(manifest["run_id"], seal, manifest["files"][_LINES], root_hash, names, deferred, ci_hash)
@@ -711,7 +731,7 @@ def _verify_dir(bundle_dir, *, key_registry=None, max_ms_per_10k=500.0, clock=ti
         result = _verify_evidence(files, manifest, seal, key_registry, allow_unsigned, _allow_unverified=_allow_unverified)
         elapsed = (clock() - start) * 1000
         budget = max_ms_per_10k * max(1, seal["line_count"] / 10000)
-        if enforce_slo and elapsed > budget:
+        if enforce_slo and not elapsed <= budget:  # NaN, in the limit or from the clock, is not within budget.
             raise ComplianceExportError(E_COMPLIANCE_VERIFY_SLOW, f"{elapsed:.3f} ms exceeds {budget:.3f} ms")
         return dict(result, ok=True, run_id=run_id, elapsed_ms=elapsed,
                     line_count=seal["line_count"], seal=seal["seal"], blake3_verified=blake3_verified)

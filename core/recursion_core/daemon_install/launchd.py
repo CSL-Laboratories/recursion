@@ -172,7 +172,8 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     A missing plist is ``plist_missing``. A plist whose ``XDG_STATE_HOME`` is not that folder (or
     that cannot be read) is ``plist_state_elsewhere``, before anything is made: replacing it would
     point the daemon at another state folder. The same bytes are not written again unless another
-    user could change the file. A plist kept is held open until the answer, as in ``install_agent``.
+    user could change the file. The plist read is held open until the answer and checked again, kept or
+    replaced: one edited after it was judged is ``unit_changed`` and is not written over.
     """
 
     paths = _agent_paths(roots)
@@ -203,10 +204,10 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         homes = ensure_dir(paths.state_root, paths.homes, mode=_DIR_MODE)
         check_private_dir(paths.state_root, paths.homes, required=True)
         logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
-        if current:
-            still_holds(plist, read)
-            still_names(plist, info)
-        else:
+        # As ``install.upgrade`` checks the unit: the bytes read, first, then the path, last.
+        still_holds(plist, read)
+        still_names(plist, info)
+        if not current:
             replace_regular(plist, blob, _PLIST_MODE)
         changed = (not current) or _any_created(made) or homes or logged
         return _plan("upgrade", changed, plist, user, checked, made)
@@ -220,10 +221,11 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
     Only 113 (not found) lets the plist go; 0 (loaded) is ``agent_loaded``, and so is anything
     else: no callable, a raised call, a bool, a negative or any other status. A loaded agent and an
     agent that cannot be told apart are both left in place. A plist without the marker is
-    ``plist_not_ours`` and is not removed.
+    ``plist_not_ours`` and is not removed. The person's ``XDG_STATE_HOME`` is not read, as in
+    ``install.uninstall``: the plist is under the home, so a bad value there cannot keep the agent.
     """
 
-    paths = owned_paths(roots)
+    paths = _home_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
     plist = _agent_plist(paths.home, checked)
@@ -252,7 +254,7 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
 def leftovers_agent(roots: Roots, label: str = LABEL) -> tuple[str, ...]:
     """The plist ``uninstall_agent`` removes, if it is present. The stores stay."""
 
-    paths = owned_paths(roots)
+    paths = _home_paths(roots)
     checked = _check_label(label)
     plist = _agent_plist(paths.home, checked)
     return tuple(path for path in (plist,) if os.path.lexists(path))
@@ -315,6 +317,14 @@ def _agent_paths(roots: Roots) -> Owned:
         _check_xml(roots.home, "home", "the home folder")
         _check_xml(roots.state_home, "state_home", "XDG_STATE_HOME")
     return owned_paths(roots)
+
+
+def _home_paths(roots: Roots) -> Owned:
+    """The paths under the home alone, for the calls that need no state folder."""
+
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    return owned_paths(Roots(home=roots.home))
 
 
 def _absolute_value(value: object, kind: str, what: str) -> str:

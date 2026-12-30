@@ -68,7 +68,8 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
     ``state_home`` is the absolute place the person chose for the state (``Owned.state_home`` when
     ``Owned.chosen``); None is the default, written ``%h/.local/state`` as before. A chosen place is
     written in double quotes with systemd's escapes (a backslash, a quote, a control character) and
-    ``%`` as ``%%``, so systemd gives the daemon exactly that path.
+    ``%`` as ``%%``, so systemd gives the daemon exactly that path. One systemd cannot read back (a NUL, a
+    surrogate, a noncharacter such as U+FFFF) is refused ``state_home_invalid``.
 
     Each argument is one token (no spaces, no quotes, no ``..`` segment), so the line needs no
     shell and no quoting. The first token is an absolute path or a systemd specifier such as ``%h``.
@@ -95,6 +96,9 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
             state_home.encode("utf-8")
         except UnicodeEncodeError:
             raise InstallRefused("state_home_invalid", "the unit's state folder cannot be written as UTF-8") from None
+        if _holds_noncharacter(state_home):
+            raise InstallRefused("state_home_invalid", "the unit's state folder holds a Unicode noncharacter, "
+                                 "which systemd does not take as UTF-8")
         shown = _systemd_escaped(state_home)
         environment = f'"XDG_STATE_HOME={shown}"'
     else:
@@ -220,6 +224,9 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
                     break
             fragments.append(line)
             line = "".join(fragments)
+        if _holds_noncharacter(line):  # in any section: systemd 255 stops at the line and does not load the unit
+            return (f"holds a Unicode noncharacter in the setting on line {number}, which systemd does not take "
+                    "as UTF-8, so where it keeps the daemon's state cannot be told")
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
             continue
@@ -501,6 +508,12 @@ def _noncharacter(code: int) -> bool:
     A ``\\u`` one skips that word; a ``\\U`` one stops the line."""
 
     return 0xFDD0 <= code <= 0xFDEF or (code & 0xFFFF) in (0xFFFE, 0xFFFF)
+
+
+def _holds_noncharacter(text: str) -> bool:
+    """Whether ``text`` holds a noncharacter as itself, not as an escape: ``utf8_is_valid`` refuses that line."""
+
+    return not text.isascii() and any(_noncharacter(ord(char)) for char in text)
 
 
 def _unicode_noncharacter(value: str, i: int) -> str:

@@ -45,7 +45,7 @@ from .errors import InstallRefused
 from .layout import (BREAKER_FILE, LEDGER_FILE, REVOCATION_FILE, STATE_FOLDER, STORE_FOLDER, Owned, Roots,
                      check_dirs, check_private_dir, check_state_root, default_state_home, ensure_dir,
                      ensure_state_root, file_untrusted, held_regular, owned_paths, read_regular_and_stat,
-                     replace_regular, still_holds, still_names, unlink_regular, write_exclusive)
+                     replace_regular, still_holds, still_names, unlink_regular, write_all_fd, write_exclusive)
 from .layout import _MAX_LINKS, _existing_folder, _folders_below, _fsync_dir, _nearest_trusted, _take_away
 from .unit import MARKER, UNIT_NAME, _expand_specifiers, render_unit, state_elsewhere
 from recursion_core.daemon_install.mountinfo import MOUNTINFO, mount_lines, read_mountinfo
@@ -659,12 +659,12 @@ _KEY_MOVED = (" The authority key this run made at {path} was moved or replaced 
               "ledger; remove it wherever it was moved, then run the command again.")
 
 
-def _remove_entry(fd: int, name: str, mine: tuple[int, int]) -> None:
-    """Remove ``name`` in the opened folder ``fd`` while it is the file ``mine``; anything else there is kept."""
+def _remove_entry(fd: int, name: str, mine: tuple[int, int] | None) -> None:
+    """Check the temporary file's identity unless the initial fstat itself failed."""
 
     with contextlib.suppress(OSError):
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if (info.st_dev, info.st_ino) == mine:
+        info = None if mine is None else os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info is None or (info.st_dev, info.st_ino) == mine:
             os.unlink(name, dir_fd=fd)
 
 
@@ -909,12 +909,11 @@ class _Run:
         except OSError as exc:
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
         self.held.callback(os.close, out)  # the file made stays open until the answer: its identity is not reused
-        info = os.fstat(out)
-        mine = (info.st_dev, info.st_ino)
+        mine = None
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(out, view):]
+            info = os.fstat(out)
+            mine = (info.st_dev, info.st_ino)
+            write_all_fd(out, data)
             os.fsync(out)
             recorded = False
             try:

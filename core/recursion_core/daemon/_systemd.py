@@ -325,9 +325,10 @@ class SystemdUserManager:
         fd = os.open(root, flags)
         try:
             for part in parts:
-                nxt = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = nxt
+                next_fd = os.open(part, flags, dir_fd=fd)
+                # A failed close may already have released the previous descriptor.
+                previous, fd = fd, next_fd
+                os.close(previous)
             held = fd
             fd = -1
             return held

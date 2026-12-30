@@ -51,6 +51,18 @@ def _walk_flags():
     return dir_access | common | os.O_DIRECTORY, os.O_RDONLY | common | os.O_NONBLOCK
 
 
+def nameable(text: str) -> bool:
+    """True when the file system can be asked about ``text``: no NUL, and it encodes (a lone surrogate may not)."""
+
+    if "\0" in text:
+        return False
+    try:
+        os.fsencode(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _foreign(info) -> str | None:
     """A refusal word when the file is not the caller's own or others may write it."""
 
@@ -69,6 +81,7 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
 
     ``denied_ids`` is the optional inode set of denied paths. It does not replace
     the one-link rule: a hard link is refused because its link count is not one.
+    ``max_bytes`` is an exact ``int``: no size compares as over a NaN, which would lift the cap.
     """
 
     flags = _walk_flags()
@@ -76,8 +89,10 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
         raise GateRefused("platform_unsupported")
     if type(path) is not str or type(root) is not str or not os.path.isabs(root):
         raise GateRefused("outside")
-    if type(home) is not str or not home:
+    if type(home) is not str or not home or not nameable(home):
         raise GateRefused("denied")
+    if type(max_bytes) is not int or not nameable(path):
+        raise GateRefused("unreadable")
     try:
         info = os.lstat(path)
     except OSError:

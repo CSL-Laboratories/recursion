@@ -164,15 +164,17 @@ class ThinkBlockCountTests(unittest.TestCase):
         for pattern in (split_rubric._THINK_OPEN_RE, split_rubric._THINK_CLOSE_RE):
             self.assertIsNone(re.search(r"[*+{?](?!:)", pattern.pattern), pattern.pattern)
 
-    def test_hostile_20kb_text_takes_under_one_millisecond(self):
-        for label, text in _hostile(20_480).items():
+    def test_hostile_100kb_text_takes_under_fifty_milliseconds(self):
+        # At this size the original needs over a second on each quadratic text; a slow shared runner needs
+        # about 6 ms for the shipped code. At 20 KB the original needs only about 0.1 s, too near the bound.
+        for label, text in _hostile(102_400).items():
             best, give_up = 1.0, time.perf_counter() + 0.5  # retry past scheduler noise, but fail quickly
-            while best >= 0.001 and time.perf_counter() < give_up:
+            while best >= 0.05 and time.perf_counter() < give_up:
                 start = time.perf_counter()
                 split_rubric._count_think_blocks(text)
                 best = min(best, time.perf_counter() - start)
             with self.subTest(label):
-                self.assertLess(best, 0.001)
+                self.assertLess(best, 0.05)
 
     def test_counting_does_not_copy_the_text(self):
         text = "<thinking>" + "x" * 1_000_000 + "</thinking>"

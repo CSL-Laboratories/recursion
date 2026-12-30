@@ -1,8 +1,8 @@
 """Contracts for overlay isolation, case-only renames, containment, exact caps and whole-or-nothing publishes.
 
 The path publish runs on every host (``platform="nt"``). The descriptor publish runs on real descriptors where the
-host has them, once with the kernel's exchange and once without it, and through ``DescriptorBridge`` elsewhere, so
-no case is skipped on any host.
+host has them, once as the host lands files (with ``renameat2`` where it exists) and once without any exchange, and
+through ``DescriptorBridge`` elsewhere, so no case is skipped on any host.
 """
 
 import contextlib
@@ -436,9 +436,9 @@ class TransactionRollbackTests(PublishCase):
                             self.assertEqual((fired(), got), (1, expected))
                             self.assertEqual((tree_bytes(self.work), file_ids(self.work)), before)
                 self.assertEqual(self.refused(plan, "posix"), ("ok", ""))
-            self.assertEqual((self.result.written, self.result.deleted, self.result.verified),
-                             (("/a", "/n/m/x", "/z"), ("/gone",), True))
-            self.assertEqual(self.result.method, "exchange" if lane == "exchange" else "replace")
+            swaps = lane == "exchange" and publish._rename2_fn() is not None  # macOS has descriptors, not renameat2
+            self.assertEqual((self.result.written, self.result.deleted, self.result.verified, self.result.method),
+                             (("/a", "/n/m/x", "/z"), ("/gone",), True, "exchange" if swaps else "replace"))
             self.assertEqual(tree_bytes(self.work), {"a": b"new a", "k": "<dir>", "k/keep": b"k", "n": "<dir>",
                                                      "n/m": "<dir>", "n/m/x": b"new x", "z": b"new z"})
             shutil.rmtree(os.path.join(self.work, "n"))

@@ -58,6 +58,7 @@ from recursion_core.subscription_routes.policy import _norm as _normalize_sign_i
 
 _MAX_ROUTING_BYTES = 1024 * 1024
 _MAX_JSON_DEPTH = 64
+_MAX_JSON_VALUES = _MAX_ROUTING_BYTES    # a routing file of the largest size holds fewer
 CONFIG_FILE = "routing.json"            # beside routes.json: $XDG_CONFIG_HOME/recursion/routing.json
 VERSION = 1
 SCHEMA_FILE = Path(__file__).resolve().parent / "schema" / "routing_config.v1.json"
@@ -167,25 +168,52 @@ class Config:
                       copy.deepcopy(self.rules, memo), self.undetected_rule, self.routes)
 
 
-def _validate_json(value: object, where: str) -> None:
-    """Bound nesting even in opaque profile and connection metadata."""
-    pending = [(value, 0)]
-    while pending:
-        item, depth = pending.pop()
-        if depth > _MAX_JSON_DEPTH:
-            raise ConfigError("bad_config", f"{where}: nesting too deep")
-        if isinstance(item, Mapping):
-            for key, child in item.items():
-                if not isinstance(key, str):
-                    raise ConfigError("bad_config", f"{where}: non-string member name")
-                pending.append((child, depth + 1))
-        elif isinstance(item, list):
-            pending.extend((child, depth + 1) for child in item)
-        elif isinstance(item, float):
-            if not math.isfinite(item):
-                raise ConfigError("bad_config", f"{where}: non-finite number")
-        elif item is not None and not isinstance(item, (str, int, bool)):
-            raise ConfigError("bad_config", f"{where}: invalid JSON value")
+def _own(value: object, where: str, *, shared: str | None = None, exact: bool = False, depth: int = 0,
+         budget: list | None = None):
+    """A copy of ``value`` made only of exact built-in JSON types, or ``ConfigError("bad_config")``.
+
+    Every later check and lookup compares plain strings, so a ``str`` subclass with its own ``__eq__`` or
+    ``__hash__`` cannot pass for a vendor, an engine or a connection it does not name, and a caller that edits
+    its object meanwhile changes nothing. Depth and the number of values are bounded, also in opaque profile
+    and connection metadata. The value of a member named ``shared`` is left as it is. ``exact`` refuses a
+    subclass instead of reading it as its base type.
+    """
+    budget = [_MAX_JSON_VALUES] if budget is None else budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ConfigError("bad_config", f"{where}: too many values")
+    if depth > _MAX_JSON_DEPTH:
+        raise ConfigError("bad_config", f"{where}: nesting too deep")
+    kind = type(value)
+    if value is None or kind is str or kind is bool or kind is int:
+        return value
+    if kind is float:
+        if not math.isfinite(value):
+            raise ConfigError("bad_config", f"{where}: non-finite number")
+        return value
+    if exact and kind is not dict and kind is not list:
+        raise ConfigError("bad_config", f"{where}: invalid JSON value")
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, Mapping):
+        try:
+            pairs = list((dict.copy(value) if isinstance(value, dict) else value).items())
+        except (KeyError, RuntimeError):
+            raise ConfigError("bad_config", f"{where}: changed while it was read") from None
+        out: dict = {}
+        for name, child in pairs:
+            if not isinstance(name, str) or (exact and type(name) is not str):
+                raise ConfigError("bad_config", f"{where}: non-string member name")
+            name = str.__str__(name)
+            if name in out:
+                raise ConfigError("bad_config", f"{where}: duplicate member name")
+            out[name] = child if name == shared else _own(child, where, shared=shared, exact=exact,
+                                                          depth=depth + 1, budget=budget)
+        return out
+    if isinstance(value, list):
+        return [_own(child, where, shared=shared, exact=exact, depth=depth + 1, budget=budget)
+                for child in list.copy(value)]
+    raise ConfigError("bad_config", f"{where}: invalid JSON value")
 
 
 def _id(value: object) -> bool:
@@ -249,10 +277,16 @@ def catalog(routes: object, keys: object) -> dict:
             raise ConfigError("catalog_conflict", f"{ident}: {seen['vendor']} {seen['kind']} and {vendor} {kind} ({where})")
         out[ident] = {"vendor": vendor, "kind": kind}
 
-    for key_id, meta in keys.items():
-        if not isinstance(key_id, str) or not isinstance(meta, Mapping) or not isinstance(meta.get("provider"), str):
+    try:
+        # One read of each provider: the one checked is the one catalogued.
+        providers = [(key_id, meta.get("provider") if isinstance(meta, Mapping) else None)
+                     for key_id, meta in list((dict.copy(keys) if isinstance(keys, dict) else keys).items())]
+    except (KeyError, RuntimeError):
+        raise ConfigError("key_metadata_invalid", "changed while it was read") from None
+    for key_id, provider in providers:
+        if not isinstance(key_id, str) or not isinstance(provider, str):
             raise ConfigError("key_metadata_invalid", repr(key_id) if isinstance(key_id, str) else "key id")
-        put(key_id, meta["provider"], "api_key", "key store")
+        put(str.__str__(key_id), str.__str__(provider), "api_key", "key store")
     for engine, entry in routes.items():
         route = entry.get("route") if isinstance(entry, Mapping) else None
         if not isinstance(route, Mapping):
@@ -286,7 +320,7 @@ def _route(raw: object, where: str) -> Route:
             # The validator copies a route and its connection one level deep only; a profile or any other
             # nested value would still be the caller's. The loaded config owns a copy of all of it.
             limits = copy.deepcopy(route_limits.validate_limits(raw["limits"]))
-            _validate_json(limits, f"{where}.limits")
+            _own(limits, f"{where}.limits", exact=True)
         except ConfigError:
             raise
         except contract.RouteError as err:
@@ -343,15 +377,12 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     """
     if not isinstance(routes, Mapping):
         raise ConfigError("no_routes", "the loaded routes are required (an empty mapping when none)")
-    try:
-        routes = copy.deepcopy(dict(routes))
-    except (TypeError, ValueError, RecursionError):
-        raise ConfigError("bad_config", "cannot copy routes.json") from None
-    _validate_json(routes, "routes.json")
-    _validate_json(raw, "routing.json")
+    routes = _own(routes, "routes.json")
+    _own(raw, CONFIG_FILE)
     cat = catalog(routes, keys)
     if not isinstance(raw, Mapping):
         raise ConfigError("bad_config", "the routing config is not an object")
+    raw = _own(raw, CONFIG_FILE, shared="limits")  # ``_route`` copies and checks each ``limits`` itself
     extra = set(raw) - TOP_LEVEL
     if extra:
         raise ConfigError("unknown_field", ", ".join(sorted(map(str, extra))))
@@ -444,7 +475,7 @@ def _fallbacks_are_logins(default: Route, rules: list, routes: Mapping, logins: 
                 lim = route_limits.validate_limits(route["limits"])
             except contract.RouteError as err:
                 raise ConfigError("bad_limits", f"routes.json {eng}.limits: {err.detail}") from None
-            except RecursionError:
+            except (TypeError, ValueError, AttributeError, RecursionError):
                 raise ConfigError("bad_limits", f"routes.json {eng}.limits") from None
             seen.append((f"routes.json {eng}", lim))
     for where, lim in seen:
@@ -492,8 +523,7 @@ def read_routing_file(path: os.PathLike | str) -> object | None:
         os.close(fd)
     if parsed is None:
         raise ConfigError("bad_config", "the routing file holds null, not an object; remove the file to turn routing off")
-    _validate_json(parsed, CONFIG_FILE)
-    return parsed
+    return _own(parsed, CONFIG_FILE)
 
 
 def _no_duplicate_members(pairs: list) -> dict:

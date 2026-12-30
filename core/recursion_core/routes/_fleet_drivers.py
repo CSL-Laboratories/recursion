@@ -32,6 +32,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _MISSING = object()
+_HOLDERS = object()  # the key, which no JSON has, of what holds the hints of an error read from several copies
 _CHECK_EVERY = 64  # messages of one frame between two looks at the deadline
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
 
@@ -166,6 +167,11 @@ def _error_fields(msg: Mapping) -> tuple[str | None, object, str | None, Mapping
     return (raw_tag if isinstance(raw_tag, str) else None), status, (text if isinstance(text, str) else None), msg
 
 
+def _holders(src: Mapping, msg: Mapping) -> tuple[Mapping, ...]:
+    """What can hold a hint of the error ``msg``, the surest first: the error object is read before its envelope."""
+    return msg.get(_HOLDERS) or ((src,) if src is msg else (src, msg))
+
+
 def _finite_number(value: object) -> bool:
     # Identity, not membership: a metaclass __eq__ can equal any type. The range refuses NaN, inf and huge ints.
     t = type(value)
@@ -176,10 +182,9 @@ def _reset_from(src: Mapping, msg: Mapping, clock: Callable[[], float],
                 wall: Callable[[], float]) -> float | None:
     """The first usable vendor reset on the breaker clock: an epoch, else a retry-after wait.
 
-    The error object is read before its envelope. A null, malformed or already past hint is skipped,
-    so it never hides a usable one.
+    A null, malformed or already past hint is skipped, so it never hides a usable one.
     """
-    holders = (src,) if src is msg else (src, msg)
+    holders = _holders(src, msg)
     for holder in holders:
         for key in ("resets_at", "resetsAt"):
             epoch = holder.get(key)
@@ -328,22 +333,25 @@ def _pi_error(message: object) -> dict | None:
     }
 
 
-def _error_key(err: Mapping) -> tuple:
+def _error_key(err: Mapping, latest: float = math.inf) -> tuple:
     """What an error comes to, to look it up: two errors with the same key come to the same.
 
     A limit is its bucket and its usable hints, wherever each was stated: on the error, or on its envelope. Each
-    value has its type: ``True == 1``, but only 1 is a wait. No clock is read: an epoch is the same one when past.
+    value has its type: ``True == 1``, but only 1 is a wait. No clock is read: an epoch is the same one when past,
+    and a wait so short that it may round away on a clock near ``latest`` does not hide the waits after it.
     """
     tag, status, text, src = _error_fields(err)
     if not _is_limit_error(err):
         return tuple((type(value), None if isinstance(value, (dict, list)) else value) for value in (tag, status, text))
-    holders = (src,) if src is err else (src, err)
+    holders = _holders(src, err)
     epochs = [holder.get(name) for holder in holders for name in ("resets_at", "resetsAt")]
-    waits = [holder.get("retry_after_s") for holder in holders]
-    wait = next(((type(one), one) for one in waits if _finite_number(one) and 1.0 + one > 1.0), None)
+    hints = [holder.get("retry_after_s") for holder in holders]
+    waits = [(type(one), one) for one in hints if _finite_number(one) and one > 0]
+    # The count up to the first that is far above the rounding, also a while after ``latest``; None if none is.
+    sure = next((count for count, (_type, one) in enumerate(waits, 1) if one >= 1024 * math.ulp(latest)), None)
     model, stated = _limit_bucket(src, err)
-    return ("limit", model, stated or wait is not None, wait,
-            *dict.fromkeys((type(one), one) for one in epochs if _finite_number(one)))
+    return ("limit", model, stated or sure is not None, tuple(dict.fromkeys(waits[:sure])),
+            tuple(dict.fromkeys((type(one), one) for one in epochs if _finite_number(one))))
 
 
 def _message_id(message: Mapping) -> str:
@@ -354,6 +362,11 @@ def _is_assistant(message: object) -> bool:
     return isinstance(message, Mapping) and message.get("role") == "assistant"
 
 
+def _first_id(*copies: object) -> str:
+    """The first id that the copies of an assistant message give, or ""."""
+    return next(filter(None, (_message_id(one) for one in copies if _is_assistant(one))), "")
+
+
 def _opened_id(message: object) -> str | None:
     """The id of the message that a frame opens, "" if it gives none, or None if no assistant message is opened."""
     if _is_assistant(message):
@@ -361,19 +374,32 @@ def _opened_id(message: object) -> str | None:
     return None if isinstance(message, Mapping) and message.get("role") is not None else ""
 
 
-def _stated_errors(frame: Mapping, message: object) -> list[Mapping]:
+def _stated_errors(frame: Mapping, message: object) -> list[tuple[Mapping, dict, dict]]:
     """The errors that an error frame states: its own, and that of each copy of the message it carries.
 
-    A copy can hold what the others lack, so the message beside the error is also read as its envelope. A copy
-    that says no more than that it failed counts only if none says more. The error inside the frame comes last.
+    Of what a copy lacks, the others are read, the innermost first. Each is given as it is; with their bucket and text;
+    and with their hints too. One that only says that it failed counts if none says more. The error inside comes last.
     """
-    def failed(*copies: object) -> list[dict]:
+    def failed(*copies: object) -> list[Mapping]:
         return [_pi_error({**one, "stopReason": "error"}) for one in copies if _is_assistant(one)]
 
-    beside, inside = failed(frame.get("message"), message), failed(frame.get("error"))
-    whole = {name: value for one in (*beside, frame) for name, value in one.items() if value is not None}
-    stated = [*beside, frame, whole, *inside]
-    return [one for one in stated if any(field is not None for field in _error_fields(one)[:3])] or stated[-1:]
+    inside = failed(frame.get("error"))
+    own = {name: value for name, value in frame.items() if name != "error"} if inside else frame
+    copies = [*failed(frame.get("message"), message), own, *inside]
+    fields = [_error_fields(one) for one in copies]
+    stated = []
+    for i, copy in enumerate(copies):
+        order = [i, *(j for j in reversed(range(len(copies))) if j != i)]
+        held = [holder for j in order for holder in _holders(fields[j][3], copies[j])]
+        buckets = (_limit_bucket(fields[j][3], copies[j]) for j in order)
+        model, known = next((bucket for bucket in buckets if bucket[1]), (None, False))
+        if not known and any(one.get("scope") == "model" for one in held):
+            model = next((one["model"] for one in held if isinstance(one.get("model"), str) and one["model"]), None)
+        whole = {"code": fields[i][0], "status": fields[i][1], "model": model,
+                 "message": next((fields[j][2] for j in order if fields[j][2] is not None), None),
+                 "scope": "model" if model is not None else "connection" if known else None}
+        stated.append((copy, {**whole, _HOLDERS: _holders(fields[i][3], copy)}, {**whole, _HOLDERS: tuple(held)}))
+    return [one for one, said in zip(stated, fields) if any(field is not None for field in said[:3])] or stated[-1:]
 
 
 class _ErrorLog:
@@ -383,23 +409,44 @@ class _ErrorLog:
     message without an id can be any one message that its frame can repeat, but never two.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, latest: float) -> None:
+        self._latest = latest  # about the last time that the turn can read on its clock
         self._ids: dict[tuple, set[str]] = {}  # the messages that stated an error, by its key
         self._unnamed: Counter[tuple] = Counter()  # how many more stated it without an id
+        self.unbound: Counter[tuple] = Counter()  # those stated while no message was open, until a message repeats it
         self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
         self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
         self._listed: dict[tuple, set[str]] = {}  # the messages that the last frame listed so far
         self._unlisted: dict[tuple, int] = {}  # how many of ``_ids`` it did not list yet
 
+    def _keys(self, err: Mapping) -> tuple[tuple, ...]:
+        """The keys to look ``err`` up by. Without a bucket, it can repeat a copy whose bucket another copy named."""
+        key = _error_key(err, self._latest)
+        vague = ("vague", key)
+        return (vague, key) if vague in self._ids and not _limit_bucket(_error_fields(err)[3], err)[1] else (key,)
+
     def add(self, err: Mapping) -> None:
         """Take an error stated while no message was open. One message of its turn, or a listed one, can repeat it."""
-        for count in (self._unnamed, self.message, self.turn):
-            count[_error_key(err)] += 1
+        for count in (self._unnamed, self.unbound, self.turn):
+            count[_error_key(err, self._latest)] += 1
 
-    def repeats(self, err: Mapping, message_id: str, scope: Counter[tuple]) -> bool:
-        """Take the error of a streamed message. Returns whether an earlier frame of it, or in ``scope``, stated it."""
-        key = _error_key(err)
+    def add_vague(self, err: Mapping, read: Mapping, message_id: str, scope: Counter[tuple]) -> None:
+        """Take a copy that was read as ``read``, so that it is not taken for another bucket when it comes alone."""
+        if _is_limit_error(err) and _limit_bucket(_error_fields(err)[3], err)[0] != read["model"]:
+            self._take(("vague", _error_key(err, self._latest)), message_id, scope)
+
+    def repeats(self, err: Mapping, message_id: str, scope: Counter[tuple], bind: bool = True) -> bool:
+        """Take the error of a streamed message. Returns whether an earlier frame of it, or in ``scope``, stated it.
+
+        With ``bind``, one stated while no message was open can be of this message.
+        """
+        return any(self._take(key, message_id, scope, bind) for key in self._keys(err))
+
+    def _take(self, key: tuple, message_id: str, scope: Counter[tuple], bind: bool = True) -> bool:
         ids = self._ids.setdefault(key, set())
+        if bind and message_id not in ids and scope is self.message and not scope[key] and self.unbound[key]:
+            self.unbound[key] -= 1  # the open message is the one that stated it
+            scope[key] += 1
         if message_id in ids:
             repeated, change = True, 0
         elif message_id:
@@ -409,13 +456,16 @@ class _ErrorLog:
         else:
             repeated = key in scope
             change = 0 if repeated else 1
-        for count in (self._unnamed, self.message, self.turn):
+        for count in (self._unnamed, self.turn, self.unbound if scope is self.unbound else self.message):
             count[key] = max(0, count[key] + change)
+        self.message[key] += 0  # stated, also if no message is open
         return repeated
 
     def lists_again(self, err: Mapping, message_id: str) -> bool:
         """Take the error of a message in the last frame. Returns whether a message streamed, or listed, stated it."""
-        key = _error_key(err)
+        return any(self._lists(key, message_id) for key in self._keys(err))
+
+    def _lists(self, key: tuple, message_id: str) -> bool:
         ids = self._ids.get(key, ())
         if message_id:
             listed = self._listed.setdefault(key, set())
@@ -455,7 +505,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     usage_seen = False
     msg_delta_seen = False
     turn_msg_seen = False
-    errors = _ErrorLog()
+    errors = _ErrorLog(deadline_at)
     text_parts: list[str] = []
     bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
     recorded: list[_Report] = []
@@ -476,15 +526,20 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
 
     def note_frame(frame: Mapping, message: object = None) -> None:
         """Note an error frame. It is of the message it carries or, in an update, belongs to; else of the open one."""
-        carried = [one for one in (frame.get("error"), frame.get("message"), message) if _is_assistant(one)]
-        if not carried and open_id is None:
+        copies = (frame.get("error"), frame.get("message"), message)
+        carried = any(map(_is_assistant, copies))
+        if open_id is None and not carried:
             errors.add(frame)
             note_error(frame)
             return
-        message_id = next(filter(None, map(_message_id, carried)), open_id or "")
-        for err in _stated_errors(frame, message):
-            if not errors.repeats(err, message_id, errors.message):
+        message_id = _first_id(*copies) or open_id or ""
+        scope = errors.unbound if open_id is None else errors.message
+        stated = _stated_errors(frame, message)
+        for err in (err for _copy, *read in stated for err in read):
+            if not errors.repeats(err, message_id, scope, carried):  # two frames without a message are two errors
                 note_error(err)
+        for copy, alone, _joined in stated:
+            errors.add_vague(copy, alone, message_id, scope)
 
     def note_final(message: object) -> None:
         failed = _pi_error(message)
@@ -530,8 +585,12 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 errors.message.clear()
                 open_id = _opened_id(msg.get("message"))
             elif kind == "message_update":
-                open_id = open_id or _opened_id(msg.get("message"))
                 ev = msg.get("assistantMessageEvent")
+                held = (ev.get("error"), ev.get("message")) if isinstance(ev, Mapping) else ()
+                named = _first_id(*held, msg.get("message"))
+                if named and open_id and named != open_id:
+                    errors.message.clear()  # another message is open now, although no frame started it
+                open_id = named or open_id or _opened_id(msg.get("message"))
                 if isinstance(ev, Mapping):
                     if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
                         text_parts.append(ev["delta"])
@@ -558,8 +617,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     )
                     usage_seen = usage_seen or got_u
                 note_streamed(msg.get("message"), errors.turn)
-                errors.message.clear()
-                errors.turn.clear()
+                for count in (errors.message, errors.unbound, errors.turn):
+                    count.clear()
                 open_id = None
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False

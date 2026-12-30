@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json, os, sys
 from functools import wraps
+from itertools import islice
 
 from .errors import Refused
 
@@ -108,10 +109,10 @@ def _take(value: object, left: list) -> None:
 def _snapshot(value: object, depth: int = 0, left: list | None = None) -> object:
     """A private copy of ``value`` for the C encoder: no caller can reach its containers.
 
-    The one read of a caller's containers: each is copied in one step, and only the copy is counted and checked, so
-    no change by another thread gets work past ``_MAX_ITEMS``. ``left`` holds how many more items this copy may
-    take. Refuses as ``check_value`` does. An accepted leaf one level down is checked in the loop and kept as
-    it is; anything else is passed down.
+    The one read of a caller's containers: each copy stops at the limit, however large the container is by then, and
+    only the copy is counted and checked, so no change by another thread gets work past ``_MAX_ITEMS``. ``left``
+    holds how many more items this copy may take. Refuses as ``check_value`` does. An accepted leaf one level
+    down is checked in the loop and kept as it is; anything else is passed down.
     """
     kind = type(value)
     if depth > _MAX_DEPTH or (kind is not dict and kind is not list and kind is not tuple):
@@ -123,17 +124,25 @@ def _snapshot(value: object, depth: int = 0, left: list | None = None) -> object
     elif kind is dict:
         if len(value) > left[0]:  # not worth a copy
             raise Refused("noncanonical_value", "too many items")
-        value = value.copy()
+        # The dict can grow after that check, and ``value.copy()`` would copy all of it. The copy is a list of pairs
+        # until each key is known to be a ``str``: building a dict would run another type's own ``__hash__``.
+        try:
+            entries = iter(value.items())
+            value = list(islice(entries, left[0]))
+            for _ in entries:  # a member past the limit is reached, never kept
+                raise Refused("noncanonical_value", "too many items")
+        except RuntimeError:
+            raise Refused("noncanonical_value", "changed or unencodable value") from None
     _take(value, left)
     leaf = depth < _MAX_DEPTH
     if kind is dict:
-        out = value
-        for key, item in out.items():
+        out = {}
+        for key, item in value:
             if type(key) is not str or not key.isascii():
                 raise Refused("noncanonical_value", "key")
-            if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
-                              or (type(item) is int and _MIN_INT <= item <= MAX_INT))):
-                out[key] = _snapshot(item, depth + 1, left)
+            out[key] = (item if leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
+                                          or (type(item) is int and _MIN_INT <= item <= MAX_INT))
+                        else _snapshot(item, depth + 1, left))
         return out
     return [item if leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
                               or (type(item) is int and _MIN_INT <= item <= MAX_INT))

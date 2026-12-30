@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from itertools import islice
 from pathlib import Path
 from unittest import mock
 
@@ -368,6 +369,49 @@ class ItemLimitTests(_Base):
                 self.too_many(call, live)
                 self.assertGreater(len(visited), 1)
                 self.assertLessEqual(len(visited), 8 + 1)
+
+    def test_a_dict_that_grows_after_the_size_check_is_copied_only_up_to_the_limit(self) -> None:
+        live, real, sizes, copied = {str(n): n for n in range(8)}, canonical_module._take, [], []
+
+        def size(value) -> int:
+            count = len(value)
+            if value is live and not sizes:  # the answer is 8, and the dict holds 16 by the time it is used
+                sizes.append(count)
+                in_thread(lambda: live.update({str(n): n for n in range(8, 16)}))
+            return count
+
+        def taking(entries, stop):
+            for entry in islice(entries, stop):
+                copied.append(entry)
+                yield entry
+
+        def take(value, left) -> None:
+            self.assertLessEqual(len(value), 8)
+            real(value, left)
+
+        with (mock.patch.object(canonical_module, "_MAX_ITEMS", 8),
+              mock.patch.object(canonical_module, "len", size, create=True),
+              mock.patch.object(canonical_module, "islice", taking, create=True),
+              mock.patch.object(canonical_module, "_take", take)):
+            self.too_many(canonical, live)
+        self.assertEqual((sizes, len(live), len(copied)), ([8], 16, 8))
+
+    def test_a_dict_that_grows_during_the_copy_is_refused(self) -> None:
+        for at in (4, 8):  # between two members, and between the last one and the look past the limit
+            live, copied = {str(n): n for n in range(8)}, []
+
+            def growing(entries, stop):
+                for entry in islice(entries, stop):
+                    copied.append(entry)
+                    yield entry
+                    if len(copied) == at:
+                        in_thread(lambda: live.update({str(n): n for n in range(8, 16)}))
+
+            with (self.subTest(at=at), mock.patch.object(canonical_module, "_MAX_ITEMS", 8),
+                  mock.patch.object(canonical_module, "islice", growing, create=True)):
+                self.assertEqual(self.refused("noncanonical_value", canonical, live).detail,
+                                 "changed or unencodable value")
+                self.assertEqual((len(copied), len(live)), (at, 16))
 
 
 class SignaturePolicyTests(_Base):

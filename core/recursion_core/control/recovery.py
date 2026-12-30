@@ -1715,7 +1715,7 @@ CATALOGUE = {
     ),
     "invalid_connection": (
         _O, "The connection id is not one the breaker can record.",
-        ("K18", "say:Use a connection id of letters, digits, dot, dash or underscore."),
+        ("K18", "say:Use a connection id of 1 to 128 letters, digits or any of these characters: . _ - : @ /"),
     ),
     "invalid_model_version": (
         _O, "The model version is not one the breaker can record.", ("K18",),

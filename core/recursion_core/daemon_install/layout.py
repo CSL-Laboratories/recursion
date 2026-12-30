@@ -611,6 +611,20 @@ def unlink_regular(path: str) -> bool:
     return True
 
 
+def write_all_fd(fd: int, data: bytes | bytearray | memoryview) -> None:
+    """Write the entire buffer, advancing by bytes even for a typed memoryview."""
+
+    view = memoryview(data).cast("B")
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError(errno.EIO, "short write made zero progress")
+        view = view[written:]
+
+
 def _write_temp(path: str, data: bytes, mode: int) -> str:
     """Write ``data`` to a new file with a fresh name beside ``path``; fsynced, mode exactly ``mode``."""
 
@@ -619,9 +633,7 @@ def _write_temp(path: str, data: bytes, mode: int) -> str:
     try:
         try:
             os.fchmod(fd, mode)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
+            write_all_fd(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)

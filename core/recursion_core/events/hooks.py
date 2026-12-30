@@ -69,8 +69,39 @@ __all__ = [
 STORE_FILE = 'events.sqlite3'
 TURNLOG_FILE = 'flight_turns.tbw1.sqlite3'
 _SAFE_TURNLOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+# Names that are another file: a Windows device, a name Windows shortens (a final dot), the event store with its
+# sidecars, and the sidecar of any SQLite file or turn log. Refused on every platform, in any letter case.
+_OTHER_FILE = re.compile(r'(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?|.*\.|' + re.escape(STORE_FILE)
+                         + r'(?:[.-].*)?|.*(?:-wal|-shm|-journal|\.lock)', re.IGNORECASE)
 _TURNLOG_LOCK = threading.Lock()
-_TURNLOGS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
+
+
+class _HooksRef(weakref.ref):
+    """A weak key for one hooks object by identity: hooks that compare equal do not share a turn log."""
+
+    __slots__ = ('_id',)
+
+    def __init__(self, hooks, callback=None):
+        super().__init__(hooks, callback)
+        self._id = id(hooks)
+
+    def __hash__(self):
+        return hash(self._id)
+
+    def __eq__(self, other):
+        if self is other:
+            return True
+        mine = self()
+        return mine is not None and type(other) is _HooksRef and mine is other()
+
+
+_TURNLOGS: dict = {}        # _HooksRef -> (log, finalizer); an entry leaves with its hooks object
+
+
+def _forget_hooks(ref) -> None:
+    _TURNLOGS.pop(ref, None)
+
+
 _REAPER_LOCK = threading.Lock()
 _REAPER_QUEUE = None
 _REAPER_THREAD: threading.Thread | None = None
@@ -106,7 +137,8 @@ def _target_turnlog_path(state_dir, filename: str) -> str:
         raise TurnLogRefusal('state_dir_not_a_folder') from None
     if not isinstance(folder, str) or not os.path.isdir(folder):
         raise TurnLogRefusal('state_dir_not_a_folder')
-    if not isinstance(filename, str) or not _SAFE_TURNLOG_NAME.fullmatch(filename) or '..' in filename:
+    if (type(filename) is not str or not _SAFE_TURNLOG_NAME.fullmatch(filename) or '..' in filename
+            or _OTHER_FILE.fullmatch(filename)):
         raise TurnLogRefusal('turnlog_name_invalid')
     return os.path.join(folder, filename)
 
@@ -252,11 +284,11 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks
     if hooks is None:
         raise TypeError('hooks')
     # Verify hooks supports weak references before opening any TurnLog handle.
-    weakref.ref(hooks)
+    owner = _HooksRef(hooks, _forget_hooks)
     filename = kwargs.get('filename', TURNLOG_FILE)
     target_path = _target_turnlog_path(state_dir, filename)
     with _TURNLOG_LOCK:
-        existing = _TURNLOGS.get(hooks)
+        existing = _TURNLOGS.get(owner)
         if existing is not None and not replace:
             return existing[0]
         if existing is not None and replace:
@@ -265,7 +297,7 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks
                 _validate_turnlog_options(kwargs, existing[0])
                 reaper_queue = _ensure_turnlog_reaper()
                 existing[0].close()
-                _TURNLOGS.pop(hooks, None)
+                _TURNLOGS.pop(owner, None)
                 existing[1].detach()
             else:
                 reaper_queue = _ensure_turnlog_reaper()
@@ -274,7 +306,9 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks
                 try:
                     finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
                     existing[0].close()
-                    _TURNLOGS[hooks] = (log_handle, finalizer)
+                    # A dict keeps its first key, whose callback alone would then drop the entry: replace both.
+                    _TURNLOGS.pop(owner, None)
+                    _TURNLOGS[owner] = (log_handle, finalizer)
                     existing[1].detach()
                 except BaseException:
                     if finalizer is not None:
@@ -288,7 +322,7 @@ def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> _hooks
         finalizer = None
         try:
             finalizer = weakref.finalize(hooks, _close_turnlog_quietly, log_handle, reaper_queue)
-            _TURNLOGS[hooks] = (log_handle, finalizer)
+            _TURNLOGS[owner] = (log_handle, finalizer)
         except BaseException:
             if finalizer is not None:
                 finalizer.detach()
@@ -303,7 +337,7 @@ def turnlog_of(hooks) -> _hooks.TurnLog | None:
         return None
     with _TURNLOG_LOCK:
         try:
-            entry = _TURNLOGS.get(hooks)
+            entry = _TURNLOGS.get(_HooksRef(hooks))
         except TypeError:
             return None
         return entry[0] if entry is not None else None
@@ -315,12 +349,13 @@ def unbind_turnlog(hooks) -> None:
         return
     with _TURNLOG_LOCK:
         try:
-            entry = _TURNLOGS.get(hooks)
+            owner = _HooksRef(hooks)
         except TypeError:
             return
+        entry = _TURNLOGS.get(owner)
         if entry is not None:
             entry[0].close()
-            _TURNLOGS.pop(hooks, None)
+            _TURNLOGS.pop(owner, None)
             entry[1].detach()
 
 
@@ -612,7 +647,7 @@ def export_compliance_bundle(run_id, out_dir, *, events=None, ledger=None, **kwa
                 raise compliance_export.ComplianceExportError(
                     compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "events or ledger required")
             events = _read_verified_ledger_events(ledger, compliance_export) if hasattr(ledger, "log_path") else ledger
-        events = list(events)
+        events = list(compliance_export._event_list(events))
         if not events:
             raise compliance_export.ComplianceExportError(
                 compliance_export.E_COMPLIANCE_SEAL_MISMATCH, "at least one event required")

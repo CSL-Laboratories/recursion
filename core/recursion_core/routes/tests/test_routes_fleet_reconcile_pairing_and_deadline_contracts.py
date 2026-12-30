@@ -281,9 +281,13 @@ class LateTest(unittest.TestCase):
     LOGIN = {"role": "assistant", "content": [], "stopReason": "error", "error": "unauthorized", "status": 401}
 
     def handle(self, script: list[dict], deadline_s: float, *, read_s: float = 0.0,
-               last_line_s: float = 0.0) -> tuple[dict, ConnectionBreaker, FakeClock]:
-        """One turn where converting each usage report takes ``read_s``, and the last line ``last_line_s``."""
+               last_line_s: float = 0.0, times: tuple[float, ...] = ()) -> tuple[dict, ConnectionBreaker, FakeClock]:
+        """One turn where converting each usage report takes ``read_s``, and the last line ``last_line_s``.
+
+        ``times`` are when the lines come, in seconds from the start.
+        """
         clock, real_read, real_line = FakeClock(), fd.usage_event_from_dict, FakeProcess.read_line
+        start, coming = clock(), iter(times)
 
         def convert(*args, **kwargs) -> dict | None:
             clock.advance(read_s)
@@ -292,6 +296,7 @@ class LateTest(unittest.TestCase):
         def read_line(process: FakeProcess, timeout_s: float):
             line = real_line(process, timeout_s)
             clock.advance(0.0 if process.script else last_line_s)
+            clock.advance(max(0.0, start + next(coming, 0.0) - clock()))
             return line
 
         breaker = ConnectionBreaker(clock, cooldown_s=300)
@@ -505,6 +510,114 @@ class FrameTest(unittest.TestCase):
                                  (start + reset, start + retry))
                 clock.advance(90.0)
                 self.assertEqual(breaker.admit("api_key:k", "m", "t2")["admitted"], retry <= 185.0)
+
+    def limited(self, kind: str, message_id: str = "", **fields) -> dict:
+        """A frame of a message that failed with a wait of 90 s. An update holds it twice, as the vendor sends it."""
+        frame = self.failed(kind, **{"code": "rate_limit", "status": 429, "retry_after_s": 90, **fields},
+                            **({"id": message_id} if message_id else {}))
+        if kind == "message_update":
+            frame["assistantMessageEvent"] = {"type": "error", "error": frame["message"]}
+        return frame
+
+    def check_resets(self, cases: dict[str, tuple[list[tuple[float, dict]], float, str, float]]) -> None:
+        """Each case has frames with their times, the time of the last one, the ids it lists, and the reset.
+
+        An id of "-" is a message without one. The connection is refused up to that reset, or for the 300 s of the
+        breaker if the turn ended after it.
+        """
+        for name, (steps, ended, listed, reset) in cases.items():
+            with self.subTest(name):
+                messages = [self.limited("", one.strip("-"))["message"] for one in listed]
+                script = [*(frame for _, frame in steps), {"type": "agent_end", "messages": messages}]
+                start = FakeClock()()
+                res, breaker, clock = self.handle(script, 500.0, times=(*(at for at, _ in steps), ended))
+                until = reset if reset > ended else ended + 300.0
+                self.assertEqual((res["code"], clock() - start), (c.PLAN_LIMIT, ended))
+                self.assertEqual((res["limit"]["reset_at"] - start, res["limit_notice"]["reset_at"] - start),
+                                 (reset, until))
+                clock.advance(until - ended - 1.0)
+                self.assertFalse(breaker.admit("api_key:k", "m", "t2")["admitted"])
+                clock.advance(1.0)
+                self.assertTrue(breaker.admit("api_key:k", "m", "t3")["admitted"])
+
+    def test_a_turn_end_with_another_message_id_states_a_limit_of_its_own(self) -> None:
+        def ends(first: str, second: str) -> list[tuple[float, dict]]:
+            return [(0.0, self.limited("message_end", first)), (10.0, self.limited("turn_end", second))]
+
+        self.check_resets({
+            "another message": (ends("a", "b"), 10.0, "ab", 100.0),
+            "another message, not listed": (ends("a", "b"), 10.0, "", 100.0),
+            "another message, listed late": (ends("a", "b"), 95.0, "ab", 100.0),
+            "the same message": (ends("a", "a"), 95.0, "a", 90.0),
+            "the turn without an id": (ends("a", ""), 95.0, "a", 90.0),
+            "the message without an id": (ends("", "b"), 95.0, "b", 90.0),
+            "no ids": (ends("", ""), 95.0, "-", 90.0),
+        })
+
+    def test_an_error_without_an_id_is_repeated_by_one_listed_message(self) -> None:
+        one = [(0.0, self.limited("message_end"))]
+        turn = [*one, (0.0, self.limited("turn_end"))]
+        self.check_resets({
+            "two messages": (one, 10.0, "ab", 100.0),
+            "two messages after the end of the turn": (turn, 10.0, "ab", 100.0),
+            "two messages without ids": (one, 10.0, "--", 100.0),
+            "one message": (one, 95.0, "a", 90.0),
+            "one message, listed twice": (one, 95.0, "aa", 90.0),
+            "two of two": ([*turn, *turn], 95.0, "ab", 90.0),
+            "three of two": ([*turn, *turn], 95.0, "aba-", 185.0),
+            "named by the end of its turn": ([*one, (0.0, self.limited("turn_end", "a"))], 95.0, "ab", 185.0),
+            **{f"with and without an id, {ids}": ([*one, (0.0, self.limited("message_end", "a"))], 95.0, ids, 90.0)
+               for ids in ("ab", "ba", "a-", "-a", "--")},
+        })
+
+    def test_a_message_update_states_its_reset_once(self) -> None:
+        def update(message_id: str = "", at: float = 0.0) -> tuple[float, dict]:
+            return at, self.limited("message_update", message_id)
+
+        bare = {"type": "error", "code": "rate_limit", "status": 429}
+        flat, message = {**bare, "retry_after_s": 90}, self.limited("", "a")["message"]
+        self.check_resets({
+            "update": ([update("a")], 95.0, "a", 90.0),
+            "update without an id": ([update()], 95.0, "a", 90.0),
+            "update, listed without an id": ([update("a")], 95.0, "-", 90.0),
+            "update of another message": ([update("a")], 95.0, "ab", 185.0),
+            "update without an id, two messages": ([update()], 95.0, "ab", 185.0),
+            "two updates": ([update("a"), update("a", 10.0)], 95.0, "a", 90.0),
+            "two updates of two messages": ([update("a"), update("b", 10.0)], 10.0, "ab", 100.0),
+            "every frame": ([update("a"), (10.0, self.limited("message_end", "a")),
+                             (20.0, self.limited("turn_end", "a"))], 95.0, "a", 90.0),
+            "every frame without an id": ([update(), (10.0, self.limited("message_end")),
+                                           (20.0, self.limited("turn_end"))], 95.0, "a", 90.0),
+            "the next message": ([update(), (10.0, {"type": "message_start"}), (10.0, self.limited("message_end"))],
+                                 10.0, "ab", 100.0),
+            "only the message has the wait": ([(0.0, {"type": "message_update", "message": message,
+                                                      "assistantMessageEvent": bare})], 95.0, "a", 90.0),
+            "only the frame has the wait": ([(0.0, {**flat, "error": {**message, "retry_after_s": None}})],
+                                            95.0, "", 90.0),
+            **{f"error frame with its {name}": ([(0.0, {"type": "error", name: message})], 95.0, "a", 90.0)
+               for name in ("error", "message")},
+            "error frame": ([(0.0, flat)], 95.0, "a", 90.0),
+            "error frame, two messages": ([(0.0, flat)], 95.0, "ab", 185.0),
+        })
+        update_a = self.limited("message_update", "a")
+        self.assertEqual(self.reset_at(update_a), self.reset_at(self.limited("message_end", "a")))
+
+    def test_an_error_frame_and_the_message_it_carries_are_both_read(self) -> None:
+        end = {"type": "agent_end"}
+        for i, (ours, _code) in enumerate(self.RANKED):
+            for j, (theirs, _code) in enumerate(self.RANKED):
+                code = self.RANKED[min(i, j)][1]
+                message = self.failed("", **theirs, id="a")["message"]
+                wrapped = {"type": "error", "code": ours["error"], "error": message}
+                beside = {"type": "error", **ours, "message": message}
+                for name, script in {
+                    "error in it": [wrapped, end], "message in it": [beside, end],
+                    "update, error in it": [{"type": "message_update", "assistantMessageEvent": wrapped}, end],
+                    "update, message beside it": [{"type": "message_update", "message": message,
+                                                   "assistantMessageEvent": {"type": "error", **ours}}, end],
+                }.items():
+                    with self.subTest(name, frame=ours["error"], message=theirs["error"]):
+                        self.assertEqual(self.outcome(*script), (code, "open" if code == c.PLAN_LIMIT else "closed"))
 
     def test_many_repeated_errors_are_looked_up_in_linear_time(self) -> None:
         size = 4000

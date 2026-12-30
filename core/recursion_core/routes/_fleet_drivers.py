@@ -13,7 +13,8 @@ import math
 import re
 import sys
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from functools import partial
 
 from recursion_core.child_env import profile_for
@@ -331,6 +332,65 @@ def _message_id(message: Mapping) -> str:
     return message["id"] if isinstance(message.get("id"), str) else ""
 
 
+def _is_assistant(message: object) -> bool:
+    return isinstance(message, Mapping) and message.get("role") == "assistant"
+
+
+class _ErrorLog:
+    """The errors that the frames of one turn stated, so that one that a later frame only repeats is not read again.
+
+    Reading a retry hint again would move its reset. An error is repeated by an equal one of the same message. A
+    message without an id can be any one message that its frame can repeat, but never two.
+    """
+
+    def __init__(self) -> None:
+        self._ids: dict[tuple, set[str]] = {}  # the messages that stated an error, by its key
+        self._unnamed: Counter[tuple] = Counter()  # how many more stated it without an id
+        self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
+        self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
+        self._listed: dict[tuple, set[str]] = {}  # the messages that the last frame listed so far
+        self._unlisted: dict[tuple, int] = {}  # how many of ``_ids`` it did not list yet
+
+    def add(self, err: Mapping) -> None:
+        """Take an error that names no message. Only the last frame, which lists every message, can repeat it."""
+        self._unnamed[_error_key(err)] += 1
+
+    def repeats(self, err: Mapping, message_id: str, scope: Counter[tuple]) -> bool:
+        """Take the error of a streamed message. Returns whether an earlier frame in ``scope`` stated it."""
+        key = _error_key(err)
+        ids = self._ids.setdefault(key, set())
+        if message_id in ids:
+            repeated, change = True, 0
+        elif message_id:
+            repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
+            change = -1 if repeated else 0
+            ids.add(message_id)
+        else:
+            repeated = key in scope
+            change = 0 if repeated else 1
+        for count in (self._unnamed, self.message, self.turn):
+            count[key] = max(0, count[key] + change)
+        return repeated
+
+    def lists_again(self, err: Mapping, message_id: str) -> bool:
+        """Take the error of a message in the last frame. Returns whether a message streamed, or listed, stated it."""
+        key = _error_key(err)
+        ids = self._ids.get(key, ())
+        if message_id:
+            listed = self._listed.setdefault(key, set())
+            if message_id in listed:
+                return True
+            listed.add(message_id)
+        left = self._unlisted.setdefault(key, len(ids))
+        if left and (not message_id or message_id in ids):
+            self._unlisted[key] = left - 1
+            return True
+        if self._unnamed[key]:
+            self._unnamed[key] -= 1
+            return True
+        return False
+
+
 def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
                  usage_seen: bool, limit: dict | None, last_error: Mapping | None) -> dict:
     if not usage_seen:
@@ -354,8 +414,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     usage_seen = False
     msg_delta_seen = False
     turn_msg_seen = False
-    turn_errors: set[tuple] = set()  # of the messages of this turn, which its turn_end repeats
-    streamed_errors: dict[tuple, set[str]] = {}  # of every turn, which agent_end repeats, with their message ids
+    errors = _ErrorLog()
     text_parts: list[str] = []
     bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
     recorded: list[_Report] = []
@@ -368,22 +427,32 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             last_error = _surer_error(err, last_error)
             limit = _merge_limit(_typed_limit_from_msg(engine, err, f"{engine}.error", clock, wall_clock), limit)
 
-    # Reading a repeated retry hint again would move its reset, so an error that a frame only repeats is not noted.
-    def note_streamed(message: object, repeated: Collection[tuple] = ()) -> None:
+    def note_streamed(message: object, scope: Counter[tuple]) -> None:
         failed = _pi_error(message)
-        if failed is not None:
-            key = _error_key(failed)
-            streamed_errors.setdefault(key, set()).add(_message_id(message))
-            if key not in repeated:
-                note_error(failed)
-            turn_errors.add(key)
+        if failed is not None and not errors.repeats(failed, _message_id(message), scope):
+            note_error(failed)
+
+    def note_frame(frame: Mapping, message: object = None, *, of_message: bool = False) -> None:
+        """Note an error frame, and the message it carries or, in an update, belongs to."""
+        carried = [one for one in (frame.get("error"), frame.get("message"), message) if _is_assistant(one)]
+        if not carried and not of_message:
+            errors.add(frame)
+            note_error(frame)
+            return
+        message_id = next(filter(None, map(_message_id, carried)), "")
+        stated = [frame, *filter(None, map(_pi_error, carried))][:2]
+        if _is_assistant(frame.get("error")):
+            stated[1:] = [_pi_error({**frame["error"], "stopReason": "error"})]
+            if all(frame.get(name) is None for name in ("code", "status", *_ERROR_HINTS)):
+                del stated[0]  # the frame states no more than its message
+        for err in stated:
+            if not errors.repeats(err, message_id, errors.message):
+                note_error(err)
 
     def note_final(message: object) -> None:
         failed = _pi_error(message)
-        if failed is not None:
-            ids, message_id = streamed_errors.get(_error_key(failed), ()), _message_id(message)
-            if not ids or (message_id and message_id not in ids and "" not in ids):  # another id: another message
-                note_error(failed)
+        if failed is not None and not errors.lists_again(failed, _message_id(message)):
+            note_error(failed)
 
     try:
         process.close_stdin()
@@ -421,6 +490,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "message_start":
                 bounds.append((len(text_parts), False))
                 msg_delta_seen = False
+                errors.message.clear()
             elif kind == "message_update":
                 ev = msg.get("assistantMessageEvent")
                 if isinstance(ev, Mapping):
@@ -428,7 +498,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         text_parts.append(ev["delta"])
                         msg_delta_seen = True
                     elif ev.get("type") == "error":
-                        note_error(ev)
+                        note_frame(ev, msg.get("message"), of_message=True)
             elif kind == "message_end":
                 got_u = _consume_pi_message(
                     engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
@@ -438,7 +508,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
-                note_streamed(msg.get("message"))
+                note_streamed(msg.get("message"), errors.message)
+                errors.message.clear()
             elif kind == "turn_end":
                 if not turn_msg_seen:
                     got_u = _consume_pi_message(
@@ -446,8 +517,9 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         collect_text=not msg_delta_seen, record_usage=True,
                     )
                     usage_seen = usage_seen or got_u
-                note_streamed(msg.get("message"), turn_errors)
-                turn_errors.clear()
+                note_streamed(msg.get("message"), errors.turn)
+                errors.message.clear()
+                errors.turn.clear()
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = False
@@ -502,7 +574,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 found = _typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock)
                 limit = _merge_limit(found, limit)
             elif kind == "error":
-                note_error(msg)
+                note_frame(msg)
             elif kind == "result":
                 raw_usage = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats")
                 if isinstance(raw_usage, Mapping):

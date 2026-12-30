@@ -57,7 +57,7 @@
   },
   "prod_module_hashes": {
     "core/recursion_core/plugin_host/ring_lease.py": "0b42e0f3215029c59a49b1527e538cee614afe409163d5438ca28eca06809ee5", "core/recursion_core/plugin_host/shm_ring.py": "3376a5651c8e0eb590662378d11ec01bd707bab7c4088617a121f532654d1e26",
-    "core/recursion_core/workspace/replay.py": "b5acd46c00843722fbad5c6e6d49349edebfece54ad9eebe7415e3cb69007fc9", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
+    "core/recursion_core/workspace/replay.py": "c32b04596c8dc171bca9aa848a20f4aa12d36a97527abc9c6ef2816686b0f3fe", "native/crates/csl-ffi-kani/Cargo.toml": "8f8f502553226dd0ac6f46a6096a7fd659a805f57982ace724a6127add99f7bc",
     "native/crates/csl-ffi-kani/src/frame_codec.rs": "74ce132687a91e136e79a930a32309a8839a79dd3049c3a4bc51b5b090e7e177", "native/crates/csl-ffi-kani/src/lib.rs": "a52c260783ca88ea9fbc65574646e99e556d9cb56a01c96e5bdb76b358e8898a",
     "native/crates/csl-ffi-kani/src/lz4_bounded.rs": "3849bab2fc672d65b28ffb32281906745844a046d4f794d16cef0468355f4818", "native/crates/csl-ffi-kani/src/shm_view.rs": "3dd75fa1f72bd0683192762b464b0d58ff312c7d98e28cab116a17f3895b73ef",
     "native/crates/csl-ring-verus/Cargo.toml": "857cc70ea903ed1fa07531b88a8e0717bcde24dbf55c04c2b082a792ed4ee034", "native/crates/csl-ring-verus/src/capability_lattice.rs": "17075a3290b3b295d1578b719f2a31ae1ede59dd0be2347c847c43d5e57eef72",
@@ -72,7 +72,7 @@
     "ShmRing.pop_lease": "7e8a1587e67f2ab5d8a53ba8630326961178c65ead47578bc4ae953d7b390411", "SlabPool.unpin": "4948c9715c41d968208bffc7d2493d097ca78fbfaeb61e460afe16a741dab22f",
     "SlabPool.advance_epoch": "e196da9c5112fd2c60a4ad0e2cbe62412d2c363395a065547673db6017a99994", "SlabPool.retire": "5739b2d4ec945c5456b9166c6e9ffe82fd01a576a9becd86ab8c15d09500d565",
     "ShmRing.retire": "70c10d4c16756f9d2a755d31460b6bae4571b3ca41a0062f0674443359d4b771", "SlabPool.reclaim": "f0d7f846072cae7d9379ed968717ef9a58e146face35bd0826596368e5887ede",
-    "classify_terminal_status": "80f937a803aae17e0dcbe27e341e36ea8c9ab8cb79d68445f6e299806e45afc2", "ConsumeOnceResumeGate.consume": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c"
+    "classify_terminal_status": "80f937a803aae17e0dcbe27e341e36ea8c9ab8cb79d68445f6e299806e45afc2", "ConsumeOnceResumeGate.consume": "70988e1e4adf69fdd18f3788faf4e6b8158680dceb6a3d98b43be7aedc7bbd38"
   },
   "bridge_rust_hashes": {
     "RingState::reserve": "b17fbd3808b4247775fe9456b320ce1623dbc487ac89564eaae01f9511a8e19a", "RingState::plan": "c0d7e183167ae95b9fa4b3abb4635497db28ff6e82769ed6a11f2fcdbec491c1",
@@ -154,7 +154,7 @@
          "vars": "3a63a59d80939f026508e3522518acb4777e5c39252c99373688d348c8ea30d9", "Init": "d43b0065a206b92102231429388ba06f91fdf660d0b02a5862223abd574ac820",
          "Next": "05bc9cf40c2ff5c62db88020ff77d877e63560c36d30cafc67628199dfd600c2", "Spec": "67b831f3865653b804cbbf5ce7c60c7d58b44af1dfb4c789b54957f37ddb250a"}},
     {"target_id": "PT-02", "kind": "tla", "priority": "P1", "proof_file": "verification/tla/LeaseCommitPoint.tla", "proof_fn": "RetireMonotone", "spec_hash": "625329ba08948ba941388715bfb921877986371e6d252f4e22eea39c3aeaac7f",
-     "prod_file": "core/recursion_core/workspace/replay.py", "prod_symbol": "ConsumeOnceResumeGate.consume", "prod_body_hash": "b15b2c85cf769804ebd4bc898504058756b13827c466591b53f08cc7b96d3f7c",
+     "prod_file": "core/recursion_core/workspace/replay.py", "prod_symbol": "ConsumeOnceResumeGate.consume", "prod_body_hash": "70988e1e4adf69fdd18f3788faf4e6b8158680dceb6a3d98b43be7aedc7bbd38",
      "spec_body_hash": "7263d49c5dd46f506b373cdff7323169b1e651d2f167de9de3c924e4ff8f4f62",
      "related_specs": {"NoReclaimPinned": "5bb529ce85830c0921f794126f2d4c52808cf6dfd8f324ccaba78ffc30fad6b6", "RetireBelowCur": "c51d99987a03f3417e6441c41ec0a96ada603b29c1a1affa575921b85447502a",
          "CommittedDurable": "41bc2bf1eaef8513e1defba88c7dca934aef0c1a815a0a4bc541364930e0233d", "CrashRecoveryLiveness": "149d2f56af94629f2facfca044629e8a437b25cfd6dc465318ea032f3aff28a5",

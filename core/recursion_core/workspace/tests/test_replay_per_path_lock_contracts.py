@@ -1,5 +1,6 @@
 """Thread-level isolation and lifetime of consume-once ledger locks."""
 
+import ntpath
 import os
 import tempfile
 import threading
@@ -100,8 +101,36 @@ class ReplayPerPathLockTests(unittest.TestCase):
     def test_same_path(self):
         self.assert_serialized(self.path, self.path)
 
+    def assert_windows_alias(self, path, alias):
+        # Keep the supplied spelling even on hosts that resolve case or strip prefixes.
+        paths = SimpleNamespace(normcase=ntpath.normcase, realpath=ntpath.normpath)
+        windows = SimpleNamespace(name="nt", path=paths, fsdecode=os.fsdecode)
+        # A reentrant lock lets this thread observe both registrations at once.
+        locks = SimpleNamespace(Lock=threading.RLock)
+        with patch.object(replay, "os", windows), patch.object(replay, "threading", locks):
+            with Gate(path)._locked_path():
+                key = ntpath.normcase(path)
+                lock, users = Gate._path_locks[key]
+                self.assertEqual(users, 1)
+                with Gate(alias)._locked_path():
+                    self.assertEqual(Gate._path_locks, {key: (lock, 2)})
+        self.assertEqual(Gate._path_locks, {})
+
+    def test_windows_case_variants(self):
+        self.assert_windows_alias(r"C:\Data\resume.json", r"c:\DATA\RESUME.JSON")
+
+    def test_windows_trailing_dots_and_spaces(self):
+        path = r"C:\Data\resume.json"
+        for suffix in (".", " ", ". . "):
+            with self.subTest(suffix=suffix):
+                self.assert_windows_alias(path, path + suffix)
+
+    def test_windows_extended_paths(self):
+        self.assert_windows_alias(r"C:\Data\resume.json", r"\\?\C:\Data\resume.json")
+        self.assert_windows_alias(r"\\host\share\resume.json", r"\\?\UNC\host\share\resume.json")
+
     def test_dot_dot_path(self):
-        self.assert_serialized(self.path, self.path / ".." / self.path.name)
+        self.assert_serialized(self.path, self.root / ".." / self.root.name / self.path.name)
 
     def test_relative_path(self):
         try:
@@ -111,13 +140,25 @@ class ReplayPerPathLockTests(unittest.TestCase):
         self.assert_serialized(relative, self.path)
 
     def test_symlink_writer_and_direct_reader(self):
+        # Atomic publication replaces the final directory entry. Alias the parent
+        # so both spellings still name the same ledger after publication.
+        alias = self.root / "alias"
+        self.path.write_bytes(b"{}")
+        try:
+            alias.symlink_to(self.root, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        self.assert_serialized(alias / self.path.name, self.path)
+        self.assertTrue(alias.is_symlink())
+
+    def test_direct_writer_and_symlink_reader(self):
         alias = self.root / "alias.json"
         self.path.write_bytes(b"{}")
         try:
             alias.symlink_to(self.path)
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"symlinks unavailable: {exc}")
-        self.assert_serialized(alias, self.path)
+        self.assert_serialized(self.path, alias)
         self.assertTrue(alias.is_symlink())
 
     def test_registry_releases_100_distinct_ledgers(self):

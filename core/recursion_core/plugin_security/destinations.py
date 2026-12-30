@@ -28,7 +28,7 @@ only if each of them passes. Non-routable IANA special-purpose ranges (``0.0.0.0
 ``192.0.0.0/24``, ``192.0.2.0/24``, ``192.88.99.0/24``, ``198.18.0.0/15``,
 ``198.51.100.0/24``, ``203.0.113.0/24``, ``240.0.0.0/4``, ``100::/64``,
 ``2001:2::/48``, ``2001:10::/28``, ``2001:20::/28``, ``2001:db8::/32``, ``3fff::/20``,
-and ``fec0::/10``) and any IPv6 address bearing a ``%zone_id`` are refused as
+``5f00::/16`` and ``fec0::/10``) and any IPv6 address bearing a ``%zone_id`` are refused as
 ``not_routable`` unless already refused under a more specific class. Whole-block refusal
 for ``192.0.0.0/24`` (including ``192.0.0.9`` and ``192.0.0.10`` protocol anycasts) and
 ``2001:20::/28`` (RFC 7343 ORCHIDv2 overlay identifiers) is a deliberate fail-closed
@@ -74,7 +74,7 @@ _CLASSES = (
         "0.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
         "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
         "100::/64", "2001:2::/48", "2001:10::/28", "2001:20::/28",
-        "2001:db8::/32", "3fff::/20", "fec0::/10",
+        "2001:db8::/32", "3fff::/20", "5f00::/16", "fec0::/10",
     )),
 )
 # The known cloud platform addresses that hold secrets (instance metadata, credentials,
@@ -87,6 +87,9 @@ _PLATFORM_ADDRESSES = frozenset(ipaddress.ip_address(a) for a in (
     "168.63.129.16",    # one cloud's platform service, in public space
     "fd00:ec2::254",    # one cloud's IPv6 instance metadata
     "fd20:ce::254",     # another cloud's IPv6 instance metadata
+    # Unique local addresses, so of the class ``private``: allow_private_addresses would let them pass.
+    "fd00:ec2::23",     # one cloud's container credentials over IPv6 (169.254.170.23 is link_local)
+    "fd00:42::42", "fd00:a9fe:a9fe::1", "fd00:c1::a9fe:a9fe",  # three more clouds' IPv6 instance metadata
 ))
 _PLATFORM_V4 = frozenset(int(a) for a in _PLATFORM_ADDRESSES if a.version == 4)
 _PLATFORM_V6 = frozenset(int(a) for a in _PLATFORM_ADDRESSES if a.version == 6)
@@ -186,7 +189,7 @@ def _v6_one_class_int(ip: int, _platform: frozenset[int] = _PLATFORM_V6) -> str 
         if top32 == 0x20010DB8 or (ip >> 80) == 0x200100020000 or 0x20010010 <= top32 <= 0x2001002F:
             return "not_routable"
         return None
-    if top16 == 0x3FFF and (ip >> 108) == 0x3FFF0:
+    if top16 == 0x5F00 or (top16 == 0x3FFF and (ip >> 108) == 0x3FFF0):  # 5f00::/16: SRv6 SIDs, RFC 9602
         return "not_routable"
     return None
 
@@ -260,7 +263,8 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise TypeError("destination is a string and allow_private_addresses a bool")
     if not isinstance(reserved, ReservedEffects):
         raise TypeError("reserved must be a ReservedEffects")
-    if isinstance(granted, (str, bytes)) or isinstance(addresses, (str, bytes)):
+    # A mapping would be read as its keys alone: {"api.example.com": False} is no grant.
+    if isinstance(granted, (str, bytes, dict)) or isinstance(addresses, (str, bytes, dict)):
         raise TypeError("granted and addresses are lists of strings")
     if type(granted) is not tuple:
         granted = tuple(granted)

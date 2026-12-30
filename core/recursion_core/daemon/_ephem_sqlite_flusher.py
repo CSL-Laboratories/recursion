@@ -104,7 +104,7 @@ def _validate_exit_codes(obs: _Record | None, exit_code: int | None) -> None:
 
 
 def _sqlite_text(value: Any, field: str) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:  # SQLite binds what a subclass's ``__conform__`` answers, not the text checked here
         raise TypeError(field)
     value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
     return value
@@ -193,15 +193,17 @@ def _decode_meta_row(row: tuple) -> _Record:
         obs = json.loads(obs_s) if obs_s else None
         res = json.loads(res_s) if res_s else None
         raw_mem = json.loads(mem_s) if mem_s else None
-    except ValueError:
+    except (ValueError, TypeError, RecursionError):
         raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
     clean_sd = False
     job_name: str | None = None
     if isinstance(raw_mem, dict):
-        clean_sd = bool(raw_mem.get("clean_shutdown"))
+        clean_sd = raw_mem.get("clean_shutdown") is True
         raw_jn = raw_mem.get("job_name")
         job_name = raw_jn if isinstance(raw_jn, str) and raw_jn else None
         raw_items = raw_mem.get("members") or []
+        if not isinstance(raw_items, list):
+            raise events_db.StoreError("store_corrupt", f"invalid_meta_members:{rid}")
     elif isinstance(raw_mem, list):
         raw_items = raw_mem
     else:
@@ -210,6 +212,8 @@ def _decode_meta_row(row: tuple) -> _Record:
         (int(m[0]), str(m[1])) for m in raw_items
         if isinstance(m, list) and len(m) == 2 and type(m[0]) is int and isinstance(m[1], str)
     ]
+    if len(members) != len(raw_items):
+        clean_sd = False  # a clean shutdown with no members proves the run is gone; an unreadable member does not
     return {
         "run_id": rid, "pid": pid, "process_create_time": ct, "pgid": pgid,
         "cgroup": cg, "observed": obs, "result": res, "exit_code": ec,
@@ -285,6 +289,13 @@ def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bo
         conn.executemany(_META_UPSERT, (_meta_args(rid, cur, now) for rid, cur, _ in batch))
 
 
+def _wait_seconds(value: Any, field: str) -> float:
+    """A wait that ``Condition.wait`` accepts. NaN, infinity or a longer one would end the worker thread."""
+    if (type(value) is not int and type(value) is not float) or not 0 <= value <= threading.TIMEOUT_MAX:
+        raise ValueError(field)
+    return value
+
+
 class EphemeralSqliteFlusher:
     """The queue is a leaf below the registry's database and state locks.
 
@@ -299,8 +310,10 @@ class EphemeralSqliteFlusher:
     ) -> None:
         self._db_lock = db_lock
         self._write_batch = write_batch
-        self._idle_window_s = idle_window_s
-        self._max_defer_s = max_defer_s
+        self._idle_window_s = _wait_seconds(idle_window_s, "idle_window_s")
+        self._max_defer_s = _wait_seconds(max_defer_s, "max_defer_s")
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("batch_size")
         self._batch_size = batch_size
         self._q_lock = threading.Lock()
         self._cond = threading.Condition(self._q_lock)
@@ -328,6 +341,8 @@ class EphemeralSqliteFlusher:
         """Publish immutable snapshots while the registry state lock is held."""
         if def_run is not None:  # validated once; zero work for an already-frozen record
             def_run = _freeze_run_record(run_id, def_run)
+        if not isinstance(cur, _FrozenMetaRow):
+            cur = _copy_record(cur)
         with self._cond:
             if self._closed or self._dead:
                 return False, False
@@ -355,11 +370,15 @@ class EphemeralSqliteFlusher:
             self._starting = True
         try:
             worker.start()
-        except Exception:
+        except BaseException as exc:
             with self._cond:
-                self._worker = None
+                alive = worker.is_alive()  # an interrupt can arrive after the thread began
+                if not alive:
+                    self._worker = None  # a later producer starts another; this one ends itself in _run
                 self._starting = False
                 self._cond.notify_all()
+            if alive or not isinstance(exc, Exception):
+                raise
             with self._db_lock:
                 self.flush_locked(relax=False)
         else:
@@ -386,6 +405,9 @@ class EphemeralSqliteFlusher:
             return False
 
     def _run(self) -> None:
+        with self._cond:
+            if self._worker is not threading.current_thread():
+                return
         try:
             from ._win32_qos import apply_win32_worker_qos
             apply_win32_worker_qos(elevate_priority=False)
@@ -395,7 +417,7 @@ class EphemeralSqliteFlusher:
             with self._db_lock:
                 try:
                     self.flush_locked(relax=True)
-                except Exception:
+                except BaseException:  # noqa: BLE001 - the batch is queued again; without a worker it would stay there
                     log.debug("SQLite snapshot flush failed", exc_info=True)
 
     def _quarantine(self, run_id: str, exc: Exception) -> None:
@@ -434,16 +456,19 @@ class EphemeralSqliteFlusher:
 
     def flush_locked(self, *, relax: bool) -> None:
         """Drain under the caller's database lock. Producers can enqueue during I/O."""
-        with self._cond:
-            if not self._pending:
-                return
-            # A synchronous drain may have replaced the entire batch while
-            # the worker waited for the database lock.
-            if threading.current_thread() is self._worker and (self._closed or self._dead or self._delay_locked() > 0):
-                return
-            pending, self._pending = self._pending, {}
-            popped_durable, self._durable_ids = self._durable_ids, set()
-        try:
+        pending: dict[str, _Entry] = {}
+        popped_durable: set[str] = set()
+        try:  # from before the batch is taken: an interrupt as the queue lock is released must not lose it
+            with self._cond:
+                if not self._pending:
+                    return
+                # A synchronous drain may have replaced the entire batch while
+                # the worker waited for the database lock.
+                if threading.current_thread() is self._worker and (
+                        self._closed or self._dead or self._delay_locked() > 0):
+                    return
+                pending, self._pending = self._pending, {}
+                popped_durable, self._durable_ids = self._durable_ids, set()
             effective_relax = relax and not popped_durable
             self._write_or_isolate(pending, effective_relax, popped_durable)
         except BaseException as exc:

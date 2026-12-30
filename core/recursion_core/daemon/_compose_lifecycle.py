@@ -46,6 +46,16 @@ def control_host_persistence_status(control: Any) -> dict[str, Any]:
     return hostos_hooks.status_of(control)
 
 
+def _note(failure: BaseException, label: str, exc: BaseException) -> None:
+    """Keep ``exc`` as a note on ``failure``. Its ``repr`` may raise, and the steps left must still run."""
+
+    try:
+        shown = repr(exc)
+    except Exception:  # noqa: BLE001
+        shown = type(exc).__name__
+    failure.add_note(f"{label} also failed: {shown}")
+
+
 def _close_server_keeping_lock(server: Any, owed: list[Any]) -> None:
     """Stop accepting connections and drain workers, keeping the socket lock if supported.
 
@@ -139,17 +149,22 @@ def start_composition_runtime(
     hostos_svc = None
     mcp_server = None
 
-    def release() -> None:
-        teardown_composition(
-            hooks=hooks,
-            context=context,
-            server=server,
-            mcp_server=mcp_server,
-            door=door,
-            plugins=plugins,
-            breaker=breaker,
-            hostos_svc=hostos_svc,
-        )
+    def release(cause: BaseException) -> None:
+        """Roll back. ``cause``, why the start failed, is what the caller raises, whatever the rollback meets."""
+        try:
+            teardown_composition(
+                hooks=hooks,
+                context=context,
+                server=server,
+                mcp_server=mcp_server,
+                door=door,
+                plugins=plugins,
+                breaker=breaker,
+                hostos_svc=hostos_svc,
+            )
+        except BaseException as exc:  # noqa: BLE001 - kept as a note: every teardown step has run by now
+            if exc is not cause:
+                _note(cause, "startup rollback", exc)
 
     try:
         hostos_svc = start_composition_locks(
@@ -165,13 +180,13 @@ def start_composition_runtime(
                 type(exc).__name__,
             )
         hooks.start_services(context)
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         server.start()
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         lineage = RunLineageStore(state_dir=state_dir)
@@ -187,13 +202,13 @@ def start_composition_runtime(
                 control_socket=getattr(server, "path", None),
                 lineage=lineage,
             )
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         door.publish()  # only now: the socket lock is ours, so no live daemon's token file is replaced
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     return hostos_svc, mcp_server
 
@@ -214,7 +229,7 @@ def _close_stores(plugins: Any, breaker: Any) -> None:
             except BaseException as exc:
                 if failure is None:
                     raise
-                failure.add_note(f"breaker close also failed: {exc!r}")
+                _note(failure, "breaker close", exc)
 
 
 def teardown_composition(
@@ -245,7 +260,7 @@ def teardown_composition(
             if failure is None:
                 failure = exc
             else:
-                failure.add_note(f"{label} also failed: {exc!r}")
+                _note(failure, label, exc)
 
     if hooks is not None:
         attempt("hooks begin_close", hooks.begin_close)

@@ -17,7 +17,8 @@ The rules, each with a test that fails without it:
   ``accept_risk`` and ``policy.widen`` are refused to every remote grant, whatever was given (track H4).
 * A grant names one hand, one session, one job, one capability and a number of chunks, for one epoch.
   It lives ``DEFAULT_TTL_S`` (60) seconds unless asked for less or more, at most ``MAX_TTL_S`` (300). At
-  its expiry instant it is expired: ``now >= expires_at`` is refused.
+  its expiry instant it is expired: ``now >= expires_at`` is refused. So is a time before its issue: a
+  monotonic clock starts again with the host, and a grant kept across that would outlive its own ttl.
 * The grant's MAC is HMAC-SHA256 under the domain ``outbound_hand.v1/grant`` over the canonical JSON of
   its signed fields (sorted keys, no spaces, ASCII), compared in constant time. A grant is a closed
   object: a field it does not have, or one it lacks, refuses it.
@@ -46,12 +47,12 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from recursion_core.plugin_host.polyglot_abi import U64, Refused, is_reserved
 
-from .hand_frames import FrameRefused, decode_snapshot
+from .hand_frames import FrameRefused, decode_snapshot, holds_exactly
 from .pairing import DEVICE_SCOPES
 from .rights import RightsRefused, key_rights
 
@@ -142,11 +143,33 @@ def _signed_bytes(domain: bytes, body: dict) -> bytes:
 
 
 def head_hash(head: dict) -> str:
-    """The hash a revocation head is linked by: SHA-256 of its canonical JSON, MAC included."""
+    """The hash a revocation head is linked by: SHA-256 of its canonical JSON, MAC included. What is not a
+    well-formed head is refused, never hashed."""
+    return hashlib.sha256(_signed_bytes(REVOCATION_DOMAIN, _head_body(head))).hexdigest()
+
+
+def _head_body(head) -> dict:
+    """A private, checked copy of a revocation head, its ``revoked`` a tuple. The MAC is not checked here."""
+    if type(head) is not dict:
+        raise BrokerRefused("bad_revocation_head", "a head is a dict")
     head = dict(head)
-    if type(head.get("revoked")) is list:
-        head["revoked"] = tuple(head["revoked"])
-    return hashlib.sha256(_signed_bytes(REVOCATION_DOMAIN, head)).hexdigest()
+    if not holds_exactly(head, HEAD_FIELDS):
+        raise BrokerRefused("bad_revocation_head", "a head holds exactly v, version, prev_hash, revoked, mac")
+    if type(head["revoked"]) is not list:
+        raise BrokerRefused("bad_revocation_head", "revoked is a list of hands")
+    revoked = head["revoked"] = tuple(head["revoked"])
+    if type(head["v"]) is not int or head["v"] != REVOCATION_VERSION:
+        raise BrokerRefused("bad_revocation_head", f"a head is version {REVOCATION_VERSION}")
+    _whole(head["version"], 1, U64, "version")
+    _hex(head["prev_hash"], _HEX64, "prev_hash")
+    _hex(head["mac"], _HEX64, "mac")
+    if len(revoked) > MAX_REVOKED:
+        raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
+    for hand in revoked:
+        _ident(hand, "hand")
+    if revoked != tuple(sorted(set(revoked))):
+        raise BrokerRefused("bad_revocation_head", "revoked is sorted and names each hand once")
+    return head
 
 
 def _grant_body(grant) -> dict:
@@ -156,7 +179,7 @@ def _grant_body(grant) -> dict:
         body = dict(grant)
     else:
         raise BrokerRefused("bad_grant", "a grant is a Grant or its dict")
-    if set(body) != GRANT_FIELDS:
+    if not holds_exactly(body, GRANT_FIELDS):
         raise BrokerRefused("bad_grant", "a grant holds exactly its own fields")
     if type(body["v"]) is not int or body["v"] != GRANT_VERSION:
         raise BrokerRefused("bad_grant", f"a grant is version {GRANT_VERSION}")
@@ -178,7 +201,7 @@ def _call_body(call) -> dict:
     if type(call) is not dict:
         raise BrokerRefused("bad_call", "a call is a dict")
     body = dict(call)
-    if set(body) != CALL_FIELDS:
+    if not holds_exactly(body, CALL_FIELDS):
         raise BrokerRefused("bad_call", "a call holds exactly hand, sid, job, capability and chunk")
     for name in ("hand", "sid", "job"):
         _ident(body[name], name)
@@ -200,7 +223,12 @@ class CapabilityBroker:
                  clock: Callable[[], float] = time.monotonic) -> None:
         if isinstance(capabilities, (str, bytes)):
             raise BrokerRefused("unknown_capability", "capabilities are a list of words, not one string")
-        words = tuple(capabilities)
+        if isinstance(capabilities, Mapping):
+            raise BrokerRefused("unknown_capability", "capabilities are a list of words, not a mapping")
+        try:
+            words = tuple(capabilities)
+        except TypeError:
+            raise BrokerRefused("unknown_capability", "capabilities are a list of words") from None
         for word in words:
             if type(word) is str and self._refused_remote(word):
                 raise BrokerRefused("reserved_capability", f"{word} is never granted to a remote principal")
@@ -297,8 +325,11 @@ class CapabilityBroker:
         self._capability(body["capability"])
         if body["hand"] in self._revoked:
             raise BrokerRefused("hand_revoked", f"{body['hand']} is revoked")
-        if self._now_ms() >= body["expires_at_ms"]:
+        now = self._now_ms()
+        if now >= body["expires_at_ms"]:
             raise BrokerRefused("grant_expired", "the grant has expired")
+        if now < body["issued_at_ms"]:
+            raise BrokerRefused("grant_expired", "the clock is behind the grant's issue: it is of an earlier clock")
         if stop_gate and self._stopped:
             raise BrokerRefused("stopped", "Stop is latched")
         if body["epoch"] != self._epoch:
@@ -399,39 +430,28 @@ class CapabilityBroker:
         """Trusted local only: the signed head ``version`` after ``prev_hash``, revoking ``revoked``."""
         _whole(version, 1, U64, "version")
         _hex(prev_hash, _HEX64, "prev_hash")
-        if isinstance(revoked, (str, bytes)):
+        if isinstance(revoked, (str, bytes, Mapping)):
             raise BrokerRefused("bad_revocation_head", "revoked is a list of hands")
-        hands = sorted({_ident(hand, "hand") for hand in revoked})
-        body = {"v": REVOCATION_VERSION, "version": version, "prev_hash": prev_hash, "revoked": hands}
+        hands: set[str] = set()
+        try:
+            for hand in revoked:  # one at a time: nothing is read past the first item that is refused
+                hands.add(_ident(hand, "hand"))
+                if len(hands) > MAX_REVOKED:  # never sign a head that apply_revocation_head refuses
+                    raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
+        except TypeError:
+            raise BrokerRefused("bad_revocation_head", "revoked is a list of hands") from None
+        body = {"v": REVOCATION_VERSION, "version": version, "prev_hash": prev_hash, "revoked": sorted(hands)}
         return {**body, "mac": self._mac(REVOCATION_DOMAIN, body)}
 
     def apply_revocation_head(self, head) -> int:
         """Advance the revocation chain by exactly one authentic head, or refuse and change nothing."""
-        if type(head) is not dict:
-            raise BrokerRefused("bad_revocation_head", "a head is a dict")
-        head = dict(head)
-        if set(head) != HEAD_FIELDS:
-            raise BrokerRefused("bad_revocation_head", "a head holds exactly v, version, prev_hash, revoked, mac")
-        revoked = head["revoked"]
-        if type(revoked) is not list:
-            raise BrokerRefused("bad_revocation_head", "revoked is a list of hands")
-        revoked = head["revoked"] = tuple(revoked)
-        if type(head["v"]) is not int or head["v"] != REVOCATION_VERSION:
-            raise BrokerRefused("bad_revocation_head", f"a head is version {REVOCATION_VERSION}")
-        version = _whole(head["version"], 1, U64, "version")
-        _hex(head["prev_hash"], _HEX64, "prev_hash")
-        _hex(head["mac"], _HEX64, "mac")
-        if len(revoked) > MAX_REVOKED:
-            raise BrokerRefused("bad_revocation_head", f"revoked is a list of at most {MAX_REVOKED} hands")
-        for hand in revoked:
-            _ident(hand, "hand")
-        if revoked != tuple(sorted(set(revoked))):
-            raise BrokerRefused("bad_revocation_head", "revoked is sorted and names each hand once")
+        head = _head_body(head)
+        version, revoked = head["version"], head["revoked"]
         body = {name: head[name] for name in ("v", "version", "prev_hash", "revoked")}
         expected = self._mac(REVOCATION_DOMAIN, body)
         if not hmac.compare_digest(expected.encode("ascii"), head["mac"].encode("ascii")):
             raise BrokerRefused("bad_revocation_mac", "the head's MAC is not authentic")
-        new_hash = head_hash(head)
+        new_hash = head_hash({**head, "revoked": list(revoked)})
         new_revoked = frozenset(revoked)
         with self._lock:
             if version <= self._rev_version:

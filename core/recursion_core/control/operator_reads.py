@@ -29,7 +29,8 @@ Source contract: a zero-argument callable returning a mapping::
 Every row is labelled with the source's venue (``venue`` is set when the row has none). The whole read
 is refused, never partly served, when a source venue is not ``paper``/``stock`` or a row carries another
 venue (``venue_refused``), when a row is not a flat dict of JSON scalars with snake_case keys or holds a
-non-finite float (``row_invalid``), when the source's answer has the wrong shape (``source_invalid``), or
+non-finite float, an int past ``_ROW_INT_BITS`` or a lone surrogate, which no strict JSON reader takes back
+(``row_invalid``), when the source's answer has the wrong shape (``source_invalid``), or
 when the source raises (``source_unavailable``; only the exception type name is reported, never its
 message). A source that reports ``stale`` or ``unreconciled`` answers ``stale_or_unreconciled`` and
 still carries its rows.
@@ -106,6 +107,7 @@ CODES = frozenset({OK, CONTROL_API_UNAVAILABLE, *_ERRORS})
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
 _SOURCE_KEYS = frozenset({"venue", "rows", "stale", "unreconciled", "empty_reason", "extra"})
 _COMMAND_MAX = 128
+_ROW_INT_BITS = 4096  # far past any quantity, and under the digits at which int and str stop converting
 
 # source() -> {"venue", "rows", "stale"?, "unreconciled"?, "empty_reason"?, "extra"?}; injected by the host.
 Source = Callable[[], Mapping]
@@ -189,6 +191,25 @@ def refusal(code: str, *, command=None, detail: str | None = None, profile: Mapp
     return _envelope(command, code, NO_PROFILE if profile is None else profile, detail=detail)
 
 
+def _utf8(text: str) -> bool:
+    """False for a str with a lone surrogate: the socket client refuses the whole reply that carries one."""
+
+    try:
+        return text.isascii() or bool(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
+def _scalar(value: object) -> bool:
+    # By identity: ``in`` or ``==`` on types would ask the value's own metaclass for equality.
+    kind = type(value)
+    if kind is str:
+        return _utf8(value)
+    if kind is int:
+        return value.bit_length() <= _ROW_INT_BITS
+    return kind is float or kind is bool or value is None
+
+
 def _row(index: int, row: object, venue: str) -> dict:
     if type(row) is not dict:
         raise _Refused(ROW_INVALID, f"row {index}: not_a_dict")
@@ -196,11 +217,9 @@ def _row(index: int, row: object, venue: str) -> dict:
     for key, value in row.items():
         if type(key) is not str or _KEY.fullmatch(key) is None:
             raise _Refused(ROW_INVALID, f"row {index}: key")
-        # By identity: ``in`` or ``==`` on types would ask the value's own metaclass for equality.
-        kind = type(value)
-        if not (kind is str or kind is int or kind is float or kind is bool or value is None):
+        if not _scalar(value):
             raise _Refused(ROW_INVALID, f"row {index}: value_type")
-        if kind is float and not math.isfinite(value):
+        if type(value) is float and not math.isfinite(value):
             raise _Refused(ROW_INVALID, f"row {index}: non_finite")
         out[key] = value
     if "venue" in out and out["venue"] != venue:
@@ -216,9 +235,25 @@ def _flag(answer: Mapping, name: str) -> bool:
     return value
 
 
+def _unique(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate_key")
+    return out
+
+
+def _round_trip(value: object):
+    """``value`` as strict JSON gives it back. Keys that become one (``1`` and ``"1"``) and a lone surrogate raise
+    ValueError: neither is repaired by dropping a value."""
+
+    text = json.dumps(value, allow_nan=False, ensure_ascii=False)
+    text.encode("utf-8")
+    return json.loads(text, object_pairs_hook=_unique)
+
+
 def _json_copy(value: object, what: str):
     try:
-        return json.loads(json.dumps(value, allow_nan=False))
+        return _round_trip(value)
     except (TypeError, ValueError, RecursionError):
         raise _Refused(SOURCE_INVALID, what) from None
 
@@ -240,7 +275,7 @@ class OperatorReads:
         elif not isinstance(profile, Mapping):
             raise TypeError("profile must be a mapping")
         try:
-            self._profile = json.loads(json.dumps(dict(profile), allow_nan=False))
+            self._profile = _round_trip(dict(profile))
         except (TypeError, ValueError, RecursionError):
             raise ValueError("profile must be plain JSON") from None
         self._sources, self._clock = sources, clock
@@ -263,9 +298,10 @@ class OperatorReads:
     def _now(self) -> float | None:
         try:
             now = self._clock()
+            # Inside the guard: an int past a float's range raises, and ``call`` never does.
+            return float(now) if (type(now) is int or type(now) is float) and math.isfinite(now) else None
         except Exception:  # noqa: BLE001
             return None
-        return float(now) if (type(now) is int or type(now) is float) and math.isfinite(now) else None
 
     def _call(self, method: object, params: object) -> dict:
         read = METHODS.get(method) if type(method) is str else None
@@ -301,7 +337,7 @@ class OperatorReads:
         empty_reason = None
         if not result[read]:
             empty_reason = answer.get("empty_reason", "source_reported_no_rows")
-            if type(empty_reason) is not str or not empty_reason:
+            if type(empty_reason) is not str or not empty_reason or not _utf8(empty_reason):
                 raise _Refused(SOURCE_INVALID, "empty_reason")
         elif "empty_reason" in answer:
             raise _Refused(SOURCE_INVALID, "empty_reason")

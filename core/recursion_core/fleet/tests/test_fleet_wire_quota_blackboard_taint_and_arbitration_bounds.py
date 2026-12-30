@@ -5,6 +5,7 @@ an int that converts to another number, a str where a collection belongs, or a N
 Classes named ``...ContractTests`` pin invariants that already held, so that a guard cannot be bought with them.
 """
 
+import hashlib
 import json
 import tempfile
 import threading
@@ -14,6 +15,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from recursion_core.approvals import effect_card
 from recursion_core.fleet import arbitration as arb
@@ -70,6 +72,26 @@ class HidingList(list):
         return iter(())
 
 
+class StubKey:
+    """Signs without the optional cryptography wheel. Only ``verify`` below accepts the result."""
+
+    def __init__(self, seed):
+        self.raw = hashlib.sha256(seed).digest()
+
+    def public_key(self):
+        return self
+
+    def public_bytes_raw(self):
+        return self.raw
+
+    def sign(self, message):
+        return hashlib.sha512(self.raw + message).digest()
+
+    @staticmethod
+    def verify(hex_key, hex_signature, message):
+        return hex_signature == hashlib.sha512(bytes.fromhex(hex_key) + message).hexdigest()
+
+
 class Refusals(unittest.TestCase):
     error = None
 
@@ -119,6 +141,22 @@ class WireFrameTests(Refusals):
                 self.refused(wire.E_WIRE_ADMISSION, wire.prepare_wire_spawn, argv, slot=slot)
         for argv in (["worker", ""], ("worker", "")):
             self.assertEqual(wire.prepare_wire_spawn(argv, slot=slot).argv, ("worker", ""))
+
+    def test_a_probe_refuses_an_option_it_does_not_know(self):
+        path, ran = Path(wire.__file__).resolve(), []
+        # A pinned binary needs no override, so nothing further down would look at the extra option.
+        pins = dict(pinned_fingerprints={wire.hash_binary_anchored(path)}, pinned_schema_epoch="e")
+        with self.assertRaisesRegex(TypeError, "unknown_kw"):
+            wire.probe_cli_binary(path, runner=lambda *args, **kwargs: ran.append(args), unknown_kw=1, **pins)
+        with self.assertRaisesRegex(TypeError, "pinned_schema_epoch"):
+            wire.probe_cli_binary("not opened", pinned_fingerprints=())
+        self.assertEqual(ran, [])
+        names = ("adapter_name", "runner", "handshake_fn", "timeout_s", "override_card", "override_approval",
+                 "trusted_proposers", "trusted_approvers", "replay_ledger")
+        options = {**pins, **{name: object() for name in names}}
+        with mock.patch.object(wire, "_probe_anchored") as probe:
+            wire.probe_cli_binary(path, **options)
+        self.assertEqual(probe.call_args.kwargs, options)
 
 
 class WireDecisionTests(Refusals):
@@ -610,8 +648,9 @@ class TaintTests(BoardCase):
                 air.TaintAirlock(card_ttl_ms=bad)
 
     def test_a_clock_rollback_does_not_make_an_older_card_fresh(self):
-        key_type, _ = signing.signing_backend()
-        agent, human = key_type.generate(), key_type.generate()
+        # The signature primitive is a stub. The card, approval, ledger and clock checks are the real ones.
+        self.enterContext(mock.patch.object(signing, "verify", StubKey.verify))
+        agent, human = StubKey(b"agent"), StubKey(b"human")
         proposers = {"agent:wire": ("ed25519", public_key(agent))}
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.lock = air.TaintAirlock(clock_ms=lambda: self.now, trusted_proposers=proposers,

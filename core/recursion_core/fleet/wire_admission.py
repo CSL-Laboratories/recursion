@@ -24,9 +24,7 @@ E_WIRE_NO_TERMINAL_FRAME = "E_WIRE_NO_TERMINAL_FRAME"
 E_WIRE_EXIT_AFTER_TERMINAL = "E_WIRE_EXIT_AFTER_TERMINAL"
 E_WIRE_REMOVED_SURFACE = "E_WIRE_REMOVED_SURFACE"
 E_WIRE_FENCE_PATH = "E_WIRE_FENCE_PATH"
-MAX_FRAME_BYTES = 1_048_576
-Q_MAX = 64
-T_MAX = 8
+MAX_FRAME_BYTES, Q_MAX, T_MAX = 1_048_576, 64, 8
 EFFECT_CARD_SCHEMA = "csl.effect-card/v1"
 CAUSAL_RING_SCHEMA = "csl.causal-ring/v2"
 SAVI_DECISION_SCHEMA = "csl.savi-decision/v1"
@@ -312,9 +310,12 @@ def _require_override(code, action, params, override_card=None, override_approva
         raise WireAdmissionError(code) from exc
 
 
-def probe_cli_binary(binary_path, **options) -> ProbeReport:
-    # _probe_anchored names the options, for this call and for an adapter that already holds the binary open.
-    with open_binary_anchored(binary_path) as anchored:
+def probe_cli_binary(binary_path, *, adapter_name="acp", pinned_fingerprints, pinned_schema_epoch,
+                     runner=None, handshake_fn=None, timeout_s=10, override_card=None, override_approval=None,
+                     trusted_proposers=None, trusted_approvers=None, replay_ledger=None) -> ProbeReport:
+    # Every option is named above, so a misspelled one is a TypeError before the binary is opened.
+    options = dict(locals())
+    with open_binary_anchored(options.pop("binary_path")) as anchored:
         return _probe_anchored(anchored, **options)
 
 

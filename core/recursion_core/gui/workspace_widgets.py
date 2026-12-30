@@ -59,7 +59,8 @@ _TAGS = frozenset({"section", "h2", "p", "table", "tr", "th", "td", "li", "block
                    "figure", "figcaption", "output", "option"})
 _DATA_ATTR = re.compile(r"data-[a-z][a-z0-9-]{0,31}", re.ASCII)
 _ARIA = frozenset({"live", "label"})
-_FENCE = re.compile(r"```[ \t]*(s1|s1\.widgets)[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.DOTALL)
+_FENCE_OPEN = re.compile(r"```[ \t]*s1(?:\.widgets)?[ \t]*\r?\n")
+_FENCE_CLOSE = re.compile(r"\r?\n[ \t]*```")
 _PATH_REASON = re.compile(r"[$A-Za-z0-9_.\[\]]{1,160}", re.ASCII)
 _SESSION_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 _MAX_COALESCE_BATCH = 64
@@ -754,15 +755,22 @@ def extract_documents(text) -> tuple[str, list]:
     """``text`` with its fenced S1 blocks taken out, and those blocks' raw JSON (at most ``MAX_DOCS``)."""
     if type(text) is not str or "```" not in text:
         return (text if type(text) is str else ""), []
-    docs = []
-
-    def take(match):
-        if len(docs) < MAX_DOCS and len(match.group(2)) <= MAX_WIRE_BYTES:
-            docs.append(match.group(2))
-            return ""
-        return match.group(0)
-
-    return _FENCE.sub(take, text).strip("\r\n"), docs
+    parts, docs = [], []
+    cursor = keep_from = 0
+    while len(docs) < MAX_DOCS:
+        opener = _FENCE_OPEN.search(text, cursor)
+        if opener is None:
+            break
+        closer = _FENCE_CLOSE.search(text, opener.end())
+        if closer is None:
+            break  # No later opener can close either. Never rescan this suffix.
+        cursor = closer.end()
+        if closer.start() - opener.end() <= MAX_WIRE_BYTES:
+            parts.append(text[keep_from:opener.start()])
+            docs.append(text[opener.end():closer.start()])
+            keep_from = cursor
+    parts.append(text[keep_from:])
+    return "".join(parts).strip("\r\n"), docs
 
 
 def widgets_for(result, viewport=None) -> tuple[str, list]:

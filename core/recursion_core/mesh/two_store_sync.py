@@ -453,12 +453,15 @@ def _code_path(path: str) -> bool:
     return bool(_CODE_DIRS.intersection(parts[:-1])) or parts[-1].endswith(tuple(SOURCE_CODE_SUFFIXES))
 
 
+_SYNC_LOCAL = threading.local()
+
+
 class Store2ShardManager:
     # Local bi-temporal mutations, with one Automerge document per shard.
 
     def __init__(self, automerge_engine=None, plane_b_sink=None):
         self._engine, self._sink, self._lock = automerge_engine, plane_b_sink, threading.Lock()
-        self._shard_locks, self._shards, self._documents, self._sync_tids = {}, {}, {}, {}
+        self._shard_locks, self._shards, self._documents = {}, {}, {}
 
     @staticmethod
     def shard_key(project_id: str, doc_kind: str) -> tuple[str, str]:
@@ -493,29 +496,29 @@ class Store2ShardManager:
 
     def sync_shard(self, project_id: str, doc_kind: str):
         # Serialize per-shard syncs while letting apply_mutation and __deepcopy__ avoid _shard_lock.
-        key, tid = self.shard_key(project_id, doc_kind), threading.get_ident()
-        if self._engine is not None:
-            sync = getattr(self._engine, "sync_shard", None) or getattr(self._engine, "sync", None)
-            if not callable(sync): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "missing Automerge sync adapter")
-        else:
-            try:
-                if importlib.util.find_spec("automerge") is None: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge unavailable")
-                from automerge.core import Document, ROOT, ScalarType
-            except (ImportError, OSError, ValueError):
-                _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge binding unavailable")
-        with self._lock: recursive = self._sync_tids.get(key) == tid
-        if recursive: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "recursive shard sync")
-        with self._shard_lock(key):
-            with self._lock: self._sync_tids[key] = tid
-            try:
+        if getattr(_SYNC_LOCAL, "active", False): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "recursive shard sync")
+        key = self.shard_key(project_id, doc_kind)
+        try:
+            _SYNC_LOCAL.active = True
+            if self._engine is not None:
+                sync = getattr(self._engine, "sync_shard", None) or getattr(self._engine, "sync", None)
+                if not callable(sync): _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "missing Automerge sync adapter")
+            else:
+                try:
+                    if importlib.util.find_spec("automerge") is None: _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge unavailable")
+                    from automerge.core import Document, ROOT, ScalarType
+                except (ImportError, OSError, ValueError):
+                    _reject(self._sink, E_MESH_STORE2_UNAVAILABLE, "Automerge binding unavailable")
+            with self._shard_lock(key):
                 if self._engine is not None:
                     with self._lock: raw = self._shards.get(key, []).copy()
                     return sync("/".join(key), deepcopy(raw))
                 with self._lock:
-                    entries, (doc, count) = self._shards.get(key, []).copy(), self._documents.get(key, (None, 0))
+                    doc, count = self._documents.get(key, (None, 0))
+                    pending = shard[count:] if (shard := self._shards.get(key)) is not None else ()
                 doc = Document() if doc is None else doc
                 # Store scalar records so a code payload cannot become a collaborative Text.
-                batch = [json.dumps(e, separators=(",", ":"), sort_keys=True) for e in entries[count:]]
+                batch = [json.dumps(e, separators=(",", ":"), sort_keys=True) for e in pending]
                 if batch:
                     with doc.transaction() as tx:
                         for i, record in enumerate(batch, count):
@@ -523,9 +526,8 @@ class Store2ShardManager:
                             tx.put(ROOT, f"{i}/{hashlib.sha256(record.encode('utf-8')).hexdigest()}", ScalarType.Str, record)
                 with self._lock: self._documents[key] = doc, count + len(batch)
                 return doc.save()
-            finally:
-                with self._lock:
-                    if self._sync_tids.get(key) == tid: del self._sync_tids[key]
+        finally:
+            _SYNC_LOCAL.active = False
 
 
 BANNED_GROUP_PROTOCOLS = frozenset({"keyhive", "beekem"})

@@ -15,6 +15,7 @@ import io
 import json
 import math
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -151,8 +152,7 @@ def probe_trace_volume(m):
 def pipeline_at(m, stage):
     """A pipeline whose verifier "v" is ready for the given stage number."""
     pipe = m.VerifierQuarantinePipeline()
-    steps = (lambda: pipe.q1_weak_tests("v", lambda patch: False, ["x"]),
-             lambda: pipe.q2_awe_margin("v", 0.05),
+    steps = (lambda: pipe.q1_weak_tests("v", lambda patch: False, ["x"]), lambda: pipe.q2_awe_margin("v", 0.05),
              lambda: pipe.q3_debias("v", [1, 0.5]),
              lambda: pipe.q4_counterfactual("v", prefix="p", sibling_prefix="p", outcome=1, sibling_outcome=0.5),
              lambda: pipe.q5_subagent("v", consumed_on_critical_path=True, steps_without=3, steps_with=1),
@@ -172,7 +172,6 @@ def probe_quarantine_stages(m):
         pipe = pipeline_at(m, stage)
         refused(m.QuarantineError, call, pipe, detail=reason)
         expect(pipe.record("v").reason == reason and not pipe.trusted_pool, reason)
-
     fork = dict(prefix="p", sibling_prefix="p")
     for bad in never():
         refuse(2, "awe_margin", lambda p: p.q2_awe_margin("v", bad))
@@ -198,12 +197,10 @@ def invalid(m, call, *args, **kwargs):
 
 
 def probe_real(m):
-    for value in never():
+    for value in (*never(), int(MAX) + 1, -int(MAX) - 1, 2**1024):  # The last three are just out of range.
         expect(m._real(value) is False, type(value))
     for value in (0, 0.0, -0.0, 5e-324, MAX, -MAX, int(MAX), -int(MAX), 10**308):
         expect(m._real(value) is True, type(value))
-    for value in (int(MAX) + 1, -int(MAX) - 1, 2**1024):
-        expect(m._real(value) is False, "just outside the float range")
 
 
 def probe_statistics_inputs(m):
@@ -248,7 +245,6 @@ def probe_monitor_paths(m):
         monitor = m.ErtcMonitor(**options)
         monitor.consume_diffs([1, 0, 1], stop_on_cross=False)
         return monitor
-
     crossed = primed()
     crossed.consume_diffs([1] * 50)
     bad_steps = (*never(), 2, -2, 1.0, -1.0, 0.0, Decimal(1), Decimal(0), FakeInt(0), FakeInt(-1))
@@ -283,9 +279,9 @@ def probe_safety_margins(m):
     for bad in never():
         expect(m.evaluate_p2(zeros, zeros, p_base=0.0, margin_safety=bad)
                == m.GateResult(False, (m.E_SAVI_UNCONFIGURED,)), type(bad))
-        invalid(m, m.evaluate_p2, zeros, zeros, p_base=bad, margin_safety=0.05)
     for bad in (2, -1):
         invalid(m, m.evaluate_p2, zeros, zeros, p_base=0, margin_safety=bad)
+    for bad in (*never(), 2, -1):
         invalid(m, m.evaluate_p2, zeros, zeros, p_base=bad, margin_safety=0.05)
     expect(m.evaluate_p2(zeros, zeros, p_base=0, margin_safety=0.05).passed, "integers are valid bounds")
 
@@ -300,13 +296,9 @@ def probe_decision_record(m):
 
 def probe_walk_errors(m):
     def raised(exc):
-        try:
-            m.raise_walk_error(exc, Path("fallback"), "inspect")
-        except OSError as got:
-            expect(got.__cause__ is exc and "test inventory cannot inspect" in str(got), "context")
-            return got
-        raise AssertionError("returned")
-
+        got = refused(OSError, m.raise_walk_error, exc, Path("x"), "inspect", detail="test inventory cannot inspect")
+        expect(got.__cause__ is exc, "context")
+        return got
     got = raised(FakeOSError(5, "io", "where"))
     expect(type(got) is OSError and got.errno == 5 and got.filename == "where", type(got))
     for cls, number in ((PermissionError, 13), (FileNotFoundError, 2), (NotADirectoryError, 20), (OSError, 5)):
@@ -317,7 +309,6 @@ def probe_walk_errors(m):
 
     def scan(path):
         raise FakeOSError(5, "io")
-
     exc = refused(OSError, m.walk_test_entries, Path("base"), skip_dir_names=(), scandir=scan,
                   detail="read directory base")
     expect(type(exc) is OSError, type(exc))
@@ -408,10 +399,8 @@ def type_equality_lines(source):
     tree = ast.parse(source)
 
     def is_type_call(node):
-        if isinstance(node, ast.NamedExpr):
-            node = node.value
+        node = node.value if isinstance(node, ast.NamedExpr) else node
         return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "type"
-
     aliases = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value and is_type_call(node.value):
@@ -420,9 +409,9 @@ def type_equality_lines(source):
 
     def is_type(node):
         return is_type_call(node) or (isinstance(node, ast.Name) and node.id in aliases)
-
     lines = set()
     for node in ast.walk(tree):
+        hit = False
         if isinstance(node, ast.Compare):
             by_equality = any(isinstance(op, (ast.In, ast.NotIn, ast.Eq, ast.NotEq)) for op in node.ops)
             hit = by_equality and any(map(is_type, (node.left, *node.comparators)))
@@ -433,11 +422,18 @@ def type_equality_lines(source):
             mapped = isinstance(node.func, ast.Name) and node.func.id == "map"
             names = [arg.id for arg in node.args if isinstance(arg, ast.Name)]
             hit = (lookup and any(map(is_type, node.args))) or (mapped and "type" in names)
-        else:
-            continue
         if hit:
             lines.add(node.lineno)
     return sorted(lines)
+
+
+def byte_faults(raw, blob=b""):
+    """Faults in a file that may be checked out as LF or CRLF. Its HEAD blob, if the text is the same, must be LF."""
+    text = raw.replace(b"\r\n", b"\n")
+    checks = {"not ASCII": text.isascii(), "BOM": not text.startswith(b"\xef\xbb\xbf"), "bare CR": b"\r" not in text,
+              "no final LF": text.endswith(b"\n"), "trailing space": all(x == x.rstrip() for x in text.splitlines()),
+              "CR in blob": b"\r" not in blob or blob.replace(b"\r\n", b"\n") != text}
+    return [fault for fault, passed in checks.items() if not passed]
 
 
 class LiveContracts(unittest.TestCase):
@@ -458,30 +454,34 @@ class LiveContracts(unittest.TestCase):
 class SourceContracts(unittest.TestCase):
     def test_no_type_equality_remains(self):
         for name in LIVE:
-            with self.subTest(name=name):
-                self.assertEqual(type_equality_lines((ROOT / name).read_text(encoding="ascii")), [])
+            self.assertEqual(type_equality_lines((ROOT / name).read_text(encoding="ascii")), [], name)
 
     def test_the_scan_finds_each_spelling(self):
         for bad in ("type(x) in (int, float)", "type(x) not in (int,)", "type(x) == int", "int != type(x)",
                     "t = type(x)\nt in (int, float)", "(t := type(x)) in (int,)", "{int: 1}[type(x)]",
                     "t = type(x)\nd[t]", "d.get(type(x))", "set(map(type, xs)) <= {int}"):
-            with self.subTest(bad=bad):
-                self.assertTrue(type_equality_lines(bad))
+            self.assertTrue(type_equality_lines(bad), bad)
         for good in ("type(x) is int", "t = type(x)\nt is int or t is float", "x in (0, 1)", "d[x]"):
-            with self.subTest(good=good):
-                self.assertEqual(type_equality_lines(good), [])
+            self.assertEqual(type_equality_lines(good), [], good)
+
+    def test_the_byte_check_finds_each_fault(self):
+        for raw, blob, faults in (
+                (b"a\n", b"a\n", []), (b"a\r\n", b"a\n", []), (b"a\n", b"old\r\n", []), (b"a\rb\n", b"", ["bare CR"]),
+                (b"a\n", b"a\r\n", ["CR in blob"]), (b"a\r\n", b"a\r\n", ["CR in blob"]), (b"a", b"", ["no final LF"]),
+                (b"a \r\n", b"", ["trailing space"]), (b"\xef\xbb\xbfa\n", b"", ["not ASCII", "BOM"])):
+            self.assertEqual(byte_faults(raw, blob), faults, (raw, blob))
 
     def test_bytes_and_line_budgets(self):
+        git = shutil.which("git")
         for name in (*LIVE, "tools/test_eval_and_tools_type_boundary_contracts.py"):
             with self.subTest(name=name):
                 raw = (ROOT / name).read_bytes()
-                self.assertTrue(raw.isascii() and raw.endswith(b"\n") and b"\r" not in raw)
-                lines = raw.decode("ascii").splitlines()
-                self.assertLessEqual(len(lines), 800)
-                self.assertEqual([n for n, line in enumerate(lines, 1) if line != line.rstrip()], [])
+                # Outside a repository git prints no blob, and only the working-tree checks apply.
+                out = git and subprocess.run([git, "cat-file", "-p", f"HEAD:./{name}"], cwd=ROOT, capture_output=True)
+                self.assertEqual(byte_faults(raw, out.stdout if out else b""), [])
+                self.assertLessEqual(len(raw.decode("ascii").splitlines()), 800)
         # The W3.0c workflow caps this file at 450 lines, not counting blanks and comments.
-        code = [line for line in (ROOT / SAVI).read_text(encoding="ascii").splitlines()
-                if line.strip() and not line.lstrip().startswith("#")]
+        code = [x for x in (ROOT / SAVI).read_text(encoding="ascii").splitlines() if x.strip()[:1] not in ("", "#")]
         self.assertLessEqual(len(code), 450)
 
 
@@ -506,7 +506,7 @@ class ScratchTests(unittest.TestCase):
         return module
 
     def test_every_reverted_check_is_caught(self):
-        sources = {name: (ROOT / name).read_bytes().decode("ascii") for name in LIVE}
+        sources = {name: (ROOT / name).read_bytes().replace(b"\r\n", b"\n").decode("ascii") for name in LIVE}
         pristine = {name: self.load(name, text, "pristine") for name, text in sources.items()}
         for name, module in pristine.items():
             for probe in PROBES[name]:

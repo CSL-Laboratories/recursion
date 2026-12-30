@@ -10,14 +10,19 @@ Operator plugins are never imported by name. The composition loads each installe
 ``plugin_security.PluginLoader`` (``plugins.PluginHost``); a plugin that is refused is listed
 with its finding and the daemon runs without it.
 """
+import _thread
 import argparse
+import contextlib
+import functools
 import getpass
 import logging
 import os
 from pathlib import Path
 import signal
+import socket
 import sys
 import threading
+import time
 
 from recursion_core import settings
 from recursion_core.control import accept_risk
@@ -46,6 +51,168 @@ def state_dir(environ):
         raise SystemExit(f'recursion daemon refused to start: {exc.kind}: {exc.detail}') from None
 
 
+class _StopRequest:
+    """A SIGTERM/SIGINT stop request whose Python handler takes no ``threading`` lock.
+
+    CPython runs a signal handler on the main thread between two bytecodes, also while that thread is inside
+    ``Event.wait()`` holding the Event's own non-reentrant lock; an ``Event.set()`` there waits for itself for
+    ever. So the handler stores a flag and sends one byte on a non-blocking socket. A small thread reads the
+    byte and sets the Event, where waiting for its lock is safe.
+
+    ``signal.set_wakeup_fd`` also points at that socket when nobody else holds it, so a signal the system
+    delivers to another thread wakes the wait too. A wakeup fd already in use stays with its owner.
+    The reader is a ``_thread`` thread: ``threading.Thread`` waits on an Event of its own to start.
+
+    ``__exit__`` does not run when ``__enter__`` raises, and until the SIGINT handler is in place a Ctrl-C can
+    raise ``KeyboardInterrupt`` after any call in there. So each step is noted on ``self`` before it is taken,
+    and ``__enter__`` undoes the noted ones itself. The SIGINT handler is the last step: past it no Ctrl-C raises.
+    """
+    POLL_S = 0.25  # without the socket or its thread, one wait lasts at most this long and the flag is read again
+    JOIN_S = 5.0  # the reader ends at once when its socket does; a teardown never waits longer than this for it
+
+    def __init__(self, stopped):
+        self.requested = False
+        self._stopped = stopped
+        self._reader = self._writer = self._ended = None
+        self._watching = False  # the reader thread may be running
+        self._wakeup_fd = None  # our fd, while it may be the one in place
+        self._earlier = []  # the one wakeup fd that was in place before ours
+        self._handlers = {}  # number: the handler before ours
+
+    def handler(self, *_):
+        self.requested = True
+        writer = self._writer
+        if writer is not None:
+            try:
+                writer.send(b'\0')
+            except OSError:
+                pass  # full (a wakeup is already queued) or closed; the flag is set either way
+
+    def wait(self, seconds):
+        """True once a stop was requested, False after ``seconds`` without one."""
+        if self._writer is not None:
+            return self.requested or self._stopped.wait(seconds) or self.requested
+        deadline = time.monotonic() + seconds
+        while not self.requested:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self._stopped.wait(min(left, self.POLL_S))
+        return True
+
+    def _watch(self, reader, ended, stop_bytes):
+        try:
+            while data := reader.recv(64):
+                if not stop_bytes.isdisjoint(data):  # the wakeup fd reports every handled signal, by number
+                    self._stopped.set()
+        except OSError:
+            pass
+        finally:
+            self._watching = False
+            ended.release()
+
+    def __enter__(self):
+        try:
+            self._set_up()  # one call: 3.14 leaves the branch instructions of a try block out of its handler
+        except BaseException:
+            self._cleanup()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self._cleanup()
+
+    def _set_up(self):
+        if self._open_sockets():
+            self._take_wakeup_fd()
+        for number in (signal.SIGTERM, signal.SIGINT):
+            self._handlers[number] = signal.getsignal(number)  # stands when an interrupt hides the answer below
+            self._handlers[number] = signal.signal(number, self.handler)
+
+    def _open_sockets(self):
+        """The socket pair and its reader thread; False when this host gives no pair or no thread."""
+        try:
+            self._reader, self._writer = socket.socketpair()  # not a pipe: Windows takes only a socket as wakeup fd
+        except OSError:
+            return False
+        self._reader.setblocking(True)
+        self._writer.setblocking(False)
+        self._ended = _thread.allocate_lock()
+        self._ended.acquire()
+        args = (self._reader, self._ended, frozenset((0, signal.SIGTERM, signal.SIGINT)))
+        self._watching = True  # before the start: an interrupt right after it would lose the news
+        try:
+            _thread.start_new_thread(self._watch, args)
+        except RuntimeError:  # no thread to be had
+            self._watching = False
+            self._close_sockets()
+            return False
+        return True
+
+    def _take_wakeup_fd(self):
+        ours = self._writer.fileno()
+        take = functools.partial(signal.set_wakeup_fd, warn_on_full_buffer=False)
+        self._wakeup_fd = ours
+        try:
+            # extend(map()) stores the answer inside one C call. With a plain assignment, an interrupt between
+            # the call and the store would lose the earlier fd, and nothing else in Python can tell it.
+            self._earlier.extend(map(take, (ours,)))
+        except (ValueError, OSError):  # not the main thread
+            self._wakeup_fd = None
+            return
+        earlier, = self._earlier
+        if earlier != -1:
+            try:
+                signal.set_wakeup_fd(earlier)
+                self._wakeup_fd = None
+            except (ValueError, OSError):
+                self._earlier[:] = [-1]  # the earlier fd is closed, so nobody reads it; ours is still in place
+
+    def _cleanup(self):
+        try:
+            self._undo()
+        finally:
+            self._undo()  # does only what an interrupt cut short: the SIGINT handler goes first, so one can come
+
+    def _undo(self):
+        """Undo the noted steps, the last one first. A step that fails does not keep the others from running."""
+        try:
+            for number, previous in reversed(self._handlers.items()):
+                if previous is not None and signal.getsignal(number) != previous:  # None: not set from Python
+                    signal.signal(number, previous)
+        finally:
+            try:
+                self._release_wakeup_fd()
+            finally:
+                self._close_sockets()
+
+    def _release_wakeup_fd(self):
+        if self._wakeup_fd is None:
+            return
+        if not self._earlier:  # set_wakeup_fd itself was cut short: whose fd is in place is not known
+            found = signal.set_wakeup_fd(-1)
+            self._earlier.append(-1 if found == self._wakeup_fd else found)
+        try:
+            signal.set_wakeup_fd(self._earlier[0])
+        except (ValueError, OSError):  # closed since
+            signal.set_wakeup_fd(-1)
+        self._wakeup_fd = None
+
+    def _close_sockets(self):
+        """End the reader thread and close both sockets. A socket error here is of no use to anyone."""
+        if self._writer is not None:
+            with contextlib.suppress(OSError):
+                self._writer.shutdown(socket.SHUT_RDWR)  # ends the thread's read
+            with contextlib.suppress(OSError):
+                self._writer.close()  # so does this, when the shutdown was refused
+        if self._watching:
+            self._ended.acquire(timeout=self.JOIN_S)
+        if self._reader is not None:
+            with contextlib.suppress(OSError):
+                self._reader.close()
+        self._reader = self._writer = None
+
+
 def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep_seconds=5):
     """``plugins`` are plain registries an embedding caller already holds (tests); ``plugin_dirs``
     are installed plugin directories, which only the composed daemon loads, through the loader."""
@@ -60,10 +227,7 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
     state = state_dir(os.environ)
     stopped = threading.Event()
     with ExitStack() as stack:
-        for number in (signal.SIGTERM, signal.SIGINT):
-            previous = signal.signal(number, lambda *_: stopped.set())
-            if previous is not None:
-                stack.callback(signal.signal, number, previous)
+        stop = stack.enter_context(_StopRequest(stopped))  # first, so its handlers are in place until the end
         stack.enter_context(UserLock(runtime))
         # Read at daemon start in this build; a later reload may call settings.load again. Nothing at this
         # head uses the values before the lock, so they are read and recorded only by the daemon that holds
@@ -92,7 +256,7 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
                 log.info('control API on %s', composed.server.path)
             gui = _start_gui(client, door, plugins, port, announced=False)
             announced = gui is None
-            while not stopped.wait(sweep_seconds):
+            while not stop.wait(sweep_seconds):
                 require_free_threaded()
                 daemon.sweep()
                 if composed is not None:

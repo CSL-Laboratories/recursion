@@ -32,7 +32,8 @@ if TYPE_CHECKING:
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
-from recursion_core.sessions.subagents import CrossFamilyOrchestrator
+from recursion_core.sessions._session_budgets import StopTarget
+from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
 
 __all__ = [
     "DaemonSessionsBridge",
@@ -49,10 +50,6 @@ SERVICE_NAME = "sessions"
 _ORCHESTRATORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-_TRANSIENT_REFUSALS = frozenset(
-    {"request_invalid", "session_unknown", "scope_refused", "busy", "conflict", "start_failed"}
-)
-
 
 class SessionsService:
     """S13 composition service hosting one CrossFamilyOrchestrator bound to DaemonControl."""
@@ -63,11 +60,13 @@ class SessionsService:
         self._lock = threading.RLock()
         # One start or stop at a time, so a stop cannot detach a bridge that its start attaches afterwards.
         self._lifecycle_lock = threading.RLock()
+        self._generation = 0  # starts and stops seen: one made from inside another, on its thread, overtakes it
         self._ready = False
         self.store = None
         self.control = None
         self.control_registry = None
         self._bridge: DaemonSessionsBridge | None = None
+        self._wired: tuple[Any, ...] = ()  # the orchestrator callbacks of the attached bridge
 
     @property
     def ready(self) -> bool:
@@ -79,48 +78,92 @@ class SessionsService:
             self._start(context)
 
     def _start(self, context) -> None:
-        prev_bridge = None
-        new_bridge = None
+        self._generation += 1
+        generation = self._generation
+        self._release()  # first, so a start that fails below leaves no earlier bridge wired
+        if self._generation != generation:  # stopped, or started again, from inside that detach
+            return
+        store = getattr(context, "store", None)
+        control = getattr(context, "control", None)
+        registry = getattr(context, "control_registry", None)
+        bridge = None
+        if control is not None or registry is not None:
+            bridge = DaemonSessionsBridge(self.orchestrator, control=control, control_registry=registry)
         with self._lock:
-            prev_bridge, self._bridge = self._bridge, None
-            self.store = getattr(context, "store", None)
-            self.control = getattr(context, "control", None)
-            self.control_registry = getattr(context, "control_registry", None)
-            if self.control is not None or self.control_registry is not None:
-                new_bridge = DaemonSessionsBridge(
-                    self.orchestrator,
-                    control=self.control,
-                    control_registry=self.control_registry,
-                )
-                self._bridge = new_bridge
+            self.store, self.control, self.control_registry = store, control, registry
+            self._bridge, self._ready = bridge, bridge is None
+        if bridge is None:
+            return
+        try:
+            bridge.attach()
+        except BaseException:
+            if self._bridge is bridge:
+                self._release()
+            else:
+                self._discard(bridge)
+            raise
+        if self._bridge is not bridge:  # stopped, or started again, from inside attach on this thread
+            self._discard(bridge)
+            return
+        orch = self.orchestrator
+        with self._lock:
+            self._wired = (
+                orch._starter, orch._turn_starter, orch._stopper, orch._session_stopper, orch._refresh_hook)
             self._ready = True
-        if prev_bridge is not None:
-            prev_bridge.detach()
-        if new_bridge is not None:
-            new_bridge.attach()
+
+    def _discard(self, bridge: DaemonSessionsBridge) -> None:
+        """Take back what bridge registered after the detach that ran inside its own attach.
+
+        attach goes on after such a detach, and a second detach does nothing for a bridge that says it is
+        detached.
+        """
+
+        bridge._attached = True
+        self._detach(bridge)
+
+    def _detach(self, bridge: DaemonSessionsBridge) -> None:
+        """Detach bridge, which unwires the orchestrator, and wire the bridge attached since, if any, again.
+
+        Removing an observer calls into the daemon, which can start this service again from there.
+        """
+
+        bridge.detach()
+        if self._bridge is not None:
+            orch = self.orchestrator
+            for setter, callback in zip((orch.set_starter, orch.set_turn_starter, orch.set_stopper,
+                                         orch.set_session_stopper, orch.set_refresh_hook), self._wired):
+                setter(callback)
+
+    def _release(self) -> None:
+        with self._lock:
+            bridge, self._bridge = self._bridge, None
+            self._ready = False
+            self.store = self.control = self.control_registry = None
+            self._wired = ()
+        if bridge is not None:
+            self._detach(bridge)
 
     def stop(self, context=None) -> None:
         with self._lifecycle_lock:
-            with self._lock:
-                bridge, self._bridge = self._bridge, None
-                self._ready = False
-                self.store = None
-                self.control = None
-                self.control_registry = None
-            if bridge is not None:
-                bridge.detach()
+            self._generation += 1
+            self._release()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)
+
+
+def _session_id(params: object) -> str:
+    sid = params.get("session_id") if isinstance(params, Mapping) else None
+    if type(sid) is not str or not sid:
+        raise NotAccepted({"code": "request_invalid", "detail": "session_id"})
+    return sid
 
 
 def _session_tenant(orchestrator: CrossFamilyOrchestrator):
     """Derive receipt tenant from the target session, raising NotAccepted when absent."""
 
     def tenant_of(_principal, params: Mapping[str, Any]) -> str:
-        sid = params.get("session_id") if isinstance(params, Mapping) else None
-        if type(sid) is not str or not sid:
-            raise NotAccepted({"code": "request_invalid", "detail": "session_id"})
+        sid = _session_id(params)
         orchestrator.refresh(sid)
         rec = orchestrator.store.get_session(sid)
         if rec is None:
@@ -135,11 +178,39 @@ def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
 
     def wrapped(_ctx, params: dict[str, Any]) -> dict[str, Any]:
         answer = fn(params)
-        if answer.get("code") in _TRANSIENT_REFUSALS:
+        if answer.get("code") not in ACCEPTED_CODES:  # nothing took effect: no receipt may replay it
             raise NotAccepted(answer)
         return answer
 
     return wrapped
+
+
+def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
+    """Return (the tenant function, the handler) of session.stop, which share one StopTarget per command.
+
+    Resolving the tenant refreshes, and so can wait, before the handler runs. A detach during it would leave the
+    handler no stopper to ask, and its answer "stopped" with every run going on would be kept as the receipt.
+    MethodTable calls both on one thread with the same params object. A replay runs no handler: its target
+    stays with the thread until the next Stop there.
+    """
+
+    read = threading.local()
+
+    def tenant_of(_principal, params: Mapping[str, Any]) -> str:
+        target = StopTarget(orchestrator, session_id=_session_id(params))
+        orchestrator.refresh(target.session_id)
+        with orchestrator.store._lock:
+            rec = orchestrator.store.get_session(target.session_id) if target.known() else None
+        if rec is None:
+            raise NotAccepted(target.unknown())
+        read.last = params, target
+        return rec.tenant or INSTALL_TENANT
+
+    def stop(params: Mapping[str, Any]) -> dict[str, Any]:
+        of, target = read.__dict__.pop("last", (None, None))
+        return orchestrator.session_stop(params, target if of is params else None)
+
+    return tenant_of, _command_adapter(stop)
 
 
 def _read_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
@@ -181,7 +252,8 @@ def install(
     hooks.methods.register("session.turn", table["session.turn"], tenant=tenant_of)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
-        hooks.methods.register("session.stop", table["session.stop"], tenant=tenant_of)
+        stop_tenant_of, stop = _stop_command(orch)
+        hooks.methods.register("session.stop", stop, tenant=stop_tenant_of)
     _ORCHESTRATORS[hooks] = orch
     _SERVICES[hooks] = service
     return service

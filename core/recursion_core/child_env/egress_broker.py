@@ -28,7 +28,8 @@ from ._egress_url import (
     _base_url_problem, _parse_host_ip, _parse_ip, validate_ip_address,
 )
 from recursion_core.child_env._egress_pool import (
-    EgressConnectionPool, StalePooledWriteError, _is_stale_write_error, close_socket_quietly as _safe_shut, send_all_track_zero,
+    EgressConnectionPool, StalePooledWriteError, _is_finite_timestamp, _is_stale_write_error,
+    _has_selectable_fd, close_socket_quietly as _safe_shut, send_all_track_zero,
 )
 
 __all__ = [
@@ -85,6 +86,7 @@ _CRED_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-
 _SUBSCRIPTION_MARKS = ("sk-ant-oat",)
 _SHOWN_SCHEMES = ("http", "https", "unix")
 _MAX_TARGET_LEN = 2048
+_MAX_TIMEOUT_S = 1_000_000.0  # about 11 days: Windows sockets hold a timeout as milliseconds in a C int
 _CONNECT_IN_PROGRESS = frozenset({
     errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN,
     getattr(errno, "WSAEWOULDBLOCK", 10035), getattr(errno, "WSAEINPROGRESS", 10036),
@@ -168,6 +170,7 @@ class EgressPolicy(_Frozen):
                  allow_loopback_http: bool = True, allow_uds: bool = True, allow_https: bool = True,
                  require_same_uid_uds: bool = True, resolve_dns: bool = True,
                  proxy_env: Mapping[str, str] | None = None) -> None:
+        allowed_https_hosts = frozenset(allowed_https_hosts)  # the caller's own set may change later
         values = locals()
         for name in self.__slots__:
             object.__setattr__(self, name, values[name])
@@ -237,8 +240,8 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
             active_vars.add(var_key.lower())
     no_proxy_lists: list[tuple[str, str]] = []
     for var_key in _policy.NO_PROXY_NAMES:
-        if var_key not in env: continue
-        val = env[var_key]
+        val = env.get(var_key, ...)  # one read: another thread may unset it between a test and a lookup
+        if val is ...: continue
         if not isinstance(val, str) or any("\0" in entry for entry in _policy._no_proxy_entries(val)):
             raise EgressRefused("no_proxy_unparseable", "no_proxy")
         no_proxy_lists.append((var_key, val))
@@ -300,7 +303,7 @@ def _validate_uds(target: str, policy: EgressPolicy) -> EgressTarget:
 def _default_resolver(host: str, port: int) -> tuple[str, ...]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):  # UnicodeError: a label IDNA cannot encode (empty, or over 63 bytes)
         raise EgressRefused("dns_lookup_failed", "dns") from None
     seen: list[str] = []
     for _fam, _kind, _proto, _canon, sockaddr in infos:
@@ -318,9 +321,16 @@ def _check_egress_control(
     if deadline_at is None:
         return None
     rem = deadline_at - clock()
-    if rem <= 0:
+    if not rem > 0:  # NaN too: a broken clock must not wait for ever
         raise EgressTimeout(f"egress {stage} timeout")
     return rem
+
+
+def _deadline(timeout_s: float | None, clock: Callable[[], float], stage: str) -> float | None:
+    """When a finite positive ``timeout_s`` (cut to ``_MAX_TIMEOUT_S``) runs out; any other number already has."""
+    if timeout_s is None: return None
+    if not _is_finite_timestamp(timeout_s) or timeout_s <= 0: raise EgressTimeout(f"egress {stage} timeout")
+    return clock() + min(float(timeout_s), _MAX_TIMEOUT_S)
 
 
 def _run_resolver_bounded(
@@ -328,9 +338,7 @@ def _run_resolver_bounded(
     cancel_event: Any = None, timeout_s: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[str, ...]:
-    if timeout_s is not None and not (timeout_s > 0):
-        raise EgressTimeout("egress dns timeout")
-    deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+    deadline_at = _deadline(timeout_s, clock, "dns")
     _check_egress_control(cancel_event, deadline_at, clock, "dns")
     if cancel_event is None and deadline_at is None:
         return tuple(fn(bare_host, port))
@@ -380,7 +388,7 @@ def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
     """Validate an outbound URL or ``unix://`` UDS target before any socket is created."""
     if type(policy) is not EgressPolicy:
         raise TypeError("policy must be an EgressPolicy")
-    if not isinstance(target, str) or not target or len(target) > _MAX_TARGET_LEN:
+    if type(target) is not str or not target or len(target) > _MAX_TARGET_LEN:
         raise EgressRefused("target_malformed")
     if _CONTROL_RE.search(target) or _SURROGATE_RE.search(target) or any(ch.isspace() for ch in target):
         raise _egress_err("target_malformed", target)
@@ -450,7 +458,9 @@ def verify_uds_peer(sock: socket.socket, *, expected_uid: int | None = None) -> 
     return cred
 
 
-_FORBIDDEN_REQ_HEADERS = frozenset({"transfer-encoding", "te", "upgrade", "expect"})
+# The broker writes Host and Content-Length itself. Connection says close or keep-alive only: it can name headers to drop.
+_FORBIDDEN_REQ_HEADERS = frozenset({"transfer-encoding", "te", "upgrade", "expect", "host", "content-length", "trailer",
+                                    "proxy-authorization", "proxy-connection"})
 
 
 def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credential: bool) -> tuple[str, str]:
@@ -461,7 +471,8 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
         raise EgressRefused("credential_header_must_use_provider", name)
     if name in _FORBIDDEN_REQ_HEADERS:
         raise EgressRefused("header_not_allowed", name)
-    if type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value):
+    if type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value) or (
+            name == "connection" and raw_value.strip(" ").lower() not in ("close", "keep-alive")):
         raise EgressRefused("header_value_invalid", name)
     if any(mark in raw_value.lower() for mark in _SUBSCRIPTION_MARKS):
         raise EgressRefused("subscription_token_refused", name)
@@ -471,12 +482,13 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
 def _format_http_request(target: EgressTarget, method: str, path: str,
                          headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
                          auth_provider: AuthProvider | None = None) -> bytes:
-    if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
+    if type(method) is not str or not _METHOD_RE.fullmatch(method):
         raise EgressRefused("http_method_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
-    if not isinstance(path, str) or not _REQ_PATH_RE.fullmatch(path):
+    if type(path) is not str or not _REQ_PATH_RE.fullmatch(path):
         raise EgressRefused("http_path_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
     if not isinstance(body, (bytes, bytearray)):
         raise TypeError("body must be bytes")
+    body = memoryview(body).tobytes()  # one copy for Content-Length and the wire: a bytearray can still change
     pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
     clean: dict[str, str] = {}
     for pair in pairs:
@@ -492,7 +504,7 @@ def _format_http_request(target: EgressTarget, method: str, path: str,
         host_header = f"[{target.host}]" if ":" in target.host else target.host
     else:
         host_header = f"[{target.host}]:{target.port}" if ":" in target.host else f"{target.host}:{target.port}"
-    clean.setdefault("host", host_header)
+    clean["host"] = host_header
     clean.setdefault("connection", "close")
     clean.setdefault("accept", "text/event-stream, application/json")
     clean.setdefault("user-agent", "recursion-core/1.0")
@@ -508,7 +520,7 @@ def _format_http_request(target: EgressTarget, method: str, path: str,
             if auth_name not in _CRED_HEADERS:
                 raise EgressRefused("auth_provider_header_not_allowed", auth_name)
             lines.append(f"{auth_name}: {auth_val}")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + bytes(body)
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
 
 
 def _default_ssl_context() -> _broker.ssl.SSLContext:
@@ -516,14 +528,6 @@ def _default_ssl_context() -> _broker.ssl.SSLContext:
     ctx = ssl.create_default_context()
     ctx.check_hostname, ctx.verify_mode, ctx.minimum_version = True, ssl.CERT_REQUIRED, ssl.TLSVersion.TLSv1_2
     return ctx
-
-
-def _has_selectable_fd(sock: socket.socket) -> bool:
-    fileno = getattr(sock, "fileno", None)
-    if not callable(fileno): return False
-    try: fd = fileno()
-    except (OSError, TypeError, ValueError): return False
-    return type(fd) is int and fd >= 0
 
 
 def _need_rem(cancel_event: Any, deadline: float, clock: Callable[[], float], stage: str) -> float:
@@ -625,9 +629,7 @@ def _dial_pinned_ips(pinned_ips: tuple[str, ...], port: int, timeout_s: float, *
 def _send_all_cancellable(sock: socket.socket, data: bytes, *,
                           cancel_event: Any, timeout_s: float | None,
                           clock: Callable[[], float], track_zero_send: bool = False) -> None:
-    if timeout_s is not None and not (timeout_s > 0):
-        raise EgressTimeout("egress write timeout")
-    deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+    deadline_at = _deadline(timeout_s, clock, "write")
     rem0 = _check_egress_control(cancel_event, deadline_at, clock, "write")
     if cancel_event is None or not callable(getattr(sock, "send", None)) or not _has_selectable_fd(sock):
         if deadline_at is not None and callable(getattr(sock, "settimeout", None)):
@@ -727,9 +729,12 @@ class EgressBroker:
                        clock: Callable[[], float] = time.monotonic) -> bool:
         """Return a cleanly drained HTTP/1.1 keep-alive socket to the pool under its open-time key, or close it."""
         pool = self._conn_pool
-        open_key = pool.take_open_key(sock) if pool is not None else None
-        if reusable and pool is not None and open_key is not None and self._pool_key(target, ssl_context) == open_key:
-            return pool.checkin(open_key, sock, ssl_context=ssl_context, now=clock())
+        try:
+            open_key = pool.take_open_key(sock) if pool is not None else None
+            if reusable and pool is not None and open_key is not None and self._pool_key(target, ssl_context) == open_key:
+                return pool.checkin(open_key, sock, ssl_context=ssl_context, now=clock())
+        except BaseException:
+            _safe_shut(sock); raise
         _safe_shut(sock); return False
 
     def open_socket(self, target: object, *, timeout_s: float = 10.0,
@@ -738,8 +743,7 @@ class EgressBroker:
                     clock: Callable[[], float] = time.monotonic,
                     allow_pooled: bool = False) -> tuple[socket.socket, EgressTarget]:
         """Validate ``target`` with mandatory IP pinning and proxy enforcement, then connect or reuse."""
-        if not (timeout_s > 0): raise EgressTimeout("egress connect timeout")
-        deadline_at = clock() + float(timeout_s)
+        deadline_at = _deadline(0.0 if timeout_s is None else timeout_s, clock, "connect")
         _check_egress_control(cancel_event, deadline_at, clock, "connect")
         strict_policy = self._policy if self._policy.resolve_dns else self._policy._replace(resolve_dns=True)
         validated = validate_egress(target, policy=strict_policy, env=env, resolver=resolver,
@@ -752,10 +756,12 @@ class EgressBroker:
         if allow_pooled and pool is not None and open_key is not None:
             pooled = pool.checkout(open_key, ssl_context=ssl_context, now=clock())
             if pooled is not None:
-                if validated.transport == "uds" and self._policy.require_same_uid_uds:
-                    try: verify_uds_peer(pooled)
-                    except EgressRefused: pool.take_open_key(pooled); _safe_shut(pooled); pooled = None
-                if pooled is not None: return pooled, validated
+                try:
+                    if validated.transport == "uds" and self._policy.require_same_uid_uds: verify_uds_peer(pooled)
+                    return pooled, validated
+                except BaseException as exc:
+                    pool.take_open_key(pooled); _safe_shut(pooled)
+                    if not isinstance(exc, EgressRefused): raise
         if validated.transport == "uds":
             af_unix = getattr(socket, "AF_UNIX", None)
             if af_unix is None or validated.uds_path is None:
@@ -771,17 +777,14 @@ class EgressBroker:
                 _safe_shut(sock); raise
         raw_sock = _dial_pinned_ips(validated.resolved_ips, validated.port, rem_s,
                                     cancel_event=cancel_event, clock=clock)
-        if validated.transport == "loopback_http":
+        try:
+            if validated.transport != "loopback_http":
+                raw_sock = _wrap_tls(ssl_context or _default_ssl_context(), raw_sock, validated.host, deadline_at,
+                                     cancel_event=cancel_event, clock=clock)
             if pool is not None: pool.track_open(raw_sock, open_key, from_pool=False)
             return raw_sock, validated
-        ctx = ssl_context or _default_ssl_context()
-        try:
-            tls_sock = _wrap_tls(ctx, raw_sock, validated.host, deadline_at,
-                                 cancel_event=cancel_event, clock=clock)
         except BaseException:
             _safe_shut(raw_sock); raise
-        if pool is not None: pool.track_open(tls_sock, open_key, from_pool=False)
-        return tls_sock, validated
 
     def write_http_request(self, sock: socket.socket, target: EgressTarget, method: str, path: str,
                            headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
@@ -789,9 +792,7 @@ class EgressBroker:
                            timeout_s: float | None = None, clock: Callable[[], float] = time.monotonic,
                            track_zero_send: bool = False) -> None:
         """Write an HTTP/1.1 request to ``sock`` with zero-custody auth injection and cancellation."""
-        if timeout_s is not None and not (timeout_s > 0):
-            raise EgressTimeout("egress write timeout")
-        deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+        deadline_at = _deadline(timeout_s, clock, "write")
         _check_egress_control(cancel_event, deadline_at, clock, "write")
         raw = _format_http_request(target, method, path, headers, body, auth_provider=auth_provider)
         rem = _check_egress_control(cancel_event, deadline_at, clock, "write")

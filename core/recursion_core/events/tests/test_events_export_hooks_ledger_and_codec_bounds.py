@@ -135,6 +135,31 @@ class CodecBounds(unittest.TestCase):
         with mock.patch.object(codec, "MAX_LENGTH", 8192):      # a field's own text may leave the frame
             codec.validate_record(record(payload={"v": "x" * 9000}))
 
+    def test_a_container_is_charged_for_what_it_yields(self):
+        visited = []
+
+        def many(item):
+            for _ in range(50_000):
+                visited.append(1)
+                yield item
+
+        class List(list):
+            def __iter__(self):
+                return many(None)
+
+        class Dict(dict):
+            def items(self):
+                return many(("", 7))
+
+        with mock.patch.object(codec, "MAX_LENGTH", 8192):
+            for value in (List(), Dict(), [List()], {"a": Dict()}):
+                visited.clear()
+                with self.subTest(value=type(value).__name__):
+                    self.refused("frame_too_large", codec.encode_frame, record(payload={"v": value}), codec.GENESIS)
+                    self.assertLessEqual(len(visited), 8192)
+            codec.validate_record(record(payload={"v": [None] * 8191}))
+            self.refused("frame_too_large", codec.validate_record, record(payload={"v": [None] * 8192}))
+
 
 class Handle:
     def __init__(self):

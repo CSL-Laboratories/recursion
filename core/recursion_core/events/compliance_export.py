@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 import base64, contextvars, errno, hashlib, json, os, re, shutil, socket, stat, struct, sys, tempfile, threading, time
-from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections import OrderedDict, abc
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from recursion_core.plugin_security import Refused, _native_dispatch, signing
@@ -19,16 +18,14 @@ _LINES, _ITE = "attestations.intoto.jsonl", "ite5_envelope.dsse.json"
 _SEAL, _EU, _MANIFEST = "scai_seal.json", "eu_art50_manifest.json", "MANIFEST.json"
 _FILES = (_PROVENANCE, _ROOT, _LINES, _ITE, _SEAL, _EU)
 _MEDIA, _PT = "application/vnd.dev.sigstore.bundle.v0.3+json", "application/vnd.in-toto+json"
-_SCAI = "https://in-toto.io/attestation/scai/attribute-report/v0.3"
-_STATEMENT = "https://in-toto.io/Statement/v1"
+_SCAI, _STATEMENT = "https://in-toto.io/attestation/scai/attribute-report/v0.3", "https://in-toto.io/Statement/v1"
 _MACHINE = re.compile(r"(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}")
 _HUMAN = re.compile(r"human:[a-z0-9][a-z0-9._-]{0,63}")
 _FRAME, _PURE_LIMIT = 1 << 20, 65536
 _lock, _egress_tls = threading.Lock(), threading.local()
 _egress_scopes = contextvars.ContextVar("_csl_compliance_egress_scopes", default=())
 _audit_installed, _users = False, 0
-_REAL_SOCKET = socket.socket
-_MISSING = object()
+_REAL_SOCKET, _MISSING = socket.socket, object()
 _SOCKET_METHODS = ("send", "sendall", "sendto", "sendmsg", "sendfile", "connect", "connect_ex")
 _SOCKET_APIS = ("socket", "create_connection", "getaddrinfo", "gethostbyname", "gethostbyname_ex",
                 "gethostbyaddr", "getfqdn", "getnameinfo", "socketpair")
@@ -46,10 +43,7 @@ def _check(ok, detail):
 
 
 class _GuardScope:
-    __slots__ = ("active",)
-
-    def __init__(self):
-        self.active = True
+    active = True
 
 
 def _scopes():
@@ -115,8 +109,7 @@ def _offline_egress_guard():
             _saved = {name: getattr(socket, name) for name in _SOCKET_APIS if hasattr(socket, name)}
             vars(socket).update({name: _wrap(orig) for name, orig in _saved.items()})
             # Restore inherited methods by removing the temporary class attributes.
-            _saved_methods = {n: _REAL_SOCKET.__dict__.get(n, _MISSING)
-                              for n in _SOCKET_METHODS if hasattr(_REAL_SOCKET, n)}
+            _saved_methods = {n: vars(_REAL_SOCKET).get(n, _MISSING) for n in _SOCKET_METHODS if hasattr(_REAL_SOCKET, n)}
             for n in _saved_methods:
                 setattr(_REAL_SOCKET, n, _wrap(getattr(_REAL_SOCKET, n)))
             _start = threading.Thread.start
@@ -152,8 +145,7 @@ def _checked_format():
 
 # Unkeyed BLAKE3, first 32 output bytes only. The recursive split puts the
 # largest complete power-of-two subtree strictly below the input on the left.
-_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-       0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
+_IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
 _PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
 _MIX = ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
         (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))
@@ -161,8 +153,7 @@ _START, _END, _PARENT, _OUTPUT = 1, 2, 4, 8
 
 
 def _compress(chain, words, counter, length, flags):
-    v = [*chain, *_IV[:4], counter, 0, length, flags]
-    mask = 0xFFFFFFFF
+    v, mask = [*chain, *_IV[:4], counter, 0, length, flags], 0xFFFFFFFF
 
     def rotate(x, bits):
         return (x >> bits) | ((x << (32 - bits)) & mask)
@@ -190,9 +181,7 @@ def _tree(data, counter, output):
     chain = _IV
     for pos in range(0, max(1, len(data)), 64):
         block = data[pos:pos + 64]
-        flags = _START if pos == 0 else 0
-        if pos + 64 >= len(data):
-            flags |= _END | output
+        flags = (0 if pos else _START) | (_END | output if pos + 64 >= len(data) else 0)
         chain = _compress(chain, struct.unpack("<16I", block.ljust(64, b"\0")), counter, len(block), flags)
     return chain
 
@@ -277,10 +266,8 @@ def _verify_records(files, entries, digest):
             _check(entry.keys() == fields, "direct BLAKE3 fields")
         _check(re.fullmatch(r"[0-9a-f]{64}", value), "BLAKE3 encoding")
         expected = _blake3(data, digest, sha)
-        if expected is None:
-            verified = False
-        else:
-            _check(value == expected, "BLAKE3 digest")
+        _check(expected is None or value == expected, "BLAKE3 digest")
+        verified = verified and expected is not None
     return verified
 
 
@@ -301,8 +288,7 @@ def _payload(raw):
 
 
 def _pae(body):
-    pt = _PT.encode("ascii")
-    return b" ".join((b"DSSEv1", str(len(pt)).encode("ascii"), pt, str(len(body)).encode("ascii"), body))
+    return b"DSSEv1 %d %b %d %b" % (len(_PT), _PT.encode("ascii"), len(body), body)
 
 
 def _compact(value):
@@ -314,21 +300,19 @@ def _line(event, run_id):
         return _compact(event) + b"\n"
     raw = _compact(event)
     subject = {"name": run_id, "digest": {"sha256": _sha(raw)}}
-    statement = {"_type": _STATEMENT, "subject": [subject],
-                 "predicateType": "urn:csl:event:v1", "predicate": json.loads(raw)}
+    statement = dict(_type=_STATEMENT, subject=[subject], predicateType="urn:csl:event:v1", predicate=json.loads(raw))
     return _compact({"payloadType": _PT, "payload": _b64(_compact(statement)), "signatures": []}) + b"\n"
 
 
 def _event_list(events):
     # Iterating one event or one text yields its keys or characters: a seal over those would attest to nothing.
-    _check(not isinstance(events, (Mapping, str, bytes, bytearray, memoryview)), "events must be a sequence of events")
+    _check(not isinstance(events, (abc.Mapping, str, bytes, bytearray, memoryview)), "events must be a sequence")
     return events
 
 
 def _event_data(events, run_id):
-    _event_list(events)
     try:
-        return b"".join(_line(event, run_id) for event in (() if events is None else events))
+        return b"".join(_line(event, run_id) for event in (() if events is None else _event_list(events)))
     except ComplianceExportError:
         raise
     except Exception:
@@ -388,11 +372,9 @@ def _compute_seal(data):
     get_slice = buffer.__getitem__
     first = last = None
     if count:
-        first_end = buffer.find(data, b"\n") + 1
-        first = last = _sha(get_slice(data, slice(first_end)))
+        first = last = _sha(get_slice(data, slice(buffer.find(data, b"\n") + 1)))
         if count > 1:
-            last_start = buffer.rfind(data, b"\n", 0, -1) + 1
-            last = _sha(get_slice(data, slice(last_start, None)))
+            last = _sha(get_slice(data, slice(buffer.rfind(data, b"\n", 0, -1) + 1, None)))
     summary = {"line_count": count, "first_digest": first, "last_digest": last}
 
     # ordered_line_digests sorts last. Hex digests need no JSON escaping.
@@ -402,12 +384,7 @@ def _compute_seal(data):
         end = buffer.find(data, b"\n", start) + 1
         line = get_slice(data, slice(start, end))
         _validate_line(line)
-        if i == 0:
-            digest = first
-        elif i == last_index:
-            digest = last
-        else:
-            digest = _sha(line)
+        digest = first if i == 0 else last if i == last_index else _sha(line)
         seal.update((b',"' if i else b'"') + digest.encode("ascii") + b'"')
         start = end
     seal.update(b"]}")
@@ -444,9 +421,8 @@ def _make_root(public):
         _check(kid not in keys, "duplicate key")
         keys[kid] = {"keytype": "ed25519", "scheme": "ed25519", "principal": name, "keyval": {"public": value}}
     ids = [kid for kid, key in keys.items() if _MACHINE.fullmatch(key["principal"])]
-    role = {"threshold": 2, "keyids": ids}
-    signed = {"_type": "root", "version": 1, "spec_version": "1.0.31", "keys": keys, "roles": {"root": role}}
-    return {"signed": signed, "signatures": []}
+    signed = {"_type": "root", "version": 1, "spec_version": "1.0.31", "keys": keys}
+    return {"signed": dict(signed, roles={"root": {"threshold": 2, "keyids": ids}}), "signatures": []}
 
 
 def _read_root(root):
@@ -470,19 +446,15 @@ def _read_root(root):
 
 
 def _signing_available():
-    if not signing.backend_available():
-        return False
-    try:
-        signing.signing_backend()
-        return True
-    except Refused:
-        return False
+    available = signing.backend_available()  # A refusal here is an error. It never means "leave it unsigned".
+    with suppress(Refused):
+        return available and signing.signing_backend() is not None
+    return False
 
 
 def _identities(signers, human, registry, root, available):
     local = signers is None
-    supplied = signers.items() if isinstance(signers, dict) else signers
-    pairs = ["agent:local", "host:local"] if local else list(supplied)
+    pairs = ["agent:local", "host:local"] if local else list(signers.items() if isinstance(signers, dict) else signers)
     _check(len(pairs) == 2, "ITE-5 threshold")
     if human is not None:
         pairs.append(human)
@@ -518,10 +490,9 @@ def _identities(signers, human, registry, root, available):
 
 def _statement(run_id, seal, lines_rec, root_hash, names, deferred, ci_hash):
     predicate = {"attributes": [{"attribute": "csl.ledger.closed", "target": seal}],
-                 "run_id": run_id, "trusted_root_sha256": root_hash,
-                 "principals": names, "ed25519": "deferred" if deferred else "signed",
-                 "lines_blake3": lines_rec["blake3"], "lines_blake3_mode": lines_rec.get("blake3_mode", "direct"),
-                 "ci_provenance_sha256": ci_hash}
+                 "run_id": run_id, "trusted_root_sha256": root_hash, "principals": names,
+                 "ed25519": "deferred" if deferred else "signed", "ci_provenance_sha256": ci_hash,
+                 "lines_blake3": lines_rec["blake3"], "lines_blake3_mode": lines_rec.get("blake3_mode", "direct")}
     return canonical({"_type": _STATEMENT, "predicateType": _SCAI, "predicate": predicate,
                       "subject": [{"name": _LINES, "digest": {"sha256": lines_rec["sha256"]}}]})
 
@@ -557,8 +528,7 @@ def _verify_dsse(envelope, public, registry, available, *, ci=False, allow_unsig
     message = _pae(body)
     for name, sig in zip(names, sigs):
         key = public[name]
-        if registry is not None:
-            _check(key is not None and registry[name] == key, "registry pin mismatch")
+        _check(registry is None or (key is not None and registry[name] == key), "registry pin mismatch")
         _check(sig.keys() == {"keyid", "sig"}, "signature fields")
         raw = _decode(sig["sig"])
         _check(len(raw) == (0 if deferred else 64) and (deferred or key is not None), "signature encoding")
@@ -573,10 +543,6 @@ def _unique_object(pairs):
     return obj
 
 
-def _refuse_constant(token):
-    raise ValueError(token)
-
-
 def _verify_evidence(files, manifest, seal, registry, allow_unsigned, *, _allow_unverified=False):
     root_hash, public = manifest["trusted_root_sha256"], _read_root(parse(files[_ROOT]))
     available = signing.backend_available()
@@ -589,7 +555,8 @@ def _verify_evidence(files, manifest, seal, registry, allow_unsigned, *, _allow_
     if evidence != envelope:
         ci_body, _, _ = _verify_dsse(evidence, public, registry, available, ci=True, _internal=_allow_unverified)
         # A repeated key reads differently in another parser: the signers and this check must mean one statement.
-        statement = json.loads(ci_body, object_pairs_hook=_unique_object, parse_constant=_refuse_constant)
+        # int() refuses each constant the parser passes it: NaN, Infinity and -Infinity.
+        statement = json.loads(ci_body, object_pairs_hook=_unique_object, parse_constant=int)
         _check(statement["_type"] == _STATEMENT and statement["subject"] and statement["predicateType"]
                and isinstance(statement["subject"], list) and isinstance(statement["predicateType"], str)
                and isinstance(statement["predicate"], dict), "CI statement")

@@ -114,10 +114,12 @@ def _charge(budget: list, cost: int) -> None:
 
 
 def _check_value(value, depth: int, budget: list) -> None:
-    """``budget`` holds the canonical bytes the nested values of one record may still need, counted at least one
-    for each value and each character. A small graph of shared containers is refused before it is written out."""
+    """``budget`` holds the canonical bytes the values of one record may still need, counted at least one for each
+    value and each character. A small graph of shared containers is refused before it is written out. Each value is
+    charged as it is visited: a container subclass may yield, here and to the encoder, more than it stores."""
     if depth > MAX_DEPTH:
         raise TurnFrameError('value_too_deep')
+    _charge(budget, 1)
     if value is None or isinstance(value, bool):
         return
     if isinstance(value, str):
@@ -133,7 +135,6 @@ def _check_value(value, depth: int, budget: list) -> None:
             raise TurnFrameError('float_not_finite')
         return
     if isinstance(value, dict):
-        _charge(budget, dict.__len__(value))
         for key, inner in value.items():
             if not isinstance(key, str):
                 raise TurnFrameError('key_not_text')
@@ -141,7 +142,6 @@ def _check_value(value, depth: int, budget: list) -> None:
             _check_value(inner, depth + 1, budget)
         return
     if isinstance(value, list):
-        _charge(budget, list.__len__(value))
         for inner in value:
             _check_value(inner, depth + 1, budget)
         return
@@ -322,7 +322,9 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
         raise TurnFrameError('frame_magic')
     if length > MAX_LENGTH:
         raise TurnFrameError('frame_too_large')
-    if type(expected_prev) is not bytes or prev != expected_prev:
+    if type(expected_prev) is not bytes:
+        raise TurnFrameError('predecessor_mismatch')
+    if prev != expected_prev:
         raise TurnFrameError('predecessor_mismatch')
     data = _decompress(codec, frame[HEADER_SIZE:], length)
     if len(data) != length:

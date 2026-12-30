@@ -13,22 +13,20 @@ from recursion_core.plugin_security import signing
 E_PLANE_B_SQLITE_WAL_AFFECTED = "E_PLANE_B_SQLITE_WAL_AFFECTED"
 E_PLANE_B_IMMUTABLE = "E_PLANE_B_IMMUTABLE"
 E_PLANE_B_THRESHOLD = "E_PLANE_B_THRESHOLD"
-E_PLANE_B_SEQ = "E_PLANE_B_SEQ"
-E_LEDGER_SEQ = "E_LEDGER_SEQ"
+E_PLANE_B_SEQ, E_LEDGER_SEQ = "E_PLANE_B_SEQ", "E_LEDGER_SEQ"
 E_PLANE_B_TRUNCATED = "E_PLANE_B_TRUNCATED"
 E_LEDGER_SEAL_BROKEN = "E_LEDGER_SEAL_BROKEN"
 E_DIO_TAINTED_EIO = "E_DIO_TAINTED_EIO"
 E_PLANE_B_OVERSIZE = "E_PLANE_B_OVERSIZE"
-TAINT_ERRNOS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT})
-TAINT_WINERRORS = frozenset({1117})
+TAINT_ERRNOS, TAINT_WINERRORS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT}), frozenset({1117})
 _SQLITE_TAINT_CODES = frozenset({10, 13, 22})  # IOERR, FULL, NOLFS
 IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
 SCAI_PREDICATE_TYPE = "https://in-toto.io/attestation/scai/attribute-report/v0.3"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 NONHUMAN_PRINCIPAL_RE = re.compile(r"^(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}$")
 _ZERO = bytes(32)
-_MAX_ENVELOPE = 262144
-_MAX_LINE = _MAX_ENVELOPE + 4096  # The envelope and the fields around it. A seal line is far shorter.
+# A line is the envelope and the fields around it. A seal line is far shorter.
+_MAX_ENVELOPE, _MAX_LINE = 262144, 262144 + 4096
 _ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
 _SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
 _BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
@@ -147,24 +145,19 @@ def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[
         if (type(payload_type) is not str or payload_type != expected_payload_type or type(text) is not str
                 or not isinstance(sigs, list) or len(sigs := list(sigs)) != 2):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        votes = []
-        for sig in sigs:
-            if not isinstance(sig, Mapping) or set(sig.keys()) != {"keyid", "sig"}:
-                raise _EnvelopeShapeError("unexpected signature keys")
-            votes.append((name := sig["keyid"], raw := sig["sig"]))
-            if type(name) is not str or type(raw) is not str:
-                raise _EnvelopeShapeError("unexpected signature keys")
-        payload = _decode(text)
-        msg = dsse_pae(expected_payload_type, payload)
+        votes = [(sig["keyid"], sig["sig"]) if isinstance(sig, Mapping) and set(sig.keys()) == {"keyid", "sig"}
+                 else (None, None) for sig in sigs]
+        if any(type(field) is not str for vote in votes for field in vote):
+            raise _EnvelopeShapeError("unexpected signature keys")
+        msg = dsse_pae(expected_payload_type, payload := _decode(text))
         a, b = (name for name, _ in votes)
         if a == b or not all(NONHUMAN_PRINCIPAL_RE.fullmatch(p) for p in (a, b)):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
         keys = key_registry[a], key_registry[b]
         if signing.key_id(keys[0]) == signing.key_id(keys[1]):
             raise PlaneBError(E_PLANE_B_THRESHOLD, "one key cannot supply two votes")
-        for key, (_, raw) in zip(keys, votes):
-            if not signing.verify(key, _decode(raw).hex(), msg):
-                raise PlaneBError(E_PLANE_B_THRESHOLD)
+        if not all(signing.verify(key, _decode(raw).hex(), msg) for key, (_, raw) in zip(keys, votes)):
+            raise PlaneBError(E_PLANE_B_THRESHOLD)
         return a, b, payload
     except (KeyError, ValueError, TypeError, signing.Refused) as err:
         raise PlaneBError(E_PLANE_B_THRESHOLD) from err
@@ -172,8 +165,7 @@ def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[
 
 def verify_prefix_continuity(parent_bytes: bytes, current_bytes: bytes) -> None:
     # bytes.startswith also takes a tuple, which is no prefix: (x, b"") would answer for any log.
-    if (type(parent_bytes) is not bytes or type(current_bytes) is not bytes
-            or not current_bytes.startswith(parent_bytes)):
+    if not (type(parent_bytes) is type(current_bytes) is bytes and current_bytes.startswith(parent_bytes)):
         raise PlaneBError(E_PLANE_B_TRUNCATED, "prefix changed")
 
 
@@ -403,8 +395,7 @@ class PlaneBLedger(AbstractContextManager):
         try:
             # Verify and persist the same immutable snapshot even if the
             # caller concurrently changes nested signature dictionaries.
-            encoded = _encode(dict(dsse_envelope))
-            envelope = json.loads(encoded)
+            envelope = json.loads(encoded := _encode(dict(dsse_envelope)))
         except (TypeError, ValueError, RecursionError, RuntimeError) as err:
             raise PlaneBError(E_PLANE_B_THRESHOLD) from err
         a, b, _ = verify_dsse_threshold(envelope, self._keys)
@@ -489,12 +480,11 @@ class PlaneBLedger(AbstractContextManager):
                     gap |= seq != last + 1
                     digest = hashlib.sha256(raw).digest()
                     # true and 1.0 equal the index's 1, so the tuple comparison below cannot tell them apart.
-                    damaged |= (row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw
-                                or type(row["created_ms"]) is not int)
+                    ts = row["created_ms"]
+                    damaged |= row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw or type(ts) is not int
                     try:
                         a, b, _ = verify_dsse_threshold(row["dsse"], self._keys)
-                        damaged |= entry != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE,
-                                             a, b, row["created_ms"])
+                        damaged |= entry != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE, a, b, ts)
                     except _EnvelopeShapeError:
                         raise
                     except PlaneBError:

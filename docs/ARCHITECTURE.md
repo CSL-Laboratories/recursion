@@ -5,8 +5,8 @@ replay, typed fail-fast refusals, explicit operator authority, and a
 zero-dependency pure-Python core paired with an optional, formally checked Rust
 micro-kernel.
 
-This document describes the architecture verified against commit
-`9bc4377c30e9a053f0debbd644ee67d42e040953` (`master`).
+This document describes the architecture of the `v0.1.0b1` pure-Python beta
+and its optional Rust micro-kernel workspace.
 
 ## System Overview
 
@@ -139,7 +139,7 @@ Key boundaries at `v0.1.0b1`:
 6. **Storage:** Event store startup refuses SQLite builds affected by the WAL
    reset bug (`store_sqlite_wal_bug`).
 
-## Assurance Matrix (`9bc4377c3`)
+## Assurance Matrix
 
 Every claim below distinguishes what is formally proved, model-checked, tested
 in CI, or intentionally scoped for later beta milestones.

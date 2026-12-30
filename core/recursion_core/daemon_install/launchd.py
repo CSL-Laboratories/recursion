@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import posixpath
 import re
 
 from .errors import InstallRefused
@@ -285,7 +286,9 @@ def _program_arguments(exec_args: tuple[str, ...]) -> list[str]:
 def _explicit_path(program: str) -> str:
     """The interpreter's directory, then the system directories. Never the process ``PATH``."""
 
-    folder = os.path.dirname(program)
+    folder = posixpath.dirname(program)
+    if ":" in folder:
+        raise InstallRefused("exec_arg", "the interpreter directory contains the PATH separator ':'")
     parts: list[str] = []
     if folder:
         parts.append(folder)

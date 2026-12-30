@@ -18,6 +18,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -112,7 +113,8 @@ class ResumeToken:
 
 
 class ConsumeOnceResumeGate:
-    _lock = threading.Lock()
+    _registry_lock = threading.Lock()
+    _path_locks: dict[str, tuple[threading.Lock, int]] = {}
 
     def __init__(self, ledger_path: Path, *, latch: TaintLatch | None = None,
                  max_consumed_per_branch: int = MAX_CONSUMED_PER_BRANCH):
@@ -121,6 +123,29 @@ class ConsumeOnceResumeGate:
         self._max_consumed_per_branch = max_consumed_per_branch
         self._path = Path(ledger_path)
         self._latch = latch or TaintLatch()
+
+    @contextlib.contextmanager
+    def _locked_path(self):
+        key = os.path.normcase(os.path.realpath(os.fsdecode(self._path)))
+        if os.name == "nt":
+            # Extended UNC paths need their two leading separators restored.
+            if key.startswith("\\\\?\\unc\\"):
+                key = "\\\\" + key[8:]
+            key = key.removeprefix("\\\\?\\").rstrip(". ")
+        with self._registry_lock:
+            # Count waiters too so a handoff cannot split callers across two locks.
+            lock, users = self._path_locks.get(key) or (threading.Lock(), 0)
+            self._path_locks[key] = lock, users + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._registry_lock:
+                _, users = self._path_locks[key]
+                if users == 1:
+                    del self._path_locks[key]
+                else:
+                    self._path_locks[key] = lock, users - 1
 
     def consume(self, token: ResumeToken, *, workspace_tree_oid: str, check_spec_oid: str,
                 min_epoch_id: int = 0) -> ResumeToken:
@@ -135,7 +160,7 @@ class ConsumeOnceResumeGate:
                                                 oid_format=token.oid_format)
         if digest != token.verdict_binding_digest or type(min_epoch_id) is not int or token.epoch_id < min_epoch_id:
             raise DurableIOError("workspace verdict mismatch", code="E_DIO_VERDICT_BINDING")
-        with self._lock, locked_ledger(self._path, self._latch) as ledger:
+        with self._locked_path(), locked_ledger(self._path, self._latch) as ledger:
             session_map = ledger.setdefault(token.session_id, {})
             if type(session_map) is not dict:
                 raise DurableIOError("corrupt resume ledger", code="E_DIO_CHAIN_BREAK")

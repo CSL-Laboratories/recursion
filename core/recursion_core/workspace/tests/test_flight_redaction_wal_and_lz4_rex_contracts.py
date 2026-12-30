@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
 from pathlib import Path
 from unittest import mock
 
@@ -198,21 +199,45 @@ class RedactionTests(unittest.TestCase):
         "redis://:hunter2pw@cache:6379/0",
         "https://hunter2pw@github.com/o/r",
         "amqp://u:hunter2pw@mq:5672/v",
-        "https://u:hunter2pw/with/slash@host/p",
+        "https://hunter2pw:@host/p",
         "https://u:hunter2pw@part@host/p",
+        "https://u:hunter2pw@host/pkg@1.2",
         "mirror=https://ok.local/a then https://hunter2pw@host/p",
     )
     PLAIN = (
         "https://github.com/o/r", "http://h:80/a?b=c", "redis://cache:6379/0", "user@example.test",
         "git@host:o/r.git", "https://a.local/x mail user@example.test", "", "://",
+        "https://host/pkg@1.2", "https://host/pkg@1.3", "https://host:8080/@scope/pkg@1.2",
+        "https://host?to=a@b", "https://host/p?to=a@b", "https://host#a@b", "https://host\ta@b",
     )
 
-    def redact(self, value: str) -> dict:
-        ambient = AmbientBoundary.create(
+    def ambient(self, value: str) -> AmbientBoundary:
+        return schema._redact_ambient(AmbientBoundary.create(
             permissions=("read",), feature_flags={}, env_boundary={"UPSTREAM": value},
             target_constraints={"upstream": value},
-        )
-        return schema._redact_ambient(ambient).to_dict()
+        ))
+
+    def redact(self, value: str) -> dict:
+        return self.ambient(value).to_dict()
+
+    def test_package_versions_keep_distinct_digests(self):
+        old, new = self.ambient("https://host/pkg@1.2"), self.ambient("https://host/pkg@1.3")
+        self.assertNotEqual(old.digest(), new.digest())
+        self.assertEqual(old.to_dict()["env_boundary"], {"UPSTREAM": "https://host/pkg@1.2"})
+        self.assertEqual(new.to_dict()["env_boundary"], {"UPSTREAM": "https://host/pkg@1.3"})
+
+    def test_hostile_values_scan_in_linear_time(self):
+        for size in (4096, 65536):
+            for unit in ("://", "://a", "://a:", ":", "/", "://a:b/@", "a:"):
+                for value in ((unit * size)[:size], "://" + (unit * size)[:size], "://" + "a:" * (size // 2) + "/@"):
+                    spent = []
+                    for _ in range(5):
+                        start = time.perf_counter_ns()
+                        found = schema._URL_CRED_RE.search(value)
+                        spent.append(time.perf_counter_ns() - start)
+                    self.assertIsNone(found)
+                    # The fastest of five leaves out scheduler pauses.
+                    self.assertLess(min(spent) / 1e6, 2.0 * size / 4096, (unit, size))
 
     def test_every_userinfo_form_is_redacted(self):
         for value in self.SECRET_URLS:
@@ -436,6 +461,28 @@ class Lz4MatchTests(unittest.TestCase):
             other[cut] ^= 0x80
             self.check(base + bytes(other) + b"tail-of-literals")
 
+    def test_matches_that_run_into_the_end_of_the_input(self):
+        # The later slice is cut short by the end of the input while the earlier one is not; with zeros after
+        # the earlier match, the two compare equal as integers although their lengths differ.
+        head = random.Random(7).randbytes(24)
+        for fill in (b"\0", b"\x01", b"\xff"):
+            for run in range(4, 60):
+                for gap in (0, 1, 30, 60):
+                    match = head[:5] + fill * run
+                    self.check(match + fill * gap + head[5:] + match)
+        for size in range(13, 200):
+            self.check(bytes(size))
+            self.check(b"x" + bytes(size))
+
+    def test_json_shapes_are_byte_identical(self):
+        events = [{"event_number": i} for i in range(1000)]
+        compact = json.dumps(events, separators=(",", ":")).encode()
+        self.assertEqual(len(compact), 20891)
+        self.check(compact)
+        self.check(json.dumps(events).encode())
+        for cut in range(1, 120):
+            self.check(compact[:-cut])
+
     def test_large_blocks_past_the_stride_cap(self):
         size = 4 * codec._LZ4_MAX_STEP
         for cut in (size - 6, 2 * codec._LZ4_MAX_STEP + 1, codec._LZ4_MAX_STEP - 1):
@@ -453,32 +500,102 @@ class Lz4MatchTests(unittest.TestCase):
             self.assertEqual(bytes(out), b"x" + b"\xff" * (value // 255) + bytes([value % 255]))
 
 
-class NullTelemetryBoundTests(unittest.TestCase):
-    def test_distinct_timestamps_share_buckets_without_losing_charges(self):
-        now = 0.0
-        store = self.enterContext(telemetry.NullTelemetry(max_ring=4, clock=lambda: now))
-        writes = 40000
-        for idx in range(writes):
-            now = idx * 86400 / writes
-            store.record(ts_ms=idx, kind=1)
-        self.assertEqual(store._charged, writes)
-        self.assertEqual(sum(count for _, count in store._writes), writes)
-        self.assertLessEqual(len(store._writes), 4097)
-        # A bucket keeps its first timestamp, so steady use does not hold old charges past the window.
-        now = 1.5 * 86400
-        store.record(ts_ms=0, kind=1)
-        self.assertAlmostEqual(store._charged, writes // 2, delta=writes // 4096 + 2)
-        now = 3 * 86400
-        store.record(ts_ms=0, kind=1)
-        self.assertEqual(store._charged, 1)
+class RefBudget:
+    """The original accounting: one queue entry per run of equal timestamps, expired from the front only."""
 
-    def test_a_clock_that_steps_back_starts_a_new_bucket(self):
-        now = 1000.0
-        store = self.enterContext(telemetry.NullTelemetry(clock=lambda: now))
-        store.record(ts_ms=0, kind=1)
-        now = 999.0
-        store.record(ts_ms=0, kind=1)
-        self.assertEqual(store._writes, [(1000.0, 1), (999.0, 1)])
+    def __init__(self, limit: int) -> None:
+        self.limit, self.writes, self.charged = limit, deque(), 0
+
+    def record(self, now: float) -> bool:
+        while self.writes and self.writes[0][0] <= now - 86400:
+            self.charged -= self.writes.popleft()[1]
+        if self.charged + 1 >= self.limit:
+            return False
+        self.charged += 1
+        if self.writes and self.writes[-1][0] == now:
+            self.writes[-1][1] += 1
+        else:
+            self.writes.append([now, 1])
+        return True
+
+
+class NullTelemetryBoundTests(unittest.TestCase):
+    def open(self, limit: int | None = None):
+        """A store that sheds write number LIMIT of one window, and a function that offers it a write."""
+        options = {} if limit is None else {"drive_capacity_bytes": limit * 100, "estimated_page_bytes": 1}
+        clock = [0.0]
+        store = self.enterContext(telemetry.NullTelemetry(max_ring=1, clock=lambda: clock[0], **options))
+
+        def admit(now):
+            clock[0] = now
+            try:
+                store.record(ts_ms=0, kind=1)
+            except telemetry.PlaneAError as exc:
+                self.assertEqual(exc.code, telemetry.E_DWPD_CEILING)
+                return False
+            return True
+
+        return store, admit
+
+    def test_a_charge_inside_the_window_still_counts(self):
+        _, admit = self.open(3)
+        ref = RefBudget(3)
+        times = (0, 20, 86400, 86401, 86419.5, 86420)
+        got = [admit(now) for now in times]
+        self.assertEqual(got, [True, True, True, False, False, True])
+        self.assertEqual(got, [ref.record(now) for now in times])
+
+    def test_a_descending_clock_keeps_one_entry(self):
+        store, admit = self.open()
+        for now in range(10000, 0, -1):
+            self.assertTrue(admit(now))
+            self.assertLessEqual(len(store._writes), 1)
+        self.assertEqual((store._writes, store._charged), ([(10000, 10000)], 10000))
+        self.assertTrue(admit(86400 + 9999))
+        self.assertEqual(store._charged, 10001)
+        self.assertTrue(admit(86400 + 10000))
+        self.assertEqual(store._charged, 2)
+
+    def test_random_clocks_admit_exactly_what_the_original_did(self):
+        rng = random.Random(20261229)
+        for case in range(120):
+            limit = rng.choice((2, 3, 5, 20, 100))
+            store, admit = self.open(limit)
+            ref, now, seen = RefBudget(limit), 0.0, [0.0]
+            for step in range(400):
+                action = rng.randrange(10)
+                if action < 6:
+                    now += rng.choice((0, 1, 20, 21.09375, 86400 / limit, rng.random() * 3000))
+                elif action < 8:
+                    now -= rng.choice((1, 20, 5000, rng.random() * 100000))
+                else:
+                    now = rng.choice(seen) + rng.choice((0, 86400, 86399.5, 86400.5))
+                seen.append(now)
+                self.assertEqual((admit(now), store._charged), (ref.record(now), ref.charged), (case, step))
+                self.assertLessEqual(len(store._writes) - store._head, len(ref.writes))
+
+    def test_4096_live_timestamps_are_exact(self):
+        store, admit = self.open(4097)
+        ref = RefBudget(4097)
+        for idx in range(13000):
+            now = idx * 86400 / 4200
+            self.assertEqual((admit(now), store._charged), (ref.record(now), ref.charged), idx)
+            self.assertLessEqual(len(store._writes), 4096)
+
+    def test_more_timestamps_are_bounded_and_never_expire_early(self):
+        store, admit = self.open()
+        ref, late = RefBudget(10 ** 9), 0
+        for idx in range(60000):
+            now = idx * 86400 / 40000
+            self.assertTrue(admit(now) and ref.record(now))
+            self.assertLessEqual(len(store._writes), 4096)
+            self.assertGreaterEqual(store._charged, ref.charged)
+            late = max(late, store._charged - ref.charged)
+        # One of 2048 cells holds 19 or 20 of these writes, however often the queue shrinks.
+        self.assertLessEqual(late, 20)
+        self.assertEqual(sum(count for _, count in store._writes[store._head:]), store._charged)
+        self.assertTrue(admit(4 * 86400))
+        self.assertEqual(store._charged, 1)
 
 
 @unittest.skipUnless(os.environ.get("RECURSION_RUN_BENCH") == "1", "set RECURSION_RUN_BENCH=1 to measure")

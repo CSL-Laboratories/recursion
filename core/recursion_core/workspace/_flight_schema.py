@@ -108,7 +108,8 @@ _SECRET_KEY_WORDS = frozenset({
     "APIKEY",
     "PASS",
 })
-_URL_CRED_RE = re.compile(r"://\S*@")
+# Userinfo lives in the authority only: an "@" after the first "/", "?" or "#" is part of a path or query.
+_URL_CRED_RE = re.compile(r"://[^/?#\s@]*@")
 _BEARER_VALUE_RE = re.compile(r"(?i)^\s*(?:bearer|basic)\s+\S+")
 
 _RECORD_KEYS = frozenset({

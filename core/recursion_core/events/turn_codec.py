@@ -305,15 +305,16 @@ def decode_frame(frame, expected_prev: bytes) -> dict:
 
 
 def _lz4_length(out: bytearray, value: int) -> None:
-    full, rest = divmod(value, 255)
-    out += b'\xff' * full
-    out.append(rest)
+    if value >= 255:
+        out += b'\xff' * (value // 255)
+        value %= 255
+    out.append(value)
 
 
 def _lz4_sequence(out: bytearray, literals: bytes, offset: int, match_length: int) -> None:
     lit = len(literals)
     extra = match_length - LZ4_MINMATCH
-    out.append((min(lit, 15) << 4) | min(extra, 15))
+    out.append((lit if lit < 15 else 15) << 4 | (extra if extra < 15 else 15))
     if lit >= 15:
         _lz4_length(out, lit - 15)
     out += literals
@@ -332,6 +333,7 @@ def _lz4_last(out: bytearray, literals: bytes) -> None:
 
 def _lz4_extend(src: bytes, ref: int, ip: int, length: int, limit: int) -> int:
     """Grow a match of ``length`` bytes between ``ref`` and ``ip`` as far as it goes before ``limit``.
+    A match that already reaches ``limit`` keeps its length.
 
     Both slices are read from the finished input, never from decoder output, so a match that overlaps itself
     (offset < length) compares exactly as it would byte by byte."""
@@ -361,26 +363,36 @@ def lz4_block_compress(src: bytes) -> bytes:
     last_start = size - LZ4_MFLIMIT
     hash_log = 12 if size <= 4096 else 14
     shift = 32 - hash_log
+    mask = (1 << hash_log) - 1
     table = [-1] * (1 << hash_log)
-    unpack = _LZ4_U32
+    unpack, from_bytes = _LZ4_U32, int.from_bytes
+    hash_mul, max_offset = _LZ4_HASH_MUL, LZ4_MAX_OFFSET
     anchor = ip = 0
     while ip <= last_start:
         val = unpack(src, ip)[0]
-        slot = ((val * _LZ4_HASH_MUL) & 0xFFFFFFFF) >> shift
+        slot = (val * hash_mul >> shift) & mask
         ref = table[slot]
         table[slot] = ip
-        if ref < 0 or ip - ref > LZ4_MAX_OFFSET or unpack(src, ref)[0] != val:
+        if ref < 0 or ip - ref > max_offset or unpack(src, ref)[0] != val:
             ip += 1
             continue
         while ip > anchor and ref > 0 and src[ip - 1] == src[ref - 1]:
             ip -= 1
             ref -= 1
         length = 4
-        near = min(match_limit, ip + 16)    # most matches are short: a slice costs more than a few bytes
-        while ip + length < near and src[ref + length] == src[ip + length]:
-            length += 1
-        if length == 16:
-            length = _lz4_extend(src, ref, ip, length, match_limit)
+        # ip + 11 is inside src because ip <= last_start. That byte alone rules out most short matches.
+        if src[ref + 11] == src[ip + 11] and src[ref + 4:ref + 11] == src[ip + 4:ip + 11]:
+            diff = from_bytes(src[ref + 12:ref + 44], 'little') ^ from_bytes(src[ip + 12:ip + 44], 'little')
+            if diff:
+                length = 12 + (((diff & -diff).bit_length() - 1) >> 3)
+            else:
+                length = _lz4_extend(src, ref, ip, 44, match_limit)
+        else:
+            while src[ref + length] == src[ip + length]:    # bytes 4 to 11 hold a mismatch, so this stops
+                length += 1
+        # Both branches may count bytes past the limit, or past the end of src when the later slice is shorter.
+        if ip + length > match_limit:
+            length = match_limit - ip
         _lz4_sequence(out, src[anchor:ip], ip - ref, length)
         ip += length
         anchor = ip

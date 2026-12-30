@@ -227,7 +227,7 @@ class _Telemetry:
         # budget. Retain no field values in the accounting queue.
         self._writes: list[tuple[float, int]] = []
         self._head = self._charged = 0
-        self._quantum = 0.0
+        self._cap = _INF
 
     def _diagnose(self, code):
         self.diagnostics.append(code)
@@ -258,10 +258,22 @@ class _Telemetry:
                 raise PlaneAError(E_DWPD_CEILING)
             self._insert(table, fields, now)
             self._charged += 1
-            if self._writes and 0 <= now - self._writes[-1][0] <= self._quantum:
+            # Charges expire from the front only, so one that follows a later timestamp expires with it.
+            if self._writes and self._writes[-1][0] >= now:
                 self._writes[-1] = self._writes[-1][0], self._writes[-1][1] + 1
             else:
+                if len(self._writes) >= self._cap:
+                    self._shrink()
                 self._writes.append((now, 1))
+
+    def _shrink(self):
+        self._writes, self._head = self._writes[self._head:], 0
+        if len(self._writes) >= self._cap:
+            # A cell keeps its latest timestamp, so a charge may expire up to one cell late but never early.
+            width, cells = self._days * 86400 / 2048, {}
+            for at, count in self._writes:
+                cells[at // width] = at, count + cells.get(at // width, (0, 0))[1]
+            self._writes = list(cells.values())
 
     def close(self) -> None:
         with self._lock:
@@ -284,8 +296,8 @@ class NullTelemetry(_Telemetry):
         self._limit = max_ring
         self._ring = []
         self._next = 0
-        # Nothing reaches disk here, so 4096 time buckets per window are exact enough.
-        self._quantum = self._days * 86400 / 4096
+        # Accounting is exact up to this many distinct live timestamps. Beyond it, writes can be shed early.
+        self._cap = 4096
         self._diagnose(E_PLANE_A_NO_ENCRYPTION)
 
     def _insert(self, table, fields, now):

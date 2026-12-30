@@ -102,6 +102,14 @@ def _no_constant(_token):
     raise ValueError("not JSON")
 
 
+def _finite_float(token):
+    """``1e999`` is JSON text for a number no float holds: ``float`` would make it an infinity."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("number out of range")
+    return value
+
+
 class Workspace:
     """The workspace sub-application. ``serve`` is called by ``Application`` after its door."""
 
@@ -176,7 +184,7 @@ class Workspace:
             if len(data) != length:
                 raise ValueError("short body")  # never parse the part that arrived
             body = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates,
-                              parse_constant=_no_constant)
+                              parse_float=_finite_float, parse_constant=_no_constant)
         except (KeyError, UnicodeError, ValueError, RecursionError):
             raise _Refused("400 Bad Request", "body") from None
         if type(body) is not dict:

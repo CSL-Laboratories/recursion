@@ -602,6 +602,51 @@ class FrameTest(unittest.TestCase):
         update_a = self.limited("message_update", "a")
         self.assertEqual(self.reset_at(update_a), self.reset_at(self.limited("message_end", "a")))
 
+    def test_an_error_frame_without_a_message_is_of_the_open_one(self) -> None:
+        flat = self.limited("")
+        flat = (0.0, {"type": "error", **{name: flat["message"][name] for name in ("code", "status", "retry_after_s")}})
+        start = 0.0, {"type": "message_start", "message": {"role": "assistant", "id": "a", "content": []}}
+        for name, before in {"named": [start], "no id": [(0.0, {"type": "message_start"})], "no start": []}.items():
+            for kind in ("message_end", "turn_end"):
+                last = 95.0, self.limited(kind, "a", errorMessage="slow down")
+                self.check_resets({f"{name}, {kind}, lists {ids}": ([*before, flat, last], 95.0, ids, reset)
+                                   for ids, reset in (("", 90.0), ("a", 90.0), ("ab", 185.0))})
+        self.check_resets({
+            "of another message": ([start, flat, (10.0, self.limited("message_end", "b"))], 10.0, "ab", 100.0),
+            "in no message": ([flat, (10.0, flat[1])], 10.0, "ab", 100.0),
+        })
+
+    def test_an_update_is_read_with_both_copies_of_its_message(self) -> None:
+        def update(nested: dict, **outer) -> list[tuple[float, dict]]:
+            frame = self.failed("message_update", "pending", id="a", **outer)
+            frame["assistantMessageEvent"] = {"type": "error", "error": self.failed("", id="a", **nested)["message"]}
+            return [(0.0, frame)]
+
+        limit, wait = {"status": 429, "code": "rate_limit"}, {"retry_after_s": 90}
+        self.check_resets({f"{name}, lists {ids!r}": (steps, 95.0, ids, 90.0) for ids in ("", "a") for name, steps in {
+            "outer": update({}, **limit, **wait), "outer, a login in it": update(self.LOGIN, **limit, **wait),
+            "nested": update({**limit, **wait}), "wait beside the limit": update(limit, **wait)}.items()})
+        for nested, outer, code in (({}, self.LOGIN, c.AUTH_FAILED), (self.LOGIN, {}, c.AUTH_FAILED),
+                                    (self.OTHER, self.LOGIN, c.AUTH_FAILED), ({}, self.OTHER, c.ENGINE_ERROR)):
+            with self.subTest(nested=nested, outer=outer):
+                self.assertEqual(self.outcome(update(nested, **outer)[0][1], {"type": "agent_end"}), (code, "closed"))
+
+    def test_a_hint_on_the_envelope_is_the_same_on_the_message(self) -> None:
+        def wrapped(**hint) -> dict:
+            message = self.limited("", "a", retry_after_s=None)["message"]
+            return {"type": "error", "code": "rate_limit", "status": 429, **hint, "error": message}
+
+        first = 0.0, wrapped(retry_after_s=90)
+        self.check_resets({
+            "listed": ([first], 95.0, "a", 90.0), "listed with another": ([first], 95.0, "ab", 185.0),
+            **{f"then its {kind}": ([first, (95.0, self.limited(kind, "a"))], 95.0, "a", 90.0)
+               for kind in ("message_end", "turn_end")},
+        })
+        for name in ("retry_after_s", "resets_at"):
+            keys = [fd._error_key(wrapped(**{name: one})) for one in (True, 1, 1.0)]
+            self.assertEqual(len(set(keys)), 3)
+            self.assertEqual(keys, [fd._error_key({**self.LIMIT, name: one}) for one in (True, 1, 1.0)])
+
     def test_an_error_frame_and_the_message_it_carries_are_both_read(self) -> None:
         end = {"type": "agent_end"}
         for i, (ours, _code) in enumerate(self.RANKED):

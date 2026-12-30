@@ -48,8 +48,8 @@ CHECK_KINDS = frozenset({
     "permission_present",
 })
 
-_THINK_TAG_RE = re.compile(r"<(?:thinking|thought|reasoning)>.*?</(?:thinking|thought|reasoning)>",
-                           re.IGNORECASE | re.DOTALL)
+_THINK_OPEN_RE = re.compile(r"<(?:thinking|thought|reasoning)>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</(?:thinking|thought|reasoning)>", re.IGNORECASE)
 _SUCCESS_CLAIM_RE = re.compile(
     r"\b(?:successfully|succeeded|success|updated|edited|applied|completed|verified|passed|done|cleanly)\b",
     re.IGNORECASE,
@@ -179,6 +179,23 @@ class GradeVerdict:
         }
 
 
+def _count_think_blocks(text: str) -> int:
+    """Count think blocks: each opening tag pairs with the next closing tag, whatever the two names are.
+
+    Both searches only move forward, and the first opening tag with no closing tag after it ends the
+    count, so the work is linear in ``len(text)`` even for a long run of unclosed tags.
+    """
+    count = 0
+    opened = _THINK_OPEN_RE.search(text)
+    while opened is not None:
+        closed = _THINK_CLOSE_RE.search(text, opened.end())
+        if closed is None:
+            break
+        count += 1
+        opened = _THINK_OPEN_RE.search(text, closed.end())
+    return count
+
+
 def strip_cot_and_prose(
     bundle: FlightBundle,
     *,
@@ -187,7 +204,7 @@ def strip_cot_and_prose(
     """Strip all CoT and assistant prose, leaving strictly post-execution environment state."""
     cot_bytes = len(bundle.cot_trace.encode("utf-8"))
     claim_bytes = len(bundle.assistant_claim.encode("utf-8"))
-    think_blocks = len(_THINK_TAG_RE.findall(bundle.cot_trace)) + len(_THINK_TAG_RE.findall(bundle.assistant_claim))
+    think_blocks = _count_think_blocks(bundle.cot_trace) + _count_think_blocks(bundle.assistant_claim)
     stats = StrippedProseStats(
         cot_bytes_stripped=cot_bytes,
         claim_bytes_stripped=claim_bytes,

@@ -32,6 +32,7 @@ a gate's shorter end is still taken, and the record is then refused by both cons
 from __future__ import annotations
 
 import json
+import re
 import threading
 import weakref
 
@@ -161,22 +162,40 @@ def save(tx, record: dict, *, answered: bool = False) -> None:
         tx.append(answered_event(record))
 
 
+_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+class _Members(list):
+    """A JSON object as its (name, value) pairs, so a name written twice is seen twice."""
+
+
+def _unescaped(text) -> str:
+    """A row's text with every JSON ``\\uXXXX`` in it read as its character, whether or not the text parses."""
+    if type(text) is not str:
+        text = bytes(text).decode("utf-8", "replace")
+    return _ESCAPE.sub(lambda found: chr(int(found[1], 16)), text)
+
+
 def vetoed(tx, digest: str) -> bool:
     """Whether the store holds a refused plugin approval for this digest: vetoed through a gate on the store, or
     denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction.
 
-    Every refused row whose text holds the digest anywhere is read (``instr``: whatever the spacing around it, and
-    past a NUL byte, where LIKE stops). Only a row whose own digest is whole and another one is no veto of this."""
-    found = tx.execute("SELECT record FROM approvals_records WHERE source = 'plugin_effect' "
-                       "AND state IN ('vetoed', 'denied') AND instr(record, ?) > 0", (digest,))
-    for (text,) in found:
+    Every refused row whose text names the digest anywhere is read: as it stands (``instr``: whatever the spacing
+    around it, and past a NUL byte, where LIKE stops), or with some of it written as JSON escapes, which takes a
+    backslash. Only a row that names one digest of its own, whole and another one, is no veto of this."""
+    found = tx.execute("SELECT record, instr(record, ?) > 0 FROM approvals_records WHERE source = 'plugin_effect' "
+                       "AND state IN ('vetoed', 'denied') AND (instr(record, ?) > 0 OR instr(record, ?) > 0)",
+                       (digest, digest, "\\"))
+    for text, plain in found:
+        if not plain and (type(digest) is not str or digest not in _unescaped(text)):
+            continue  # read for its backslash alone: it does not name this digest, whole or damaged
         try:
-            held = json.loads(text)
+            held = json.loads(text, object_pairs_hook=_Members)
         except (ValueError, TypeError, RecursionError):
             return True  # the row's state says refused and its text names the digest: damage never lifts a veto
-        named = held.get("digest") if type(held) is dict else None
-        if type(named) is not str or not _DIGEST.fullmatch(named) or named == digest:
-            return True  # a record whose own digest is missing, empty or cut short is damage as well
+        own = [value for name, value in held if name == "digest"] if type(held) is _Members else []
+        if len(own) != 1 or type(own[0]) is not str or not _DIGEST.fullmatch(own[0]) or own[0] == digest:
+            return True  # a record whose own digest is missing, written twice, empty or cut short is damage as well
     return False
 
 

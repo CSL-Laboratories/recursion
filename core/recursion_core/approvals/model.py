@@ -104,19 +104,31 @@ def command_id_refusal(params: object):
 def params_refusal(method: str, params: object):
     """``request_invalid`` naming the first field that is not whole, or the first member the method does not
     take; ``None`` when the request is whole. Ids and digests are held to their published grammars."""
-    return _fields_refusal(_NEEDS[method], params)
+    return _names_refusal(params) or _fields_refusal(_NEEDS[method], params)
 
 
 def _direct_refusal(method: str, principal: object, params: object):
     """What the dispatcher refuses before a transition, for a caller that comes to the transition directly: the same
     principal and the same fields. Only the command id, which is the dispatcher's receipt, may be left out."""
+    refused = principal_refusal(principal) or _names_refusal(params)
+    if refused is not None:
+        return refused
     needs = _NEEDS[method]
     if type(params) is dict and "command_id" not in params:
         needs = tuple(field for field in needs if field != "command_id")
-    return principal_refusal(principal) or _fields_refusal(needs, params)
+    return _fields_refusal(needs, params)
+
+
+def _names_refusal(params: object):
+    """``request_invalid``/``params`` when a member's name is not plain text. Asked before any member is looked up:
+    a lookup compares names, and a name of another type brings its own comparison."""
+    if type(params) is dict and not all(type(name) is str for name in params):
+        return {"code": "request_invalid", "detail": "params"}
+    return None
 
 
 def _fields_refusal(needs: tuple, params: object):
+    """The fields of ``params``, whose names ``_names_refusal`` has already held to plain text."""
     for field in needs:
         value = params.get(field) if type(params) is dict else None
         whole = (type(value) is int and value >= 1) if field == "expected_revision" else (type(value) is str and bool(value))
@@ -126,8 +138,6 @@ def _fields_refusal(needs: tuple, params: object):
                 or (field == "approval_id" and not _APPROVAL_ID.fullmatch(value)) \
                 or (field == "digest" and not _DIGEST.fullmatch(value)):
             return {"code": "request_invalid", "detail": field}
-    if any(type(field) is not str for field in params):
-        return {"code": "request_invalid", "detail": "params"}
     for field in sorted(params):
         if field not in needs:
             return {"code": "request_invalid", "detail": field}

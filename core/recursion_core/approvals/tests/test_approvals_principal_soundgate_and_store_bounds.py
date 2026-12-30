@@ -40,6 +40,15 @@ class Word(str):
     """Text in every way but its type."""
 
 
+class Strict(str):
+    """Text that must never be compared."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        raise RuntimeError("unexpected comparison")
+
+
 class EqualDict(dict):
     def __eq__(self, other):
         return True
@@ -161,6 +170,20 @@ class ModelBounds(Refusals):
         after, said = model.open_prompt(held, OWNER, whole, ASKED)
         self.assertEqual(said["code"], "ok")
         self.assertIsNone(record.shape_problem(after))
+
+    def test_a_name_that_is_not_plain_text_is_refused_before_it_is_compared(self) -> None:
+        refusal, held = {"code": "request_invalid", "detail": "params"}, opened()
+        opening = {"command_id": "command-01", "approval_id": "apr-1", "surface": "cli"}
+        answering = {**opening, "expected_revision": 1, "digest": held["digest"], "answer": "approve"}
+        for method, whole, transition in (("approval.open", opening, model.open_prompt),
+                                          ("approval.answer", answering, model.answer_prompt)):
+            for strict in whole:
+                params = {Strict(name) if name == strict else name: value for name, value in whole.items()}
+                with self.subTest(method=method, name=strict):
+                    self.assertEqual(model.params_refusal(method, params), refusal)
+                    self.assertEqual(transition(held, OWNER, params, ASKED), (held, refusal))
+            self.assertIsNone(model.params_refusal(method, whole))
+            self.assertEqual(transition(held, OWNER, whole, ASKED)[1]["code"], "ok")
 
     def test_a_transition_takes_only_an_approver_in_plain_text(self) -> None:
         held = opened()
@@ -365,6 +388,62 @@ class StoreBounds(Refusals):
                     self.assertIs(store.vetoed(self.tx, "0" * 64), False)
         self.rewrite('{"digest": "%s", "record": {"digest": "%s"}}' % ("0" * 64, digest))
         self.assertIs(store.vetoed(self.tx, digest), False)
+
+    def refusals(self):
+        """Beside the approved apr-1, apr-2: the same effect refused, in each refused state, and its text."""
+        store.insert(self.tx, pending("apr-2"), None)
+        denied = answer(model.open_prompt(pending("apr-2"), OWNER, {"approval_id": "apr-2", "surface": "cli"},
+                                          ASKED)[0], answer="deny")[0]
+        self.assertEqual((denied["state"], denied["digest"]), ("denied", self.held["digest"]))
+        for state in ("denied", "vetoed"):
+            yield state, denied, json.dumps(denied, separators=(",", ":"))
+
+    def still_vetoed(self, text: str, state: str) -> None:
+        self.rewrite(text, "apr-2", source="plugin_effect", state=state)
+        self.assertIs(store.vetoed(self.tx, self.held["digest"]), True)
+        self.assertEqual(self.consume(ASKED_MS), ("approval_vetoed", self.held))
+        self.assertEqual(store.load(self.tx, "apr-1")["state"], "approved")
+
+    def test_a_veto_whose_digest_is_written_with_escapes_is_still_a_veto(self) -> None:
+        digest = self.held["digest"]
+        one = digest[:15] + "\\u%04x" % ord(digest[15]) + digest[16:]
+        every = "".join("\\u%04X" % ord(char) for char in digest)
+        for state, denied, text in self.refusals():
+            for name, escaped in (("one", one), ("every", every)):
+                with self.subTest(name, state=state):
+                    changed = text.replace(digest, escaped)
+                    self.assertNotIn(digest, changed)
+                    self.still_vetoed(changed, state)
+                    self.assertEqual(store.load(self.tx, "apr-2"), denied)
+                    self.still_vetoed(changed[:-1], state)  # cut short, so it no longer parses
+                    self.still_vetoed(changed.replace('"digest"', '"\\u0064igest"'), state)
+
+    def test_a_refusal_whose_digest_is_written_twice_is_still_a_veto(self) -> None:
+        digest, other = self.held["digest"], "0" * 64
+        escaped = digest[:15] + "\\u%04x" % ord(digest[15]) + digest[16:]
+        for state, _, text in self.refusals():
+            for name, first, again in (("last is another", digest, other), ("first is another", other, digest),
+                                       ("escaped", escaped, other)):
+                with self.subTest(name, state=state):
+                    changed = text.replace(digest, first)[:-1] + ',"digest":"' + again + '"}'
+                    self.assertEqual(json.loads(changed)["digest"], again)
+                    self.still_vetoed(changed, state)
+            with self.subTest("name escaped", state=state):
+                self.still_vetoed(text[:-1] + ',"\\u0064igest":"' + other + '"}', state)
+
+    def test_a_backslash_in_the_refusal_of_another_effect_vetoes_nothing(self) -> None:
+        digest, other = self.held["digest"], "0" * 64
+        escaped = "\\u%04x" % ord(digest[0]) + digest[1:]
+        for name, text in (("line end", '{"digest":"%s","x":"a\\nb"}' % other),
+                           ("damaged", '{"digest":"%s","x":"a\\nb' % other),
+                           ("another written twice", '{"digest":"%s","digest":"%s","x":"\\\\"}' % (other, other)),
+                           ("named deeper", '{"digest":"%s","x":{"digest":"%s"}}' % (other, escaped)),
+                           ("bytes", b'{"digest":"%s","x":"\\n\xff"}' % other.encode())):
+            for state in ("denied", "vetoed"):
+                with self.subTest(name, state=state):
+                    self.rewrite(text, source="plugin_effect", state=state)
+                    self.assertIs(store.vetoed(self.tx, digest), False)
+        self.assertIsNone(self.consume(ASKED_MS)[0])
 
 
 class RegistryBounds(unittest.TestCase):

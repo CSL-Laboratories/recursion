@@ -232,8 +232,8 @@ def _validate(cases, mode, rounds, iterations):
         raise ValueError("empty, unknown or duplicate case selection, see --list")
     if mode not in ("both", "python", "native"):
         raise ValueError("invalid mode")
-    if min(rounds, iterations) < 1:
-        raise ValueError("rounds and iterations must be positive")
+    if any(type(count) is not int or not 1 <= count <= sys.maxsize for count in (rounds, iterations)):
+        raise ValueError("rounds and iterations must be positive integers")
 
 
 def run_matrix(cases, *, mode="both", rounds=3, iterations=1, in_process=False):
@@ -284,7 +284,8 @@ def _index(report):
                 or any(c not in "0123456789abcdef" for c in digest)):
             raise ValueError(f"{key}: invalid result_digest")
         ns = row["median_ns"]
-        if type(ns) not in (int, float) or not math.isfinite(ns) or ns <= 0:
+        # Comparing with the largest float also rejects NaN and never converts a huge integer.
+        if not (type(ns) is int or type(ns) is float) or not 0 < ns <= sys.float_info.max:
             raise ValueError(f"{key}: invalid median_ns")
         if key in indexed:
             raise ValueError(f"{key}: duplicate benchmark")
@@ -306,10 +307,13 @@ def compare_reports(baseline, candidate):
             raise ValueError(f"{key}: result_digest mismatch")
         if old["payload_bytes"] != new["payload_bytes"]:
             raise ValueError(f"{key}: payload size mismatch")
+        speedup = old["median_ns"] / new["median_ns"]
+        if not math.isfinite(speedup):
+            raise ValueError(f"{key}: speedup out of range")
         comparisons.append(dict(case=old["case"], size=old["size"],
                                 baseline_mode=old["native_mode"], candidate_mode=new["native_mode"],
                                 baseline_ns=old["median_ns"], candidate_ns=new["median_ns"],
-                                speedup=old["median_ns"] / new["median_ns"]))
+                                speedup=speedup))
     return {"comparisons": comparisons}
 
 

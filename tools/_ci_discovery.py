@@ -53,11 +53,9 @@ def glob_matches(rel_posix: str, pattern: str) -> bool:
 def raise_walk_error(exc: OSError, fallback_path: Path, action: str) -> None:
     where = exc.filename or str(fallback_path)
     detail = f"test inventory cannot {action} {where}: {exc.strerror or exc}"
-    exc_type = (
-        type(exc)
-        if type(exc) in (PermissionError, FileNotFoundError, NotADirectoryError, OSError)
-        else OSError
-    )
+    kind = type(exc)
+    exact = kind is PermissionError or kind is FileNotFoundError or kind is NotADirectoryError
+    exc_type = kind if exact else OSError
     raise exc_type(exc.errno, detail, where) from exc
 
 

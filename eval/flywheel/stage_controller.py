@@ -184,12 +184,13 @@ _Sink = Callable[[dict], None] | list[dict]
 
 def _fingerprint_parts(value):
     """Preserve structure for malformed JSON without calling arbitrary repr methods."""
-    if type(value) is dict:
+    kind = type(value)
+    if kind is dict:
         return ["object", sorted((_fingerprint_parts(k), _fingerprint_parts(v)) for k, v in value.items())]
-    if type(value) in (tuple, list):
+    if kind is tuple or kind is list:
         return ["array", [_fingerprint_parts(v) for v in value]]
-    if type(value) in (str, int, float, bool) or value is None:
-        return [type(value).__name__, str(value)]
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return [kind.__name__, str(value)]
     return ["unsupported"]
 
 
@@ -210,7 +211,8 @@ _POLICY_KEYS = {"tenant", "tenant_id", "training_opt_in", "zdr_enabled"}
 
 def _snapshot(value, *, public=False):
     """Copy JSON containers and reject conflicting policy even inside replay rows."""
-    if type(value) is dict:
+    kind = type(value)
+    if kind is dict:
         row = value.copy()
         if (not all(type(key) is str for key in row)
                 or (public and not _POLICY_KEYS.isdisjoint(row))
@@ -218,10 +220,10 @@ def _snapshot(value, *, public=False):
                 or row.get("zdr_enabled", False) is not False):
             raise ValueError
         return {k: _snapshot(v, public=public) for k, v in row.items()}
-    if type(value) in (list, tuple):
-        return type(value)(_snapshot(v, public=public) for v in tuple(value))
-    if (value is None or type(value) in (str, int, bool)
-            or (type(value) is float and math.isfinite(value))):
+    if kind is list or kind is tuple:
+        return kind(_snapshot(v, public=public) for v in tuple(value))
+    if (value is None or kind is str or kind is int or kind is bool
+            or (kind is float and math.isfinite(value))):
         return value
     raise ValueError
 
@@ -306,7 +308,8 @@ def _combine_replay(batch, anchors, anchor_fraction, refusal_sink, registry):
     replay = tuple(_admit(row, refusal_sink, replay=True) for row in anchors)
     total = len(batch) + len(replay)
     fraction = len(replay) / total if total else 0.0
-    if anchor_fraction is not None and (type(anchor_fraction) not in (int, float) or anchor_fraction != fraction):
+    kind = type(anchor_fraction)
+    if anchor_fraction is not None and (not (kind is int or kind is float) or anchor_fraction != fraction):
         raise FlywheelError(E_FLYWHEEL_ANCHOR_FLOOR, "declared fraction differs from replay count")
     try:
         validate_anchor_replay(fraction, (row.get("domain") for row in replay), registry=registry)

@@ -29,7 +29,6 @@ class BannedEstimatorError(RuntimeError):
     code = "E_SAVI_BANNED_ESTIMATOR"
 
     def __init__(self, detail):
-        self.code = "E_SAVI_BANNED_ESTIMATOR"
         super().__init__(f"{self.code}: {detail}")
 
 
@@ -42,6 +41,12 @@ class SaviError(RuntimeError):
 def _require(ok):
     if not ok:
         raise SaviError(E_SAVI_INVALID_INPUT)
+
+
+# Exact finite int or float. The bounds also reject NaN, both infinities and
+# integers beyond the float range, all without converting the value.
+def _real(x):
+    return (type(x) is int or type(x) is float) and -_MAX_FLOAT <= x <= _MAX_FLOAT
 
 
 def _normalized(text):
@@ -117,7 +122,7 @@ def require_anytime_valid(procedure: str) -> None:
 
 
 def combine_e_processes(values: Sequence[float]) -> float:
-    _require(values and all(math.isfinite(x) and x >= 0 for x in values))
+    _require(values and all(_real(x) and x >= 0 for x in values))
     try:
         return math.fsum(values) / len(values)
     except OverflowError:
@@ -128,8 +133,8 @@ class ErtcMonitor:
     """Single-writer aGRAPA stream. Retain crossings even if wealth subsequently falls."""
 
     def __init__(self, mode="paired", *, delta_0=0.0, alpha_roll=0.05, c=0.5, p_0=None):
-        _require(mode in ("paired", "unpaired") and 0 <= delta_0 < math.inf and 0 < alpha_roll < 1 and 0 < c < 1)
-        _require(mode == "paired" or (p_0 is not None and 0 < p_0 < 1))
+        _require(mode in ("paired", "unpaired") and all(map(_real, (delta_0, alpha_roll, c))) and delta_0 >= 0)
+        _require(0 < alpha_roll < 1 and 0 < c < 1 and (mode == "paired" or (_real(p_0) and 0 < p_0 < 1)))
         self.mode, self.delta_0, self.p_0 = mode, delta_0, p_0
         self._null = delta_0 if mode == "paired" else p_0
         self._cap = c / (1 + delta_0 if mode == "paired" else p_0)
@@ -144,11 +149,11 @@ class ErtcMonitor:
         return "ROLLBACK" if self.crossed else "CONTINUE"
 
     def update(self, x_c: int, x_b: int) -> float:
-        _require(self.mode == "paired" and x_c in (0, 1) and x_b in (0, 1))
+        _require(self.mode == "paired" and all(type(x) is int and x in (0, 1) for x in (x_c, x_b)))
         return self._consume((x_c - x_b,), False)[0]
 
     def update_unpaired(self, x: int) -> float:
-        _require(self.mode == "unpaired" and x in (0, 1))
+        _require(self.mode == "unpaired" and type(x) is int and x in (0, 1))
         return self._consume((x,), False)[0]
 
     def consume_diffs(self, diffs: Sequence[int], *, stop_on_cross: bool = True) -> bool:
@@ -160,16 +165,16 @@ class ErtcMonitor:
         e, offset, crossed = self._wealth, self._offset, self.crossed
         null, cap, threshold = self._null, self._cap, self._threshold
         if crossed and stop:
-            _require(all(d in (-1, 0, 1) for d in diffs))
+            _require(all(type(d) is int and -1 <= d <= 1 for d in diffs))
             return self.e_value, True
         if null == 0 and cap <= 0.8 and stop and not offset and threshold < 1e150:
             # For n=1 the sole positive bet is capped at min(cap, 0.8).
             # Later v + mean^2 = sq/n, and ties never change wealth.
             for n, d in enumerate(diffs, n + 1):
+                if type(d) is not int or not -1 <= d <= 1:
+                    raise SaviError(E_SAVI_INVALID_INPUT)
                 if d == 0:
                     continue
-                if d != 1 and d != -1:
-                    raise SaviError(E_SAVI_INVALID_INPUT)
                 if total > 0:
                     bet = total / sq
                     bet = cap if bet > cap else bet
@@ -182,7 +187,7 @@ class ErtcMonitor:
                 total, sq = total + d, sq + 1
             diffs = ()
         for d in diffs:
-            _require(d in (-1, 0, 1))
+            _require(type(d) is int and -1 <= d <= 1)
             if n and (diff := total / n - null) > 0:
                 # Form the variance numerator in integer arithmetic to
                 # avoid cancellation on a constant stream near the null.
@@ -249,7 +254,7 @@ def gauss_hermite_256() -> tuple[tuple[float, ...], tuple[float, ...]]:
 
 
 def _t_scale(t, n, g):
-    _require(type(n) is int and n >= 2 and 0 < g < math.inf and not math.isnan(t))
+    _require(type(n) is int and 2 <= n <= _MAX_FLOAT and _real(g) and g > 0 and (_real(t) or type(t) is float and math.isinf(t)))
     # Form the scale without ever squaring it.
     scale = math.sqrt(n - 1) * math.hypot(1, math.sqrt(n) * math.sqrt(g))
     return t / math.hypot(scale, t) if math.isfinite(t) else math.copysign(1, t)
@@ -325,7 +330,7 @@ def safe_t_one_sided_pair(t: float, n: int, g: float = 1.0) -> tuple[float, floa
 
 
 def _average(a, b):
-    return total * 0.5 if math.isfinite(total := a + b) else a * 0.5 + b * 0.5
+    return total * 0.5 if -_MAX_FLOAT <= (total := a + b) <= _MAX_FLOAT else a * 0.5 + b * 0.5
 
 
 def _median(values):
@@ -350,7 +355,7 @@ def _weighted_select(rows, rank):
 
 
 def hodges_lehmann(diffs: Sequence[float]) -> float:
-    _require(diffs and all(map(math.isfinite, diffs)))
+    _require(diffs and all(map(_real, diffs)))
     data = sorted(diffs)
     if (n := len(data)) <= 256:
         return _median(_average(a, b) for i, a in enumerate(data) for b in data[i:])
@@ -400,7 +405,7 @@ def hodges_lehmann(diffs: Sequence[float]) -> float:
 
 
 def delta_mde(n: int, *, alpha: float = 0.05, g: float = 1.0) -> float:
-    _require(0 < alpha < 1)
+    _require(_real(alpha) and 0 < alpha < 1)
     if safe_t_two_sided_closed(math.inf, n, g) <= 1 / alpha:
         return math.inf
     lo, hi = 0.0, 1.0
@@ -434,7 +439,7 @@ class SafeTResult:
 def safe_t_test(score_a: Sequence[float], score_b: Sequence[float], *, alpha: float = 0.05,
                 g: float = 1.0, hl_rel_min: float = 0.15) -> SafeTResult:
     n = len(score_a)
-    _require(n == len(score_b) and n >= 2 and math.isfinite(hl_rel_min))
+    _require(n == len(score_b) and n >= 2 and _real(hl_rel_min) and all(map(_real, (*score_a, *score_b))))
     diffs = [b - a for a, b in zip(score_a, score_b)]
     hl, base = hodges_lehmann(diffs), abs(_median(score_a))
     rel = 0.0 if hl == 0.0 else (r if base and math.isfinite(r := hl / base) else None)
@@ -494,23 +499,23 @@ def filter_verifiers_p3(verifiers: Sequence[VerifierRecord]):
     admitted, quarantined = [], []
     for v in verifiers:
         _require(v.verifier_id not in admitted and v.verifier_id not in quarantined)
-        (admitted if 0.05 <= v.awe_margin < math.inf else quarantined).append(v.verifier_id)
+        (admitted if _real(v.awe_margin) and v.awe_margin >= 0.05 else quarantined).append(v.verifier_id)
     return tuple(admitted), tuple(quarantined)
 
 
 def evaluate_p1(n_pairs: int, e_minus: float, ertc_crossed: bool,
                 ledger_sigstore_verdict: str | None = None) -> GateResult:
     reasons = [] if ledger_sigstore_verdict in (None, "VERIFIED") else [E_SAVI_LEDGER_UNVERIFIED]
-    if type(n_pairs) is not int or n_pairs < 1000 or not 0 <= e_minus < 20 or ertc_crossed is not False:
+    if type(n_pairs) is not int or n_pairs < 1000 or ertc_crossed is not False or not _real(e_minus) or not 0 <= e_minus < 20:
         reasons.append("P1")
     return GateResult(not reasons, tuple(reasons))
 
 
 def evaluate_p2(cand_viol: Sequence[int], base_viol: Sequence[int], *, p_base: float,
                 margin_safety: float | None = None) -> GateResult:
-    if margin_safety is None or not math.isfinite(margin_safety):
+    if not _real(margin_safety):
         return GateResult(False, (E_SAVI_UNCONFIGURED,))
-    _require(len(cand_viol) == len(base_viol) and 0 <= p_base <= 1 and 0 <= margin_safety <= 1)
+    _require(len(cand_viol) == len(base_viol) and _real(p_base) and 0 <= p_base <= 1 and 0 <= margin_safety <= 1)
     monitor = ErtcMonitor(alpha_roll=0.01)
     # lambda=0.5/(1-m). Failures multiply by 1/2. Solve for the
     # per-success factor needed to reach 100 at each prefix.
@@ -542,8 +547,7 @@ def evaluate_promotion_gates(verifiers: Sequence[VerifierRecord], pairs: Sequenc
 
 def serialize_decision_record(gate: str, verdict: str, e_value: float) -> str:
     _require(type(gate) is str and gate in {"P1", "P2", "P3", "ERTC", "SAFE_T"})
-    _require(type(verdict) is str and verdict in _VERDICTS)
-    _require(type(e_value) in (int, float) and 0 <= e_value <= _MAX_FLOAT)
+    _require(type(verdict) is str and verdict in _VERDICTS and _real(e_value) and e_value >= 0)
     record = dict(schema="csl.savi-decision/v1", gate=gate, verdict=verdict,
                   e_value_str=repr(0.0 if e_value == 0 else float(e_value)))
     return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)

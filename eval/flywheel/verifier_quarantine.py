@@ -41,7 +41,7 @@ class QuarantineRecord:
 
 def _finite(value):
     try:
-        return type(value) in (float, int) and math.isfinite(value)
+        return (type(value) is float or type(value) is int) and math.isfinite(value)
     except OverflowError:
         return False
 

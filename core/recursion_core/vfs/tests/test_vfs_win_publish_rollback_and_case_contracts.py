@@ -86,14 +86,7 @@ class PublishCase(TreeCase):
 
 def failing(name, suffix, error=HELD):
     """Patch ``os.<name>`` to raise ``error`` for a first argument that ends in ``suffix``."""
-    real = getattr(os, name)
-
-    def call(path, *args, **kwargs):
-        if str(path).endswith(suffix):
-            raise error
-        return real(path, *args, **kwargs)
-
-    return mock.patch.object(publish.os, name, call)
+    return hooked((name,), suffix, before=raising(error))
 
 
 @contextlib.contextmanager
@@ -262,6 +255,195 @@ class ParentSpellingTests(PublishCase):
         with mock.patch.object(publish.os, "listdir", return_value=["a.txt", "longname directory"]):
             self.assertEqual(outcome(publish._publish_by_path, plan, "short"), ("PublishRefused", "case_conflict"))
         self.assertEqual(tree_bytes(self.root), {"a.txt": b"a\n", "LONGNA~1": "<dir>"})
+
+
+@contextlib.contextmanager
+def hooked(names, suffix, before=None, after=None):
+    """Run ``before`` and ``after`` around each ``os`` call in ``names`` whose first argument ends in ``suffix``."""
+    def wrap(real):
+        def call(path, *args, **kwargs):
+            hit = str(path).endswith(suffix)
+            if hit and before is not None:
+                before(path)
+            result = real(path, *args, **kwargs)
+            if hit and after is not None:
+                after(path)
+            return result
+        return call
+
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(mock.patch.object(publish.os, name, wrap(getattr(os, name))))
+        yield
+
+
+def raising(error):
+    def call(_path):
+        raise error
+    return call
+
+
+class RollbackRaceTests(PublishCase):
+    """``publish`` adds ``ntfs_rules`` outside these hooks, so each hook sees the call NTFS would accept."""
+
+    def stage_files(self):
+        return {name[-3:]: name for name in os.listdir(self.root) if name.startswith(publish.STAGE_PREFIX)}
+
+    def test_an_edit_between_the_rollback_check_and_its_move_is_never_deleted(self):
+        def in_place(path):
+            write(self.root, os.path.basename(path), b"concurrent\n")
+
+        def replaced(path):
+            in_place(path + ".other")
+            os.replace(path + ".other", path)
+
+        for edit in (in_place, replaced):
+            with self.subTest(edit=edit.__name__):
+                rel = edit.__name__
+                self.make({rel: b"old\n"})
+                with failing("remove", ".bak"), hooked(("rename", "link"), rel, before=self.only_landed(edit)):
+                    refusal = self.refused({"/" + rel: b"new\n"})
+                self.assertEqual(refusal.code, "rollback_incomplete")
+                self.assertEqual(read(self.root, rel), b"concurrent\n")
+                backup, = self.stage_files().values()
+                self.assertEqual((backup[-3:], read(self.root, backup)), ("bak", b"old\n"))
+                self.assertIn(backup, refusal.detail)
+                os.remove(self.path(backup))
+
+    @staticmethod
+    def only_landed(action):
+        """Skip the move that displaces the original: act only on the published content."""
+        def call(path):
+            if read(*os.path.split(path)) == b"new\n":
+                action(path)
+        return call
+
+    def test_an_edit_that_cannot_be_put_back_stays_in_staging_and_is_named(self):
+        self.make({"a.txt": b"old\n"})
+
+        def edit(path):
+            write(self.root, "a.txt", b"concurrent\n")
+
+        def occupy(path):
+            if read(self.root, os.path.basename(path)) == b"concurrent\n":
+                write(self.root, "a.txt", b"third\n")
+                raise FileExistsError(17, "occupied")
+
+        with failing("remove", ".bak"), hooked(("rename", "link"), "a.txt", before=self.only_landed(edit)), \
+                hooked(("rename", "link"), ".tmp", before=occupy):
+            refusal = self.refused({"/a.txt": b"new\n"})
+        self.assertEqual(refusal.code, "rollback_incomplete")
+        files = self.stage_files()
+        self.assertEqual({kind: read(self.root, name) for kind, name in files.items()},
+                         {"bak": b"old\n", "tmp": b"concurrent\n"})
+        self.assertEqual(read(self.root, "a.txt"), b"third\n")
+        for name in files.values():
+            self.assertIn(name, refusal.detail)
+
+    def test_an_interrupt_after_the_backup_is_gone_keeps_the_published_file(self):
+        self.make({"a.txt": b"old\n", "b.txt": b"b\n"})
+        with hooked(("remove",), ".bak", after=raising(KeyboardInterrupt())):
+            with self.assertRaises(KeyboardInterrupt) as ctx:
+                self.publish({"/a.txt": b"new\n"})
+            self.assertIn(self.path("a.txt"), ctx.exception.__notes__[0])
+            with self.assertRaises(KeyboardInterrupt):
+                self.publish({"/b.txt": None})
+        self.assertEqual(tree_bytes(self.root), {"a.txt": b"new\n"})
+
+    def test_new_content_survives_wherever_it_is_once_the_backup_is_gone(self):
+        def lose(_path):
+            os.unlink(self.path(self.stage_files()["bak"]))
+        for hook, kept in ((hooked(("remove",), ".bak", after=raising(HELD)), "a.txt"),
+                           (hooked(("rename",), "a.txt", after=lose), ".tmp")):
+            with self.subTest(kept=kept):
+                self.make({"a.txt": b"old\n"})
+                with hook:
+                    refusal = self.refused({"/a.txt": b"new\n"})
+                (name, content), = tree_bytes(self.root).items()
+                self.assertEqual((name[-len(kept):], content), (kept, b"new\n"))
+                self.assertEqual((refusal.code, refusal.detail),
+                                 ("rollback_incomplete", "recovery=%s; original=discarded" % self.path(name)))
+                os.remove(self.path(name))
+
+    def test_the_staged_file_survives_when_the_original_cannot_be_restored(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                self.make({"a.txt": b"old\n"})
+
+                def restore(path):
+                    if lost:
+                        os.unlink(path)
+                    raise HELD
+
+                with failing("remove", ".bak"), hooked(("rename", "link"), ".bak", before=restore):
+                    refusal = self.refused({"/a.txt": b"new\n"})
+                self.assertEqual(refusal.code, "rollback_incomplete")
+                files = self.stage_files()
+                self.assertEqual({kind: read(self.root, name) for kind, name in files.items()},
+                                 {"tmp": b"new\n"} if lost else {"tmp": b"new\n", "bak": b"old\n"})
+                self.assertEqual(refusal.detail.count(publish.STAGE_PREFIX), len(files))
+                self.assertEqual("original=discarded" in refusal.detail, lost)
+                for name in files.values():
+                    self.assertIn(name, refusal.detail)
+                    os.remove(self.path(name))
+
+    def test_an_interrupt_right_after_a_move_is_still_undone(self):
+        self.make({"a.txt": b"old\n"})
+        before = tree_bytes(self.root)
+        interrupt = raising(KeyboardInterrupt())
+        for name, calls, suffix in (("/a.txt", ("rename",), "a.txt"), ("/a.txt", ("rename", "unlink"), ".tmp"),
+                                    ("/made/b.txt", ("rename", "unlink"), ".tmp")):
+            with self.subTest(name=name, suffix=suffix), hooked(calls, suffix, after=interrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.publish({name: b"new\n"})
+            self.assertEqual(tree_bytes(self.root), before)
+
+    def test_an_attribute_that_cannot_be_put_back_is_reported(self):
+        def chmod(path, mode, real=os.chmod):
+            if str(path).endswith(".bak") and not mode & stat.S_IWRITE:
+                raise HELD
+            real(path, mode)
+
+        for error in (HELD, KeyboardInterrupt()):
+            for content in (b"new\n", None):
+                with self.subTest(error=type(error).__name__, content=content):
+                    path = self.read_only("a.txt")
+                    with mock.patch.object(publish.os, "chmod", chmod), failing("remove", ".bak", error):
+                        with self.assertRaises((publish.PublishRefused, KeyboardInterrupt)) as ctx:
+                            self.publish({"/a.txt": content})
+                    if error is HELD:
+                        self.assertEqual((ctx.exception.code, ctx.exception.detail),
+                                         ("rollback_incomplete", "attributes=" + path))
+                    else:
+                        self.assertIs(ctx.exception, error)
+                        self.assertIn("attributes=" + path, error.__notes__[-1])
+                    self.assertEqual(tree_bytes(self.root), {"a.txt": b"old\n"})
+                    self.assert_writable("a.txt", True)
+
+    def test_a_staging_name_another_writer_holds_is_left_alone(self):
+        self.make({"a.txt": b"old\n"})
+        for name in ("/a.txt", "/b.txt"):
+            with self.subTest(name=name):
+                plan = self.plan({name: b"new\n"})
+                foreign = write(self.root, publish.STAGE_PREFIX + "taken.tmp", b"foreign\n")
+                before = tree_bytes(self.root)
+                self.assertEqual(outcome(publish._publish_by_path, plan, "taken"), ("PublishRefused", "rolled_back"))
+                self.assertEqual(tree_bytes(self.root), before)
+                os.remove(foreign)
+
+    def test_a_new_directory_that_turns_up_in_another_case_is_refused(self):
+        self.make({"a.txt": b"a\n"})
+        before = tree_bytes(self.root)
+        plan = self.plan({"/docs/x": b"x\n"})
+        real, made = os.listdir, []
+
+        def listdir(path):
+            return [name.upper() if made and name == "docs" else name for name in real(path)]
+
+        with hooked(("mkdir",), "docs", after=made.append), mock.patch.object(publish.os, "listdir", listdir):
+            self.assertEqual(outcome(publish._publish_by_path, plan, "case"), ("PublishRefused", "case_conflict"))
+        self.assertTrue(made)
+        self.assertEqual(tree_bytes(self.root), before)
 
 
 if __name__ == "__main__":

@@ -169,7 +169,11 @@ class StopRegressionTests(_StoreCase):
                     try:
                         store.record_turn(ROOT, "p")
                     except SessionError as err:
-                        return err.detail
+                        if last or err.detail != "max_turns_exceeded":
+                            return err.detail
+                        # The turns filled the session before the stop landed; the attempt after it still counts.
+                        stopped.wait(timeout=10)
+                        continue
                     if last:
                         return "accepted"
 

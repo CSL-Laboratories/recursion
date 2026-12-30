@@ -108,8 +108,9 @@ _SECRET_KEY_WORDS = frozenset({
     "APIKEY",
     "PASS",
 })
-# Userinfo lives in the authority only: an "@" after the first "/", "?" or "#" is part of a path or query.
-_URL_CRED_RE = re.compile(r"://[^/?#\s@]*@")
+# Userinfo ends before the first "/", "?" or "#", but a password after "user:" may hold a raw "?" or "#".
+# That form looks the same as "host:port?q=a@b", so both are redacted. Any other "@" is path or query text.
+_URL_CRED_RE = re.compile(r"://[^/?#\s:@]*(?::[^/\s@]*)?@")
 _BEARER_VALUE_RE = re.compile(r"(?i)^\s*(?:bearer|basic)\s+\S+")
 
 _RECORD_KEYS = frozenset({

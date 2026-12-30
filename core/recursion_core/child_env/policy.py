@@ -174,6 +174,8 @@ NT_INHERITED_NAMES = (
 # Set from the route home, never copied from the parent. APPDATA and LOCALAPPDATA are the
 # Windows locations of those variables, under that home.
 NT_HOME_NAMES = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
+# ASCII-only case for Windows names: ``casefold`` reads U+017F as ``s`` and U+212A as ``k``, two other names.
+_NT_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 # Claude Code's mTLS and cert-store names (C1-46; network-config.md:64-105, env-vars.md:219-223).
 CLAUDE_TLS_NAMES = (
     "CLAUDE_CODE_CLIENT_CERT",
@@ -698,10 +700,10 @@ def _nt_refuse_ambiguous(mapping: Mapping) -> None:
     for name in mapping:
         if not isinstance(name, str) or not name or "\0" in name or "=" in name:
             raise EnvRefused(None, "value_malformed")
-        groups.setdefault(name.casefold(), []).append(name)
+        groups.setdefault(name.translate(_NT_UPPER), []).append(name)
     dupes = sorted(fold for fold, names in groups.items() if len(names) > 1)
     if dupes:
-        raise EnvRefused(dupes[0].upper(), "env_name_ambiguous")
+        raise EnvRefused(dupes[0], "env_name_ambiguous")
 
 
 def _build_nt_child_env(
@@ -733,23 +735,21 @@ def _build_nt_child_env(
         raise EnvRefused("HOME", "home_unsafe")
     source = dict(os.environ if parent is None else parent)
     _nt_refuse_ambiguous(source)
-    inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
-    home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    inherited = {name.translate(_NT_UPPER): name for name in NT_INHERITED_NAMES}
+    home_folds = {name.translate(_NT_UPPER) for name in NT_HOME_NAMES}
     # Windows names are one name in any case, so an override is held to the denied names in any case too.
-    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
-    found: dict[str, object] = {}
-    for name, value in source.items():
-        canonical = inherited.get(name.casefold())
-        if canonical is not None:
-            found[canonical] = value
+    denied = (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)
+    denied_folds = {name.translate(_NT_UPPER) for name in denied}
+    folds = {name.translate(_NT_UPPER): value for name, value in source.items()}  # one spelling each, checked above
+    found: dict[str, object] = {inherited[fold]: value for fold, value in folds.items() if fold in inherited}
     changes = dict(overrides) if overrides is not None else {}
     for name, value in changes.items():
         if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
             raise EnvRefused(None, "override_malformed")
     _nt_refuse_ambiguous(changes)
     for name, value in changes.items():
-        fold = name.casefold()
-        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
+        fold = name.translate(_NT_UPPER)
+        if _DENIED.search(name) or fold in denied_folds or fold in ("HOME", "PATH") or fold in home_folds:
             raise EnvRefused(name, "override_denied")
         canonical = inherited.get(fold)
         if canonical is None:
@@ -759,8 +759,8 @@ def _build_nt_child_env(
         if not isinstance(value, str) or "\0" in value:
             raise EnvRefused(name, "value_malformed")
     env: dict[str, str] = {name: value for name, value in found.items()}  # checked str above
-    kept = {name.casefold() for name in env} | home_folds
-    dropped = tuple(sorted(name for name in source if isinstance(name, str) and name.casefold() not in kept))
+    kept = {name.translate(_NT_UPPER) for name in env} | home_folds
+    dropped = tuple(sorted(name for name in source if name.translate(_NT_UPPER) not in kept))
     env.update(_nt_profile_paths(home))
     leaked = sorted(name for name in env if name in profile.scrub
                     or (name not in NT_INHERITED_NAMES and name not in NT_HOME_NAMES and _DENIED.search(name)))

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from recursion_core.routes import _fleet_drivers as fd
@@ -149,6 +150,144 @@ class AgentEndMessagesTest(DriverCase):
                                   for ev in res["events"] if ev["kind"] == "usage"], expected)
 
 
+    def test_a_complete_message_is_not_a_prefix_of_another(self) -> None:
+        def ended(*texts: str) -> list[dict]:
+            return [{"type": "message_end", "message": assistant(text)} for text in texts]
+
+        def whole(text: str) -> list[dict]:
+            return [{"type": "message_start"}, delta(text), *ended(text)]
+
+        def end(*texts: str) -> dict:
+            return {"type": "agent_end", "messages": [assistant(text) for text in texts]}
+
+        greek = end("Alpha", "Beta", "Charlie")
+        self.assert_text("AC", *ended("A", "C"), greek)
+        self.assert_text("AC", *whole("A"), *whole("C"), greek)
+        self.assert_text("A", *ended("A"), greek)
+        self.assert_text("AC", *ended("A"), {"type": "message_start"}, delta("C"), greek)
+        self.assert_text("ABC", *ended("A", "C"), end("A", "B", "C"))
+        # Text that was cut short is still a prefix, also when the finished message has more of it.
+        self.assert_text("AlphaBetaCharlie", *whole("Alpha"), {"type": "message_start"}, delta("Ch"), greek)
+        self.assert_text("AlphaBetaCharlie", {"type": "message_start"}, delta("Al"), *ended("Alpha"), greek)
+
+
+class RepeatedReportTest(DriverCase):
+    """``agent_end`` repeats messages the stream already reported; each one is counted once."""
+
+    @staticmethod
+    def call(call_id: str | None = "call-1", text: str = "", *, usage: dict, path: str = "a.py", **extra) -> dict:
+        block = {"type": "toolCall", "name": "read", "arguments": {"path": path, "limit": 5}}
+        if call_id is not None:
+            block["id"] = call_id
+        return assistant([*([{"type": "text", "text": text}] if text else []), block], usage=usage, **extra)
+
+    def inputs(self, streamed: list[dict], messages: list[dict]) -> list[int]:
+        res = self.drive(*[{"type": "message_end", "message": message} for message in streamed],
+                         {"type": "agent_end", "messages": messages})
+        return [ev["data"]["spans"]["turn"]["input_tokens"]["value"] for ev in res["events"] if ev["kind"] == "usage"]
+
+    def test_a_repeated_tool_call_is_one_message_whatever_its_figures(self) -> None:
+        ten, more = {"input": 10}, {"input": 10, "output": 2}
+        b = assistant("B", usage={"input": 30})
+        reordered = self.call(usage=more)
+        reordered["content"][0]["arguments"] = {"limit": 5, "path": "a.py"}
+        listed = [{"id": "call-1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        cases = {
+            "supplemented": (self.call(usage=ten), self.call(usage=more)),
+            "corrected": (self.call(usage=ten), self.call(usage={"input": 12})),
+            "argument order": (self.call(usage=ten), reordered),
+            "no call id": (self.call(None, usage=ten), self.call(None, usage=more)),
+            "with text": (self.call(text="T", usage=ten), self.call(text="T", usage=more)),
+            "text added": (self.call(usage=ten), self.call(text="T", usage=more)),
+            "call added": (assistant("T", usage=ten), self.call(text="T", usage=more)),
+            "message id": (assistant([], id="m-1", usage=ten), assistant([], id="m-1", usage=more)),
+            "listed calls": (assistant([], tool_calls=listed, usage=ten), assistant([], tool_calls=listed, usage=more)),
+        }
+        for name, (first, final) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.inputs([first], [final, b]), [10, 30])
+                self.assertEqual(self.inputs([first, b], [final, b]), [10, 30])
+
+    def test_another_tool_call_is_another_message(self) -> None:
+        ten = {"input": 10}
+        first = self.call(usage=ten)
+        for name, other in (("id", self.call("call-2", usage=ten)), ("arguments", self.call(path="b.py", usage=ten)),
+                            ("text", self.call("call-2", "T", usage=ten)), ("kind", assistant("T", usage=ten))):
+            with self.subTest(differs=name):
+                self.assertEqual(self.inputs([first], [first, other]), [10, 10])
+                self.assertEqual(self.inputs([first], [other]), [10, 10])
+
+    def test_each_count_is_taken_once_when_reports_and_messages_disagree(self) -> None:
+        def used(text: str, count: int) -> dict:
+            return assistant(text, usage={"input": count})
+
+        cases = {
+            "corrected between exact ones": ([used("ok", 11), used("ok", 30)],
+                                             [used("ok", 10), used("ok", 11), used("ok", 31)], [11, 30, 10]),
+            "exact match far ahead": ([used("A", 10), used("B", 20)],
+                                      [used("A", 12), used("B", 20), used("A", 10)], [10, 20, 12]),
+            "other order": ([used("A", 10), used("B", 20)], [used("B", 20), used("A", 10)], [10, 20]),
+        }
+        for name, (streamed, messages, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.inputs(streamed, messages), expected)
+
+    def test_a_usage_frame_that_repeats_a_message_hides_no_other(self) -> None:
+        a, b = assistant("A", usage={"input": 10}), assistant("B", usage={"input": 30})
+        frame, ended = {"type": "usage", "usage": {"input": 10}}, {"type": "message_end", "message": a}
+        for script in ((frame, ended), (ended, frame)):
+            res = self.drive(*script, {"type": "agent_end", "messages": [a, b]})
+            self.assertEqual([ev["data"]["spans"]["turn"]["input_tokens"]["value"]
+                              for ev in res["events"] if ev["kind"] == "usage"], [10, 10, 30])
+
+    def test_tool_arguments_nested_too_deep_to_write_do_not_end_the_turn(self) -> None:
+        deep: list = []
+        for _ in range(200_000):
+            deep = [deep]
+        message = {"content": [{"type": "toolCall", "id": "call-1", "name": "read", "arguments": deep}]}
+        self.assertEqual(fd._tool_calls(message), ('["call-1", "read"]',))
+        while deep:  # taken apart one level at a time: freeing it at once is the interpreter's own deep recursion
+            deep = deep.pop()
+
+    def test_two_thousand_messages_reconcile_in_linear_time_and_memory(self) -> None:
+        size = 2000
+
+        def lookups(count: int, messages: list[dict]) -> int:
+            """How many keys one reconciliation hashes: a step count, so a busy machine cannot fail it."""
+            calls = 0
+
+            class Counted(str):
+                __slots__ = ()
+                __eq__ = str.__eq__
+
+                def __hash__(self) -> int:
+                    nonlocal calls
+                    calls += 1
+                    return str.__hash__(self)
+
+            def reports(entries: list[dict]) -> list:
+                out = []
+                for entry in entries:
+                    ev = fd.usage_event_from_dict("pi", entry["usage"], CONN, "m", span="turn")
+                    out.append(fd._report(ev["data"], entry)._replace(text=Counted(entry["content"][0]["text"])))
+                return out
+
+            seen, finals = reports(messages[1:count]), reports(messages[:count])
+            pairs: dict[int, int] = {}
+            fd._pair_reports(seen, finals, pairs, fd._message_keys, in_order=True)
+            self.assertEqual(len(pairs), count - 1)
+            return calls
+
+        for name, text in (("distinct", "message {}"), ("one text", "ok")):
+            with self.subTest(messages=name):
+                messages = [assistant(text.format(i), usage={"input": i + 1}) for i in range(size)]
+                self.assertLessEqual(lookups(size, messages), 2.2 * lookups(size // 2, messages))
+                started = time.perf_counter()
+                got = self.inputs(messages[1:], messages)
+                self.assertLess(time.perf_counter() - started, 20.0)  # a generous bound: the step count is the test
+                self.assertEqual(got, [*range(2, size + 1), 1])
+
+
 class LimitResetTest(DriverCase):
     def test_a_later_limit_without_a_reset_keeps_the_known_reset(self) -> None:
         first = {"type": "rate_limit", "status": "rejected", "retry_after_s": 5000}
@@ -232,6 +371,55 @@ class MixedScopeLimitTest(unittest.TestCase):
     BARE = {"type": "error", "error": {"type": "rate_limit", "status": 429}}
     ENDS = ({"type": "turn.completed"}, {"type": "agent_end", "messages": []},
             {"type": "result", "status": "error", "error": "rate_limit"})
+
+    def fenced(self, *script: dict) -> tuple[dict, ConnectionBreaker, FakeClock]:
+        clock = FakeClock()
+        breaker = ConnectionBreaker(clock, cooldown_s=300)
+        adapter = fd.GrokAdapter(FakeLauncher([list(script)], clock), clock, lambda *_: "FAKE-key", {},
+                                 wall_clock=clock)
+        res = RouteService({"grok": adapter}, breaker, clock).handle(
+            request(engine="grok", model="m", kind="api_key", conn_id="k", credential_env="XAI_API_KEY"))
+        self.assertEqual((res["code"], res["breaker_effect"]), (c.PLAN_LIMIT, "opened"), res)
+        return res, breaker, clock
+
+    def test_a_model_limit_outlasts_a_shorter_connection_limit(self) -> None:
+        key, ok = "api_key:k", {"code": None}
+        for pair in ((self.MODEL, self.WIDE), (self.WIDE, self.MODEL)):
+            for end in self.ENDS:
+                with self.subTest(first=pair[0]["type"], end=end["type"]):
+                    res, breaker, clock = self.fenced(*pair, end)
+                    until = clock() + 900.0
+                    self.assertEqual((res["limit"]["scope"], res["limit_notice"]["scope"]), ("connection",) * 2)
+                    self.assertEqual(res["limit_notice"]["reset_at"], clock() + 300.0)
+                    clock.advance(300)
+                    probe = breaker.admit(key, "other", "t2")["probe"]
+                    self.assertEqual(breaker.record(key, "other", "t2", ok, probe), "closed")
+                    clock.advance(1)
+                    got = breaker.admit(key, "m", "t1")
+                    self.assertEqual((got["code"], got["retry_at"]), (c.BREAKER_OPEN, until))
+                    self.assertTrue(breaker.admit(key, "other", "t2")["admitted"])
+                    clock.advance(598)
+                    self.assertEqual(breaker.admit(key, "m", "t1")["code"], c.BREAKER_OPEN)
+                    clock.advance(1)
+                    self.assertIsNotNone(breaker.admit(key, "m", "t1")["probe"])
+
+    def test_two_model_limits_each_keep_their_own_wait(self) -> None:
+        longer, other = {**self.MODEL, "retry_after_s": 1200}, {**self.MODEL, "model": "x", "retry_after_s": 600}
+        for script in ((self.MODEL, longer, other), (longer, other, self.WIDE, self.MODEL)):
+            with self.subTest(frames=len(script)):
+                _res, breaker, clock = self.fenced(*script, self.ENDS[0])
+                now = clock()
+                clock.advance(300)
+                breaker.record("api_key:k", "y", "t2", {"code": None}, breaker.admit("api_key:k", "y", "t2")["probe"])
+                self.assertEqual([breaker.admit("api_key:k", name, "t2")["retry_at"] for name in ("m", "x", "y")],
+                                 [now + 1200.0, now + 600.0, None])
+
+    def test_one_turn_fences_a_bounded_number_of_buckets(self) -> None:
+        many = [{**self.MODEL, "model": f"m{i}"} for i in range(200)]
+        res, breaker, _clock = self.fenced(self.WIDE, *many, self.ENDS[0])
+        self.assertEqual(res["limit"]["scope"], "connection")
+        self.assertLessEqual(len(breaker._keys), 32)
+        self.assertEqual(breaker.state("api_key:k", "m199"), "open")
 
     def run_turn(self, *script: dict) -> tuple[dict, dict, float]:
         """The turn's limit, the next admission of another model, and the time of the turn."""

@@ -13,7 +13,9 @@ import math
 import re
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
+from typing import NamedTuple
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
@@ -26,6 +28,8 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _MISSING = object()
+_MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
+_TOOL_CALLS = frozenset({"toolCall", "tool_call", "toolUse", "tool_use", "functionCall", "function_call"})
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
 _AUTH_ERROR_TAGS = frozenset({"auth_failed", "authentication_failed", "unauthorized", "oauth_token_expired"})
@@ -197,21 +201,27 @@ class _BareLimit(dict):
 
 
 def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
-    """Combine two limit signals of one turn; a reset counts only for the bucket it was given for.
+    """Combine the limit signals of one turn; a reset counts only for the bucket it was given for.
 
-    A bare signal adds nothing to another one. A connection-wide limit is never dropped for a model's
-    own limit. One bucket stays refused until its last known window resets. Of two different models the
-    newer signal is the one reported.
+    A bare signal adds nothing to another one. One bucket stays refused until its last known window
+    resets. The signal reported is the connection-wide one, else the newest model's; every other bucket
+    is kept under ``other_limits``, which ``limits.record_outcome`` books beside it.
     """
     if new is None or old is None:
         return old if new is None else new
     if isinstance(new, _BareLimit) or isinstance(old, _BareLimit):
         return old if isinstance(new, _BareLimit) else new
-    if new["scope"] != old["scope"]:
-        return new if new["scope"] == "connection" else old
-    if new["model"] != old["model"] or old["reset_at"] is None:
-        return new
-    return old if new["reset_at"] is None or old["reset_at"] > new["reset_at"] else new
+    buckets: dict[str | None, dict] = {}  # by model, newest last; None is the connection
+    for signal in (*old.get("other_limits", ()), old, new):
+        known = buckets.pop(signal["model"], None)
+        if known is not None and known["reset_at"] is not None:
+            if signal["reset_at"] is None or signal["reset_at"] < known["reset_at"]:
+                signal = known
+        buckets[signal["model"]] = signal
+    lead = buckets.pop(None) if None in buckets else buckets.popitem()[1]
+    lead = {name: value for name, value in lead.items() if name != "other_limits"}
+    others = list(buckets.values())[-(_MAX_TURN_LIMITS - 1):]
+    return {**lead, "other_limits": others} if others else lead
 
 
 def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
@@ -265,8 +275,44 @@ def _message_text(message: Mapping) -> str:
     return "".join(_extract_content_text(message.get("content")))
 
 
+def _tool_calls(message: Mapping) -> tuple[str, ...]:
+    """A fingerprint (id, name and arguments) of every tool call in a message."""
+    content, listed = message.get("content"), message.get("tool_calls")
+    calls = [block for block in content if isinstance(block, Mapping) and isinstance(block.get("type"), str)
+             and block["type"] in _TOOL_CALLS] if isinstance(content, list) else []
+    calls += [call for call in listed if isinstance(call, Mapping)] if isinstance(listed, list) else []
+    out = []
+    for call in calls:
+        fields = [call.get(name) for name in ("id", "name", "arguments", "input", "args", "function")]
+        try:
+            out.append(json.dumps(fields, sort_keys=True))
+        except (ValueError, RecursionError):  # arguments nested too deep to write: the id and name must do
+            out.append(json.dumps([value if isinstance(value, str) else None for value in fields[:2]]))
+    return tuple(out)
+
+
+class _Report(NamedTuple):
+    """One usage report and the message it is for. A ``usage`` frame names no message: ``frame`` is true."""
+
+    usage: tuple
+    message_id: str = ""
+    text: str = ""
+    tools: tuple[str, ...] = ()
+    frame: bool = False
+
+
+def _report(data: Mapping, message: Mapping | None = None) -> _Report:
+    usage = tuple((span, name, tuple(value.items()) if isinstance(value, dict) else value)
+                  for span, payload in data["spans"].items() for name, value in payload.items())
+    if message is None:
+        return _Report(usage, frame=True)
+    message_id = message.get("id")
+    return _Report(usage, message_id if isinstance(message_id, str) else "", _message_text(message),
+                   _tool_calls(message))
+
+
 def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
-                        events: list[dict], recorded: list[tuple[str | None, dict]], *,
+                        events: list[dict], recorded: list[_Report], *,
                         collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
     if not isinstance(message, Mapping) or message.get("role") != "assistant":
         return False, None
@@ -277,7 +323,7 @@ def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, 
         ev = usage_event_from_dict(engine, message["usage"], conn_id, model, span="turn")
         if ev is not None:
             events.append(ev)
-            recorded.append((_message_text(message), ev["data"]))
+            recorded.append(_report(ev["data"], message))
             got_usage = True
     err_frame: dict | None = None
     if message.get("stopReason") in ("error", "aborted"):
@@ -295,82 +341,141 @@ def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, 
     return got_usage, err_frame
 
 
-def _same_report(seen: tuple[str | None, dict], final: tuple[str | None, dict]) -> int:
-    """How surely a recorded usage report is that of a final message: 2 exactly, 1 probably, 0 not."""
-    same_usage = seen[1] == final[1]
-    if seen[0] is None or seen[0] == final[0]:
-        return 2 if same_usage else int(bool(seen[0]))  # one text, corrected figures: still one message
-    return int(same_usage and not (seen[0] and final[0]))
+def _message_keys(report: _Report, seen: bool) -> list[tuple]:
+    """What a report and a final message share when they are one message, surest first.
+
+    Text and tool calls must both agree. A side that lacks one of them is matched on the other: a final
+    message files itself under what it has, and a seen report asks for what it lacks.
+    """
+    text, tools = report.text, report.tools
+    keys: list[tuple] = [("whole", text, tools)] if text or tools else []
+    if text:
+        keys.append(("text", text, bool(tools) is not seen))
+    if tools:
+        keys.append(("tools", tools, bool(text) is not seen))
+    return keys
 
 
-def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str,
-                      recorded: list[tuple[str | None, dict]]) -> set[int]:
+def _usage_keys(report: _Report, seen: bool) -> list[tuple]:
+    """Equal figures alone make a match only when one side has no text and no tool call to compare."""
+    blank = not (report.text or report.tools)
+    if seen:
+        return [("any" if blank else "blank", report.usage)]
+    return [("any", report.usage), *([("blank", report.usage)] if blank else [])]
+
+
+def _pair_reports(seen: list[_Report], finals: list[_Report], pairs: dict[int, int],
+                  keys: Callable[[_Report, bool], list[tuple]], *, in_order: bool) -> None:
+    """Pair each seen report with the first free final message that shares a key, in ``O(N + M)``.
+
+    The message is looked for after those of the reports before it. ``in_order`` also keeps it before
+    those of the reports after it; otherwise an earlier free message is taken when there is no later one.
+    """
+    taken = set(pairs.values())
+    ahead: dict[tuple, deque[int]] = {}
+    passed: dict[tuple, deque[int]] = {}
+    for j, final in enumerate(finals):
+        if j not in taken:
+            for key in keys(final, False):
+                ahead.setdefault(key, deque()).append(j)
+    before = [len(finals)] * len(seen)  # the first message already paired with a later report
+    for i in range(len(seen) - 1, 0, -1):
+        before[i - 1] = min(before[i], pairs.get(i, len(finals)))
+    last = -1
+    for i, report in enumerate(seen):
+        for key in () if i in pairs else keys(report, True):
+            later, earlier = ahead.get(key, deque()), passed.setdefault(key, deque())
+            while later and (later[0] <= last or later[0] in taken):
+                earlier.append(later.popleft())
+            while earlier and earlier[0] in taken:
+                earlier.popleft()
+            if later and (not in_order or later[0] < before[i]):
+                pairs[i] = later.popleft()
+            elif earlier and not in_order:
+                pairs[i] = earlier.popleft()
+            else:
+                continue
+            taken.add(pairs[i])
+            break
+        last = max(last, pairs.get(i, -1))
+
+
+def _unrecorded_usage(engine: str, messages: list, conn_id: str, model: str, recorded: list[_Report]) -> set[int]:
     """The indexes of the ``agent_end`` messages whose usage no earlier frame reported.
 
-    Reports and messages are aligned in order, best total match first. A ``usage`` frame that matches no
-    message may be a total of several, so then nothing is added: a count is never taken twice.
+    The surest matches are made first: one id, then one content with equal figures, then one content
+    with corrected figures, then equal figures alone. A ``usage`` frame that matches no message may be a
+    total of several, so then nothing is added: a count is never taken twice.
     """
-    finals: list[tuple[int, tuple[str | None, dict]]] = []
+    indexes: list[int] = []
+    finals: list[_Report] = []
     for index, entry in enumerate(messages):
         if isinstance(entry, Mapping) and entry.get("role") == "assistant":
             ev = usage_event_from_dict(engine, entry.get("usage"), conn_id, model, span="turn")
             if ev is not None:
-                finals.append((index, (_message_text(entry), ev["data"])))
-    fresh = {index for index, _report in finals}
-    i = j = 0
-    while i < len(recorded) and j < len(finals) and _same_report(recorded[i], finals[j][1]) == 2:
-        fresh.discard(finals[j][0])
-        i, j = i + 1, j + 1
-    seen, rest = recorded[i:], finals[j:]
-    best = [[0] * (len(rest) + 1) for _ in range(len(seen) + 1)]
-    for i in reversed(range(len(seen))):
-        for j in reversed(range(len(rest))):
-            score = _same_report(seen[i], rest[j][1])
-            best[i][j] = max(best[i + 1][j], best[i][j + 1], score + best[i + 1][j + 1] if score else 0)
-    i = j = 0
-    while i < len(seen):
-        score = _same_report(seen[i], rest[j][1]) if j < len(rest) else 0
-        if score and best[i][j] == score + best[i + 1][j + 1]:
-            fresh.discard(rest[j][0])
-            i, j = i + 1, j + 1
-        elif j < len(rest) and best[i][j] == best[i][j + 1]:
-            j += 1
-        elif seen[i][0] is None:
-            return set()
-        else:
-            i += 1
-    return fresh
+                indexes.append(index)
+                finals.append(_report(ev["data"], entry))
+    pairs: dict[int, int] = {}  # seen report -> final message
+    _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [], in_order=False)
+    _pair_reports(recorded, finals, pairs, lambda r, seen: [(*key, r.usage) for key in _message_keys(r, seen)],
+                  in_order=False)
+    _pair_reports(recorded, finals, pairs, _message_keys, in_order=True)
+    _pair_reports(recorded, finals, pairs, _usage_keys, in_order=True)
+    figures = {final.usage for final in finals}
+    if any(report.frame and i not in pairs and report.usage not in figures for i, report in enumerate(recorded)):
+        return set()
+    return set(indexes) - {indexes[j] for j in pairs.values()}
 
 
-def _in_message_order(streamed: list[str], finals: list[str]) -> bool:
+def _in_message_order(streamed: list[tuple[str, bool]], finals: list[str]) -> bool:
     """Whether every streamed piece is made of whole final messages, in order, whatever messages between
-    them the stream lacked. The last message of a piece may be cut short."""
+    them the stream lacked. A piece known to be one complete message must equal a final message; the last
+    message of any other piece may be cut short."""
     at = 0
-    for piece in streamed:
+    for piece, complete in streamed:
         offsets = {0}  # how much of the piece the messages so far can account for
         while True:
             if at == len(finals):
                 return False
             whole = finals[at]
             at += 1
+            if complete:
+                if piece == whole:
+                    break
+                continue
             if any(len(piece) - o <= len(whole) and whole.startswith(piece[o:]) for o in offsets):
                 break
             offsets |= {o + len(whole) for o in offsets if piece.startswith(whole, o)}
     return True
 
 
-def _reconcile_agent_end_text(messages: list, text_parts: list[str], bounds: list[int]) -> None:
+def _message_bound(message: object, text_parts: list[str], bounds: list[tuple[int, bool]]) -> tuple[int, bool]:
+    """Where the piece a finished message ends, and whether that piece is the complete message: it is not
+    when the message is another role's, or its own text differs from what was streamed."""
+    if not isinstance(message, Mapping) or message.get("role") != "assistant":
+        return len(text_parts), False
+    piece = "".join(text_parts[bounds[-1][0] if bounds else 0:])
+    text = _message_text(message)
+    return len(text_parts), not text or text == piece
+
+
+def _reconcile_agent_end_text(messages: list, text_parts: list[str], bounds: list[tuple[int, bool]]) -> None:
     """Take the text of every assistant message in ``agent_end`` when it accounts for all streamed text.
 
     Streamed text is not repeated; text the stream lacked (all of it, or some messages) is added in its
     place. A payload that does not account for the streamed text leaves that text as it is. ``bounds``
-    holds the positions in ``text_parts`` where a streamed message began or ended.
+    holds the positions in ``text_parts`` where a streamed piece ends, and whether it is a complete message.
     """
     finals = [text for entry in messages if isinstance(entry, Mapping) and entry.get("role") == "assistant"
               if (text := _message_text(entry))]
-    edges = [0, *bounds, len(text_parts)]
-    streamed = [piece for a, b in zip(edges, edges[1:]) if (piece := "".join(text_parts[a:b]))]
-    if "".join(streamed) in "".join(finals) or _in_message_order(streamed, finals):
+    streamed: list[tuple[str, bool]] = []
+    start = 0
+    for end, complete in (*bounds, (len(text_parts), False)):
+        if piece := "".join(text_parts[start:end]):
+            streamed.append((piece, complete))
+        start = end
+    loose = not any(complete for _piece, complete in streamed)
+    if (loose and "".join(text_parts) in "".join(finals)) or _in_message_order(streamed, finals):
         text_parts[:] = ["".join(finals)]
 
 
@@ -399,8 +504,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     msg_delta_seen = False
     turn_msg_seen = False
     text_parts: list[str] = []
-    bounds: list[int] = []  # where in text_parts a streamed message begins or ends
-    recorded: list[tuple[str | None, dict]] = []  # (message text, usage); the text of a usage frame is None
+    bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
+    recorded: list[_Report] = []
     limit: dict | None = None
     last_error: dict | None = None
     try:
@@ -437,7 +542,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     else:
                         text_parts.extend(_extract_content_text(item.get("content")))
             elif kind == "message_start":
-                bounds.append(len(text_parts))
+                bounds.append((len(text_parts), False))
                 msg_delta_seen = False
             elif kind == "message_update":
                 ev = msg.get("assistantMessageEvent")
@@ -454,7 +559,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     engine, msg.get("message"), conn_id, model, text_parts, events, recorded,
                     collect_text=not msg_delta_seen, record_usage=True,
                 )
-                bounds.append(len(text_parts))
+                bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = True
                 usage_seen = usage_seen or got_u
@@ -473,7 +578,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         last_error = err_f
                         found = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock)
                         limit = _merge_limit(found, limit)
-                bounds.append(len(text_parts))
+                bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = False
                 continue
@@ -509,7 +614,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 if ev is not None:
                     usage_seen = True
                     events.append(ev)
-                    recorded.append((None, ev["data"]))
+                    recorded.append(_report(ev["data"]))
             elif kind in ("rate_limit", "limit"):
                 events.append(c.event("limit", f"{engine}.{kind}", {
                     "status": scalar(msg.get("status")),

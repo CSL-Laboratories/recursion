@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping
 
@@ -123,10 +124,19 @@ class RouteAdapter:
         return name, value
 
     def read_message(self, process: EngineProcess, deadline_at: float) -> dict | None:
-        """Next JSON object from stdout, ``None`` at EOF. Raises ``Deadline`` or ``_Protocol``."""
+        """Next JSON object from stdout, ``None`` at EOF. Raises ``Deadline`` or ``_Protocol``.
 
-        remaining = deadline_at - self._clock()
-        if remaining <= 0:
+        A deadline that is not a finite number bounds nothing (a wait of NaN seconds never ends), so it
+        counts as passed.
+        """
+
+        if not c.finite_number(deadline_at):
+            raise Deadline()
+        try:
+            remaining = deadline_at - self._clock()
+        except OverflowError:  # a clock reading no float can hold
+            raise Deadline() from None
+        if not 0 < remaining < math.inf:
             raise Deadline()
         try:
             line = process.read_line(remaining)

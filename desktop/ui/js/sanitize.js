@@ -61,6 +61,9 @@ export class OutputSanitizer {
   }
 
   feed(text) {
+    // With nothing pending, printable ASCII and line feeds are drawn as they are: such a text is its own answer.
+    if (typeof text === "string" && this.state === GROUND && !this.cr && !this.high &&
+        /^[\n\x20-\x7e]*$/.test(text)) return text;
     const out = [];
     text = this.high + text;
     const last = text.charCodeAt(text.length - 1);

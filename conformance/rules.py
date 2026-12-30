@@ -234,7 +234,6 @@ def number_text(number) -> str:
     return f"{sign}{digits[0]}{tail}e{'+' if power >= 0 else '-'}{abs(power)}"
 
 
-_SHORT = {0x08: "\\b", 0x09: "\\t", 0x0A: "\\n", 0x0C: "\\f", 0x0D: "\\r", 0x22: '\\"', 0x5C: "\\\\"}
 # Characters a surface is never handed raw, as ranges of code points (first, last). Controls; the soft
 # hyphen; the marks and overrides that reorder or hide text; line and paragraph separators; the byte
 # order mark; the interlinear and replacement specials; private use; tags and variation selectors; and
@@ -256,23 +255,39 @@ def _escape(point: int) -> str:
     return "\\u%04x" % point
 
 
-def _one_of(pairs) -> re.Pattern:
-    return re.compile("[" + "".join(re.escape(chr(first)) + "-" + re.escape(chr(last)) for first, last in pairs) + "]")
-
-
-_QUOTE_AND_BACKSLASH = ((0x22, 0x22), (0x5C, 0x5C))
-_ESCAPED = _one_of(((0x00, 0x1F),) + _QUOTE_AND_BACKSLASH)               # what RFC 8785 writes as an escape
-_ESCAPED_ON_A_SURFACE = _one_of(NOT_SHOWN_RAW + _QUOTE_AND_BACKSLASH)    # and, with display, each one not shown raw
-
-
-def _escape_found(found) -> str:
-    point = ord(found.group())
-    return _SHORT.get(point) or _escape(point)
+_HIDDEN = re.compile("[" + "".join(re.escape(chr(a)) + "-" + re.escape(chr(b)) for a, b in NOT_SHOWN_RAW) + "]")
 
 
 def _string_text(text: str, display: bool) -> str:
-    # One pass in C; each character it finds is written as a walk of each character writes it.
-    return '"' + (_ESCAPED_ON_A_SURFACE if display else _ESCAPED).sub(_escape_found, text) + '"'
+    # The standard library writes the escapes RFC 8785 names, and no others, in one pass in C.
+    written = json.encoder.encode_basestring(text)
+    return _HIDDEN.sub(lambda found: _escape(ord(found.group())), written) if display else written
+
+
+_ENCODE = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+
+
+def _plain_copy(value, depth: int, v0: bool = False):
+    """A private copy of a dict or list whose text the standard library's encoder writes as RFC 8785 does, or
+    None. Taken: exact dict, list, str, int, bool and None (compared with ``is``, which no metaclass can answer),
+    exact ASCII str keys (code point order is then UTF-16 order), at most ``depth`` levels that hold anything;
+    with ``v0``, the values of ``csl-cj/v0``, tuples among them. The copy is what is encoded, so another thread's
+    change never reaches the encoder: on a free-threaded build it can stop the interpreter there."""
+    out = list(value) if type(value) is tuple else value.copy()
+    if depth <= 0 and out or type(out) is dict and not all(type(key) is str and key.isascii() for key in out):
+        return None
+    for at, item in out.items() if type(out) is dict else enumerate(out):
+        kind = type(item)
+        if kind is str or kind is int:
+            if v0 and not (item.isascii() if kind is str else -MAX_INT <= item <= MAX_INT):
+                return None
+        elif kind is dict or kind is list or v0 and kind is tuple:
+            out[at] = item = _plain_copy(item, depth - 1, v0)
+            if item is None:
+                return None
+        elif item is not None and kind is not bool:
+            return None
+    return out
 
 
 def text_of(value, display: bool = False) -> str:
@@ -287,21 +302,23 @@ def text_of(value, display: bool = False) -> str:
     never give the same text, because an escape the engine itself wrote is shown with its backslash
     doubled.
     """
-    if value is None:
-        return "null"
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
+    plain = _plain_copy(value, MAX_DEPTH) if not display and (type(value) is dict or type(value) is list) else None
+    return _walked_text(value, display) if plain is None else _ENCODE(plain)
+
+
+def _walked_text(value, display: bool) -> str:
+    """``text_of`` for any value, one member at a time."""
+    if value is None or value is True or value is False:
+        return "null" if value is None else "true" if value else "false"
     if type(value) in (int, float):
         return number_text(value)
     if isinstance(value, str):
         return _string_text(value, display)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(text_of(item, display) for item in value) + "]"
+        return "[" + ",".join(_walked_text(item, display) for item in value) + "]"
     if isinstance(value, dict):
         keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-        return "{" + ",".join(_string_text(key, display) + ":" + text_of(value[key], display) for key in keys) + "}"
+        return "{" + ",".join(_string_text(key, display) + ":" + _walked_text(value[key], display) for key in keys) + "}"
     raise Refused("not_a_json_value")
 
 
@@ -366,33 +383,10 @@ def canonical_v0(value) -> bytes:
     numbers within the exact range. No fractions. Anything else is refused. A string is written as
     ``text_of`` writes it, U+007F (DEL) as itself, so these bytes are the ``rfc8785/v1`` bytes of the value.
     """
-    def check(item, depth):
-        if depth > CJ_MAX_DEPTH:
-            raise Refused("noncanonical_value")
-        if item is None or type(item) is bool:
-            return item
-        if type(item) is int:
-            if not -MAX_INT <= item <= MAX_INT:
-                raise Refused("noncanonical_value")
-        elif type(item) is str:
-            if not item.isascii():
-                raise Refused("noncanonical_value")
-        elif type(item) in (list, tuple):
-            items = item.copy() if type(item) is list else item
-            return [check(inner, depth + 1) for inner in items]
-        elif type(item) is dict:
-            out = item.copy()
-            for key, inner in out.items():
-                if type(key) is not str or not key.isascii():
-                    raise Refused("noncanonical_value")
-                out[key] = check(inner, depth + 1)
-            return out
-        else:
-            raise Refused("noncanonical_value")
-        return item
-
-    owned = check(value, 0)
-    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
+    owned = _plain_copy([value], CJ_MAX_DEPTH + 1, v0=True)     # one level more, for the list around it
+    if owned is None:
+        raise Refused("noncanonical_value")
+    return json.dumps(owned[0], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
 
 
 def effect_bytes(digest_form: str, effect) -> bytes:

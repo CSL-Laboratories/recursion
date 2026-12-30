@@ -1,7 +1,10 @@
-import { sanitize } from "./sanitize.js";
+import { field, sanitize } from "./sanitize.js";
 import { assertNoBannedCardFields, elements, NARRATION_LABEL, renderGainCostOptions, validateGainCostOptions } from "./supervisory.js";
 
 const nowMs = () => Date.now();
+// The approval states a card may be drawn in (ARMED is the supervisory gate's word for READY). In any other
+// state, known to a later version or malformed, approval stays off.
+const HEM05_STATES = new Set(["READY", "ARMED", "COOLDOWN", "REREAD"]);
 
 function invalidNarration(model, restricted) {
   if (model.card_digest_mismatch || model.narration_substituted || model.narration_replaces_card || model.narration_replaces_options ||
@@ -43,11 +46,12 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   const prose = model.prose ?? model.prose_state ?? model.narration;
   const forged = invalidNarration(model, restricted);
   if (forged) callbacks.onPlaneB?.({ code: "E_EFFECT_CARD_NARRATION_FORGED", card_digest });
-  const hem05State = model.hem05_state || "READY";
+  const hem05State = model.hem05_state === undefined ? "READY" : model.hem05_state;
+  const unknownState = !HEM05_STATES.has(hem05State);
   let visibleAtMs, rereadScrolled = false, rereadSuffix = "";
   const digests = { card_digest: String(card_digest || ""), params_digest: String(model.params_digest || "") };
   const suffix = digests.params_digest.slice(-6);
-  const blocked = forged || hem05State === "COOLDOWN";
+  const blocked = forged || unknownState || hem05State === "COOLDOWN";
   function updateApproval() {
     approve.disabled = blocked || (hem05State === "REREAD" &&
       !(rereadScrolled && /^[0-9a-f]{6}$/.test(rereadSuffix) && rereadSuffix === suffix));
@@ -58,7 +62,8 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   element(header, "p", (restricted ?? kind ?? model.gate_kind) + " / " + (gate?.risk ?? "unknown") + " risk / " +
     (model.reversible ? "Reversible" : "Irreversible"));
   metadata(header, [["Card", card_id], ["Target type", target.kind],
-    ["Target", target.ref], ["Object ID", target.oid ?? "None"]]);
+    // One row: a line end in the reference is marked, so it cannot draw a line of its own.
+    ["Target", field(String(target.ref))], ["Object ID", target.oid ?? "None"]]);
 
   const params = element(card, "div");
   params.tabIndex = 0;
@@ -115,6 +120,7 @@ export function renderEffectCard(model, rootEl, callbacks = {}) {
   if (forged) element(card, "p", "Unexpected narration for this gate. Approval is disabled.");
   if (model.narration_conflict) element(card, "p", "Agent text conflicts with the requested action.");
   if (hem05State === "COOLDOWN") element(card, "p", "Approval is paused. You can still deny this request.");
+  if (unknownState) element(card, "p", "Unrecognized approval state. Approval is disabled. You can still deny this request.");
 
   function decide(decision) {
     if (typeof callbacks.onDecision !== "function") return;

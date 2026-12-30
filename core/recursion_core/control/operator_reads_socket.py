@@ -99,6 +99,18 @@ _REFUSAL_MAX_BYTES = 16384
 # A holder that closes removes the lock file; one who opened it just before may lock the removed file.
 # Such a server opens the path again, this many times at most, then refuses.
 _LOCK_ATTEMPTS = 3
+# The longest wait asked of a socket, in seconds: poll() takes milliseconds in a C int, so past about 2147483 s
+# settimeout raises OverflowError, on every connection.
+_TIMEOUT_MAX_S = 2_000_000.0
+
+
+def _timeout(value: object) -> float | None:
+    """``value`` as seconds a socket can wait, if it is exactly an int or a float; None for anything else (a bool, a
+    NaN, which is neither over nor under a bound, zero, a negative, or one past ``_TIMEOUT_MAX_S``)."""
+
+    if type(value) is not int and type(value) is not float:
+        return None
+    return float(value) if 0 < value <= _TIMEOUT_MAX_S else None
 
 
 def _unique(pairs):
@@ -294,13 +306,15 @@ class OperatorReadsServer:
                  max_connections: int = 8, peer_uid: Callable[[socket.socket], int] | None = None) -> None:
         if not isinstance(reads, OperatorReads):
             raise TypeError("this socket serves an OperatorReads and nothing else")
-        if max_connections < 1 or read_deadline_s <= 0:
+        deadline = _timeout(read_deadline_s)
+        if type(max_connections) is not int or max_connections < 1 or deadline is None:
             raise ValueError("max_connections and read_deadline_s must be positive")
         self._reads, self._path = reads, path
-        self._deadline, self._max = float(read_deadline_s), int(max_connections)
+        self._deadline, self._max = deadline, max_connections
         self._peer_uid = peer_uid or _peer_uid
         self._slots = threading.BoundedSemaphore(self._max)
         self._lock = threading.Lock()
+        self._life = threading.Lock()  # one start or close takes the listener and the start lock at a time
         self._conns: set[socket.socket] = set()
         self._workers: list[threading.Thread] = []
         self._stop = threading.Event()
@@ -315,6 +329,10 @@ class OperatorReadsServer:
         return self._path
 
     def start(self) -> OperatorReadsServer:
+        with self._life:  # a close meanwhile waits, then finds what this start made and removes it
+            return self._start()
+
+    def _start(self) -> OperatorReadsServer:
         if self._listener is not None or self._stop.is_set():
             raise RuntimeError("the server was already started")
         if _AF_UNIX is None or _SO_PEERCRED is None or fcntl is None:
@@ -379,33 +397,42 @@ class OperatorReadsServer:
         return self
 
     def close(self) -> None:
-        """Stop serving and remove this server's own socket file (never another file at the path)."""
+        """Stop serving and remove this server's own socket file (never another file at the path).
+
+        One call takes the listener and the start lock, whoever else calls: a lock descriptor closed twice could
+        be another file's by then. A source may call this from the connection it is answering; that thread is
+        not joined."""
 
         self._stop.set()
-        listener, self._listener = self._listener, None
+        with self._life:
+            listener, self._listener = self._listener, None
+            held, self._start_lock = self._start_lock, None
         if listener is None:
             return
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-        listener.close()
-        with self._lock:
-            conns, workers = list(self._conns), list(self._workers)
-        for conn in conns:
+        here = threading.current_thread()
+        try:
+            if self._thread is not None and self._thread is not here:
+                self._thread.join(timeout=5.0)
+            listener.close()
+            with self._lock:
+                conns, workers = list(self._conns), list(self._workers)
+            for conn in conns:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            for worker in workers:
+                if worker is not here:
+                    worker.join(timeout=5.0)
+        finally:
             try:
-                conn.shutdown(socket.SHUT_RDWR)
+                st = os.lstat(self._path)
+                if (st.st_dev, st.st_ino) == self._identity:
+                    os.unlink(self._path)
             except OSError:
                 pass
-        for worker in workers:
-            worker.join(timeout=5.0)
-        try:
-            st = os.lstat(self._path)
-            if (st.st_dev, st.st_ino) == self._identity:
-                os.unlink(self._path)
-        except OSError:
-            pass
-        held, self._start_lock = self._start_lock, None
-        if held is not None:  # after the socket is gone, so the next server finds nothing live
-            _release_start_lock(self._path + _LOCK_SUFFIX, held)
+            if held is not None:  # after the socket is gone, so the next server finds nothing live
+                _release_start_lock(self._path + _LOCK_SUFFIX, held)
 
     def __enter__(self) -> OperatorReadsServer:
         return self.start()
@@ -426,7 +453,8 @@ class OperatorReadsServer:
                 time.sleep(0.05)
                 continue
             try:
-                same_user = self._peer_uid(conn) == self._uid
+                uid = self._peer_uid(conn)
+                same_user = type(uid) is int and uid == self._uid
             except Exception:  # noqa: BLE001 - a peer we cannot identify is refused
                 same_user = False
             if not same_user:
@@ -561,12 +589,10 @@ class OperatorReadsClient:
         try:
             uid = _getuid()
             path = self._path or default_socket_path()
-            timeout = float(self._timeout)
         except PlatformNotSupported:
             return _local(CONTROL_API_UNAVAILABLE, False, PLATFORM_UNSUPPORTED)
-        except (TypeError, ValueError):
-            return _local(CONTROL_API_UNAVAILABLE, False, "timeout_invalid")
-        if not 0 < timeout < float("inf"):
+        timeout = _timeout(self._timeout)
+        if timeout is None:
             return _local(CONTROL_API_UNAVAILABLE, False, "timeout_invalid")
         deadline = time.monotonic() + timeout
         conn = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
@@ -603,8 +629,11 @@ class OperatorReadsClient:
                 buf += chunk
         finally:
             conn.close()
+        line = bytes(buf).partition(b"\n")[0]
+        if len(line) + 1 > MAX_REPLY_BYTES:  # its last chunk can end past the cap the loop above looks at
+            return _local(CONTROL_API_UNAVAILABLE, "unknown", "reply_too_large")
         try:
-            reply = _strict_loads(bytes(buf).partition(b"\n")[0].decode("utf-8", "strict"))
+            reply = _strict_loads(line.decode("utf-8", "strict"))
         except (ValueError, RecursionError):
             reply = None
         if type(reply) is not dict or type(reply.get("code")) is not str:

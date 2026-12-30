@@ -134,6 +134,15 @@ def status_result(result, *, budget, wire_size_fn, fit_chars, fit_items, drop):
     for key, empty in (('limit_notice', None), ('limit', None), ('text', ''), ('events', []), ('detail', '')):
         if key in short:
             short[key] = empty
+    if wire_size_fn(short) > budget:
+        # Members no real result makes long, the largest first. A result file can hold anything.
+        for key in sorted(short, key=lambda name: wire_size_fn(short[name]), reverse=True):
+            if isinstance(short[key], str):
+                fit_chars(short, key, force=True)
+            elif key != 'events':
+                short[key] = None
+            if wire_size_fn(short) <= budget:
+                break
     if isinstance(result.get('detail'), str):
         short['detail'] = result['detail']
         fit_chars(short, 'detail', force=True)

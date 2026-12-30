@@ -253,6 +253,16 @@ class ComputerUseBridge:
         }
 
     def _check_breaker(self, params: Mapping[str, Any], effect: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        # The call and its effect may each name a run: neither name hides the other, and a name that
+        # is present but is not an exact non-empty str is refused, breaker or not, never read as absent.
+        runs: list[str | None] = []
+        conns: list[str | None] = []
+        for source in (params, {} if effect is None else effect):
+            run_id, conn = source.get("run_id"), source.get("connection")
+            if "run_id" in source and (type(run_id) is not str or not run_id):
+                return _invalid_answer("run_id_invalid", "run_id must be a non-empty string")
+            runs.append(run_id)
+            conns.append(conn if type(conn) is str and conn else None)
         with self._lock:
             breaker, default_conn = self._breaker, self._connection
         if breaker is None:
@@ -262,16 +272,6 @@ class ComputerUseBridge:
                 return _scope_deny("connection_tripped", f"connection {default_conn} is tripped")
             if effect is not None and effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
                 return _scope_deny("effect_plugin_mismatch", "effect plugin_id must match recursion.computer_use")
-            # The call and its effect may each name a run: neither name hides the other, and a name that
-            # is present but is not an exact non-empty str is refused, never read as absent.
-            runs: list[str | None] = []
-            conns: list[str | None] = []
-            for source in (params, {} if effect is None else effect):
-                run_id, conn = source.get("run_id"), source.get("connection")
-                if "run_id" in source and (type(run_id) is not str or not run_id):
-                    return _invalid_answer("run_id_invalid", "run_id must be a non-empty string")
-                runs.append(run_id)
-                conns.append(conn if type(conn) is str and conn else None)
             call_conn = conns[0] or conns[1] or default_conn
             effect_conn = conns[1] or (default_conn if runs[1] else call_conn)
             for run_id, conn in dict.fromkeys(((runs[0], call_conn), (runs[1] or runs[0], effect_conn))):

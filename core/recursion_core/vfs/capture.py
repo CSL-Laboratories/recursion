@@ -30,9 +30,9 @@ The path walk holds one handle for each directory until it ends, so ``max_dirs``
 root, empty ones included) bounds the handles as well as the walk. It does not follow ``max_files``: a
 small file bound says nothing about how many directories hold those files.
 
-Top-level names in ``exclude`` (``.git`` by default) are left out of the map. On Windows an excluded
-``.git`` also covers ``.GIT`` and every other spelling, which NTFS opens as the same directory. A capture
-writes nothing.
+Top-level names in ``exclude`` (``.git`` by default) are left out of the map. On Windows any spelling of
+``.git`` in ``exclude`` covers every spelling on disk, which NTFS opens as the same directory; an empty
+``exclude`` hides nothing. A capture writes nothing.
 """
 
 from __future__ import annotations
@@ -121,7 +121,11 @@ def tree_digest(items, *, already_sorted: bool = False) -> str:
 
 @dataclass(frozen=True)
 class BaseSnapshot:
-    """The captured base of one mount. Every field is immutable; ``files`` is a read-only mapping."""
+    """The captured base of one mount. Every field is immutable; ``files`` is a read-only mapping.
+
+    ``dirs`` holds the case-folded name of every directory the walk counted, empty ones included. The tree
+    digest does not cover it.
+    """
 
     root: object
     identity: tuple
@@ -130,9 +134,10 @@ class BaseSnapshot:
     case_index: MappingProxyType
     tree_digest: str
     exclude: tuple
+    dirs: frozenset = frozenset()
 
 
-def _freeze(root, identity, found: dict, exclude) -> BaseSnapshot:
+def _freeze(root, identity, found: dict, exclude, dirs=()) -> BaseSnapshot:
     ordered = tuple(sorted(found))
     try:
         names.check_case_unique(ordered)
@@ -147,7 +152,7 @@ def _freeze(root, identity, found: dict, exclude) -> BaseSnapshot:
             case_index.setdefault(spelled.lower(), spelled)
     files = MappingProxyType(found)
     return BaseSnapshot(root, identity, files, ordered, MappingProxyType(case_index),
-                        tree_digest(found.items()), tuple(exclude))
+                        tree_digest(found.items()), tuple(exclude), frozenset(dirs))
 
 
 def snapshot_from_files(files, *, root=None) -> BaseSnapshot:
@@ -187,7 +192,7 @@ class _Budget:
         self.max_files, self.max_file_bytes, self.max_total_bytes = max_files, max_file_bytes, max_total_bytes
         self.max_dirs = max_dirs
         self.files = 0
-        self.dirs = 0
+        self.dirs = set()
         self.total = 0
         self.spellings = {}
 
@@ -197,10 +202,10 @@ class _Budget:
         if previous != vname:
             raise CaptureRefused("case_conflict", "encountered conflicting spellings", "case_conflict")
 
-    def enter_dir(self) -> None:
+    def enter_dir(self, vname: str) -> None:
         """Count one directory below the root, before it is opened or pinned."""
-        self.dirs += 1
-        if self.dirs > self.max_dirs:
+        self.dirs.add(vname.lower())
+        if len(self.dirs) > self.max_dirs:
             raise CaptureRefused("too_many_dirs", "more than %d directories" % self.max_dirs)
 
     def admit(self, vname: str, size: int) -> None:
@@ -241,8 +246,9 @@ def _child(vdir: str, entry: str) -> str:
 
 
 def _excluded(entry: str, exclude) -> bool:
-    """True when top-level ``entry`` is left out; on Windows any spelling of ``.git`` is the same directory."""
-    return entry in exclude or (os.name == "nt" and entry.lower() == ".git" and ".git" in exclude)
+    """True when top-level ``entry`` is left out; on Windows every spelling of ``.git`` is the same directory."""
+    return entry in exclude or (os.name == "nt" and entry.lower() == ".git"
+                                and any(name.lower() == ".git" for name in exclude))
 
 
 def _by_fd_supported() -> bool:
@@ -288,7 +294,7 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
             if _is_link(info):
                 raise CaptureRefused("link", "%s is a link" % vname)
             if stat.S_ISDIR(info.st_mode):
-                budget.enter_dir()
+                budget.enter_dir(vname)
                 try:
                     child = os.open(entry, dir_flags, dir_fd=dir_fd)
                 except OSError as exc:
@@ -365,7 +371,7 @@ def _capture_path_guarded(root, exclude, budget, table, guard):
             if _is_link(info, child):
                 raise CaptureRefused("link", "%s is a link or a junction" % vname)
             if stat.S_ISDIR(info.st_mode):
-                budget.enter_dir()
+                budget.enter_dir(vname)
                 guard.pin(child)
                 pending.append((child, vname, info))
                 continue
@@ -416,4 +422,4 @@ def capture_tree(root, *, exclude=DEFAULT_EXCLUDE, max_files=MAX_FILES, max_file
     except OSError as exc:
         code = errno.errorcode.get(exc.errno, "error")
         raise CaptureRefused("unreadable", "%s while the tree was read" % code) from None
-    return _freeze(root, identity, found, exclude)
+    return _freeze(root, identity, found, exclude, budget.dirs)

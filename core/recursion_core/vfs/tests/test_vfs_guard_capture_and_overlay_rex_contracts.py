@@ -9,8 +9,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from recursion_core.vfs import capture, guard, names, overlay
-from recursion_core.vfs.tests.support import TreeCase, WINDOWS_ONLY
+from recursion_core.vfs import capture, guard, names, overlay, publish
+from recursion_core.vfs.tests.support import TreeCase, WINDOWS_ONLY, outcome, tree_bytes
 from recursion_core.workspace import _flight_workspace_capture as flight
 
 WINDOWS = guard._win_handle_supported()
@@ -234,6 +234,23 @@ class GitSkipTests(TreeCase):
                 self.assertIn("/%s/config" % spelling, self.names("nt", exclude=("other",)))
                 self.assertEqual("/%s/config" % spelling in self.names("posix"), spelling != ".git")
 
+    def test_any_configured_spelling_of_git_covers_every_spelling_on_windows(self):
+        top = self.root
+        for spelling in (".git", ".GIT", ".Git"):
+            self.root = os.path.join(top, "on-disk-%d" % sum(c.isupper() for c in spelling))
+            self.make({spelling + "/config": b"[remote]", "a.txt": b"a", "Build/x": b"x"}, self.root)
+            config = "/%s/config" % spelling
+            for configured in ((".GIT",), (".git",), ("other", ".gIt")):
+                with self.subTest(spelling=spelling, configured=configured):
+                    self.assertEqual(self.names("nt", exclude=configured), ("/Build/x", "/a.txt"))
+                    # Elsewhere an exclusion is one exact spelling.
+                    self.assertEqual(config in self.names("posix", exclude=configured), spelling not in configured)
+            for host in ("nt", "posix"):
+                with self.subTest(spelling=spelling, host=host):
+                    # An empty exclusion hides nothing, and only .git is matched in any spelling.
+                    self.assertEqual(self.names(host, exclude=()), (config, "/Build/x", "/a.txt"))
+                    self.assertIn("/Build/x", self.names(host, exclude=("build",)))
+
 
 class DirectoryCapTests(TreeCase):
     def walks(self):
@@ -268,11 +285,79 @@ class DirectoryCapTests(TreeCase):
             self.assertEqual(capture.capture_tree(self.root, by_fd=by_fd, max_files=1).names, ("/a/b/c/f",))
         self.assertEqual(capture.capture_tree.__kwdefaults__["max_dirs"], capture.MAX_DIRS)
         self.assertEqual(capture.MAX_DIRS, capture.MAX_FILES)
+        self.assertEqual(publish.MAX_DIRS, capture.MAX_DIRS)
 
     def test_bad_bounds_are_refused(self):
         for bad in (-1, True, 1.0, None):
             with self.subTest(bad=bad), self.assertRaises(TypeError):
                 capture.capture_tree(self.root, max_dirs=bad)
+
+
+class PublishDirectoryCapTests(TreeCase):
+    """A publish that would leave more directories than a capture accepts is refused before any write."""
+
+    CAP = 8
+
+    def setUp(self):
+        super().setUp()
+        for patch in (mock.patch.object(publish, "MAX_DIRS", self.CAP),
+                      mock.patch.dict(capture.capture_tree.__kwdefaults__, max_dirs=self.CAP)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def checkout(self, label, dirs, files=None):
+        root = self.sub(label)
+        for name in dirs:
+            os.mkdir(os.path.join(root, name))
+        return self.make(files or {}, root)
+
+    def approved(self, root, changes):
+        mount = overlay.Mount(capture.capture_tree(root, max_files=1))
+        mount.main.commit(changes, 0)
+        plan = publish.prepare_publish(mount, mount.main, root)
+        return plan, publish.issue_approval(plan, approved=True)
+
+    def test_one_directory_over_the_cap_is_refused_alike_with_nothing_written(self):
+        full = ["e%d" % i for i in range(self.CAP)]
+        cases = (("full", full, "/new/f"), ("nested", full[1:], "/new/in/f"), ("held", full, "/e0/in/f"))
+        for platform in ("nt", "posix"):
+            for label, dirs, name in cases:
+                with self.subTest(platform=platform, case=label):
+                    root = self.checkout("%s-%s" % (platform, label), dirs)
+                    plan, token = self.approved(root, {name: b"x"})
+                    before = tree_bytes(root)
+                    with mock.patch.object(publish, "_publish_by_path", wraps=publish._publish_by_path) as by_path, \
+                            mock.patch.object(publish, "_publish_by_fd", wraps=publish._publish_by_fd) as by_fd:
+                        self.assertEqual(outcome(publish.materialize, plan, token, platform=platform),
+                                         ("PublishRefused", "too_many_dirs"))
+                    self.assertEqual((by_path.call_count, by_fd.call_count), (0, 0))
+                    self.assertEqual(tree_bytes(root), before)
+                    self.assertEqual(capture.capture_tree(root).tree_digest, plan.base_digest)
+
+    def test_a_publish_that_ends_at_the_cap_lands_and_is_captured_again(self):
+        full = ["e%d" % i for i in range(self.CAP)]
+        cases = (("room", full[1:], {}, {"/new/f": b"x"}), ("empty", full, {}, {"/e0/f": b"x"}),
+                 ("top", full, {}, {"/f": b"x"}), ("modify", full, {"e0/f": b"old"}, {"/e0/f": b"x"}),
+                 ("delete", full, {"e0/f": b"old"}, {"/e0/f": None}))
+        for platform in ["nt"] + (["posix"] if publish._by_fd_supported() else []):
+            for label, dirs, files, changes in cases:
+                with self.subTest(platform=platform, case=label):
+                    root = self.checkout("%s-%s" % (platform, label), dirs, files)
+                    plan, token = self.approved(root, changes)
+                    self.assertTrue(publish.materialize(plan, token, platform=platform).verified)
+                    again = capture.capture_tree(root)
+                    self.assertEqual((again.tree_digest, len(again.dirs)), (plan.target_digest, self.CAP))
+
+    def test_directories_made_after_the_capture_are_counted(self):
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform):
+                root = self.checkout(platform, ["e0"])
+                plan, token = self.approved(root, {"/new/f": b"x"})
+                for i in range(1, self.CAP):
+                    os.mkdir(os.path.join(root, "e%d" % i))
+                self.assertEqual(outcome(publish.materialize, plan, token, platform=platform),
+                                 ("PublishRefused", "too_many_dirs"))
+                self.assertFalse(os.path.lexists(os.path.join(root, "new")))
 
 
 class CaseRenameTests(unittest.TestCase):

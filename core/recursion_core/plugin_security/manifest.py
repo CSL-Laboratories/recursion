@@ -874,21 +874,21 @@ class ReservedEffects:
     def __post_init__(self) -> None:
         # A frozenset, tuple or list is read in one copy; a set is refused, because reading a set
         # another thread is still changing raises RuntimeError instead of this refusal.
-        if (type(self.hosts) not in (frozenset, tuple, list)
-                or type(self.credential_prefixes) not in (frozenset, tuple, list)):
+        h, c = type(self.hosts), type(self.credential_prefixes)  # by identity: a metaclass can forge ==
+        if not ((h is frozenset or h is tuple or h is list) and (c is frozenset or c is tuple or c is list)):
             raise Refused("plugin_install_config_invalid",
                           "reserved: hosts and credential_prefixes are lists (a frozenset, tuple or list)")
         hosts, prefixes = tuple(self.hosts), tuple(self.credential_prefixes)  # one snapshot each
         for host in hosts:
             if not host_in_normal_form(host):
                 raise Refused("plugin_install_config_invalid",
-                              "reserved host %s is not in normal form (%s)" % (ascii(host)[:SHOWN_VALUE_CHARS],
-                                                                                 _RESERVED_SHAPE))
+                              "reserved host %s is not in normal form (%s)" % ((ascii(host) if type(host) is str
+                              else type(host).__name__)[:SHOWN_VALUE_CHARS], _RESERVED_SHAPE))
         for prefix in prefixes:
             if type(prefix) is not str or not _CRED_PREFIX.fullmatch(prefix):
                 raise Refused("plugin_install_config_invalid",
-                              "reserved credential prefix %s is not in normal form (lower case, as a "
-                              "credential name begins)" % ascii(prefix)[:SHOWN_VALUE_CHARS])
+                              "reserved credential prefix %s is not in normal form (lower case, as a credential name "
+                              "begins)" % (ascii(prefix) if type(prefix) is str else type(prefix).__name__)[:SHOWN_VALUE_CHARS])
         object.__setattr__(self, "hosts", frozenset(hosts))
         object.__setattr__(self, "credential_prefixes", prefixes)
 

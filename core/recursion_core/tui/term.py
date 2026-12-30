@@ -366,7 +366,7 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
             now = rendered_size
             clear = "\x1b[2J" if now != painted[0] else ""  # a new size: no row of the old layout stays
             painted[0] = now
-            write(clear + to_ansi(frame, app.color))
+            write(clear + to_ansi(frame, app.color, width=now[0], height=now[1]))
 
         loop = Loop(app, api, sink=paint, render=render, size=size)
     else:  # the full-screen painter homes the cursor and clears below; inline mode never uses it

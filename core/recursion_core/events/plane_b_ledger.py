@@ -1,20 +1,10 @@
 """Append-only local DSSE log with a FULL-synchronous SQLite index and offline seals."""
 from __future__ import annotations
 
-import base64
-from contextlib import ExitStack, suppress
+import base64, enum, errno, hashlib, importlib, json, os, re, sqlite3, threading, time
+from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass
-import enum
-import errno
-import hashlib
-import importlib
-import json
-import os
 from pathlib import Path
-import re
-import sqlite3
-import threading
-import time
 from typing import Mapping, Sequence
 
 from recursion_core.events.db import sqlite_wal_affected
@@ -41,10 +31,8 @@ _ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
 _SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
 _BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
 _SCHEMA = """
-PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS pb_entry(
-    seq INTEGER PRIMARY KEY CHECK (seq >= 1),
+PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS pb_entry(seq INTEGER PRIMARY KEY CHECK (seq >= 1),
     prev_sha256 BLOB NOT NULL CHECK (length(prev_sha256) = 32),
     entry_sha256 BLOB NOT NULL UNIQUE CHECK (length(entry_sha256) = 32),
     dsse_envelope BLOB NOT NULL CHECK (length(dsse_envelope) <= 262144),
@@ -53,14 +41,12 @@ CREATE TABLE IF NOT EXISTS pb_entry(
     principal_b TEXT NOT NULL CHECK (principal_b GLOB 'agent:*' OR principal_b GLOB 'host:*'),
     created_ms INTEGER NOT NULL, CHECK (principal_a <> principal_b)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS pb_seal(
-    seal_seq INTEGER PRIMARY KEY CHECK (seal_seq >= 1),
+CREATE TABLE IF NOT EXISTS pb_seal(seal_seq INTEGER PRIMARY KEY CHECK (seal_seq >= 1),
     first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL CHECK (last_seq >= first_seq),
     line_count INTEGER NOT NULL CHECK (line_count = last_seq - first_seq + 1),
     lines_sha256 BLOB NOT NULL CHECK (length(lines_sha256) = 32),
     scai_envelope BLOB NOT NULL, bundle_v03 BLOB NOT NULL
-) STRICT;
-"""
+) STRICT;"""
 
 
 class PlaneBError(RuntimeError):
@@ -100,20 +86,16 @@ class TaintLatch:
         self.check_writable()
 
     def __exit__(self, kind, err, tb):
-        if isinstance(err, (OSError, sqlite3.Error)):
-            _check_io(err, self)
-
-
-def _check_io(err: OSError | sqlite3.Error, latch: TaintLatch) -> None:
-    if isinstance(err, sqlite3.Error):
-        code = getattr(err, "sqlite_errorcode", None)
-        terminal = (type(code) is int and (code & 0xFF) in _SQLITE_TAINT_CODES
-                    or any(p in str(err).lower() for p in ("database or disk is full", "disk i/o error")))
-    else:
-        terminal = err.errno in TAINT_ERRNOS or getattr(err, "winerror", None) in TAINT_WINERRORS
-    if terminal:
-        latch.taint(err)
-        raise PlaneBError(E_DIO_TAINTED_EIO) from err
+        terminal = False
+        if isinstance(err, sqlite3.Error):
+            code = getattr(err, "sqlite_errorcode", None)
+            terminal = (type(code) is int and (code & 0xFF) in _SQLITE_TAINT_CODES
+                        or any(p in str(err).lower() for p in ("database or disk is full", "disk i/o error")))
+        elif isinstance(err, OSError):
+            terminal = err.errno in TAINT_ERRNOS or getattr(err, "winerror", None) in TAINT_WINERRORS
+        if terminal:
+            self.taint(err)
+            raise PlaneBError(E_DIO_TAINTED_EIO) from err
 
 
 def fsync_or_taint(fd: int, *, latch: TaintLatch) -> None:
@@ -127,10 +109,9 @@ def dsse_pae(payload_type: str | bytes, body: bytes) -> bytes:
 
 
 def generate_ed25519_keypair() -> tuple[object, str]:
-    cls, serialization = signing.signing_backend()
+    cls, _ = signing.signing_backend()
     private = cls.generate()
-    raw = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return private, raw.hex()
+    return private, private.public_key().public_bytes_raw().hex()
 
 
 def _b64(raw):
@@ -232,8 +213,7 @@ def _statement(target):
 
 def _bundle(envelope, key_registry):
     hint = "+".join(signing.key_id(key_registry[s["keyid"]]) for s in envelope["signatures"])
-    material = {"publicKey": {"hint": hint}, "tlogEntries": [],
-                "timestampVerificationData": {"rfc3161Timestamps": []}}
+    material = {"publicKey": {"hint": hint}, "tlogEntries": [], "timestampVerificationData": {"rfc3161Timestamps": []}}
     return {"mediaType": SIGSTORE_BUNDLE_MEDIA_TYPE, "verificationMaterial": material, "dsseEnvelope": envelope}
 
 
@@ -245,7 +225,7 @@ def _unique_object(pairs):
 
 
 def _pinned_keys(path, registry):
-    """Local root format: {"keys": {principal: Ed25519 hex or signing.key_id}}."""
+    # Local root format: {"keys": {principal: Ed25519 hex or signing.key_id}}.
     root = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
     if not isinstance(root, dict) or root.keys() != {"keys"} or not isinstance(root["keys"], dict):
         raise ValueError("invalid root")
@@ -313,15 +293,13 @@ def _offline_checker(module, path, pinned):
 
 def _offline_verdict(bundles, trusted_root_path, key_registry):
     try:
-        path = Path(trusted_root_path) if trusted_root_path is not None else None
-        if not bundles or path is None or not path.is_file():
+        if not bundles or trusted_root_path is None or not (path := Path(trusted_root_path)).is_file():
             return "UNVERIFIED"
         pinned = _pinned_keys(path, key_registry)
         if (check := _offline_checker(importlib.import_module("sigstore"), path, pinned)) is None:
             return "UNVERIFIED"
         for bundle in bundles:
-            envelope = bundle["dsseEnvelope"]
-            verify_dsse_threshold(envelope, pinned)
+            verify_dsse_threshold(envelope := bundle["dsseEnvelope"], pinned)
             if bundle != _bundle(envelope, pinned) or check(bundle) is not True:
                 return "UNVERIFIED"
         return "VERIFIED"
@@ -331,7 +309,7 @@ def _offline_verdict(bundles, trusted_root_path, key_registry):
         return "UNVERIFIED"
 
 
-class PlaneBLedger:
+class PlaneBLedger(AbstractContextManager):
     """Serialize writers through SQLite. Refuse an unmatched log/index after a torn commit."""
 
     def __init__(self, ledger_dir: Path, key_registry: Mapping[str, str], *, latch: TaintLatch | None = None):
@@ -367,7 +345,8 @@ class PlaneBLedger:
                     for operation, suffix in (("UPDATE", "upd"), ("DELETE", "del")):
                         conn.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{suffix} BEFORE {operation} ON {table} "
                                      "BEGIN SELECT RAISE(ABORT, 'E_PLANE_B_IMMUTABLE'); END")
-                self._begin_write(force_audit=True)
+                checkpoint = self._begin_write(force_audit=True)
+            self._publish(checkpoint)
         except BaseException:
             self._conn.close()
             raise
@@ -375,27 +354,28 @@ class PlaneBLedger:
     def _stat_size(self):
         with suppress(FileNotFoundError):
             return self.log_path.stat().st_size
-        return None
 
     def _length(self):
         return 0 if (size := self._stat_size()) is None else size
 
-    def _begin_write(self, *, force_audit=False, bundles=None):
-        # Reserve the writer slot before sampling either the index or the JSONL length.
-        self._conn.execute("BEGIN IMMEDIATE")
-        if (actual := self._length()) != self._size or force_audit:
-            return self._audit(bundles, expected_size=actual)
+    def _publish(self, checkpoint):
+        # Rows are immutable SQLite tuples. Publish only after commit under the writer lock.
+        self._entry, self._seal, self._size, self._batch_hash = checkpoint
+        self._last_seq, self._prev_digest = (self._entry[0], self._entry[2]) if self._entry else (0, _ZERO)
+        self._seal_count, self._first_unsealed = (self._seal[0], self._seal[2] + 1) if self._seal else (0, 1)
 
-    def _append(self, line):
+    def _append(self, line, expected_size=None):
+        expected_size = self._size if expected_size is None else expected_size
         with self._latch, ExitStack() as files:
-            size = self._stat_size()
-            if (0 if size is None else size) != self._size:
+            if ((size := self._stat_size()) or 0) != expected_size:
                 raise _broken("log length changed, reopen and verify")
             flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)
             if fresh := size is None:
                 flags |= os.O_CREAT | os.O_EXCL
             fd = os.open(self.log_path, flags, 0o600)
             files.callback(os.close, fd)
+            if os.fstat(fd).st_size != expected_size:
+                raise _broken("log length changed during open")
             remaining = memoryview(line)
             while remaining:
                 if not (written := os.write(fd, remaining)):
@@ -426,50 +406,71 @@ class PlaneBLedger:
             raise ValueError("invalid created_ms")
         with self._lock:
             with self._latch, self._conn as conn:
-                self._begin_write()
-                head = conn.execute("SELECT seq, entry_sha256 FROM pb_entry ORDER BY seq DESC LIMIT 1").fetchone()
-                seq, prev = (head[0] + 1, head[1]) if head else (1, _ZERO)
+                entry, seal, size, batch = self._begin_write()
+                seq, prev = (entry[0] + 1, entry[2]) if entry else (1, _ZERO)
                 line = _encode(dict(kind="entry", seq=seq, prev_sha256=prev.hex(), created_ms=ts, dsse=envelope)) + b"\n"
                 digest = hashlib.sha256(line).digest()
-                self._append(line)
-                conn.execute("INSERT INTO pb_entry VALUES (?,?,?,?,?,?,?,?)",
-                             (seq, prev, digest, encoded, IN_TOTO_PAYLOAD_TYPE, a, b, ts))
-            self._size += len(line)
+                batch.update(line)
+                self._append(line, size)
+                entry = (seq, prev, digest, encoded, IN_TOTO_PAYLOAD_TYPE, a, b, ts)
+                conn.execute("INSERT INTO pb_entry VALUES (?,?,?,?,?,?,?,?)", entry)
+            self._publish((entry, seal, size + len(line), batch))
             return LedgerEntry(seq, prev, digest, ts)
 
     def close_batch_seal(self, signers: Sequence[tuple[str, object]]) -> LedgerSeal:
         with self._lock:
             with self._latch, self._conn as conn:
-                last, count, first, digest = self._begin_write(force_audit=True)
-                if last < first:
+                entry, seal, size, batch = self._begin_write(force_audit=True)
+                seq, first = (seal[0] + 1, seal[2] + 1) if seal else (1, 1)
+                if not entry or (last := entry[0]) < first:
                     raise PlaneBError(E_PLANE_B_SEQ, "no unsealed entries")
-                target = _target(first, last, digest)
+                target = _target(first, last, digest := batch.digest())
                 envelope = sign_dsse_envelope(IN_TOTO_PAYLOAD_TYPE, _statement(target), signers)
                 verify_dsse_threshold(envelope, self._keys)
-                bundle, seq = _bundle(envelope, self._keys), count + 1
+                bundle = _bundle(envelope, self._keys)
                 line = _encode(dict(kind="seal", seal_seq=seq, bundle_v03=bundle, **target)) + b"\n"
-                self._append(line)
-                conn.execute("INSERT INTO pb_seal VALUES (?,?,?,?,?,?,?)",
-                             (seq, first, last, target["line_count"], digest, _encode(envelope), _encode(bundle)))
-            self._size += len(line)
+                self._append(line, size)
+                seal = (seq, first, last, target["line_count"], digest, _encode(envelope), _encode(bundle))
+                conn.execute("INSERT INTO pb_seal VALUES (?,?,?,?,?,?,?)", seal)
+            self._publish((entry, seal, size + len(line), hashlib.sha256()))
             return LedgerSeal(seq, first, last, target["line_count"], digest, bundle)
 
-    def _lines(self):
+    def _lines(self, offset):
         with suppress(FileNotFoundError), self.log_path.open("rb") as stream:
+            stream.seek(offset)
             yield from stream
 
-    def _audit(self, bundles=None, *, expected_size):
-        entries = self._conn.execute("SELECT * FROM pb_entry ORDER BY seq")
-        seals = self._conn.execute("SELECT * FROM pb_seal ORDER BY seal_seq")
-        last = count = size = 0
-        first, prev, batch = 1, _ZERO, hashlib.sha256()
+    def _begin_write(self, *, force_audit=False, bundles=None):
+        # Reserve the writer slot before sampling either the index or the JSONL length.
+        self._conn.execute("BEGIN IMMEDIATE")
+        expected_size = self._length()
+        if force_audit or expected_size < self._size:
+            entry = seal = None
+            last = count = size = 0
+            first, prev, batch = 1, _ZERO, hashlib.sha256()
+            entries = self._conn.execute("SELECT * FROM pb_entry ORDER BY seq")
+            seals = self._conn.execute("SELECT * FROM pb_seal ORDER BY seal_seq")
+        else:
+            entry, seal, size, batch = self._entry, self._seal, self._size, self._batch_hash.copy()
+            last, count, first, prev = self._last_seq, self._seal_count, self._first_unsealed, self._prev_digest
+            if size == expected_size:
+                # A peer's entire append may have been cut back to our exact checkpoint.
+                if self._conn.execute("SELECT EXISTS(SELECT 1 FROM pb_entry WHERE seq > ?) "
+                                      "OR EXISTS(SELECT 1 FROM pb_seal WHERE seal_seq > ?)", (last, count)).fetchone()[0]:
+                    raise _broken("index ahead of log")
+                return entry, seal, size, batch
+            # Consume the full checkpoint rows before replaying only the new suffix.
+            entries = self._conn.execute("SELECT * FROM pb_entry WHERE seq >= ? ORDER BY seq", (last,))
+            seals = self._conn.execute("SELECT * FROM pb_seal WHERE seal_seq >= ? ORDER BY seal_seq", (count,))
+            if (entry and next(entries, None) != entry) or (seal and next(seals, None) != seal):
+                raise _broken("checkpoint index row changed")
         gap = damaged = invalid_signature = False
         try:
-            for raw in self._lines():
+            for raw in self._lines(size):
                 size += len(raw)
                 row = json.loads(raw, object_pairs_hook=_unique_object)
                 if row["kind"] == "entry":
-                    if row.keys() != _ENTRY_KEYS or (indexed := next(entries, None)) is None:
+                    if row.keys() != _ENTRY_KEYS or (entry := next(entries, None)) is None:
                         raise _broken("unexpected entry keys or missing index row")
                     if type(seq := row["seq"]) is not int or seq <= last:
                         raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
@@ -478,8 +479,8 @@ class PlaneBLedger:
                     damaged |= row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw
                     try:
                         a, b, _ = verify_dsse_threshold(row["dsse"], self._keys)
-                        damaged |= indexed != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE,
-                                               a, b, row["created_ms"])
+                        damaged |= entry != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE,
+                                             a, b, row["created_ms"])
                     except _EnvelopeShapeError:
                         raise
                     except PlaneBError:
@@ -489,7 +490,7 @@ class PlaneBLedger:
                     batch.update(raw)
                     last, prev = seq, digest
                 elif row["kind"] == "seal":
-                    if row.keys() != _SEAL_KEYS or (indexed := next(seals, None)) is None:
+                    if row.keys() != _SEAL_KEYS or (seal := next(seals, None)) is None:
                         raise _broken("unexpected seal keys or missing index row")
                     count += 1
                     target = _target(first, last, batch.digest())
@@ -499,8 +500,8 @@ class PlaneBLedger:
                     _, _, body = verify_dsse_threshold(envelope, self._keys)
                     expected = dict(kind="seal", seal_seq=count, bundle_v03=_bundle(envelope, self._keys), **target)
                     if (gap or damaged or first > last or body != _statement(target) or raw != _encode(expected) + b"\n"
-                            or indexed != (count, first, last, target["line_count"], batch.digest(),
-                                           _encode(envelope), _encode(bundle))):
+                            or seal != (count, first, last, target["line_count"], batch.digest(),
+                                        _encode(envelope), _encode(bundle))):
                         raise _broken("sealed range or signed digest changed")
                     if invalid_signature:
                         raise PlaneBError(E_PLANE_B_THRESHOLD)
@@ -509,7 +510,7 @@ class PlaneBLedger:
                     first, batch = last + 1, hashlib.sha256()
                 else:
                     raise _broken("unknown record")
-        except (KeyError, TypeError, ValueError) as err:
+        except (KeyError, TypeError, ValueError, RecursionError) as err:
             raise _broken("malformed record") from err
         if gap:
             raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
@@ -520,23 +521,22 @@ class PlaneBLedger:
         if (damaged or next(entries, None) or next(seals, None) or size < self._size
                 or size != expected_size or size != self._length()):
             raise _broken("length, chain or index mismatch")
-        self._size = size
-        return last, count, first, batch.digest()
+        return entry, seal, size, batch
 
     def verify_ledger(self, *, trusted_root_path: Path | None = None) -> LedgerVerificationReport:
         bundles = []
         # Reserve the writer slot without consulting the write latch during recovery.
-        with self._lock, self._conn:
-            entries, seals, first, _ = self._begin_write(force_audit=True, bundles=bundles)
+        with self._lock:
+            with self._conn:
+                checkpoint = self._begin_write(force_audit=True, bundles=bundles)
+            self._publish(checkpoint)
+            entries, seals, first = self._last_seq, self._seal_count, self._first_unsealed
         verdict = _offline_verdict(bundles, trusted_root_path, self._keys) if first > entries else "UNVERIFIED"
         return LedgerVerificationReport(entries, seals, verdict)
 
     def close(self):
         with self._lock:
             self._conn.close()
-
-    def __enter__(self):
-        return self
 
     def __exit__(self, *exc):
         self.close()

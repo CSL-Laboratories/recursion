@@ -137,7 +137,7 @@ def check_flag(value: object) -> bool:
 def _ids(values: object) -> frozenset:
     if not ((t := type(values)) is set or t is frozenset or t is tuple or t is list) or len(values) > MAX_LANES:
         raise ValueError("expected a bounded collection of identifiers")
-    return frozenset(validate_id(x) for x in tuple(values))
+    return frozenset(validate_id(x) for x in tuple(values.copy() if t is set else values))  # a live set may change
 
 
 def _caps(values: object) -> frozenset:

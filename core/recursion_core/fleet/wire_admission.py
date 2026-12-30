@@ -143,8 +143,7 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
     public = base64.urlsafe_b64encode(key.public_key().public_bytes_raw()).decode().rstrip("=")
     proposer = dict(principal_id="agent:wire", principal_kind="agent", key_alg="ed25519", pubkey_b64u=public)
     cid = str(int.from_bytes(os.urandom(8), "big"))
-    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None,
-                tool=action, cwd=None, input=params)
+    call = dict(kind="engine_tool", engine=adapter_name, run_id=cid, session_id=None, tool=action, cwd=None, input=params)
     digest = effect_card.bound_call_digest("engine_tool", call)
     card = dict(schema=EFFECT_CARD_SCHEMA, canon=effect_card.CANON_PROFILE, proposer=proposer, card_id=cid,
                 issued_at_ms=time.time_ns() // 1_000_000 if issued_at_ms is None else issued_at_ms,
@@ -163,9 +162,8 @@ def build_permission_effect_card(params, *, adapter_name="acp", action="tool.req
 
 def record_wire_telemetry(plane, table="pa_event", **fields):
     from recursion_core.events import split_plane
-    if isinstance(plane, split_plane.PlaneAWriteHandle):
-        return plane.record(table, **fields)
-    return plane.record_telemetry(table, **fields)
+    record = plane.record if isinstance(plane, split_plane.PlaneAWriteHandle) else plane.record_telemetry
+    return record(table, **fields)
 
 
 def prepare_wire_spawn(argv, *, slot: SpawnSlot, lpac_slot=None, pass_fds=()):
@@ -252,12 +250,10 @@ class AnchoredBinary:
     def verify_unchanged(self):
         try:
             current = os.fstat(self._file.fileno())
-            if (not os.path.samestat(self._identity, current)
-                    or not os.path.samestat(os.lstat(self.path), current)):
-                raise WireAdmissionError(E_WIRE_FINGERPRINT, "binary changed")
             # A read-only sharing mode excludes other writers for the lifetime
             # of the Windows handle. Unlocked descriptors also need a content check.
-            if self.fd is None or self.digest == self._hash():
+            if (os.path.samestat(self._identity, current) and os.path.samestat(os.lstat(self.path), current)
+                    and (self.fd is None or self.digest == self._hash())):
                 return
         except (OSError, ValueError) as exc:
             raise WireAdmissionError(E_WIRE_FINGERPRINT) from exc
@@ -295,8 +291,7 @@ def verify_override_approval(override_card, approval, *, expected_action: str, e
             return value.canonical
         return cards.jcs_bytes(value) if isinstance(value, dict) else value
 
-    if (not trusted_proposers or not trusted_approvers
-            or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate))):
+    if not trusted_proposers or not trusted_approvers or not isinstance(replay_ledger, (Path, cards.ApprovalReplayGate)):
         raise ValueError("pinned authorities and replay ledger required")
     now = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     card = cards.verify(raw(override_card), trusted_proposers=trusted_proposers)
@@ -386,8 +381,7 @@ def admit_wire_frame(raw_frame: bytes, *, max_bytes: int = MAX_FRAME_BYTES) -> d
 
 def _is_number(value: object) -> bool:
     # Identity, not membership: a metaclass __eq__ can equal any type.
-    t = type(value)
-    return t is int or t is float
+    return type(value) is int or type(value) is float
 
 
 def _savi_pass(record, alpha):
@@ -424,8 +418,7 @@ def check_crossover(agent_count: int, *, savi_record: Mapping | None = None, alp
 
 def blocking_idle_wait(wake_event: threading.Event, timeout: float | None = None) -> tuple[bool, int]:
     # A finite negative timeout polls once. The float bounds refuse NaN, -inf and an int no float can hold.
-    if timeout is not None and not (
-            _is_number(timeout) and -sys.float_info.max <= timeout <= threading.TIMEOUT_MAX):
+    if timeout is not None and not (_is_number(timeout) and -sys.float_info.max <= timeout <= threading.TIMEOUT_MAX):
         raise WireAdmissionError(E_WIRE_BACKPRESSURE, "invalid timeout")
     return wake_event.wait(timeout), 0
 
@@ -515,8 +508,7 @@ class FleetAdmissionController:
             cap = self._t_max if t_max is None else t_max
             with self._state_lock:
                 cur_queued, cur_inflight = len(self._queue), len(self._active)
-            if (type(cap) is not int or not 1 <= cap <= self._t_max
-                    or cur_queued >= self._q_max or cur_inflight >= cap):
+            if type(cap) is not int or not 1 <= cap <= self._t_max or cur_queued >= self._q_max or cur_inflight >= cap:
                 raise WireAdmissionError(E_WIRE_BACKPRESSURE)
             limit = min(cap, self._cwnd(cwnd_sum))
             if self.queued >= self._q_max or cur_inflight >= limit:

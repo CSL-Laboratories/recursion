@@ -30,10 +30,12 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import re
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, Callable, Protocol, runtime_checkable
 
 MAX_PORT_FRAME_BYTES = 1 << 20
@@ -45,6 +47,9 @@ GENESIS = '0' * 64
 NAME_MAX = 256
 _MASK64 = (1 << 64) - 1
 _ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
+# A whole JSON string (an unterminated one runs to the end), or one bracket outside every string.
+_JSON_BRACKET = re.compile(r'"[^"\\]*+(?:\\.[^"\\]*+)*+"?|([\[\]{}])', re.DOTALL)
+_JSON_STEP = {'': 0, '[': 1, '{': 1, ']': -1, '}': -1}  # by the bracket matched; a string matches none
 
 
 class PortError(RuntimeError):
@@ -71,25 +76,20 @@ class SimulatedCrash(PortError):
     """A crash injected by ``FaultInjectingDurablePort``, before or after the inner write."""
 
 
+def _item_steps(items):  # the same scan for a value that is not a str, item by item
+    quoted = escaped = False
+    for item in items:
+        if not quoted and item != '"':
+            yield 1 if item in '[{' else -(item in ']}')
+        quoted ^= item == '"' and not escaped
+        escaped = quoted and item == '\\' and not escaped
+
+
 def _bounded_json(text: str) -> Any:
     """Reject nesting beyond 100 containers before invoking the JSON decoder."""
-    depth, quoted, escaped = 0, False, False
-    for char in text:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
-        elif char in '[{':
-            depth += 1
-            if depth > 100:
-                raise PortError('JSON nesting exceeds 100 containers')
-        elif char in ']}':
-            depth -= 1
+    if not (is_text := isinstance(text, str)) or text.count('[') + text.count('{') > 100:  # fewer cannot nest deeper
+        if 101 in accumulate(map(_JSON_STEP.get, _JSON_BRACKET.findall(text)) if is_text else _item_steps(text)):
+            raise PortError('JSON nesting exceeds 100 containers')
     try:
         return json.loads(text)
     except (ValueError, RecursionError) as exc:

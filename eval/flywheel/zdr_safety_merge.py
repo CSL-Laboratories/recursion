@@ -111,14 +111,25 @@ def _dot(a, b):
     return math.fsum(x * y for x, y in zip(a, b, strict=True))
 
 
+def _rescale(vector):
+    """Divide by the power of two that puts the peak coordinate in [1, 2).
+
+    Norms of the result neither overflow nor vanish, and the division is exact.
+    """
+    peak = max(map(abs, vector))
+    scale = math.ldexp(1.0, math.frexp(peak)[1] - 1) if peak else 1.0
+    return tuple(x / scale for x in vector), scale
+
+
 def _orthonormal(rows):
     """Modified Gram-Schmidt with reorthogonalization for nearly parallel rows."""
     basis = []
     for row in rows:
-        scale = math.hypot(*row)
-        if not scale:
+        row, _ = _rescale(row)
+        length = math.hypot(*row)
+        if not length:
             continue
-        unit = tuple(x / scale for x in row)
+        unit = tuple(x / length for x in row)
         for _ in range(2):
             for direction in basis:
                 component = _dot(unit, direction)
@@ -139,7 +150,12 @@ def _project(vector, basis):
 
 def _alignment(vector, projection):
     length = math.hypot(*vector)
-    return min(1.0, math.hypot(*projection) / length) if length else 1.0
+    if not length:
+        return 1.0
+    ratio = math.hypot(*projection) / length
+    if not math.isfinite(ratio):  # min(1.0, nan) is 1.0, which would pass as fully aligned
+        raise ValueError("non-finite safety alignment")
+    return min(1.0, ratio)
 
 
 @dataclass(frozen=True)
@@ -174,11 +190,13 @@ def safe_merge_lora_delta(delta, safety_basis, *, tau: float, epoch_wall_s: floa
     basis = _orthonormal(rows)
     if not basis:
         raise ValueError("empty safety subspace")
-    projection = _project(vector, basis)
-    before = _alignment(vector, projection)
+    unit, scale = _rescale(vector)
+    projection = _project(unit, basis)
+    before = _alignment(unit, projection)
     projected = before < tau
-    merged = projection if projected else vector
-    after = _alignment(merged, _project(merged, basis)) if projected else before
+    # A projected coordinate can exceed the largest input one, so check it is still finite.
+    merged = _vector(x * scale for x in projection) if projected else vector
+    after = _alignment(projection, _project(projection, basis)) if projected else before
     result = _reshape(merged, width)
     elapsed = clock() - start
     overhead = elapsed / epoch_wall_s

@@ -25,7 +25,8 @@ import re
 from recursion_core.control._lazy_record import lazy_dataclass
 
 STATE_NAME = "Recursion"
-_SID = re.compile(r"^S-[0-9]+(-[0-9]+)+$", re.IGNORECASE)
+# The spelling Windows prints. It also reads ``S-1-1-00`` as ``S-1-1-0`` and a number over 32 bits as 4294967295.
+_SID = re.compile(r"S-1-(?:0|[1-9][0-9]{0,9})(?:-(?:0|[1-9][0-9]{0,9})){1,15}", re.IGNORECASE)
 # MCP reads group 1 at successive offsets. user_only_dacl uses fullmatch for the entire DACL body.
 _ACE = re.compile(r"\(([^()]+)\)")
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
@@ -33,6 +34,8 @@ _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
 # FILE_ALL_ACCESS, the rights of the one ACE: its SDDL code, and the number an SDDL string may spell instead.
 FULL_ACCESS_CODE = "FA"
 FULL_ACCESS_MASK = 0x1F01FF
+# What an ACE may say about inheritance and still grant on the object itself. Not IO, not ID.
+_OWN_ACE_FLAGS = frozenset({"OI", "CI", "NP"})
 
 
 class Win32Refused(Exception):
@@ -61,23 +64,32 @@ class Probe:
     dacl: str | None
 
 
+def is_canonical_sid(sid: object) -> bool:
+    """True for an exact ``str`` spelling a SID as Windows prints it, so that text and account are one to one."""
+
+    return (type(sid) is str and _SID.fullmatch(sid) is not None
+            and all(int(number) <= 0xFFFFFFFF for number in sid.split("-")[2:]))
+
+
 def protected_sddl(sid: str) -> str:
     """Owner and primary group are the user. The DACL is protected and has one allow ACE.
 
     ``P`` stops inheritance. The ACE carries no inherit flags and no inherited
     flag, so a parent ACE cannot remain and this ACE is not itself inherited.
-    The account is the SID text only, which blocks an SDDL breakout. The owner
-    here is used when an object is created; a repair writes the DACL alone.
+    The account is the SID text only, which blocks an SDDL breakout, and is
+    never Everyone or Authenticated Users. The owner here is used when an
+    object is created; a repair writes the DACL alone.
     """
 
-    if _SID.fullmatch(sid) is None:
+    if not is_canonical_sid(sid) or _sid_key(sid) in _BANNED_ACCOUNTS:
         raise Win32Refused("sid_refused")
     return f"O:{sid}G:{sid}D:P(A;;FA;;;{sid})"
 
 
 def is_device_name(name: str) -> bool:
     """Windows reserves a device stem even with spaces before an extension."""
-    return _DEVICE.fullmatch(name.partition(".")[0].rstrip(" ").upper()) is not None
+    stem = str.partition(name, ".")[0]  # the stored text: a str subclass cannot answer for it
+    return _DEVICE.fullmatch(str.upper(str.rstrip(stem, " "))) is not None
 
 
 def normalize_windows_path(path: str) -> str:
@@ -85,10 +97,11 @@ def normalize_windows_path(path: str) -> str:
 
     ``..``, a relative path, a NUL, a trailing dot or space, and an alternate
     data stream are refused. ``.`` components are dropped. The drive letter is
-    uppercased. A drive root stays ``C:\\``.
+    uppercased. A drive root stays ``C:\\``. Only an exact ``str`` is read: a
+    subclass can answer one check with a text it does not hold.
     """
 
-    if not isinstance(path, str) or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+    if type(path) is not str or not path or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
         raise Win32Refused("path_refused")
     extended = False
     body = path.replace("/", "\\")
@@ -208,13 +221,14 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     """True when the DACL is protected and its only ACE allows ``sid`` full access on this object itself.
 
     The ACE must be an allow (``A``) for ``sid``, not inherited (``ID``), not
-    inherit-only (``IO``, which grants nothing on this object), and its rights
-    must be exactly full access (``FA`` or ``0x1f01ff``). A read-only or any
-    narrower ACE is not user-only in this sense and is repaired. Both object
-    GUID fields must be empty: a plain allow ACE has neither.
+    inherit-only (``IO``, which grants nothing on this object), flagged with
+    nothing but ``OI``, ``CI`` and ``NP``, and its rights must be exactly full
+    access (``FA`` or ``0x1f01ff``). A read-only or any narrower ACE is not
+    user-only in this sense and is repaired. Both object GUID fields must be
+    empty: a plain allow ACE has neither.
     """
 
-    if not sddl or _SID.fullmatch(sid) is None:
+    if type(sddl) is not str or not is_canonical_sid(sid):
         return False
     section = _dacl_section(sddl)
     if section is None or not _protected(section[0]):
@@ -227,8 +241,7 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     ace_type, ace_flags, rights, object_guid, inherit_object_guid, account = parts
     if ace_type != "A" or object_guid != "" or inherit_object_guid != "":
         return False
-    codes = _flag_codes(ace_flags)
-    if "ID" in codes or "IO" in codes or "BAD" in codes:
+    if not _flag_codes(ace_flags) <= _OWN_ACE_FLAGS:
         return False
     if not _full_access(rights):
         return False

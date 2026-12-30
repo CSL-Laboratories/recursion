@@ -54,6 +54,8 @@ __all__ = ["DEFAULT_TIMEOUT_S", "FRAME_LIMIT", "ResidentAPI", "socket_epoch"]
 FRAME_LIMIT = MAX_FRAME_BYTES
 # The only errors a reconnect may follow, and then only before any byte of the request was written.
 RECONNECT_ERRNOS = frozenset({errno.EPIPE, errno.ECONNRESET})
+# The longest wait a socket takes, in seconds: poll() counts milliseconds in a C int.
+TIMEOUT_MAX_S = 2_000_000.0
 
 
 def socket_epoch(path: str):
@@ -85,6 +87,13 @@ def _unavailable(delivered, detail: str) -> dict:
     return {"code": UNAVAILABLE, "delivered": delivered, "detail": detail}
 
 
+def _close_quietly(sock) -> None:
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 class ResidentAPI:
     """``SocketAPI``'s ``call`` over one connection kept open; a context manager, and ``close()``.
 
@@ -92,11 +101,15 @@ class ResidentAPI:
     ``peer_uid_check(sock)`` returns the peer's credentials, anything with an int ``uid`` (default:
     ``peercred.get_peer_cred``); the uid must equal ``expected_uid`` (default: ``os.geteuid()``).
     ``epoch_of(path)`` returns the daemon's identity for that socket, or None (default: ``socket_epoch``).
+    ``timeout_s`` is a number of seconds above 0 and at most ``TIMEOUT_MAX_S``; anything else is a ValueError here,
+    where it would otherwise leave ``call`` untyped, from the socket.
     """
 
     def __init__(self, path: str | None = None, *, timeout_s: float = DEFAULT_TIMEOUT_S,
                  peer_uid_check=get_peer_cred, expected_uid: int | None = None, connect=connect_unix,
                  epoch_of=socket_epoch) -> None:
+        if (type(timeout_s) is not int and type(timeout_s) is not float) or not 0 < timeout_s <= TIMEOUT_MAX_S:
+            raise ValueError("timeout_s must be a positive number of seconds")
         self._unavailable = "platform_unsupported"
         try:
             self.path = path if path is not None else socket_path()
@@ -122,12 +135,18 @@ class ResidentAPI:
             return _unavailable(False, self._unavailable)
         if params is not None and not isinstance(params, Mapping):
             return _unavailable(False, "not_sent:params_not_object")
+        try:
+            # Read before the lock (a mapping's own code may use this client), and by its items, never its truth
+            # value: one that only says it is empty would be sent as {}.
+            body = {} if params is None else dict(params)
+        except Exception:  # noqa: BLE001 - params that cannot be read were not sent
+            return _unavailable(False, "not_sent:params_not_object")
         with self._lock:
             if self._is_aborted():
                 self._drop()
                 return _unavailable(False, "client_closed")
             request_id = self._next_id + 1
-            message = {"op": "control", "method": method, "params": dict(params or {}), "id": request_id}
+            message = {"op": "control", "method": method, "params": body, "id": request_id}
             try:
                 frame = encode_frame(message, max_bytes=FRAME_LIMIT)
             except FrameError as err:
@@ -137,6 +156,11 @@ class ResidentAPI:
             self._next_id = request_id
             try:
                 return self._exchange(frame, request_id)
+            except BaseException:
+                # Cut short (Ctrl-C) with a frame half written or a reply unread: the next request would be read by
+                # the daemon as the rest of this one.
+                self._drop()
+                raise
             finally:
                 if self._is_aborted():
                     self._drop()
@@ -214,7 +238,7 @@ class ResidentAPI:
             if reply.get("ok") is False and isinstance(error, dict) and error.get("code") == "bad_frame":
                 return self._result(reply)
             return _unavailable("unknown", "request:FrameError")
-        if isinstance(reply["id"], bool) or reply["id"] != request_id:
+        if type(reply["id"]) is not int or reply["id"] != request_id:  # exactly an int: 1.0 and True equal 1
             self._drop()  # an answer to another request: the stream cannot be trusted any more
             return _unavailable("unknown", "request:FrameError")
         return self._result(reply)
@@ -250,7 +274,7 @@ class ResidentAPI:
             sock = self._connect(self.path, timeout_s=self._timeout_s)
         except PlatformNotSupported:
             return _unavailable(False, "platform_unsupported")
-        except (OSError, TransportRefused) as err:
+        except (OSError, ValueError, TransportRefused) as err:  # ValueError: a path no socket address can carry
             return _unavailable(False, f"connect:{type(err).__name__}")
         try:
             self._check_peer(sock)
@@ -261,10 +285,10 @@ class ResidentAPI:
             if before is None or epoch is None or before != epoch:
                 raise PeerRefused("the socket's identity cannot be read: no daemon epoch to hold the connection to")
         except PeerRefused as err:
-            sock.close()
+            _close_quietly(sock)
             return _unavailable(False, f"connect:{type(err).__name__}")
         except BaseException:
-            sock.close()
+            _close_quietly(sock)
             raise
         aborted = False
         with self._state_lock:
@@ -273,7 +297,7 @@ class ResidentAPI:
             else:
                 self._sock = sock
         if aborted:
-            sock.close()
+            _close_quietly(sock)
             return _unavailable(False, "client_closed")
         self._epoch = epoch
         self.connections += 1
@@ -327,10 +351,7 @@ class ResidentAPI:
             sock, self._sock = self._sock, None
         self._epoch = None
         if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            _close_quietly(sock)
 
     # -- lifetime --------------------------------------------------------------------------------
     def abort(self) -> None:

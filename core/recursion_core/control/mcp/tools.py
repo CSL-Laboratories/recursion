@@ -105,7 +105,8 @@ def _require_supported(schema: Any, where: str) -> None:
     if not (schema.keys() <= _SUPPORTED):
         unknown = set(schema) - _SUPPORTED
         raise SchemaUnsupported(f"{where}: unsupported keyword(s) {sorted(unknown)}")
-    if schema.get("type") not in _TYPES:
+    kind = schema.get("type")
+    if not isinstance(kind, str) or kind not in _TYPES:  # a list or an object is unhashable
         raise SchemaUnsupported(f"{where}: type must be one of {sorted(_TYPES)}")
     if "additionalProperties" in schema and schema["additionalProperties"] is not False:
         raise SchemaUnsupported(f"{where}: additionalProperties may only be false")

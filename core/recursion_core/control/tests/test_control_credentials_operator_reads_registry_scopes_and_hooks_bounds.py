@@ -16,6 +16,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import tracemalloc
@@ -64,22 +65,12 @@ class Twin(str):
         return self
 
 
-# -- the credential store ---------------------------------------------------------------------------------------
-class Reader:
-    """A file object that notes how much each ``read`` asked for."""
-
-    def __init__(self, handle, asked: list) -> None:
-        self.handle, self.asked = handle, asked
-
-    def __enter__(self) -> Reader:
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.handle.close()
+class Reader(io.FileIO):
+    """A file that notes how much each ``read`` asked for."""
 
     def read(self, size: int = -1) -> bytes:
         self.asked.append(size)
-        return self.handle.read(size)
+        return super().read(size)
 
 
 class PosixOS:
@@ -90,7 +81,7 @@ class PosixOS:
 
     def __init__(self) -> None:
         self.held: set[int] = set()
-        self.asked: list[int] = []
+        self.asked = Reader.asked = []
         self.fdopen_raises: BaseException | None = None
 
     def __getattr__(self, name: str):
@@ -130,21 +121,15 @@ class PosixOS:
         if self.fdopen_raises is not None and mode == "wb":
             raise self.fdopen_raises
         self.held.discard(fd)
-        handle = os.fdopen(fd, mode)
-        return Reader(handle, self.asked) if mode == "rb" else handle
+        return Reader(fd) if mode == "rb" else os.fdopen(fd, mode)
 
 
 class CredentialStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = self.enterContext(tempfile.TemporaryDirectory())
-        self.os, self.unlock_raises = PosixOS(), None
+        self.os, self.unlock = PosixOS(), mock.Mock()
         self.addCleanup(lambda: [os.close(fd) for fd in self.os.held])   # what a defect leaked, so the folder goes
-
-        def flock(fd: int, operation: int) -> None:
-            if operation == 8 and self.unlock_raises is not None:
-                raise self.unlock_raises
-
-        fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=flock)
+        fcntl = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=lambda fd, how: how == 8 and self.unlock())
         self.enterContext(mock.patch.multiple(creds, os=self.os, fcntl=fcntl))
         self.path = os.path.join(self.folder, "store", "credentials.json")
 
@@ -182,31 +167,28 @@ class CredentialStoreTests(unittest.TestCase):
     def test_an_interrupted_unlock_still_closes_the_lock(self) -> None:
         store = self.store()
         for error, raised in ((KeyboardInterrupt(), True), (OSError(), False)):
-            self.unlock_raises = error
+            self.unlock.side_effect = error
             with self.subTest(error=type(error).__name__):
                 with self.assertRaises(KeyboardInterrupt) if raised else contextlib.nullcontext():
                     store.mint("device", "phone", ["read"])
                 self.assertEqual(self.os.held, set())
-        self.unlock_raises = None
+        self.unlock.side_effect = None
         self.assertEqual(len(store.grants()), 2)    # each was written before its lock was let go
 
     def test_the_store_is_read_up_to_a_bound_and_refused_past_it(self) -> None:
         self.store().mint("device", "phone", ["read"])
         self.os.asked.clear()
         self.assertEqual(len(self.store().grants()), 1)
-        self.assertTrue(self.os.asked)
-        for size in self.os.asked:
-            self.assertGreater(size, 0, "the whole file was read, however long it is")
-        with mock.patch.object(creds, "MAX_STORE_BYTES", 64, create=True):
-            with self.assertRaisesRegex(CredentialStoreError, "too large"):
-                self.store()
+        self.assertGreater(min(self.os.asked), 0, "the whole file was read, however long it is")
+        too_large = (CredentialStoreError, "too large")
+        with mock.patch.object(creds, "MAX_STORE_BYTES", 64), self.assertRaisesRegex(*too_large):
+            self.store()
         self.assertEqual(self.os.held, set())
         with open(self.path, "ab") as handle:               # the same grants, in a file far past the bound
             handle.write(b" " * 5_000_000)
         self.os.asked.clear()
-        with mock.patch.object(creds, "MAX_STORE_BYTES", 100_000):
-            with self.assertRaisesRegex(CredentialStoreError, "too large"):
-                self.store()
+        with mock.patch.object(creds, "MAX_STORE_BYTES", 100_000), self.assertRaisesRegex(*too_large):
+            self.store()
         self.assertLessEqual(sum(self.os.asked), 2 * 100_000 + (1 << 16), "it was read on past the bound")
 
     def test_reading_a_small_store_takes_memory_for_what_it_holds_not_for_what_it_may(self) -> None:
@@ -214,10 +196,13 @@ class CredentialStoreTests(unittest.TestCase):
         for n in range(20):
             store.mint("device", f"d{n}", ["read"])
         self.os.asked.clear()
-        self.addCleanup(tracemalloc.stop)
-        tracemalloc.start()
+        if not tracemalloc.is_tracing():                    # whoever traces already goes on tracing
+            self.addCleanup(tracemalloc.stop)
+            tracemalloc.start()
+        tracemalloc.reset_peak()
+        before = tracemalloc.get_traced_memory()[0]
         self.assertEqual(len(self.store().grants()), 20)
-        self.assertLess(tracemalloc.get_traced_memory()[1], 1 << 20)
+        self.assertLess(tracemalloc.get_traced_memory()[1] - before, 1 << 20)
         self.assertLessEqual(max(self.os.asked), 1 << 16)
 
     def test_revoking_in_a_store_at_its_bound_leaves_one_that_opens_again(self) -> None:
@@ -256,7 +241,6 @@ class CredentialStoreTests(unittest.TestCase):
             self.assertEqual(store.verify(tokens[1][0], peer="p").id, "d1")
 
 
-# -- scopes: who may stop a run -----------------------------------------------------------------------------------
 class StopScopeTests(unittest.TestCase):
     def setUp(self) -> None:
         launch = {"owner": "alpha", "session_id": "s1"}
@@ -292,14 +276,12 @@ class StopScopeTests(unittest.TestCase):
         self.refused({"run_id": "victim"})
 
 
-# -- the run registry ---------------------------------------------------------------------------------------------
 def run(run_id: str = "r", **fields) -> dict:
     return {"run_id": run_id, "tenant": "t", "state": "running", "cgroup": f"/cg/{run_id}", **fields}
 
 
 def stopping(row: dict, **proof) -> dict:
     """``row`` with a stop whose attestation covers it, but for what ``proof`` replaces."""
-
     attestation = {"proof": "empty", "cgroup": row["cgroup"], "cgroup_marker": row["cgroup_marker"],
                    "member_ids": sorted(member["member_id"] for member in row["members"]),
                    "generation": row["generation"]}
@@ -390,7 +372,6 @@ class RegistryTests(unittest.TestCase):
         self.assertIsNone(registry.get("live")["stop_attestation"])
 
 
-# -- the operator reads and their socket --------------------------------------------------------------------------
 class OperatorReadsTests(unittest.TestCase):
     def test_an_answer_shares_nothing_with_its_source_or_the_next_answer(self) -> None:
         row, note, profile = {"a": 1}, {"list": [1]}, {"profile_id": "p", "more": [1]}
@@ -429,63 +410,102 @@ class OperatorSocketTests(unittest.TestCase):
 
     @staticmethod
     def platform(make_socket, **names):
-        sockets = SimpleNamespace(socket=make_socket, SOCK_STREAM=1)
+        sockets = SimpleNamespace(socket=make_socket, SOCK_STREAM=1, SHUT_RDWR=2)
         return mock.patch.multiple(transport, _AF_UNIX=1, _SO_PEERCRED=17, _getuid=lambda: UID, socket=sockets,
                                    _peer_uid=lambda conn: UID, **names)
 
-    def test_a_close_interrupted_while_it_waits_lets_go_of_every_socket_and_the_lock(self) -> None:
-        for waits in ("_thread", "_workers"):
-            server, listener, conn, released = self.server(), mock.Mock(), mock.Mock(), []
-            server._listener, server._start_lock, server._path = listener, (-1, (0, 0)), "/nonexistent/w4bv/x.sock"
-            server._conns.add(conn)
-            waiting = mock.Mock(join=mock.Mock(side_effect=KeyboardInterrupt))
-            setattr(server, waits, waiting if waits == "_thread" else [waiting])
-            with self.subTest(waits=waits):
-                with mock.patch.object(transport, "_release_start_lock", lambda path, held: released.append(held)):
-                    with self.assertRaises(KeyboardInterrupt):
-                        server.close()
-                listener.close.assert_called_once_with()
-                conn.shutdown.assert_called_once()
-                self.assertEqual(released, [(-1, (0, 0))])
+    def starting(self, listener, gone: list, *looks):
+        """A host where a server binds ``listener``, then is interrupted or not as it ``looks`` at its socket file;
+        what it removes and unlocks goes to ``gone``."""
+        bound = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=UID, st_dev=1, st_ino=2)
+        host = SimpleNamespace(path=os.path, umask=lambda mask: 0, chmod=lambda path, mode: None, unlink=gone.append,
+                               lstat=mock.Mock(side_effect=[look or bound for look in looks]))
+        return self.platform(lambda *args: listener, os=host, fcntl=object(), _secure_dir=lambda directory, uid: None,
+                             _take_start_lock=lambda path, uid: (-1, (0, 0)), _clear_stale=lambda path: None,
+                             _release_start_lock=lambda path, held: gone.append(held))
 
-    def test_a_socket_removal_interrupted_in_a_close_still_lets_go_of_the_start_lock(self) -> None:
-        mine = SimpleNamespace(st_dev=1, st_ino=2)
-        for names in ({"lstat": mock.Mock(side_effect=KeyboardInterrupt)},
-                      {"lstat": lambda path: mine, "unlink": mock.Mock(side_effect=KeyboardInterrupt)}):
-            server, released = self.server(), []
-            server._listener, server._start_lock, server._path = mock.Mock(), (-1, (0, 0)), "/run/w4bx/x.sock"
-            server._identity = (1, 2)
-            release = mock.patch.object(transport, "_release_start_lock", lambda path, held: released.append(held))
-            with self.subTest(at=list(names)[-1]), release:
-                with mock.patch.object(transport, "os", SimpleNamespace(**names)):
+    def test_a_close_interrupted_anywhere_lets_go_of_every_socket_and_the_start_lock(self) -> None:
+        cut, mine = mock.Mock(side_effect=KeyboardInterrupt), SimpleNamespace(st_dev=1, st_ino=2)
+        for at in ("thread", "worker", "lstat", "unlink"):
+            server, listener, conn, released = self.server(), mock.Mock(), mock.Mock(), []
+            server._listener, server._start_lock, server._identity = listener, (-1, (0, 0)), (1, 2)
+            server._path, server._thread = "/run/w4bv/x.sock", mock.Mock(join=cut) if at == "thread" else None
+            server._conns.add(conn)
+            server._workers = [mock.Mock(join=cut)] if at == "worker" else []
+            unlink = cut if at == "unlink" else mock.Mock()
+            host = SimpleNamespace(lstat=cut if at == "lstat" else lambda path: mine, unlink=unlink)
+            release = mock.patch.object(transport, "_release_start_lock", lambda _, held, to=released: to.append(held))
+            with self.subTest(at=at):
+                with release, mock.patch.object(transport, "os", host):
                     with self.assertRaises(KeyboardInterrupt):
                         server.close()
                     server.close()
+                listener.close.assert_called_once_with()
+                conn.shutdown.assert_called_once()
                 self.assertEqual(released, [(-1, (0, 0))])
+                self.assertEqual(unlink.called, at != "lstat")
 
     def test_a_socket_removal_interrupted_in_a_failed_start_still_lets_go_of_the_start_lock(self) -> None:
         released, listener = [], mock.Mock()
-        bound = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=UID, st_dev=1, st_ino=2)
-        host = SimpleNamespace(path=os.path, umask=lambda mask: 0, chmod=lambda path, mode: None,
-                               lstat=mock.Mock(side_effect=[bound, KeyboardInterrupt]))
-        with self.platform(lambda *args: listener, os=host, fcntl=object(), _secure_dir=lambda directory, uid: None,
-                           _take_start_lock=lambda path, uid: (-1, (0, 0)), _clear_stale=lambda path: None,
-                           _release_start_lock=lambda path, held: released.append(held)):
-            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
-                with self.assertRaises(KeyboardInterrupt):
-                    transport.OperatorReadsServer(OperatorReads(), "/run/w4bx/x.sock").start()
+        no_thread = mock.patch.object(threading.Thread, "start", side_effect=RuntimeError)
+        with self.starting(listener, released, None, KeyboardInterrupt), no_thread:
+            with self.assertRaises(KeyboardInterrupt):
+                transport.OperatorReadsServer(OperatorReads(), "/run/w4bx/x.sock").start()
         listener.close.assert_called_once_with()
         self.assertEqual(released, [(-1, (0, 0))])
 
-    def test_an_interrupted_worker_start_leaves_no_connection_slot_or_worker_behind(self) -> None:
+    def test_an_accept_thread_whose_start_is_interrupted_late_serves_nothing_more(self) -> None:
+        for running in (True, False):           # it got going before the interruption, or does only afterwards
+            with self.subTest(running=running):
+                self.accept_thread_start_interrupted(running)
+
+    def accept_thread_start_interrupted(self, running: bool) -> None:
+        begin, threads, gone, server = threading.Thread.start, [], [], self.server(max_connections=1)
+        accepting, hung_up = threading.Event(), threading.Event()
+        arriving = [mock.Mock(shutdown=lambda how: hung_up.set())]
+        server._path, server._answer = "/run/w4bz/x.sock", lambda conn: hung_up.wait(10) and None
+        self.addCleanup(server._stop.set)       # what a defect left accepting
+
+        def accept():
+            if arriving:
+                return arriving.pop(), None
+            accepting.set()
+            hung_up.wait(0.01)
+            raise OSError if listener.close.called else TimeoutError
+
+        def start(thread) -> None:
+            threads.append(thread)
+            if running or thread is not threads[0]:
+                begin(thread)
+            if thread is threads[0]:
+                self.assertEqual(accepting.wait(10 if running else 0), running)
+                raise KeyboardInterrupt
+
+        listener, later = mock.Mock(accept=accept), mock.Mock(accept=mock.Mock(side_effect=TimeoutError))
+        with self.starting(listener, gone, None, None), mock.patch.object(threading.Thread, "start", start):
+            with self.assertRaises(KeyboardInterrupt):
+                server.start()
+        self.assertEqual([thread.is_alive() for thread in threads], [False, False] if running else [False])
+        self.assertEqual((gone, hung_up.is_set()), (["/run/w4bz/x.sock", (-1, (0, 0))], running))
+        listener.close.assert_called_once_with()
+        server._listener = later                # as when it is started once more
+        if not running:
+            begin(threads[0])
+            threads[0].join(10)
+        self.assertEqual((threads[0].is_alive(), accepting.is_set(), later.accept.called), (False, running, False))
+        self.assertEqual((server._conns, server._slots.acquire(blocking=False)), (set(), True))
+
+    def test_a_worker_that_does_not_start_leaves_no_connection_slot_or_worker_behind(self) -> None:
         for failing in ("start", "__init__"):
-            for error in (KeyboardInterrupt, SystemExit):
-                server, conn = self.server(max_connections=1), mock.Mock()
+            for error in (KeyboardInterrupt, SystemExit, MemoryError):      # the last costs one peer, not the server
+                server, conn, ends = self.server(max_connections=1), mock.Mock(), error is not MemoryError
                 with self.subTest(failing=failing, error=error.__name__):
-                    with mock.patch.object(threading.Thread, failing, side_effect=error), self.assertRaises(error):
-                        self.accepts(server, conn)
+                    with mock.patch.object(threading.Thread, failing, side_effect=error):
+                        with self.assertRaises(error) if ends else contextlib.nullcontext():
+                            self.accepts(server, conn)
                     conn.close.assert_called_once_with()
-                    conn.send.assert_not_called()
+                    sent = [json.loads(call.args[0])["code"] for call in conn.send.call_args_list]
+                    self.assertEqual(sent, [] if ends else ["busy"])
                     self.assertEqual((server._conns, server._workers), (set(), []))
                     self.assertTrue(server._slots.acquire(blocking=False))
                     server._listener, server._path = mock.Mock(), "/nonexistent/w4bx/x.sock"
@@ -496,10 +516,7 @@ class OperatorSocketTests(unittest.TestCase):
         for running in (True, False):           # the worker took the connection first, or this thread took it back
             server, conn = self.server(max_connections=1), mock.Mock()
             serving, finish, started = threading.Event(), threading.Event(), []
-
-            def answer(conn, serving=serving, finish=finish):
-                serving.set()
-                finish.wait(10)
+            server._answer = lambda conn, serving=serving, finish=finish: serving.set() or finish.wait(10) and None
 
             def start(thread, running=running, serving=serving, started=started):
                 started.append(thread)
@@ -508,32 +525,20 @@ class OperatorSocketTests(unittest.TestCase):
                     serving.wait(10)
                 raise KeyboardInterrupt
 
-            server._answer = answer
             with self.subTest(running=running):
                 with mock.patch.object(threading.Thread, "start", start), self.assertRaises(KeyboardInterrupt):
                     self.accepts(server, conn)
-                self.assertEqual((conn in server._conns, server._workers), (running, started if running else []))
-                self.assertEqual(conn.close.call_count, 0 if running else 1)
-                finish.set()
+                self.assertEqual((conn in server._conns, server._workers, conn.close.called),
+                                 (running, started if running else [], not running))
                 if running:
                     self.assertFalse(server._slots.acquire(blocking=False))
                 else:
                     begin(started[0])           # it gets going after all: there is nothing left for it to serve
+                finish.set()                    # only now may a worker that is serving let go of its slot
                 started[0].join(10)
                 self.assertEqual((serving.is_set(), conn.close.call_count, server._conns), (running, 1, set()))
                 self.assertTrue(server._slots.acquire(blocking=False))
                 self.assertFalse(server._slots.acquire(blocking=False), "the slot was given back twice")
-
-    def test_a_worker_there_is_no_memory_for_costs_one_connection_not_the_server(self) -> None:
-        for failing in ("start", "__init__"):
-            server, conn = self.server(max_connections=1), mock.Mock()
-            with self.subTest(failing=failing):
-                with mock.patch.object(threading.Thread, failing, side_effect=MemoryError):
-                    self.accepts(server, conn)
-                self.assertEqual(json.loads(conn.send.call_args.args[0])["code"], "busy")
-                conn.close.assert_called_once_with()
-                self.assertEqual((server._conns, server._workers), (set(), []))
-                self.assertTrue(server._slots.acquire(blocking=False))
 
     def test_a_refusal_that_cannot_be_written_closes_its_connection_and_serving_goes_on(self) -> None:
         server, conn = self.server(peer_uid=lambda conn: UID + 1), mock.Mock()
@@ -566,25 +571,18 @@ class OperatorSocketTests(unittest.TestCase):
             self.assertEqual((reply["code"], reply["profile"]["profile_id"]), ("busy", shown))
 
     def test_a_path_no_socket_file_can_have_is_refused_before_anything_is_made(self) -> None:
-        for path in ("/run/w4bv/a\0b.sock", "\0abstract", "/run/w4bv/\ud800.sock", 5):
+        for path, encoding in (("/run/w4bv/a\0b.sock", "utf-8"), ("\0abstract", "utf-8"), (5, "utf-8"),
+                               ("/run/w4bv/\ud800.sock", "utf-8"), ("/run/w4bx/caf\u00e9/x.sock", "ascii")):
             made: list = []
-            names = {"fcntl": object(), "_secure_dir": lambda directory, uid, made=made: made.append(directory)}
+            names = {"fcntl": object(), "_secure_dir": lambda directory, uid, made=made: made.append(directory),
+                     "_fsencode": lambda path, encoding=encoding: path.encode(encoding, "surrogateescape")}
             with self.subTest(path=repr(path)), self.platform(mock.Mock(side_effect=AssertionError), **names):
                 with self.assertRaises(transport.SocketUnsafe):
                     transport.OperatorReadsServer(OperatorReads(), path).start()
-                self.assertEqual(made, [])
-
-    def test_a_path_the_file_systems_encoding_cannot_write_is_refused_before_anything_is_made(self) -> None:
-        path, made = "/run/w4bx/caf\u00e9/x.sock", []
-        names = {"fcntl": object(), "_secure_dir": lambda directory, uid: made.append(directory)}
-        c_locale = mock.patch.object(transport, "_fsencode", lambda path: path.encode("ascii", "surrogateescape"))
-        with c_locale, self.platform(mock.Mock(side_effect=AssertionError), **names):
-            with self.assertRaises(transport.SocketUnsafe):
-                transport.OperatorReadsServer(OperatorReads(), path).start()
-            reply = transport.OperatorReadsClient(path).call(POSITIONS)
-            transport._check_path("/run/w4bx/caf\udcc3\udca9/x.sock")      # the same folder, as that locale names it
-        self.assertEqual((made, reply["code"], reply["delivered"]), ([], "control_api_unavailable", False))
-        transport._check_path("/run/w4bx/x.sock")
+                reply = transport.OperatorReadsClient(path).call(POSITIONS)
+                self.assertEqual((made, reply["code"], reply["delivered"]), ([], "control_api_unavailable", False))
+                transport._check_path("/run/w4bx/caf\udcc3\udca9/x.sock")  # a folder as the C locale names it
+                transport._check_path("/run/w4bx/x.sock")
 
     def test_the_client_asks_no_abstract_or_cut_short_address(self) -> None:
         for path, answered in (("\0abstract", False), ("/run/x.sock\0junk", False), ("/run/x.sock", True)):
@@ -602,7 +600,6 @@ class OperatorSocketTests(unittest.TestCase):
                          ("control_api_unavailable", False, "connect_failed: OSError"))
 
 
-# -- the MCP hooks --------------------------------------------------------------------------------------------------
 class McpHooksTests(unittest.TestCase):
     def provider(self, name: str = "served") -> mcp_hooks.MCPOrchestrationService:
         orchestrator = SimpleNamespace(dispatch=lambda method, params: {"code": "ok", "by": name})
@@ -624,35 +621,57 @@ class McpHooksTests(unittest.TestCase):
         relayed = control._answer("subagent.spawn", {}, 0, object())
         self.assertEqual(relayed, {"code": "scope_refused", "detail": "relayed"})
 
-    def test_a_stopped_service_does_not_answer_again_when_the_one_around_it_stops(self) -> None:
-        control, inner, outer = self.control(), self.provider("inner"), self.provider("outer")
-        inner._attach_control(control)
-        outer._attach_control(control)
-        inner.stop()
-        self.assertEqual(control._answer("subagent.spawn", {}), {"code": "ok", "by": "outer"})
-        outer.stop()
-        self.assertEqual(control._answer("subagent.spawn", {}), {"code": "base"})
-        inner._attach_control(control)
-        self.assertEqual(control._answer("subagent.spawn", {}), {"code": "ok", "by": "inner"})
+    def stop_each(self, order: str, first: str, at: int = 0) -> bool:
+        """Stop services in ``order``, each letting go for good, ``first`` having been stopped before them all but
+        interrupted as its detach first came to the ``at``-th of its lines. False when it has not as many."""
+        control, live = self.control(), {name: self.provider(name) for name in sorted(order)}
+        base, seen, tracer, code = control._answer, [], sys.gettrace(), type(live[first])._detach_control.__code__
+        for name in live:
+            live[name]._attach_control(control)
+
+        def trace(frame, event, arg):
+            if frame.f_code is code and event == "line" and frame.f_lineno not in seen:
+                seen.append(frame.f_lineno)
+                if len(seen) == at:
+                    raise KeyboardInterrupt
+            return trace if frame.f_code is code else None
+
+        if at:
+            sys.settrace(trace)
+            try:
+                with contextlib.suppress(KeyboardInterrupt):
+                    live[first].stop()
+            finally:
+                sys.settrace(tracer)
+        for n, name in enumerate(order, 1):
+            live[name].stop()
+            live[name]._runtime.close.assert_called_with()
+            if first not in order[:n]:
+                continue                        # not stopped yet, only interrupted: who answers is not settled
+            gone = [weakref.ref(live.pop(each)) for each in order[:n] if each in live]
+            gc.collect()
+            self.assertEqual([ref() for ref in gone], [None] * len(gone), "a stopped service is still held")
+            nearest = max(live, default=None)
+            answer = {"code": "ok", "by": nearest} if live else {"code": "base"}
+            self.assertEqual(control._answer("subagent.spawn", {}), answer)
+            self.assertIs(getattr(control, "_mcp_provider", None), live.get(nearest))
+        self.assertIs(control._answer, base)
+        return 0 < at <= len(seen)
 
     def test_a_service_stopped_in_any_order_is_let_go_and_the_nearest_active_one_answers(self) -> None:
         for order in ("abc", "acb", "bac", "bca", "cab", "cba"):
-            control, live = self.control(), {name: self.provider(name) for name in "abc"}
-            base = control._answer
-            for provider in live.values():
-                provider._attach_control(control)
-            for name in order:
-                gone = weakref.ref(live[name])
-                live.pop(name).stop()
-                provider = None
-                gc.collect()
-                with self.subTest(order=order, stopped=name):
-                    self.assertIsNone(gone(), "a stopped service is still held")
-                    nearest = max(live, default=None)
-                    answer = {"code": "ok", "by": nearest} if live else {"code": "base"}
-                    self.assertEqual(control._answer("subagent.spawn", {}), answer)
-                    self.assertIs(getattr(control, "_mcp_provider", None), live.get(nearest))
-            self.assertIs(control._answer, base)
+            with self.subTest(order=order):
+                self.stop_each(order, order[0])
+
+    def test_a_stop_interrupted_at_any_line_of_its_detach_is_finished_by_the_next(self) -> None:
+        for order, first in (("a", "a"), ("ab", "a"), ("ba", "a"), ("ab", "b"), ("ba", "b")):
+            at, interrupted = 0, True
+            while interrupted:
+                at += 1
+                with self.subTest(order=order, first=first, line=at):
+                    interrupted = False         # a line that fails ends its loop
+                    interrupted = self.stop_each(order, first, at)
+            self.assertGreater(at, 10)
 
     def test_services_that_come_and_go_under_and_around_another_pile_up_no_wrappers(self) -> None:
         control = self.control()
@@ -666,6 +685,10 @@ class McpHooksTests(unittest.TestCase):
         self.assertIs(control._answer.following, base)
         held._attach_control(control)                           # attached again: still one wrapper
         self.assertIs(control._answer.following, base)
+        held.stop()
+        self.assertEqual(control._answer("subagent.spawn", {}), {"code": "base"})
+        held._attach_control(control)                           # and once stopped, it answers again
+        self.assertEqual(control._answer("subagent.spawn", {}), {"code": "ok", "by": "p49"})
         gone, link = weakref.ref(held), control._answer
         control._answer = lambda *args: link(*args)             # another's wrapper, which no service can unlink
         held.stop()
@@ -693,7 +716,6 @@ class McpHooksTests(unittest.TestCase):
                 self.assertIs(provider._pending_plugin_security[2], required)
 
 
-# -- the approval and setup commands ----------------------------------------------------------------------------------
 class ApprovalTests(unittest.TestCase):
     @staticmethod
     def open(text: str) -> tuple[int, str, str]:
@@ -717,24 +739,25 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(self.open("caf\u00e9 \u6771\u4eac")[0], 0)
 
     def test_a_revision_is_the_digits_open_printed(self) -> None:
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(1000)        # whatever limit this process runs with
         root = argparse.ArgumentParser()
         approval_command.parser(root.add_subparsers())
-        answer = ["approval", "answer", "apr-1", "deny", "--digest", "d", "--revision"]
-        for revision in (12, 10 ** 17, 10 ** 18, 2 ** 63, 10 ** 400):       # the core keeps each, so open prints each
-            self.assertEqual(root.parse_args([*answer, str(revision)]).revision, revision)
+        answer = ["approval", "answer", "apr-1", "deny", "--digest", "0" * 64, "--revision"]
+        for revision in (12, 10 ** 17, 10 ** 18, 2 ** 63, 10 ** 999):       # the core keeps each, so open prints each
             out, sent = io.StringIO(), []
-            approval = {"state": "pending", "revision": revision, "digest": "0" * 64, "rendered": []}
-            reply = {"code": "ok", "approval": approval}
+            reply = {"code": "ok", "approval": {"state": "pending", "revision": revision, "digest": "0" * 64,
+                                                "rendered": []}}
             client = SimpleNamespace(call=lambda method, params, sent=sent, reply=reply: sent.append(params) or reply)
             opened = SimpleNamespace(approval_action="open", approval_id="apr-1", out=out, err=io.StringIO())
             self.assertEqual(approval_command.dispatch(opened, client), 0)
             shown = out.getvalue().split("revision: ")[1].split("\n")[0]
-            given = ["approval", "answer", "apr-1", "deny", "--digest", "0" * 64, "--revision", shown]
-            args = root.parse_args(given, argparse.Namespace(out=out, err=io.StringIO()))
+            args = root.parse_args([*answer, shown], argparse.Namespace(out=out, err=io.StringIO()))
+            self.assertEqual((shown, args.revision), (str(revision), revision))
             self.assertEqual(approval_command.dispatch(args, client), 0)
             self.assertEqual(sent[-1]["expected_revision"], revision)
             self.assertIsNone(model.params_refusal("approval.answer", sent[-1]))
-        for text in ("1_2", "1_0", " 12", "12\n", "+12", "-12", "\u0661\u0662", "9" * 5000, "0", "True", "1.0", ""):
+        for text in ("1_2", "1_0", " 12", "12\n", "+12", "-12", "\u0661\u0662", "9" * 1001, "0", "True", "1.0", ""):
             with self.subTest(text=text[:9]), contextlib.redirect_stderr(io.StringIO()) as err:
                 with self.assertRaises(SystemExit):
                     root.parse_args([*answer, text])

@@ -377,49 +377,38 @@ class OperatorReadsServer:
         _secure_dir(os.path.dirname(path), self._uid)
         lock_path = path + _LOCK_SUFFIX
         held = _take_start_lock(lock_path, self._uid)
+        listener = identity = thread = None
         try:
             _clear_stale(path)
             listener = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
-            try:
-                with _UMASK_LOCK:
-                    old = os.umask(0o077)
-                    try:
-                        listener.bind(path)
-                    finally:
-                        os.umask(old)
+            with _UMASK_LOCK:
+                old = os.umask(0o077)
                 try:
-                    os.chmod(path, 0o600)
-                    st = os.lstat(path)
-                    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid or stat.S_IMODE(st.st_mode) != 0o600:
-                        raise SocketUnsafe("the socket file is not an owner-only socket")
-                    listener.listen(_BACKLOG)
-                    listener.settimeout(0.1)
-                except BaseException:
-                    os.unlink(path)
-                    raise
-            except BaseException:
-                listener.close()
-                raise
-        except BaseException:
-            _release_start_lock(lock_path, held)
-            raise
-        self._path, self._identity, self._listener = path, (st.st_dev, st.st_ino), listener
-        self._start_lock = held
-        try:
-            thread = threading.Thread(target=self._accept_loop, name="operator-reads-accept", daemon=True)
-            thread.start()
-        except BaseException:
-            # Nothing serves: undo this start whole, so the next server finds neither our socket nor our lock.
-            self._listener, self._start_lock, self._identity = None, None, None
-            try:
-                try:
-                    listener.close()
+                    listener.bind(path)
                 finally:
-                    _remove_socket(path, (st.st_dev, st.st_ino))
-            finally:  # whatever stopped the lines above: a lock kept here would refuse every later server
-                _release_start_lock(lock_path, held)
+                    os.umask(old)
+            try:
+                os.chmod(path, 0o600)
+                st = os.lstat(path)
+                if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid or stat.S_IMODE(st.st_mode) != 0o600:
+                    raise SocketUnsafe("the socket file is not an owner-only socket")
+                listener.listen(_BACKLOG)
+                listener.settimeout(0.1)
+            except BaseException:
+                os.unlink(path)
+                raise
+            identity = (st.st_dev, st.st_ino)
+            self._path, self._identity, self._listener, self._start_lock = path, identity, listener, held
+            thread = threading.Thread(target=self._accept_loop, args=(listener,), name="operator-reads-accept",
+                                      daemon=True)
+            thread.start()
+            self._thread = thread
+        except BaseException:
+            # Undo this start whole, so the next server finds neither our socket nor our lock. A start interrupted late
+            # may have the accept thread running: it stops once its listener is no longer this server's.
+            self._listener = self._start_lock = self._identity = self._thread = None
+            self._let_go(listener, thread, path, identity, held)
             raise
-        self._thread = thread
         return self
 
     def close(self) -> None:
@@ -433,15 +422,22 @@ class OperatorReadsServer:
         with self._life:
             listener, self._listener = self._listener, None
             held, self._start_lock = self._start_lock, None
-        if listener is None:
-            return
-        here = threading.current_thread()
+        if listener is not None:
+            self._let_go(listener, self._thread, self._path, self._identity, held)
+
+    def _let_go(self, listener: socket.socket | None, thread: threading.Thread | None, path: str,
+                identity: tuple[int, int] | None, held: tuple[int, tuple[int, int]] | None) -> None:
+        """End what a start made, its accept loop already told to stop: threads, sockets, socket file, start lock."""
+
         try:
             try:
-                if self._thread is not None and self._thread is not here:
-                    self._thread.join(timeout=5.0)
+                here = threading.current_thread()
+                # One not alive has ended, or has yet to begin and will then find nothing to serve.
+                if thread is not None and thread is not here and thread.is_alive():
+                    thread.join(timeout=5.0)
             finally:  # a wait that is interrupted (Ctrl-C) still lets the listener and the connections go
-                listener.close()
+                if listener is not None:
+                    listener.close()
                 with self._lock:
                     conns, workers = list(self._conns), list(self._workers)
                 for conn in conns:
@@ -454,10 +450,10 @@ class OperatorReadsServer:
                     worker.join(timeout=5.0)
         finally:
             try:
-                _remove_socket(self._path, self._identity)
+                _remove_socket(path, identity)
             finally:  # after the socket is gone, so the next server finds nothing live; and even if that is interrupted
                 if held is not None:
-                    _release_start_lock(self._path + _LOCK_SUFFIX, held)
+                    _release_start_lock(path + _LOCK_SUFFIX, held)
 
     def __enter__(self) -> OperatorReadsServer:
         return self.start()
@@ -465,17 +461,19 @@ class OperatorReadsServer:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
-    def _accept_loop(self) -> None:
-        listener = self._listener
-        while not self._stop.is_set():
+    def _accept_loop(self, listener: socket.socket | None = None) -> None:
+        """Serve ``listener`` until the server stops, or until it is not the server's any more: its start failed."""
+
+        if listener is None:
+            listener = self._listener
+        while self._listener is listener and not self._stop.is_set():
             try:
                 conn, _ = listener.accept()
             except TimeoutError:
                 continue
             except OSError:
-                if self._stop.is_set():
-                    return
-                time.sleep(0.05)
+                if self._listener is listener and not self._stop.is_set():
+                    time.sleep(0.05)
                 continue
             try:
                 uid = self._peer_uid(conn)

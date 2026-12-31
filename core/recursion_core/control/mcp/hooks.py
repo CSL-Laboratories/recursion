@@ -21,6 +21,7 @@ every legacy and GV-2 contract test remains intact. The full live extension tool
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -395,9 +396,12 @@ class MCPOrchestrationService:
             return self._ready
 
     def _detach_control(self) -> None:
+        """Let go of the control. Every step can be taken again and the link is forgotten last, so a stop that is
+        interrupted anywhere in here is finished by the next one."""
+
         with _LINKS_LOCK:
             with self._lock:
-                link, self._link = self._link, None
+                link = self._link
                 self._pending_control = None
             if link is None:
                 return
@@ -415,10 +419,9 @@ class MCPOrchestrationService:
                 if type(under) is _AnswerLink:
                     control._mcp_provider = under.service
                 else:
-                    try:
+                    with contextlib.suppress(AttributeError):
                         delattr(control, "_mcp_provider")
-                    except AttributeError:
-                        pass
+            self._link = None  # every write of it is under _LINKS_LOCK
 
     def _attach_control(self, control: Any) -> None:
         if not callable(getattr(control, "_answer", None)):

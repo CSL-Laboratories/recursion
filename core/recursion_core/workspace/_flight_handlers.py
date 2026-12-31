@@ -57,6 +57,14 @@ __all__ = [
 ]
 
 _log = lazy_logger(__name__)
+_MAX_WAIT_S = 86_400.0
+
+
+def _wait_seconds(value: Any, field: str) -> float:
+    """A wait that ``Condition.wait`` accepts. NaN, infinity or a very long one would end the worker thread."""
+    if (type(value) is not int and type(value) is not float) or not 0 <= value <= _MAX_WAIT_S:
+        raise ValueError(field)
+    return float(value)
 
 
 class PrelimBundleQueue:
@@ -69,10 +77,12 @@ class PrelimBundleQueue:
     def __init__(
         self, ctrl: Any, *, max_pending: int = 256, coalesce_s: float = 0.25, max_defer_s: float = 1.0,
     ) -> None:
+        if type(max_pending) is not int or max_pending < 1:
+            raise ValueError("max_pending")
         self._ctrl = ctrl
         self._max_pending = max_pending
-        self._coalesce_s = max(0.0, float(coalesce_s))
-        self._max_defer_s = max(self._coalesce_s, float(max_defer_s))
+        self._coalesce_s = _wait_seconds(coalesce_s, "coalesce_s")
+        self._max_defer_s = max(self._coalesce_s, _wait_seconds(max_defer_s, "max_defer_s"))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._queue: collections.deque[tuple[str, dict[str, Any], bool, float, bool]] = collections.deque()
@@ -162,6 +172,7 @@ class PrelimBundleQueue:
         now = time.monotonic()
         max_at = now + self._max_defer_s
         ok = False
+        interrupted: BaseException | None = None
         with self._lock:
             dropped = self._supersede_finalized_locked(valid_id) if finalized and not self._closed else 0
             if not self._closed and self._live_queued < self._max_pending:
@@ -183,12 +194,14 @@ class PrelimBundleQueue:
                     self._worker = t
                     try:
                         t.start()
-                    except RuntimeError:
-                        self._queue.pop()
-                        self._remove_live_locked(valid_id, finalized)
-                        self._pending -= 1
-                        self._worker = None
-                        ok = False
+                    except BaseException as exc:  # noqa: BLE001 - an item no worker takes holds its flight op open
+                        interrupted = None if isinstance(exc, Exception) else exc
+                        if not t.is_alive():  # an interrupt can arrive after the thread began; it then takes the item
+                            self._queue.pop()
+                            self._remove_live_locked(valid_id, finalized)
+                            self._pending -= 1
+                            self._worker = None
+                            ok = False
                 if self._draining or self._live_queued == 1 or self._live_queued >= self._max_pending // 2:
                     self._cond.notify_all()
             if dropped and not ok:
@@ -197,12 +210,16 @@ class PrelimBundleQueue:
                 self._cond.notify_all()
         if dropped or not ok:
             self._release_dropped(dropped + int(not ok))
+        if interrupted is not None:
+            raise interrupted
         return ok
 
     def _run(self) -> None:
         ctrl = self._ctrl
         while True:
             with self._lock:
+                if self._worker is not threading.current_thread():
+                    return  # ``submit`` gave this thread up and took its item back
                 while self._queue and self._consume_superseded_locked(self._queue[0][0], self._queue[0][4]):
                     self._queue.popleft()
                 if not self._queue:
@@ -226,7 +243,7 @@ class PrelimBundleQueue:
                         already_final = valid_id in ctrl._finalized_runs
                     if not already_final:
                         ctrl._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=True)
-            except Exception:  # noqa: BLE001 - fail-safe background preliminary commit
+            except BaseException:  # noqa: BLE001 - fail-safe background commit; the items behind it need this worker
                 _log.debug("async prelim flight bundle skipped for %s", valid_id, exc_info=True)
             finally:
                 if finalized:
@@ -240,7 +257,7 @@ class PrelimBundleQueue:
                         self._cond.notify_all()
 
     def drain(self, timeout_s: float = 2.0) -> bool:
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        deadline = time.monotonic() + _wait_seconds(timeout_s, "timeout_s")
         with self._lock:
             return self._drain_locked(deadline)
 

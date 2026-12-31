@@ -232,6 +232,8 @@ def _directory_root(path: object) -> str:
     _refuse_without_geteuid()
     if type(path) is not str or not os.path.isabs(path):
         raise InstallRefused("relative_path", "a root is an absolute path")
+    if "\x00" in path:  # os.lstat answers this with a ValueError, not an OSError
+        raise InstallRefused("root", "a root path holds a NUL byte, which names no folder")
     trusted = (0, os.geteuid())
     names = [name for name in path.split("/") if name]
     current, links = "/", 0

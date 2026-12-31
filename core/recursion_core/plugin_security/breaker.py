@@ -30,6 +30,7 @@ This is the domain-neutral half; any consumer's own breakers stay with the consu
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -73,28 +74,32 @@ def _check_model(value: object) -> str:
 
 
 def create_breaker_store(path: str) -> None:
-    """Installer step: create the breaker store. Refuses if it exists."""
+    """Installer step: create the breaker store. Refuses if it exists; one that cannot be finished is removed."""
     refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    db = sqlite3.connect(path, isolation_level=None)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, connection TEXT NOT NULL,"
-                   " plugin_id TEXT NOT NULL, provider TEXT NOT NULL, model_version TEXT NOT NULL)")
-        db.execute("CREATE TABLE faulted (run_id TEXT PRIMARY KEY)")
-        db.execute("CREATE TABLE tripped (connection TEXT PRIMARY KEY, event_type TEXT NOT NULL)")
-        db.execute(_PROBES)
-        db.execute("INSERT INTO meta VALUES ('magic', ?)", (_STORE_MAGIC,))
-    finally:
-        db.close()
+        os.close(fd)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, connection TEXT NOT NULL,"
+                       " plugin_id TEXT NOT NULL, provider TEXT NOT NULL, model_version TEXT NOT NULL)")
+            db.execute("CREATE TABLE faulted (run_id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE tripped (connection TEXT PRIMARY KEY, event_type TEXT NOT NULL)")
+            db.execute(_PROBES)
+            db.execute("INSERT INTO meta VALUES ('magic', ?)", (_STORE_MAGIC,))
+    except BaseException:
+        # A half-made store would refuse every later create and every open.
+        with contextlib.suppress(OSError):  # the error that ended the create is the one raised
+            os.unlink(path)
+        raise
 
 
 class ConnectionBreaker:
     def __init__(self, store_path: str, *, clock: Callable[[], float] = time.monotonic,
                  probe_lease_seconds: float = 300.0) -> None:
-        if (isinstance(probe_lease_seconds, bool) or not isinstance(probe_lease_seconds, (int, float))
+        # Exact types: a subclass answers the range comparison itself.
+        if ((type(probe_lease_seconds) is not int and type(probe_lease_seconds) is not float)
                 or not 0 < probe_lease_seconds <= sys.float_info.max):
             raise ValueError("probe_lease_seconds must be a finite positive number")
         # ``open_store`` checks the store, opens it (WAL as created, ``synchronous=FULL``, a 30 s busy
@@ -140,8 +145,9 @@ class ConnectionBreaker:
                _check_id(plugin_id, "invalid_plugin_id"), _check_id(provider, "invalid_provider"),
                _check_model(model_version))
         with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
             try:
+                # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
+                self._db.execute("BEGIN IMMEDIATE")
                 bound = self._db.execute("SELECT run_id, connection, plugin_id, provider, model_version"
                                          " FROM runs WHERE run_id=?", (row[0],)).fetchone()
                 if bound is None:
@@ -206,6 +212,8 @@ class ConnectionBreaker:
                 deadline = now + self._lease_seconds
                 if not math.isfinite(deadline):
                     raise ValueError("probe deadline must be finite")
+                if deadline <= now:  # the lease rounded away beside this clock: it would be handed out expired
+                    raise ValueError("probe deadline must be after the clock")
                 # A trip written before the probes table existed starts at revision zero.
                 self._db.execute("INSERT OR IGNORE INTO probes (connection, revision) VALUES (?, 0)", (connection,))
                 revision, owner, issued, expires = self._db.execute(
@@ -247,22 +255,29 @@ class ConnectionBreaker:
         return self._db.execute("SELECT 1 FROM tripped WHERE connection=?", (connection,)).fetchone() is not None
 
     def tripped(self, connection: str) -> bool:
+        if type(connection) is not str:  # SQLite reads the integer 7 as the connection "7"
+            raise Refused("invalid_connection")
+        if not _ID.fullmatch(connection):
+            return False  # ``report`` refuses it, so no trip can name it; SQLite cannot even take a surrogate
         with self._lock:
             return self._is_tripped(connection)
 
     def check(self, run_id: str, connection: str, plugin_id: str) -> dict:
         """Refuse an effect from a faulted, mismatched or unowned run, or a tripped connection.
 
-        Returns the run's bound provider and model version for the authority profile.
+        Returns the run's bound provider and model version for the authority profile. Each id is an exact
+        ``str``: SQLite reads the integer 7 as the run ``"7"``, and a ``str`` subclass answers ``!=`` itself.
+        A value that is not one names no run, owner or connection, and has that refusal's code.
         """
+        _check_id(run_id, "run_unknown")
         with self._lock:
             bound = self._db.execute("SELECT connection, plugin_id, provider, model_version FROM runs"
                                      " WHERE run_id=?", (run_id,)).fetchone()
             if bound is None:
                 raise Refused("run_unknown")
-            if bound[1] != plugin_id:
+            if type(plugin_id) is not str or bound[1] != plugin_id:
                 raise Refused("run_not_owned")
-            if bound[0] != connection:
+            if type(connection) is not str or bound[0] != connection:
                 raise Refused("run_connection_mismatch")
             if self._db.execute("SELECT 1 FROM faulted WHERE run_id=?", (run_id,)).fetchone():
                 raise Refused("run_faulted")

@@ -19,7 +19,8 @@ This breaker is the other way round (PRODUCT.md 055cc7a5, CSLR-D-011: 3.4 S3 and
 * It always recovers. An open key has a finite ``open_until`` (the signal's ``reset_at`` when it
   carries one, capped at ``max_open_s``; otherwise a cooldown with backoff up to ``max_cooldown_s``).
   ``reset_at`` is a reading of this breaker's clock, not a vendor epoch: adapters translate
-  ``resetsAt`` first (``contract.vendor_reset``). After it, exactly one leased half-open probe is
+  ``resetsAt`` first (``contract.vendor_reset``). A further limit while the key is open
+  can extend ``open_until``, never shorten it. After it, exactly one leased half-open probe is
   admitted at a time. The
   lease is bounded at the probe run's own deadline plus ``probe_grace_s`` (PRODUCT.md 11.2, C1-18),
   or ``probe_lease_s`` when the caller gives no deadline: a probe that never reports cannot hold it
@@ -36,22 +37,30 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 import threading
 from collections.abc import Callable
 
 from recursion_core.routes import contract as c
 
 CLOSED, OPEN, HALF_OPEN = "closed", "open", "half_open"
+# A family is a whole word of the model id: no letter may touch it ("octopus-1" is not Opus); digits and
+# separators may ("claude-opus-4", "opus4"). "opusplan" is Claude Code's own alias that plans on Opus.
+_FAMILIES = tuple(
+    (family, re.compile(rf"(?<![^\W\d_]){word}(?![^\W\d_])"))
+    for family, word in (("opus", "opus(?:plan)?"), ("sonnet", "sonnet"))
+)
 
 
-def _valid_reset_at(value: object) -> float | None:
-    if type(value) not in (int, float):
+def _finite_float(value: object) -> float | None:
+    t = type(value)
+    if t is not int and t is not float:   # identity: a metaclass __eq__ can equal any type
         return None
     try:
-        reset = float(value)
+        number = float(value)
     except OverflowError:
         return None
-    return reset if math.isfinite(reset) else None
+    return number if math.isfinite(number) else None
 
 
 class ConnectionBreaker:
@@ -96,16 +105,18 @@ class ConnectionBreaker:
         # Claude's seven_day_opus / seven_day_sonnet signals use the family token as the model id
         # (claude_code._MODEL_FAMILY). A later request for another id in that family hits the same slot.
         lower = model.lower()
-        for family in ("opus", "sonnet"):
-            if family in lower and family != model:
+        for family, word in _FAMILIES:
+            if family != model and word.search(lower):
                 slots.append(self._slot(connection, family))
         return tuple(slots)
 
     # -- admission ----------------------------------------------------------------------------
     def probe_lease_s(self, deadline_s: float | None = None) -> float:
-        """How long a probe with this run deadline holds its lease: the deadline plus grace."""
+        """How long a probe with this run deadline holds its lease: the deadline plus grace. A deadline that is
+        not a finite number gets the default lease, so it can neither hold the key for ever nor free it at once."""
 
-        return self._lease_s if deadline_s is None else float(deadline_s) + self._grace_s
+        deadline = _finite_float(deadline_s)
+        return self._lease_s if deadline is None else deadline + self._grace_s
 
     def admit(self, connection: str, model: str, tenant: str, *, deadline_s: float | None = None) -> dict:
         """Decide whether one request may launch. Returns ``{"admitted", "code", "probe", "retry_at", "key"}``.
@@ -150,7 +161,7 @@ class ConnectionBreaker:
             if code == c.PLAN_LIMIT and _is_signal(outcome.get("limit")):
                 limit = outcome["limit"]
                 until = self._open(connection, limit, now, probe)
-                if until != _valid_reset_at(limit.get("reset_at")):
+                if until != _finite_float(limit.get("reset_at")):
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
@@ -166,7 +177,7 @@ class ConnectionBreaker:
             return self._release(probe, now) or "none"
 
     def _open(self, connection: str, signal: dict, now: float, probe: str | None = None) -> float:
-        reset_at = _valid_reset_at(signal.get("reset_at"))
+        reset_at = _finite_float(signal.get("reset_at"))
         slot = self._slot(connection, None if signal["scope"] == "connection" else signal["model"])
         # The limit can land on the other key than the one the probe leased (a model-scoped limit on a
         # connection probe, or the reverse). That probe is over either way: free its lease so the key
@@ -179,6 +190,8 @@ class ConnectionBreaker:
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.
         until = min(reset_at, now + self._max_open_s) if reset_at is not None and reset_at > now else now + backoff
+        if rec["state"] == OPEN:  # a run admitted before the key opened can report late: never cut the wait short
+            until = max(until, rec["open_until"])
         rec.update(state=OPEN, open_until=until, probe=None, lease_until=None, source=signal["source"])
         return until
 

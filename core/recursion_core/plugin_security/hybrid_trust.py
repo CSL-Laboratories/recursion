@@ -531,11 +531,11 @@ class CryptographyBackend:
 
 REFERENCE = ReferenceBackend()
 CRYPTOGRAPHY = CryptographyBackend()
-_BACKEND_TYPES = (ReferenceBackend, CryptographyBackend)
 
 
 def _check_backend(backend: object) -> None:
-    if type(backend) not in _BACKEND_TYPES:
+    kind = type(backend)  # compared by identity: a containment test would ask the metaclass ``__eq__``
+    if kind is not ReferenceBackend and kind is not CryptographyBackend:
         raise Refused("hybrid_backend_refused")
 
 

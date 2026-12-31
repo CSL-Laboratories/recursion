@@ -292,17 +292,20 @@ def _hash_regular(path: str, detail: str) -> str:
         raise WrapperPinRefused(missing, detail)
     digest = hashlib.sha256()
     total = 0
-    with open(path, "rb", opener=_open_regular) as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise WrapperPinRefused(missing, detail)
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_FILE_BYTES:
-                raise WrapperPinRefused("wrapper_file_too_large", detail)
-            digest.update(chunk)
+    try:
+        with open(path, "rb", opener=_open_regular) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise WrapperPinRefused(missing, detail)
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_FILE_BYTES:
+                    raise WrapperPinRefused("wrapper_file_too_large", detail)
+                digest.update(chunk)
+    except OSError:  # the error's text holds the full path; the refusal names the package-relative one
+        raise WrapperPinRefused("wrapper_tree_unreadable", detail) from None
     return digest.hexdigest()
 
 
@@ -357,7 +360,10 @@ def _manifest_walk(install_root: str, allowed: tuple[str, ...], full_access: boo
             count += 1
             if count > _MAX_FILES:
                 raise WrapperPinRefused("wrapper_tree_too_large", str(count))
-            info = os.lstat(path)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                raise WrapperPinRefused("wrapper_tree_unreadable", rel) from None
             mode = info.st_mode
             if stat.S_ISLNK(mode) or _is_reparse_point(info):
                 real = os.path.realpath(path)

@@ -40,20 +40,39 @@ class _CliUsage(Exception):
     pass
 
 
-def _make_cli_parser(prog: str, description: str) -> Any:
+def _make_cli_parser(prog: str, description: str, out: Any = None) -> Any:
     import argparse
 
     class _CliParser(argparse.ArgumentParser):
         def error(self, message: str) -> None:
             raise _CliUsage(message)
 
+        def print_help(self, file: Any = None) -> None:
+            super().print_help(out if file is None else file)
+
     return _CliParser(prog=prog, description=description)
 
 
-_SERVE_VALUES = {
+_PATH_VALUES = {
     "--routes": "routes_config", "--config-dir": "config_dir", "--state-dir": "state_dir",
-    "--runtime-dir": "runtime_dir", "--transport": "transport", "--gui-port": "gui_port",
+    "--runtime-dir": "runtime_dir",
 }
+_SERVE_VALUES = {**_PATH_VALUES, "--transport": "transport", "--gui-port": "gui_port"}
+
+
+def _check_path_values(args: Any) -> None:
+    """Refuse an empty path, which would select a default or the current folder, and one no OS call accepts."""
+    for flag, dest in _PATH_VALUES.items():
+        value = getattr(args, dest, None)
+        if value is not None and (not value.strip() or "\0" in value):
+            raise _CliUsage(f"{flag} needs a path")
+
+
+def _shown(value: Any) -> str:
+    """One line of printable ASCII: controls, line breaks, and every other character become escapes."""
+    return "".join(ch if " " <= ch <= "~" else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
+
+
 _TRANSPORTS = ("auto", "unix", "loopback_auth")
 
 
@@ -121,9 +140,8 @@ def format_doctor_text(report: Mapping[str, Any], *, prefix: str = "") -> str:
     """Format a ``run_crossos_doctor`` report as plain ASCII one-line-per-check text."""
     lines: list[str] = []
     for row in report.get("checks") or ():
-        cid = str(row.get("id", "unknown"))
-        state = str(row.get("state", "unknown"))
-        detail = str(row.get("detail", ""))
+        cid, state = _shown(row.get("id", "unknown")), _shown(row.get("state", "unknown"))
+        detail = _shown(row.get("detail", ""))
         lines.append(f"{prefix}{cid}: {state}  {detail}\n")
     return "".join(lines)
 
@@ -281,12 +299,13 @@ def run_local_doctor_cli(
 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
-    parser = _make_cli_parser(prog, "Read-only cross-OS local runtime readiness check.")
+    parser = _make_cli_parser(prog, "Read-only cross-OS local runtime readiness check.", out)
     configure_local_doctor_parser(parser)
     try:
         args = parser.parse_args(list(argv))
+        _check_path_values(args)
     except _CliUsage as exc:
-        print(f"usage error: {exc}", file=err)
+        print(f"usage error: {_shown(exc)}", file=err)
         return EXIT_USAGE
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
@@ -369,17 +388,18 @@ def run_local_serve_cli(
     err = sys.stderr if stderr is None else stderr
     inp = sys.stdin if stdin is None else stdin
     argv = list(argv)
-    args = _fast_parse_local_serve(argv)
-    if args is None:
-        parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.")
-        configure_local_serve_parser(parser)
-        try:
+    try:
+        args = _fast_parse_local_serve(argv)
+        if args is None:
+            parser = _make_cli_parser(prog, "Run the cross-OS local Recursion daemon in the foreground.", out)
+            configure_local_serve_parser(parser)
             args = parser.parse_args(argv)
-        except _CliUsage as exc:
-            print(f"usage error: {exc}", file=err)
-            return EXIT_USAGE
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+        _check_path_values(args)
+    except _CliUsage as exc:
+        print(f"usage error: {_shown(exc)}", file=err)
+        return EXIT_USAGE
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
 
     if not (0 <= int(args.gui_port) <= 65535):
         print("usage error: --gui-port must be between 0 and 65535", file=err)
@@ -438,13 +458,15 @@ def run_local_serve_cli(
                 froze_gc = False
                 try:
                     if _stdin_is_pipe(inp):
+                        # Only the end of the pipe matters. Text decoding could fail and leave nobody watching.
+                        raw = getattr(inp, "buffer", None) or inp
+
                         def _watch_stdin() -> None:
                             try:
                                 while not stop_event.is_set():
-                                    chunk = inp.read(64)
-                                    if not chunk:
+                                    if not raw.read(64):
                                         break
-                            except OSError:
+                            except (OSError, ValueError):
                                 pass
                             stop_event.set()
 
@@ -465,7 +487,8 @@ def run_local_serve_cli(
         finally:
             for sig_val, prev in prev_handlers:
                 with contextlib.suppress(OSError, ValueError):
-                    signal.signal(sig_val, prev)
+                    # None: the earlier handler was not set from Python and cannot be put back.
+                    signal.signal(sig_val, signal.SIG_DFL if prev is None else prev)
     except (RoutesUnreadable, PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
         code = _refusal_code_for(exc)
         detail = getattr(exc, "reason", None) or getattr(exc, "detail", None)

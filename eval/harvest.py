@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from eval import PACKAGE_ROOT, __version__, files_digest, gitutil, heldout
+from eval import record as record_mod
 from eval import scratch as scratch_mod
 from eval import tasks as task_mod
 from eval import validate as validate_mod
@@ -147,6 +148,20 @@ def _refuse_worktree_encoding(commit: str, files: dict) -> None:
                         "that source transformation is this candidate's refusal, not a machine failure")
 
 
+def _load_json(path: Path, raw: bytes):
+    try:
+        return record_mod.loads(raw)
+    except ValueError as exc:
+        raise HarvestError(f"{path}: not JSON: {exc}") from None
+
+
+def _refuse_option(*revisions: str) -> None:
+    """git reads a revision that begins with "-" as an option: ``--output=<file>`` writes that file."""
+    for revision in revisions:
+        if not _nonempty_str(revision) or revision.startswith("-"):
+            raise HarvestError(f"not a revision: {revision!r}")
+
+
 def harvest_sha256() -> str:
     return files_digest(PACKAGE_ROOT, HARVEST_FILES)
 
@@ -176,7 +191,7 @@ def glob_regex(pattern: str) -> re.Pattern:
 
 def load_repos(path: Path) -> tuple:
     raw = Path(path).read_bytes()
-    data = json.loads(raw)
+    data = _load_json(path, raw)
     if not isinstance(data, dict) or data.get("schema") != REPOS_SCHEMA:
         raise HarvestError(f"{path}: not a {REPOS_SCHEMA} file")
     repos = data.get("repos")
@@ -190,7 +205,7 @@ def load_repos(path: Path) -> tuple:
             if key not in repo:
                 raise HarvestError(f"{path}: a repository entry lacks {key!r}")
         _refuse_repository_shape(path, repo)
-        if not task_mod.TASK_ID.match(repo["name"]) or repo["name"] in names:
+        if not task_mod.TASK_ID.fullmatch(repo["name"]) or repo["name"] in names:
             raise HarvestError(f"{path}: bad or duplicate repository name {repo['name']!r}")
         names.add(repo["name"])
         try:   # the same rules a task's own task.json is held to (eval/tasks.py), checked once, here
@@ -221,6 +236,7 @@ def candidate_commits(repo: Path, branch: str, not_before: str) -> list:
     ``rev-list --since`` stops walking at the first older commit, so where committer dates run backward
     it left eligible commits out. (``--since-as-filter`` filters too, but only from git 2.37; this needs
     no particular git.)"""
+    _refuse_option(branch)
     since = int(datetime.strptime(not_before, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
     out = _git(repo, "rev-list", "--first-parent", "--reverse", "--timestamp", branch, "--")
     commits = []
@@ -233,6 +249,7 @@ def candidate_commits(repo: Path, branch: str, not_before: str) -> list:
 
 def tree_files(repo: Path, commit: str) -> dict:
     """path -> (bytes, mode) for every blob of the commit's tree. Submodules and symlinks refuse."""
+    _refuse_option(commit)
     listing = _git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--")
     entries = []
     for item in listing.split(b"\0"):
@@ -264,6 +281,8 @@ def _cat_blobs(repo: Path, shas: list) -> dict:
     for sha in shas:
         header_end = data.index(b"\n", pos)
         header = data[pos:header_end].decode().split()
+        if len(header) != 3:   # "<id> missing": the clone lacks the object, which is no candidate's fault
+            raise gitutil.GitError(f"{repo}: git cannot read object {sha}: {' '.join(header)}")
         size = int(header[2])
         start = header_end + 1
         blobs[header[0]] = data[start:start + size]
@@ -274,6 +293,7 @@ def _cat_blobs(repo: Path, shas: list) -> dict:
 
 
 def changed(repo: Path, parent: str, commit: str) -> list:
+    _refuse_option(parent, commit)
     out = _git(repo, "diff", "--no-renames", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
                parent, commit, "--")
     parts = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
@@ -282,6 +302,7 @@ def changed(repo: Path, parent: str, commit: str) -> list:
 
 def build_candidate(repo_cfg: dict, commit: str, issues: dict) -> tuple:
     """(task folder contents, None) or (None, reason)."""
+    _refuse_option(commit)
     repo = Path(repo_cfg["path"])
     parents = _git(repo, "rev-list", "--parents", "-n", "1", commit, "--").decode().split()
     if len(parents) < 2:
@@ -355,8 +376,10 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
         datetime.strptime(not_before, "%Y-%m-%d")
     except ValueError:
         raise HarvestError("--not-before must be a valid calendar date") from None
-    if not task_mod.TASK_ID.match(suite_id):
+    if not isinstance(suite_id, str) or not task_mod.TASK_ID.fullmatch(suite_id):
         raise HarvestError(f"bad suite id {suite_id!r}")
+    if not isinstance(version, str) or not version.strip():   # the suite loader's rule (eval/suite.py)
+        raise HarvestError(f"--version must be a non-empty string, got {version!r}")
     # What would be refused for every candidate alike is the caller's, so it ends the run here, before
     # anything is written, and never reaches the per-candidate rejection below.
     if isinstance(reruns, bool) or not isinstance(reruns, int) or reruns < 1:
@@ -373,9 +396,11 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
     if out.exists() and any(out.iterdir()):
         raise HarvestError(f"{out} is not empty: a harvest writes a new folder")
     repos, repos_sha = load_repos(repos_path)   # every repository's settings, before anything is written
+    issues = _load_json(issues_path, Path(issues_path).read_bytes()) if issues_path else {}
+    if not isinstance(issues, dict):
+        raise HarvestError(f"{issues_path}: the issues file must be an object of commit id -> issue text")
     out.mkdir(parents=True, exist_ok=True)
     heldout.check_path(out)
-    issues = json.loads(Path(issues_path).read_text(encoding="utf-8")) if issues_path else {}
     staging = out / ".staging"
     entries, rejects, heads = [], [], []
     staging.mkdir()  # Only clean up a staging directory this run created.
@@ -384,6 +409,8 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
             repo = Path(repo_cfg["path"])
             head = _git(repo, "rev-parse", "--verify", "--end-of-options",
                         repo_cfg["branch"] + "^{commit}").decode().strip()
+            if not gitutil.OBJECT_ID.fullmatch(head):   # "^main" names what to leave out: no commit at all
+                raise HarvestError(f"repository {repo_cfg['name']!r}: branch {repo_cfg['branch']!r} is not one commit")
             heads.append({"name": repo_cfg["name"], "branch": repo_cfg["branch"], "head": head})
             kept = 0
             for commit in candidate_commits(repo, head, not_before):

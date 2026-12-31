@@ -28,10 +28,10 @@ def end_words(end):
     """
     result = end.get('unit_result') or 'unknown'
     kills = end.get('memory_kills')
-    if isinstance(kills, int) and kills > 0:
+    if type(kills) is int and kills > 0:
         return (f'a process of this run was ended by the system for lack of memory ({kills} processes); '
                 f"the run's own exit was {end.get('exit') or 'unknown'} (systemd's result: {result})")
-    if kills is None:
+    if type(kills) is not int or kills < 0:  # None, or a value that is no count
         return (f"the run ended (systemd's result: {result}); the memory kill count could not be read: "
                 f"{end.get('memory_kills_unknown') or 'no reason was given'}")
     return ''
@@ -115,8 +115,9 @@ class UserLock:
         return self
 
     def __exit__(self, *args):
-        os.close(self.fd)
-        self.fd = None
+        fd, self.fd = self.fd, None  # first: a close that fails still ends the number, which the next open reuses
+        if fd is not None:
+            os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -185,9 +186,13 @@ def _create_private_file(path: Path):
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(path, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except BaseException:  # the caller was given no file to discard
+        os.unlink(path)
+        raise
 
 
 def _fsync_file(path: Path):

@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import secrets
 import sys
 import threading
@@ -24,7 +25,7 @@ from typing import Any
 from recursion_core.control.mcp._ext_host_config import (
     COMPUTER_USE_CONNECTION, ComputerUseConfig, validate_connection_id,
 )
-from recursion_core.control.mcp._ext_recovery import ext_errors
+from recursion_core.control.mcp._ext_recovery import bounded_text, exception_text, ext_errors, snapshot_json
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.hostos.computer_use import (
     ALL_ACTIONS, MUTATING_ACTIONS, OBSERVE_ACTIONS, ActionBudget, ComputerUseBackend,
@@ -52,6 +53,7 @@ COMPUTER_USE_DEFAULT_SCOPE: dict[str, str] = {
 }
 _ALLOWED_PLATFORMS = frozenset({"linux", "darwin", "win32"})
 _MAX_RESULT_BYTES = MAX_FRAME_BYTES - 16_384
+_MAX_PLAN_TEXT = 4096  # the advertised schema's bound on a path
 
 
 def computer_use_arguments_digest(arguments: Mapping[str, Any]) -> str:
@@ -81,7 +83,7 @@ def build_computer_use_effect(
 
 def _err(code: str, reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
     out: dict[str, Any] = {"code": code, "reason": reason, "errors": ext_errors(kind, reason)}
-    return {**out, "detail": detail} if detail else out
+    return {**out, "detail": bounded_text(detail)} if detail else out
 
 
 def _scope_deny(reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
@@ -97,6 +99,12 @@ def _map_driver_error(exc: ComputerUseError) -> dict[str, Any]:
         return _invalid_answer(exc.reason, exc.detail)
     code = exc.code if exc.code in ("unavailable", "engine_error") else "scope_refused"
     return _err(code, exc.reason, exc.detail)
+
+
+def _exact_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:  # bool("no") is True, which would switch desktop observation on
+        raise ValueError(f"{name} must be a boolean")
+    return value
 
 
 class ComputerUseBridge:
@@ -115,11 +123,11 @@ class ComputerUseBridge:
         self._gate, self._breaker = gate, breaker
         self._connection = validate_connection_id(connection)
         self._explicit_backend = backend is not None
-        self._configured = backend is not None or gate is not None or bool(allow_observe)
+        self._configured = _exact_bool(allow_observe, "allow_observe") or backend is not None or gate is not None
         self._host_persistence_status: Callable[[], dict[str, Any]] | None = None
         self._driver = ComputerUseDriver(
             HostDesktopBackend() if backend is None else backend,
-            allow_observe=bool(allow_observe),
+            allow_observe=allow_observe,
             budget=ActionBudget(max_steps=max_steps, max_actions_per_minute=max_actions_per_minute, clock=clock),
         )
 
@@ -144,6 +152,18 @@ class ComputerUseBridge:
         if connection is not None:
             validate_connection_id(connection)
         with self._action_lock, self._lock:
+            # Whatever can refuse runs first, so a refused call leaves no new gate, breaker or connection behind.
+            cur_backend = self._driver.backend if backend is None else backend
+            cur_obs = self._driver.allow_observe if allow_observe is None else _exact_bool(allow_observe, "allow_observe")
+            cur_budget = self._driver.budget
+            if max_steps is not None or max_actions_per_minute is not None:
+                snap = cur_budget.snapshot()
+                cur_budget = ActionBudget(
+                    max_steps=snap["max_steps"] if max_steps is None else max_steps,
+                    max_actions_per_minute=snap["max_actions_per_minute"] if max_actions_per_minute is None else max_actions_per_minute,
+                    clock=self._clock,
+                )
+            self._driver = ComputerUseDriver(cur_backend, allow_observe=cur_obs, budget=cur_budget)
             if health is not None:
                 self._health, self._health_bound = health, True
             if gate is not None:
@@ -154,17 +174,6 @@ class ComputerUseBridge:
                 self._connection = connection
             if backend is not None:
                 self._explicit_backend = True
-            cur_backend = self._driver.backend if backend is None else backend
-            cur_obs = self._driver.allow_observe if allow_observe is None else bool(allow_observe)
-            cur_budget = self._driver.budget
-            if max_steps is not None or max_actions_per_minute is not None:
-                snap = cur_budget.snapshot()
-                cur_budget = ActionBudget(
-                    max_steps=snap["max_steps"] if max_steps is None else max_steps,
-                    max_actions_per_minute=snap["max_actions_per_minute"] if max_actions_per_minute is None else max_actions_per_minute,
-                    clock=self._clock,
-                )
-            self._driver = ComputerUseDriver(cur_backend, allow_observe=cur_obs, budget=cur_budget)
             self._configured = True
 
     def apply_production_config(self, cfg: ComputerUseConfig) -> bool:
@@ -253,6 +262,18 @@ class ComputerUseBridge:
         }
 
     def _check_breaker(self, params: Mapping[str, Any], effect: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        # The call and its effect may each name a run and a connection: neither name hides the other, and one
+        # that is present but is not an exact non-empty str is refused, breaker or not, never read as absent.
+        runs: list[str | None] = []
+        conns: list[str | None] = []
+        for source in (params, {} if effect is None else effect):
+            run_id, conn = source.get("run_id"), source.get("connection")
+            if "run_id" in source and (type(run_id) is not str or not run_id):
+                return _invalid_answer("run_id_invalid", "run_id must be a non-empty string")
+            if "connection" in source and (type(conn) is not str or not conn):
+                return _invalid_answer("invalid_argument", "connection must be a non-empty string")
+            runs.append(run_id)
+            conns.append(conn)
         with self._lock:
             breaker, default_conn = self._breaker, self._connection
         if breaker is None:
@@ -260,16 +281,15 @@ class ComputerUseBridge:
         try:
             if breaker.tripped(default_conn):
                 return _scope_deny("connection_tripped", f"connection {default_conn} is tripped")
-            run_id, conn = params.get("run_id"), params.get("connection")
-            if effect is not None:
-                if effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
-                    return _scope_deny("effect_plugin_mismatch", "effect plugin_id must match recursion.computer_use")
-                run_id, conn = effect.get("run_id"), effect.get("connection")
-            eff_conn = conn if type(conn) is str and conn else default_conn
-            if type(run_id) is str and run_id:
-                breaker.check(run_id, eff_conn, COMPUTER_USE_PLUGIN_ID)
-            elif eff_conn != default_conn and breaker.tripped(eff_conn):
-                return _scope_deny("connection_tripped", f"connection {eff_conn} is tripped")
+            if effect is not None and effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
+                return _scope_deny("effect_plugin_mismatch", "effect plugin_id must match recursion.computer_use")
+            call_conn = conns[0] or conns[1] or default_conn
+            effect_conn = conns[1] or (default_conn if runs[1] else call_conn)
+            for run_id, conn in dict.fromkeys(((runs[0], call_conn), (runs[1] or runs[0], effect_conn))):
+                if run_id is not None:
+                    breaker.check(run_id, conn, COMPUTER_USE_PLUGIN_ID)
+                elif conn != default_conn and breaker.tripped(conn):
+                    return _scope_deny("connection_tripped", f"connection {conn} is tripped")
         except SecurityRefused as exc:
             return _scope_deny(exc.code, exc.detail)
         return None
@@ -347,13 +367,19 @@ class ComputerUseBridge:
         if action == "status":
             return {"code": "ok", "action": "status", **self.status()}
         if action not in ALL_ACTIONS:
-            return _invalid_answer("unknown_action", f"unsupported computer-use action {action!r}")
+            return _invalid_answer("unknown_action", f"unsupported computer-use action {bounded_text(action, 64)!r}")
 
         raw_args, effect = params.get("arguments"), params.get("effect")
         if raw_args is not None and type(raw_args) is not dict:
             return _invalid_answer("invalid_argument", "arguments must be an object")
         if effect is not None and type(effect) is not dict:
             return _invalid_answer("invalid_argument", "effect must be an object")
+        # The caller may still hold both objects: the gate must take exactly what was checked against the action.
+        try:
+            raw_args, effect = snapshot_json(raw_args), snapshot_json(effect)
+        except (ValueError, RuntimeError) as exc:  # a bad run or connection name keeps its own refusal
+            return self._check_breaker(params, effect) or _invalid_answer(
+                "invalid_argument", f"arguments and effect {exc}")
 
         with self._lock:
             driver, configured, gate_present = self._driver, self._configured, (self._gate is not None)
@@ -436,22 +462,35 @@ class ComputerUseBridge:
         try:
             return self._call_inner(params)
         except Exception as exc:  # noqa: BLE001 - daemon stays alive on driver failures
-            return _err("engine_error", "computer_use_error", f"{type(exc).__name__}: {exc}")
+            return _err("engine_error", "computer_use_error", exception_text(exc))
         except BaseException as exc:  # noqa: BLE001 - contain SystemExit/KeyboardInterrupt safely
             if isinstance(exc, SystemExit):
                 with self._lock:
                     self._health.poison("computer_use_fatal_exit")
-            return _scope_deny("computer_use_fatal_exit", f"{type(exc).__name__}: {exc}")
+            return _scope_deny("computer_use_fatal_exit", exception_text(exc))
 
 
-_MCP_SAFE_LIVE_STATUS_KEYS = (
-    "lock_held",
-    "lock_owner",
-    "lock_lost",
-    "state_root_verified",
-    "state_root_repaired",
-    "unavailable_reason",
-)
+_MCP_SAFE_LIVE_STATUS_FLAGS = ("lock_held", "lock_lost", "state_root_verified", "state_root_repaired")
+_MCP_SAFE_LIVE_STATUS_CODES = ("lock_owner", "unavailable_reason")
+_STATUS_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)  # one code word: no path or SID has this form
+
+
+def _safe_live_status(live: Mapping[str, Any]) -> dict[str, Any]:
+    """The live values an MCP reader may see: exact flags and code words; ``ValueError`` for any other value."""
+
+    out: dict[str, Any] = {}
+    for key in _MCP_SAFE_LIVE_STATUS_FLAGS + _MCP_SAFE_LIVE_STATUS_CODES:
+        value = live.get(key)
+        if value is None:
+            continue
+        if key in _MCP_SAFE_LIVE_STATUS_FLAGS:
+            safe = type(value) is bool
+        else:
+            safe = type(value) is str and _STATUS_CODE_RE.fullmatch(value) is not None
+        if not safe:
+            raise ValueError(f"{key} is not a safe status value")
+        out[key] = value
+    return out
 
 
 def mcp_host_status_snapshot(
@@ -473,13 +512,10 @@ def mcp_host_status_snapshot(
     if status_provider is not None and (platform is None or platform == current_plat):
         try:
             live = status_provider()
-        except Exception:  # noqa: BLE001 - status readers must never crash MCP discovery/status
-            defaults["unavailable_reason"] = "status_provider_error"
-        else:
             if isinstance(live, dict) and live.get("platform") == out["platform"]:
-                for key in _MCP_SAFE_LIVE_STATUS_KEYS:
-                    if key in live:
-                        defaults[key] = live[key]
+                defaults.update(_safe_live_status(live))
+        except (Exception, SystemExit):  # noqa: BLE001 - status readers must never crash MCP discovery/status
+            defaults["unavailable_reason"] = "status_provider_error"
     out.update(defaults)
     return out
 
@@ -515,9 +551,12 @@ def dispatch_host_persistence(
             return _invalid_answer("action", "service_action must be a string", kind="host_persistence_refused")
         kwargs = {k: payload[k] for k in ("state_home", "log_dir", "local_appdata", "user_sid", "label", "uid")
                   if k in payload and payload[k] is not None}
+        if any(isinstance(v, str) and len(v) > _MAX_PLAN_TEXT for v in kwargs.values()):  # a plan repeats each path
+            return _invalid_answer("invalid_argument", f"plan_service text must be at most {_MAX_PLAN_TEXT} characters",
+                                   kind="host_persistence_refused")
         return {"code": "ok", "action": "plan_service", "plan": backend.plan_service(svc_action, **kwargs).to_dict()}
     except PersistenceRefused as exc:
         code = exc.code if exc.code in ("request_invalid", "unavailable") else "scope_refused"
         return _err(code, exc.reason, exc.detail, kind="host_persistence_refused")
     except BaseException as exc:  # noqa: BLE001 - daemon stays alive
-        return _err("engine_error", "host_persistence_error", f"{type(exc).__name__}: {exc}", kind="host_persistence_refused")
+        return _err("engine_error", "host_persistence_error", exception_text(exc), kind="host_persistence_refused")

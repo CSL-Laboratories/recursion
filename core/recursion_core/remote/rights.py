@@ -19,6 +19,7 @@ Pure: nothing here reads a file, the clock or the environment.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 # The core's vocabulary of rights, in its own order (control.credentials.SCOPES).
@@ -29,10 +30,10 @@ FULL_RIGHTS = RIGHTS
 # What a method the table does not have needs: all four rights together.
 NEEDS_ALL = "all"
 CONTROL_OP = "control"
-TRANSPORT_OPS = {"ping": "read", "health": "read"}
+TRANSPORT_OPS: Mapping[str, str] = MappingProxyType({"ping": "read", "health": "read"})  # read-only, as the table
 TABLE_VERSION = "1.0-draft.10"
-# The scope column of the published method table, row for row, in its order.
-METHOD_RIGHTS: Mapping[str, str] = {
+# The scope column of the published method table, row for row, in its order. Read-only.
+METHOD_RIGHTS: Mapping[str, str] = MappingProxyType({
     "run.start": "run",
     "run.status": "read",
     "run.list": "read",
@@ -71,7 +72,7 @@ METHOD_RIGHTS: Mapping[str, str] = {
     "surface.prefs.set": "run",
     "doctor": "read",
     "methods.list": "read",
-}
+})
 
 
 class RightsRefused(ValueError):
@@ -82,21 +83,42 @@ class RightsRefused(ValueError):
         self.word = word
 
 
+def shown_word(word: object) -> str:
+    """A refused word for the refusal's text: bounded, and never another object's own ``repr`` (that of a deep
+    list or of an int past the digit limit raises instead of answering)."""
+    return ascii(word[:64]) if type(word) is str else f"of type {type(word).__name__}"
+
+
+def listed_words(words: Iterable[str]) -> tuple:
+    """The items of a list of rights, none of them checked yet, read one at a time and never past the first one
+    over the vocabulary's own size: a longer list names a right twice or a word no table has. One string, a
+    mapping and what is no list are refused (``RightsRefused``); a length an iterator claims is not read."""
+    if isinstance(words, (str, bytes)):
+        raise RightsRefused(words, "rights are a list of words, not one string")
+    if isinstance(words, Mapping):
+        raise RightsRefused(words, "rights are a list of words, not a mapping")
+    items: list = []
+    try:
+        for word in words:
+            items.append(word)
+            if len(items) > len(RIGHTS) + len(METHOD_RIGHTS):
+                raise RightsRefused(words, "more words than there are rights and methods")
+    except TypeError:
+        raise RightsRefused(words, "rights are a list of words") from None
+    return tuple(items)
+
+
 def key_rights(words: Iterable[str]) -> tuple[str, ...]:
     """A key's rights, checked and in one order: whole rights first (``RIGHTS`` order), then single methods
     (table order). An empty list, a repeated word and a word that is neither a right nor a method of the
-    table are refused (``RightsRefused``); so is one string in place of a list."""
-    if isinstance(words, (str, bytes)):
-        raise RightsRefused(words, "rights are a list of words, not one string")
-    try:
-        items = tuple(words)
-    except TypeError:
-        raise RightsRefused(words, "rights are a list of words") from None
+    table are refused (``RightsRefused``); so is one string in place of a list, and a mapping, whose keys
+    alone would be read (``{"manage": False}`` would hold manage)."""
+    items = listed_words(words)
     if not items:
         raise RightsRefused(items, "a key needs at least one right")
     for word in items:
         if type(word) is not str or (word not in ALL_RIGHTS and word not in METHOD_RIGHTS):
-            raise RightsRefused(word, f"unknown right {word!r}")
+            raise RightsRefused(word, f"unknown right {shown_word(word)}")
     if len(set(items)) != len(items):
         raise RightsRefused(items, "a right is named twice")
     return (tuple(right for right in RIGHTS if right in items)
@@ -123,11 +145,16 @@ def needs(rights: Iterable[str], frame: Mapping[str, Any]) -> tuple[str, str] | 
     """``None`` when ``rights`` cover the frame, else ``(name, right it needs)``.
 
     A whole right covers every method of its row; a single method covers that method only. A key holding
-    all four rights is covered for everything, a name the table does not have included."""
-    held = frozenset(rights)
+    all four rights is covered for everything, a name the table does not have included. Only an exact
+    ``str`` is a right: a subclass could equal a right it does not spell. A mapping is refused as in
+    ``key_rights`` (``RightsRefused``): read by its keys, ``{"run": False}`` would hold run."""
+    if isinstance(rights, Mapping):
+        raise RightsRefused(rights, "rights are a list of words, not a mapping")
+    held = frozenset(word for word in rights if type(word) is str)
     if held >= ALL_RIGHTS:
         return None
-    name, right = frame_method(frame)  # NEEDS_ALL is never held: only all four together reach such a frame
-    if right in held or (name in METHOD_RIGHTS and name in held):
+    name, right = frame_method(frame)
+    # NEEDS_ALL is no right, also when a list spells it: only all four together reach such a frame.
+    if (right != NEEDS_ALL and right in held) or (name in METHOD_RIGHTS and name in held):
         return None
     return name, right

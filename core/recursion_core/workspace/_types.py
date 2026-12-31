@@ -25,7 +25,8 @@ __all__ = [
     "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
     "clone_json_value", "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
     "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
-    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths",
+    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths", "strict_json",
+    "utf8_safe",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -50,13 +51,42 @@ def canonical_json(obj) -> str:
     return _CANONICAL_ENCODE(obj)
 
 
-_JSON_SCALARS = (str, int, bool, type(None))
+def _unique_keys(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return out
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+_STRICT_DECODE = json.JSONDecoder(
+    object_pairs_hook=_unique_keys, parse_float=_finite_number, parse_constant=_finite_number,
+).decode
+
+
+def strict_json(text: str):
+    """Parse JSON that this package wrote. A repeated key, a non-finite number or a too deep nest is a ``ValueError``."""
+    try:
+        return _STRICT_DECODE(text)
+    except RecursionError:
+        raise ValueError("JSON nests too deep") from None
+
+
+def utf8_safe(text: str, max_bytes: int | None = None) -> str:
+    """Escape lone surrogates (they have no UTF-8 form) as visible text, then cap the UTF-8 size."""
+    return text.encode("utf-8", "backslashreplace")[:max_bytes].decode("utf-8", "ignore")
 
 
 def clone_json_value(obj, _depth: int = 0):
     """Fast deep-copy and JSON-compliance check equivalent to ``json.loads(canonical_json(obj))``."""
-    t = type(obj)
-    if t in _JSON_SCALARS:
+    t = type(obj)  # compared by identity throughout: a metaclass may define ``==``, so never ``in``
+    if obj is None or t is str or t is int or t is bool:
         return obj
     if t is float:
         if math.isfinite(obj):
@@ -70,7 +100,7 @@ def clone_json_value(obj, _depth: int = 0):
             if type(k) is not str:
                 return json.loads(_CANONICAL_ENCODE(dict(obj)))
             vt = type(v)
-            if vt in _JSON_SCALARS:
+            if v is None or vt is str or vt is int or vt is bool:
                 out[k] = v
             elif vt is float and math.isfinite(v):
                 out[k] = v
@@ -79,7 +109,8 @@ def clone_json_value(obj, _depth: int = 0):
         return out
     if t is list or t is tuple:
         return [
-            item if type(item) in _JSON_SCALARS else clone_json_value(item, _depth + 1)
+            item if item is None or (it := type(item)) is str or it is int or it is bool
+            else clone_json_value(item, _depth + 1)
             for item in obj
         ]
     return json.loads(_CANONICAL_ENCODE(obj))
@@ -101,9 +132,14 @@ class AmbientBoundary:
 
     @classmethod
     def create(cls, *, permissions=(), feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
+        if isinstance(permissions, (str, bytes)):  # one name would be split into one permission per character
+            raise ValueError("permissions must be a collection of names, not one string")
+        feature_flags = dict(feature_flags or {})
+        if any(type(v) is not bool for v in feature_flags.values()):  # bool("false") is True
+            raise ValueError("feature_flags values must be bool")
         return cls(
             permissions=tuple(sorted({str(p) for p in permissions})),
-            feature_flags=tuple(sorted((str(k), bool(v)) for k, v in (feature_flags or {}).items())),
+            feature_flags=tuple(sorted((str(k), v) for k, v in feature_flags.items())),
             env_boundary=tuple(sorted((str(k), str(v)) for k, v in (env_boundary or {}).items())),
             target_constraints=tuple(sorted((str(k), str(v)) for k, v in (target_constraints or {}).items())),
         )
@@ -118,7 +154,7 @@ class AmbientBoundary:
         return dict(self.target_constraints)
 
     def with_updates(self, *, permissions=None, feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
-        new_flags = {**self.flags_dict(), **{str(k): bool(v) for k, v in (feature_flags or {}).items()}}
+        new_flags = {**self.flags_dict(), **{str(k): v for k, v in (feature_flags or {}).items()}}
         new_env = {**self.env_dict(), **{str(k): str(v) for k, v in (env_boundary or {}).items()}}
         new_cons = {**self.constraints_dict(), **{str(k): str(v) for k, v in (target_constraints or {}).items()}}
         return AmbientBoundary.create(
@@ -256,6 +292,14 @@ class EvidenceProvenance:
     known_dirs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     known_blobs: tuple[tuple[str, bytes], ...] = ()
 
+    def checked(self) -> EvidenceProvenance:
+        """Return self, or raise ``NameRefused`` when stored ``known_dirs`` hold a path the VFS would refuse."""
+        for directory, entries in self.known_dirs:
+            vfs_names.canonical(directory)  # an empty listing has no child path to check it through
+            for name, _kind in entries:
+                vfs_names.join(directory, name)  # the whole child path: depth and length limits count both parts
+        return self
+
     def approx_bytes(self, exclude_shas=()) -> int:
         meta = canonical_json({
             "known_contents": [[p, s] for p, s in self.known_contents],
@@ -319,7 +363,7 @@ class PromotionPolicy:
 
     def __post_init__(self) -> None:
         r = self.hard_pass_sample_rate
-        if not isinstance(r, (int, float)) or isinstance(r, bool) or not 0.0 <= float(r) <= 1.0:
+        if (type(r) is not int and type(r) is not float) or not 0.0 <= r <= 1.0:  # compared, never converted
             raise ValueError("hard_pass_sample_rate must be a float in [0.0, 1.0]")
 
     def sample_bucket(self, run_id: str) -> float:

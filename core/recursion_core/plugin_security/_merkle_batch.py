@@ -8,10 +8,15 @@ from .errors import Refused
 
 
 def _leaf_hash(data: bytes) -> bytes:
+    if type(data) is not bytes:  # a subclass can answer the join itself and drop the tag
+        raise Refused("merkle_input_invalid", "leaf")
     return sha256(b"\x00" + data).digest()
 
 
 def _node_hash(left: bytes, right: bytes) -> bytes:
+    # The two halves are joined with nothing between them, so only their fixed length says where one ends.
+    if type(left) is not bytes or type(right) is not bytes or len(left) != 32 or len(right) != 32:
+        raise Refused("merkle_input_invalid", "digest")
     return sha256(b"\x01" + left + right).digest()
 
 
@@ -43,7 +48,8 @@ def inclusion_proofs_batch(
 
     Each path is in leaf-to-root order. An empty tree accepts only an empty query.
     Building the levels once costs O(N) space and O(N + Q log N) time including
-    the Q path lookups.
+    the Q path lookups. An index asked again shares the one path built for it, so
+    repeats cost one reference each, never another path.
     """
     _check_leaves(leaves)
     if type(indices) is not tuple:
@@ -62,4 +68,5 @@ def inclusion_proofs_batch(
             # The unpaired node rises unchanged and contributes no sibling at this level.
             parents.append(level[-1])
         level = parents
-    return level[0], tuple(_path(levels, index) for index in indices)
+    paths = {index: _path(levels, index) for index in set(indices)}
+    return level[0], tuple(paths[index] for index in indices)

@@ -3,10 +3,11 @@
 Engine output is data. ``OutputSanitizer`` is a streaming parser: ESC, CSI, OSC (including OSC 52
 clipboard and OSC 0/2 titles), DCS, SOS, PM, APC, their C1 forms, other C0/C1 controls, bidi controls,
 and other invisible characters never reach the terminal. Each is replaced by a visible marker such as
-``⟦OSC 52⟧`` so nothing is hidden either. Invisible characters are every Unicode format (``Cf``),
-private-use (``Co``) and unassigned (``Cn``) character, the line and paragraph separators (``Zl``,
-``Zp``: U+2028 and U+2029 end a line for some readers, so they could forge one), every lone surrogate
-(``Cs``: JSON carries one, and none can be written to a UTF-8 terminal; review 1 of #405, DeepSeek M1), plus variation
+``<OSC 52>`` (in U+27E6 and U+27E7 brackets) so nothing is hidden either. Invisible characters are every
+Unicode format (``Cf``), private-use (``Co``) and unassigned (``Cn``) character, the line and paragraph
+separators (``Zl``, ``Zp``: U+2028 and U+2029 end a line for some readers, so they could forge one), every lone
+surrogate (``Cs``: JSON carries one, and none can be written to a UTF-8 terminal; review 1 of #405, DeepSeek M1),
+plus variation
 selectors and the blank Hangul fillers, which are not in those categories but render as nothing. Parser
 state carries across chunks, so splitting the same bytes at any point gives the same text; bytes that
 end inside a UTF-8 sequence are shown as U+FFFD at ``flush``, not dropped. A control string longer than
@@ -65,7 +66,7 @@ _GROUND, _ESC, _ESC_INT, _CSI, _STR, _STR_ESC = range(6)
 
 
 def _marker(name: str) -> str:
-    return f"⟦{name}⟧"
+    return f"\u27e6{name}\u27e7"
 
 
 def _marked(ch: str) -> bool:
@@ -117,9 +118,9 @@ def printable_only(text: str) -> str:
 # only the characters outside it.
 _OUTSIDE_PRINTABLE_ASCII = re.compile(r"[^\x20-\x7e]")
 # A whole CSI sequence (ESC [, the characters _step grows, a final byte) no longer than MAX_SEQ: _step ends it with
-# the plain CSI marker, so the ground state takes it in one match. A sequence cut by the chunk end, aborted or
-# overlong still goes through _step.
-_CSI_WHOLE = re.compile(r"\x1b\[[^\x40-\x7e\x18\x1a\x1b]{0,%d}[\x40-\x7e]" % MAX_SEQ)
+# the plain CSI marker, so the ground state takes it in one match. A sequence cut by the chunk end or a line
+# feed, aborted or overlong still goes through _step.
+_CSI_WHOLE = re.compile(r"\x1b\[[^\n\x40-\x7e\x18\x1a\x1b]{0,%d}[\x40-\x7e]" % MAX_SEQ)
 _CSI_MARKER = _marker("CSI")
 
 
@@ -154,18 +155,32 @@ def _char_marker(ch: str) -> str:
 
 
 class OutputSanitizer:
-    """Feed str or bytes chunks; get back text holding only printable characters and ``\\n``."""
+    """Feed str or bytes chunks; get back text holding only printable characters and ``\\n``.
 
-    def __init__(self) -> None:
+    A line feed that cuts an ESC or CSI short is hidden with it, unless ``keep_lines``: then it still ends its
+    line, so a stream shown as lines (engine output, a transcript) never has two of them joined."""
+
+    def __init__(self, keep_lines: bool = False) -> None:
         self._lock = threading.Lock()
+        self._keep_lines = keep_lines
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
         self._cr = False
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._utf8 = None
 
-    def _feed_locked(self, chunk: str | bytes) -> str:
+    @property
+    def _decoder(self):
+        """The UTF-8 decoder, made for the first chunk of bytes: str chunks never need one."""
+
+        if self._utf8 is None:
+            self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        return self._utf8
+
+    def _feed_locked(self, chunk: str | bytes, plain: int = 0) -> str:
+        """``plain``: how many characters at the start of a str are already known to be copied as they are."""
+
         text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
-        out: list[str] = []
-        i, n = 0, len(text)
+        out: list[str] = [text[:plain]] if plain else []
+        i, n = plain, len(text)
         while i < n:
             if self._state == _GROUND and not self._cr:
                 end = _next_marked(text, i)
@@ -202,7 +217,7 @@ class OutputSanitizer:
 
         with self._lock:
             out: list[str] = []
-            tail = self._decoder.decode(b"", final=True)
+            tail = "" if self._utf8 is None else self._utf8.decode(b"", final=True)
             if tail:
                 out.append(self._feed_locked(tail))
             if self._cr:
@@ -231,13 +246,12 @@ class OutputSanitizer:
             elif 0x20 <= ord(ch) <= 0x2f:
                 self._grow(ch, out)
             else:
-                self._end(out)
+                self._end_before(ch, out)
         elif st == _CSI:
             if ch in "\x18\x1a":
                 self._end(out, "aborted")
-            elif ch == "\x1b":
-                self._end(out, "aborted")
-                self._begin(_ESC, "ESC")
+            elif ch == "\x1b" or ch == "\n" and self._keep_lines:
+                self._end_before(ch, out, "aborted")
             elif 0x40 <= ord(ch) <= 0x7e:
                 self._end(out)
             else:
@@ -282,16 +296,23 @@ class OutputSanitizer:
             self._begin(_CSI, "CSI")
         elif ch in _STRING_INTRO:
             self._begin(_STR, _STRING_INTRO[ch])
-        elif ch == "\x1b":
-            self._end(out)
-            self._begin(_ESC, "ESC")
         elif ch in "\x18\x1a":
             self._end(out, "aborted")
         elif 0x20 <= ord(ch) <= 0x2f:
             self._state = _ESC_INT
             self._grow(ch, out)
         else:
-            self._end(out)
+            self._end_before(ch, out)
+
+    def _end_before(self, ch: str, out: list[str], note: str = "") -> None:
+        """End an escape at ``ch``. An ESC opens the next escape and, with ``keep_lines``, a line feed ends its
+        line; any other character was the escape's last and is hidden with it."""
+
+        self._end(out, note)
+        if ch == "\n" and self._keep_lines:
+            out.append(ch)
+        elif ch == "\x1b":
+            self._begin(_ESC, "ESC")
 
     def _begin(self, state: int, kind: str) -> None:
         self._state, self._kind, self._buf, self._len = state, kind, "", 0
@@ -307,17 +328,35 @@ class OutputSanitizer:
         name = self._kind
         if name == "OSC":  # name the OSC number (0/2 title, 52 clipboard, 8 hyperlink) so the drop is legible
             num = self._buf.split(";", 1)[0]
-            if num.isdigit():
+            if num.isascii() and num.isdigit():  # any other digit is payload, and varies by Unicode version
                 name = f"OSC {num}"
         out.append(_marker(f"{name} {note}" if note else name))
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
 
 
+# Printable ASCII and LF: ``OutputSanitizer`` copies a complete value of only these unchanged.
+# The match is the faster scan of a long value; the search needs no working memory, which matters more for a short one.
+_PLAIN_TEXT = re.compile(r"[\x20-\x7e\n]*+")
+_NOT_PLAIN = re.compile(r"[^\x20-\x7e\n]")
+_SHORT = 256
+
+
 def sanitize(text: str | bytes) -> str:
     """One-shot sanitize of a complete value (an API field, a fixture)."""
 
-    s = OutputSanitizer()
-    return s.feed(text) + s.flush()
+    plain = 0
+    if type(text) is str:
+        if len(text) > _SHORT:
+            plain = _PLAIN_TEXT.match(text).end()
+            if plain == len(text):
+                return text
+        else:
+            found = _NOT_PLAIN.search(text)
+            if found is None:
+                return text
+            plain = found.start()
+    s = OutputSanitizer()  # starts at the first other character: the plain start is copied, never scanned again
+    return s._feed_locked(text, plain) + s.flush()  # no other thread has ``s``, so the feed needs no lock
 
 
 def field(value: object) -> str:
@@ -367,3 +406,25 @@ def clip(line: str, width: int) -> str:
         cur.append(ch)
         used += w
     return "".join(cur)
+
+
+def fit_row(row: str, width: int) -> str:
+    """A clipped row held to ``width`` cells: a wide character that does not fit gives way to the ellipsis."""
+
+    if width <= 0:
+        return ""
+    if sum(map(cell_width, row)) <= width:
+        return row
+    used = 0
+    for i, ch in enumerate(row):
+        used += cell_width(ch)
+        if used >= width:  # the last cell is the ellipsis's
+            return row[:i] + "\u2026"
+    return row
+
+
+def fit_indent(row: str, width: int) -> str:
+    """A wrapped row without its two-space indent when the indent pushes it past ``width`` cells (a wide
+    character at width 3), so the text is shown and not clipped."""
+
+    return row[2:] if row.startswith("  ") and sum(map(cell_width, row)) > width else row

@@ -200,7 +200,8 @@ def run_attempt(ctx: Context, arm, task, index: int, *, planned: bool = True, re
                                           patch_empty=not patch, files_changed=len(paths))
                 keep["patch.diff"] = patch
             except gitutil.GitError as exc:
-                keep["patch-error.txt"] = str(exc).encode("utf-8")
+                # The message can name a file whose name is not UTF-8.
+                keep["patch-error.txt"] = str(exc).encode("utf-8", "backslashreplace")
             stage = "grade"
             graded = grade(task, work, scratch)
             trial["timing"]["grading_seconds"] = graded["seconds"]
@@ -284,7 +285,7 @@ def _materialize_arms(arms: Iterable) -> list:
         raise RunRefused("arms must be iterable") from None
 
 
-def check_plan(suite, arms: Iterable, *, k, attempts, replacements, label: str, artifacts, seed=0) -> None:
+def check_plan(suite, arms: Iterable, *, k, attempts, replacements, label: str, artifacts, seed=0, jobs=1) -> None:
     """Every plan and label rule, before any arm is asked to do anything (PROTOCOL.md sections 3 and 7)."""
     arms = _materialize_arms(arms)
     if not arms:
@@ -304,6 +305,8 @@ def check_plan(suite, arms: Iterable, *, k, attempts, replacements, label: str, 
         raise RunRefused(f"attempts ({attempts}) below k ({k}): pass^{k} would be not estimable for every task")
     if not (_is_int(replacements) and replacements >= 0):
         raise RunRefused(f"replacements must be a non-negative integer, got {replacements!r}")
+    if not (_is_int(jobs) and jobs >= 1):
+        raise RunRefused(f"jobs must be a positive integer, got {jobs!r}")
     if label not in record_mod.LABELS:
         raise RunRefused(f"label must be one of {record_mod.LABELS}")
     if (label == "dev") != (suite.split == "dev"):
@@ -383,7 +386,7 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
     arms = _materialize_arms(arms)
     attempts = attempts if attempts is not None else k
     check_plan(suite, arms, k=k, attempts=attempts, replacements=replacements, label=label, artifacts=artifacts,
-               seed=seed)
+               seed=seed, jobs=jobs)
     if suite.split == "held_out" and artifacts is not None:
         heldout.check_path(artifacts, must_exist=False)  # held-out diffs and logs stay out of the repository too
     runner = {"version": __version__, "sha256": runner_sha256()}
@@ -448,10 +451,18 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
         }
     by_arm = {arm.name: arm for arm, _ in ready}
     task_ids = [t.id for t in suite.tasks]
+    for name, record in records.items():
+        # A value no record may hold (a model that is "", a cluster that is a number) would otherwise be found
+        # after the last attempt, and every trial of the run lost with it.
+        rows = [not_run_trial(f"{record['record_id']}.{task_id}.{index}", task_id, index)
+                for task_id in task_ids for index in range(1, attempts + 1)]
+        problems = record_mod.validate(dict(record, trials=rows))
+        if problems:
+            raise RunRefused(f"the {name} arm's record would not be valid: {'; '.join(problems[:5])}")
     planned_jobs = schedule(task_ids, [arm.name for arm, _ in ready], attempts, seed)
     done: dict = {}
     submitted: list = []
-    executor = ThreadPoolExecutor(max_workers=max(1, jobs))
+    executor = ThreadPoolExecutor(max_workers=jobs)
     try:
         for job in planned_jobs:
             submitted.append((job, executor.submit(run_attempt, contexts[job[0]], by_arm[job[0]],
@@ -484,6 +495,10 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
         result.interrupted = True
         executor.shutdown(wait=True, cancel_futures=True)
         _collect(submitted, done)
+    except BaseException:
+        # No record will be written: start none of the attempts still queued.
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
     finally:
         executor.shutdown(wait=True)
     for arm_name, record in records.items():
@@ -496,11 +511,10 @@ def run(suite, arms: Iterable, *, k: int, attempts: int | None = None, replaceme
         trials.sort(key=lambda t: (task_ids.index(t["task_id"]), t["attempt"]["index"]))
         record["trials"] = trials
         record["finished_at"] = now()
-        record_mod.require_valid(record)
         target = Path(out_dir) / suite.id
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"{record['record_id']}.json"
-        path.write_text(record_mod.dumps(record), encoding="utf-8")
+        record_mod.write(path, record)
         result.records[arm_name] = path
         log(f"record: {path}")
     return result
@@ -541,7 +555,7 @@ def make_arms(names: list, suite, args) -> list:
             if name == "direct":
                 claude = arms_mod.ClaudeCodeSettings(
                     binary=args.claude_binary, permission_mode=settings.get("permission_mode"),
-                    extra_args=list(settings.get("extra_args") or []), home=args.claude_home,
+                    extra_args=settings.get("extra_args") or [], home=args.claude_home,
                     pass_env=list(args.pass_env or []))
                 out.append(arms_mod.DirectArm(args.engine, model=settings.get("model"), route=settings.get("route"),
                                               effort=settings.get("effort"), claude=claude))
@@ -549,7 +563,7 @@ def make_arms(names: list, suite, args) -> list:
                 out.append(arms_mod.RecursionArm(args.engine, model=settings.get("model"), route=settings.get("route"),
                                                  effort=settings.get("effort"),
                                                  permission_mode=settings.get("permission_mode"),
-                                                 extra_args=list(settings.get("extra_args") or [])))
+                                                 extra_args=settings.get("extra_args") or []))
             else:
                 raise RunRefused(f"unknown arm {name!r} (arms: direct, recursion)")
     except arms_mod.ArmRefused as exc:

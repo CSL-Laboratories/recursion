@@ -12,16 +12,14 @@ from typing import Any
 
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace._durable_io import TaintLatch, fsync_or_taint, replace_atomic
-from recursion_core.workspace._flight_workspace_capture import (
-    deserialize_provenance_envelope, serialize_provenance_envelope,
-)
+from recursion_core.workspace._flight_workspace_capture import deserialize_provenance_envelope, serialize_provenance_envelope
 from recursion_core.workspace._flight_schema import (
     BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, DEFAULT_MAX_CACHE_RAM_BYTES, FLIGHT_ENVELOPE_SCHEMA,
     FLIGHT_SUBDIR, HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES, MAX_FLIGHT_BUDGET_BYTES,
     MIN_FLIGHT_BUDGET_BYTES, _FILE_ATTRIBUTE_REPARSE_POINT, _HEX64_RE, _VALID_OUTCOMES,
     _is_link_or_reparse, _parse_rubric, _redact_ambient, _valid_utf8_str, validate_bundle_id,
 )
-from recursion_core.workspace._flight_summary_cache import BoundedSummaryCache, parse_summary_bytes
+from recursion_core.workspace._flight_summary_cache import BoundedSummaryCache, _stream_index_fingerprint, parse_summary_bytes
 from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_RAM_BYTES, AmbientBoundary, BoundarySnapshot, FlightBundle,
     ToolStep, canonical_json,
@@ -112,7 +110,7 @@ def _deserialize_bundle_envelope(
             _need(type(d) is str and isinstance(ents, list) and not any(not isinstance(p, list) or len(p) != 2 for p in ents), "dir_listings_invalid")
             dl_items.append((d, tuple((str(p[0]), str(p[1])) for p in ents)))
         dir_listings = tuple(dl_items)
-        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if (raw_prov := doc.get("evidence_provenance")) is not None else None
+        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs).checked() if (raw_prov := doc.get("evidence_provenance")) is not None else None
         all_blobs = {**dict(prov_obj.known_blobs), **content_blobs} if prov_obj is not None else content_blobs
         pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
         pre_prov = persist.compute_touched_tree_digest(pre_map, all_blobs, dir_listings, provenance=prov_obj) if prov_obj is not None else None
@@ -525,6 +523,8 @@ class FlightBundleStore:
     def _lstat_reg(self, path: Path) -> os.stat_result | None: return self._lstat_kind(path, stat.S_ISREG)
 
     def _bundles_fingerprint_locked(self) -> str:
+        if type(self._index) is dict and len(self._index) >= 512:
+            if (fp := _stream_index_fingerprint(self._index)) is not None: return fp
         raw = "\n".join(f"{b}:{e[3]}:{e[2]}:{e[4]}" for b, e in sorted(self._index.items()))
         return hashlib.sha256(raw.encode("ascii")).hexdigest()[:16]
 

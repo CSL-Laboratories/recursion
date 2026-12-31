@@ -1,6 +1,15 @@
-"""Windows handle confinement. Directory handles deny rename/delete while paths are in use."""
+"""Windows handle confinement. Directory handles deny rename/delete while paths are in use.
 
+``verify`` checks every held directory. ``verify_fd`` checks one opened file, the held root and the held
+directories on that file's own path, so its cost follows the depth of the file and not the size of the
+tree. When it left any held directory unchecked, a clean exit runs one full ``verify`` before the handles
+close and raises if a directory moved, so nothing read under the guard is accepted without that check.
+"""
+
+import errno
+import functools
 import os
+import stat
 import threading
 from contextlib import AbstractContextManager
 
@@ -8,6 +17,40 @@ from contextlib import AbstractContextManager
 def _win_handle_supported() -> bool:
     import ctypes
     return os.name == "nt" and hasattr(ctypes, "WinDLL")
+
+
+def plain_path(info, path) -> bool:
+    """True when ``path``, whose ``lstat`` is ``info``, is no link, junction or other reparse point."""
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return False
+    isjunction = getattr(os.path, "isjunction", None)
+    return not os.path.islink(path) and not (isjunction is not None and isjunction(path))
+
+
+def identity(path):
+    """The device and inode of what ``path`` names now, or ``None`` when it names nothing."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def same_file(path, expected) -> None:
+    """Raise ``OSError`` unless ``path`` still names the file whose ``identity`` was ``expected``."""
+    found = identity(path)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "the file is gone", path)
+    if found != expected:
+        raise OSError(errno.ESTALE, "another file took its place", path)
+
+
+def discard(path) -> None:
+    """Unlink ``path``. Windows refuses a read-only file, so that is cleared first; the caller puts it back."""
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if not mode & stat.S_IWRITE:
+        os.chmod(path, mode | stat.S_IWRITE)
+    os.remove(path)
 
 
 def _child_prefix(prefix: str) -> str:
@@ -22,6 +65,8 @@ class PathGuard(AbstractContextManager):
         self.handles = {}
         self.prefix = None
         self.paths = {}
+        self._by_final = {}
+        self._unsettled = False  # verify_fd left a held directory for the next full verify
 
     def __enter__(self):
         if self.enabled:
@@ -37,6 +82,11 @@ class PathGuard(AbstractContextManager):
             failure = None
             try:
                 if self.enabled:
+                    if self._unsettled and not any(args):
+                        try:
+                            self.verify()
+                        except BaseException as exc:
+                            failure = exc
                     api = _api()
                     for handle in reversed(tuple(self.handles.values())):
                         try:
@@ -50,6 +100,8 @@ class PathGuard(AbstractContextManager):
             finally:
                 self.handles.clear()
                 self.paths.clear()
+                self._by_final.clear()
+                self._unsettled = False
                 self.prefix = None
 
     def pin(self, path):
@@ -77,36 +129,60 @@ class PathGuard(AbstractContextManager):
                 raise OSError("directory handle escaped root")
             self.handles[path] = handle
             self.paths[path] = final
+            self._by_final[final] = path
         except BaseException:
             self.handles.pop(path, None)
             self.paths.pop(path, None)
             api.CloseHandle(handle)
             raise
 
+    def unpin(self, path):
+        """Let go of one held directory, so that a rollback can remove it. Its ancestors stay held."""
+        with self._lock:
+            handle = self.handles.pop(path, None)
+            if handle is not None:
+                self._by_final.pop(self.paths.pop(path), None)
+                _api().CloseHandle(handle)
+
     def verify(self):
         if not self.enabled:
             return
         with self._lock:
             api = _api()
-            for path, handle in self.handles.items():
-                _plain_handle(api, handle)
-                if _final(api, handle) != self.paths[path]:
-                    raise OSError("held directory moved")
+            for path in self.handles:
+                self._verify_held(api, path)
+            self._unsettled = False
+
+    def _verify_held(self, api, path):
+        handle = self.handles[path]
+        _plain_handle(api, handle)
+        if _final(api, handle) != self.paths[path]:
+            raise OSError("held directory moved")
 
     def verify_fd(self, fd):
+        """Refuse ``fd`` unless it is a plain file beneath the held root and its held directories are in place."""
         if not self.enabled:
             return
         import msvcrt
         with self._lock:
-            self.verify()
             api = _api()
             handle = msvcrt.get_osfhandle(fd)
             _plain_handle(api, handle)
-            if self.prefix is None or not _final(api, handle).startswith(_child_prefix(self.prefix)):
+            final = _final(api, handle)
+            if self.prefix is None or not final.startswith(_child_prefix(self.prefix)):
                 raise OSError("file handle escaped root")
-            # Recheck the held canonical root immediately before the caller uses the file.
-            if _final(api, self.handles[self.root]) != self.prefix:
-                raise OSError("root handle moved")
+            checked = 1  # the root, last
+            end = final.rfind("\\")
+            while end > len(self.prefix):
+                path = self._by_final.get(final[:end])
+                if path is not None:
+                    self._verify_held(api, path)
+                    checked += 1
+                end = final.rfind("\\", 0, end)
+            if checked != len(self.handles):
+                self._unsettled = True
+            # Check the held canonical root immediately before the caller uses the file.
+            self._verify_held(api, self.root)
 
 
 def _normalized(path):
@@ -122,7 +198,9 @@ def _invalid():
     return ctypes.c_void_p(-1).value
 
 
+@functools.lru_cache(maxsize=None)
 def _api():
+    """kernel32 with every prototype set, built once and shared: a WinDLL per call is a large fixed cost."""
     import ctypes
     from ctypes import wintypes
     api = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -138,14 +216,20 @@ def _api():
     return api
 
 
-def _plain_handle(api, handle):
+@functools.lru_cache(maxsize=None)
+def _attributes_type():
     import ctypes
     from ctypes import wintypes
 
     class Attributes(ctypes.Structure):
         _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
 
-    info = Attributes()
+    return Attributes
+
+
+def _plain_handle(api, handle):
+    import ctypes
+    info = _attributes_type()()
     if not api.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
         raise OSError("cannot inspect opened handle")
     if info.attributes & 0x400 or info.tag:

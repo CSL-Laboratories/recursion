@@ -446,8 +446,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         return self.get_meta_fields(run_id, (field,), default)[0]
     def get_meta_fields(self, run_id: str, fields: tuple[str, ...] | list[str], default: Any = None) -> tuple[Any, ...]:
         def safe_copy(value: Any) -> Any:
-            if value is None or type(value) in (str, int, float, bool): return value
-            return _copy_record(value) if type(value) is dict else copy.deepcopy(value)
+            if value is None or (t := type(value)) is str or t is int or t is float or t is bool: return value
+            return _copy_record(value) if t is dict else copy.deepcopy(value)
         with self._state_lock:
             item = self._meta.get(run_id, {})
             return tuple(safe_copy(item[field]) if field in item else default for field in fields)

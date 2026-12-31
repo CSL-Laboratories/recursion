@@ -22,6 +22,7 @@ transport it wrapped, unchanged (Stop, the route inventory, the O7 reads).
 from __future__ import annotations
 
 import json
+import math
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control.hooks import DEVICE
@@ -72,6 +73,21 @@ def _answer(status: int, value: object) -> tuple[int, bytes]:
     return status, json.dumps(value, sort_keys=True).encode()
 
 
+def _members(pairs) -> dict:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate name")
+    return found
+
+
+def _number(token: str) -> float:
+    """Every NaN and infinity, spelled out or by overflow (``1e999``), is refused."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
+
+
 def page_transport(transport, call, hooks):
     """``transport`` plus ``POST /v1/control`` for ``hooks.page_methods()`` only, as the page (``DEVICE``)."""
 
@@ -81,8 +97,9 @@ def page_transport(transport, call, hooks):
         if body is not None and len(body) > _MAX_PAGE_BODY:
             return _answer(400, {"error": "request_invalid"})
         try:
-            payload = json.loads(body or b"")
-        except ValueError:
+            payload = json.loads(body or b"", object_pairs_hook=_members, parse_float=_number,
+                                 parse_constant=_number)
+        except (ValueError, RecursionError):
             payload = None
         if type(payload) is not dict or not set(payload) <= {"method", "params"}:
             return _answer(400, {"error": "request_invalid"})
@@ -94,7 +111,8 @@ def page_transport(transport, call, hooks):
         allowed = hooks.page_methods() if hooks is not None else frozenset()
         if name not in allowed:
             return _answer(404, {"error": "not_found"})
-        refusal = hooks.authorize(DEVICE, name, params)
+        # The authorizer gets a copy: what it was asked about is what runs, whatever it does to its own.
+        refusal = hooks.authorize(DEVICE, name, json.loads(body)["params"] if params else {})
         if refusal is not None:
             return _answer(200, dict(refusal))
         try:
@@ -104,7 +122,7 @@ def page_transport(transport, call, hooks):
             return _answer(502, {"error": "page_method_failed"})
         try:
             return _answer(200, answer)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return _answer(502, {"error": "answer_not_json"})
 
     return send

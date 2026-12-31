@@ -109,8 +109,10 @@ def inspect(home, environ, which, read=None) -> list:
     list of ``name=word`` strings and ``note`` a string or None.
     """
 
+    from recursion_core.setup.open_guard import nameable
+
     read = gate_read if read is None else read
-    if type(home) is not str or not os.path.isabs(home):
+    if type(home) is not str or not os.path.isabs(home) or not nameable(home):
         return [_posture(name, "unparseable", [], "the home folder could not be named") for name in ADAPTERS]
     env = _Env(environ)
     found = []
@@ -178,7 +180,8 @@ def _override_dir(env: _Env, name: str):
     """``(state, folder)`` for a folder override such as ``CODEX_HOME``.
 
     ``state`` is ``unset``, ``ok`` or ``bad``. A usable folder is an absolute path of
-    bounded length with no NUL character.
+    bounded length with no NUL character. It is returned as given: after a symlink, ``..``
+    names the parent of the link's target, so folding it by text could name another folder.
     """
 
     raw = env.get(name)
@@ -186,7 +189,7 @@ def _override_dir(env: _Env, name: str):
         return "unset", None
     if len(raw) > _MAX_DIR_CHARS or "\x00" in raw or not os.path.isabs(raw):
         return "bad", None
-    return "ok", os.path.normpath(raw)
+    return "ok", raw
 
 
 def _load(path: str, root: str, home: str, read, kind: str):
@@ -196,6 +199,7 @@ def _load(path: str, root: str, home: str, read, kind: str):
     """
 
     from recursion_core.setup.deny import is_denied
+    from recursion_core.setup.value_rule import toml_keys_bounded
 
     try:
         if is_denied(path, home):
@@ -224,6 +228,8 @@ def _load(path: str, root: str, home: str, read, kind: str):
     try:
         text = data.decode("utf-8")
         if kind == "toml":
+            if not toml_keys_bounded(text):
+                raise ValueError("a key has too many parts")
             parsed = tomllib.loads(text)
         else:
             text = _strip_comments(text) if kind == "jsonc" else text
@@ -373,6 +379,7 @@ def _claude(home, env, which, read):
     if state == "bad":
         return _posture("claude", "unparseable", [], "CLAUDE_CONFIG_DIR is not a usable absolute path")
     if state == "ok":
+        folder = os.path.normpath(folder)  # Claude Code joins with Node's path.join, which folds ".." by text
         root, path, label = folder, os.path.join(folder, "settings.json"), "$CLAUDE_CONFIG_DIR/settings.json"
     else:
         root, path, label = home, os.path.join(home, ".claude", "settings.json"), "~/.claude/settings.json"

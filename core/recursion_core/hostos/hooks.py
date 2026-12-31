@@ -84,6 +84,7 @@ log = lazy_logger(__name__)
 SERVICE_NAME = "hostos.persistence"
 
 _SERVICE_LOCKS_LOCK = threading.Lock()
+_INSTALL_LOCK = threading.RLock()  # one install at a time; ``hooks.service`` runs under this one only
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _CONTROL_SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICE_ACTIVE_KEYS: dict[str, HostPersistenceService] = {}
@@ -110,6 +111,19 @@ def _idle_status(
         }
     )
     return base
+
+
+def _checked_state_dir(raw: Any) -> str:
+    """The state folder as text, refused when ``abspath`` would name another folder than the stores open.
+
+    ``abspath`` drops ``link/..`` as text, where the OS follows the link first: the lock would guard one folder and
+    the stores live in another. An empty text would be the working folder, which would then be made private.
+    """
+
+    text = os.fspath(raw)
+    if type(text) is not str or not text or "\x00" in text or ".." in text.replace("\\", "/").split("/"):
+        raise PersistenceRefused("request_invalid", "path_refused", "state_dir must be a folder path with no '..' segment")
+    return text
 
 
 class HostPersistenceService:
@@ -219,7 +233,10 @@ class HostPersistenceService:
             log.error("supervisor-held host persistence lock was released while service was active; closing admission")
             begin_close = getattr(hooks_to_close, "begin_close", None)
             if callable(begin_close):
-                begin_close()
+                try:
+                    begin_close()
+                except Exception:  # noqa: BLE001 - the lock's release() would drop the handle adopted above
+                    log.exception("closing admission failed; the persistence lock stays held for the open stores")
 
     def _release_locked(self) -> None:
         self._detach_control_locked()
@@ -246,6 +263,10 @@ class HostPersistenceService:
             if lock_key:
                 self._unclaim_key(lock_key)
 
+    def _keep_composition_lock(self) -> bool:
+        """True while a composition owner's stores may be open under a lock this service still holds."""
+        return self._composition_owned and self._lock_handle is not None and self._lock_handle.held
+
     def _claim_key_or_refuse(self, lock_key: str, expected_lock_path: str) -> None:
         with _SERVICE_LOCKS_LOCK:
             holder = _SERVICE_ACTIVE_KEYS.get(lock_key)
@@ -271,11 +292,12 @@ class HostPersistenceService:
         control = getattr(context, "control", None) if context is not None else None
         with self._lock:
             if raw_state is None:
-                self._release_locked()
+                if not self._keep_composition_lock():
+                    self._release_locked()
                 self._attach_control_locked(control)
                 return
 
-            state_abs = os.path.abspath(os.fspath(raw_state))
+            state_abs = os.path.abspath(_checked_state_dir(raw_state))
             raw_plat = sys.platform if self._platform_override is None else self._platform_override
             norm = normalize_platform(raw_plat)
             backend = persistence_for(raw_plat)
@@ -304,6 +326,10 @@ class HostPersistenceService:
                 self._ready = True
                 return
 
+            if self._keep_composition_lock():  # only release_for_composition() may drop it, after the stores close
+                raise PersistenceRefused(
+                    "scope_refused", "already_running", "a composition still holds the instance lock of this service",
+                )
             if self._lock_key:
                 self._release_locked()
 
@@ -426,12 +452,14 @@ class HostPersistenceService:
                             self._unclaim_key(lock_key)
                             lock_key = resolved_key
             except BaseException:
-                if acquired is not None:
-                    if lock_owner == "process" and outer_listener is not None:
-                        acquired.remove_release_listener(outer_listener)
-                    elif lock_owner == "service":
-                        acquired.release()
-                self._unclaim_key(lock_key)
+                try:
+                    if acquired is not None:
+                        if lock_owner == "process" and outer_listener is not None:
+                            acquired.remove_release_listener(outer_listener)
+                        elif lock_owner == "service":
+                            acquired.release()
+                finally:
+                    self._unclaim_key(lock_key)
                 raise
 
             self._backend_desc = desc
@@ -508,8 +536,9 @@ def install(
 ) -> HostPersistenceService:
     """Register ``HostPersistenceService`` first on ``hooks`` (thread-safe and idempotent per ``hooks``)."""
 
-    with _SERVICE_LOCKS_LOCK:
-        existing = _SERVICES.get(hooks)
+    with _INSTALL_LOCK:
+        with _SERVICE_LOCKS_LOCK:
+            existing = _SERVICES.get(hooks)
         if existing is not None:
             if (platform is not None and platform != existing._platform_override) or (
                 api_factory is not None and api_factory is not existing._api_factory
@@ -519,8 +548,14 @@ def install(
                 raise HookError("hostos.persistence is already installed on hooks with different settings")
             return existing
         svc = HostPersistenceService(hooks=hooks, platform=platform, api_factory=api_factory)
-        hooks.service(svc, first=True)
-        _SERVICES[hooks] = svc
+        with _SERVICE_LOCKS_LOCK:
+            _SERVICES[hooks] = svc
+        try:
+            hooks.service(svc, first=True)  # foreign code: it may look this service up, or wait for one that does
+        except BaseException:
+            with _SERVICE_LOCKS_LOCK:
+                _SERVICES.pop(hooks, None)
+            raise
         return svc
 
 

@@ -24,7 +24,9 @@ What the barrier holds:
   at once, wakes every caller still waiting on the sink (each of them is then denied), and leaves a stop marker
   that stays pending until the sink takes it. A marker the sink refused is offered again, once ahead of each
   later record and once more when the barrier retires: a sink that recovers takes it, and one that never does
-  is not called in a loop. After the latch every other effect is denied.
+  is not called in a loop. After the latch every other effect is denied. A stop asked for while as many markers
+  as the backlog may hold are still pending is answered and numbered like any other, and counted as dropped: the
+  latch is set and those markers say so, so repeated stops never grow the barrier without end.
 * The sink is called on the barrier's own audit thread, in sequence order (a refused stop marker offered again
   aside), with no lock of the barrier held. A sink may call ``snapshot`` or ``request_emergency_stop`` without
   deadlock; a sink that calls ``evaluate`` or ``release_session_hold`` is answered at once with a denial, a read
@@ -129,7 +131,7 @@ _DEFAULT_MODES = (
 
 
 def _timeout_ok(value: object) -> bool:
-    return type(value) in (int, float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
+    return (type(value) is int or type(value) is float) and 0 < value <= MAX_AUDIT_TIMEOUT_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +162,8 @@ class SoundgatePolicy:
             by_principal[principal] = mode
         if set(by_principal) != set(PrincipalKind):
             raise SoundgateConfigError("modes: every principal must be named")
-        if type(self.auto_allow) not in (frozenset, set, tuple, list):
+        kind = type(self.auto_allow)  # compared by identity: a metaclass may define ``==``
+        if not (kind is frozenset or kind is set or kind is tuple or kind is list):
             raise SoundgateConfigError("auto_allow: a set of (principal, effect) pairs")
         items = tuple(self.auto_allow)  # every element is checked before any is hashed
         for pair in items:
@@ -188,6 +191,8 @@ class SoundgatePolicy:
 
     def with_mode(self, principal: PrincipalKind, mode: BarrierMode) -> SoundgatePolicy:
         """A copy of this policy with ``principal`` under ``mode``; validated like any other."""
+        if type(principal) is not PrincipalKind:  # checked before it is hashed: an equal key would keep ours
+            raise SoundgateConfigError("modes: a principal or a mode is not one of ours")
         modes = dict(self._by_principal)
         modes[principal] = mode
         return SoundgatePolicy(modes=modes, auto_allow=self.auto_allow, audit_timeout_s=self.audit_timeout_s,
@@ -222,9 +227,10 @@ class AuditRecord:
 
 @dataclass(frozen=True, slots=True)
 class BarrierSnapshot:
-    """``dropped`` counts numbered records never handed to the sink: past the backlog bound, a sink's own call, or
-    a record made after the barrier retired. ``audit_failures`` counts every call the sink refused, a stop marker
-    offered again included; ``delivered`` counts every record it took, each once."""
+    """``dropped`` counts numbered records never handed to the sink: past the backlog bound (a stop past that many
+    pending stop markers included), a sink's own call, or a record made after the barrier retired.
+    ``audit_failures`` counts every call the sink refused, a stop marker offered again included; ``delivered``
+    counts every record it took, each once."""
 
     stopped: bool
     retired: bool
@@ -335,6 +341,8 @@ class SoundgateBarrier:
             self._pending = pending
             if replaces is not None:
                 replaces.override = ticket.record.seq
+            if ticket.record.kind == "stop":
+                self._stop_markers[ticket.record.seq] = ticket.record
             self._queue.put(ticket)
 
         try:
@@ -413,8 +421,13 @@ class SoundgateBarrier:
                 verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.PER_CALL_APPROVAL
             if self._pending >= self._policy.max_pending_audit:
                 return self._decide(Verdict.DENY, Reason.AUDIT_BACKLOG, effect)
-            ticket = self._record("decision", verdict, reason, effect)
-            self._waiting.add(ticket)
+            ticket = self._new_ticket("decision", verdict, reason, effect)
+            try:
+                self._waiting.add(ticket)
+                self._enqueue(ticket)
+            except BaseException:  # the sink may take the record, and its caller never runs the effect
+                self._interrupted(ticket)
+                raise
         return self._confirm(ticket, verdict, reason, effect)
 
     def _confirm(self, ticket: _Ticket, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:
@@ -438,15 +451,16 @@ class SoundgateBarrier:
     def request_emergency_stop(self) -> BarrierDecision:
         """Set the stop latch now. Never waits on the sink; the stop marker is delivered when the sink can take it.
         After ``retire`` the stop is still answered and latched, and no marker is left pending."""
-        with self._lock:
-            self._stopped = True
-            ticket = self._record("stop", Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, EffectClass.EMERGENCY_STOP,
-                                  keep=True)
-            if not self._retired:  # past the end marker no thread would take the marker
-                self._stop_markers[ticket.record.seq] = ticket.record
-            waiting = tuple(self._waiting)  # each caller takes its own ticket out; until then retire() names it
-        for other in waiting:
-            other.done.set()
+        waiting: tuple = ()
+        try:
+            with self._lock:
+                self._stopped = True
+                waiting = tuple(self._waiting)  # each caller takes its own ticket out; until then retire() names it
+                ticket = self._record("stop", Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, EffectClass.EMERGENCY_STOP,
+                                      keep=True, quiet=len(self._stop_markers) >= self._policy.max_pending_audit)
+        finally:  # an interrupted stop is latched, so it wakes them as well
+            for other in waiting:
+                other.done.set()
         return BarrierDecision(Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, ticket.record.seq, self._principal,
                                EffectClass.EMERGENCY_STOP, self._mode)
 
@@ -488,20 +502,37 @@ class SoundgateBarrier:
                      tuple(sorted(self._stop_markers)), self._delivered, self._failures, self._dropped)
         return BarrierSnapshot(*state)
 
+    def _end(self) -> None:
+        self._retired = True  # from here on nothing is queued, so nothing waits behind the end marker
+        self._queue.put(_RETIRE)
+
     def retire(self, timeout: float | None = None) -> None:
         """Deny every later effect and let the audit thread finish what it holds. Never blocks past ``timeout``.
 
         Every effect or release still waiting on the sink is named in an override queued ahead of the end marker,
-        and its caller is woken and denied. A second call adds nothing."""
+        and its caller is woken and denied. A second call adds nothing. ``timeout`` is ``None`` or a plain int or
+        float (zero or less waits for nothing, and a wait past what the platform can time is the longest it can);
+        anything else is a ``TypeError``, and a NaN a ``ValueError``, before anything is changed."""
+        if timeout is not None:
+            if type(timeout) is not int and type(timeout) is not float:
+                raise TypeError("timeout: None or a number of seconds")
+            if timeout != timeout:
+                raise ValueError("timeout: a NaN is no number of seconds")
+            timeout = min(max(0.0, timeout), threading.TIMEOUT_MAX)
         waiting: tuple = ()
-        with self._lock:
-            if not self._retired:
-                waiting = tuple(sorted(self._waiting, key=lambda ticket: ticket.record.seq))
-                for ticket in waiting:  # named before the end marker, so the sink still takes each override
-                    self._override(ticket, Reason.RETIRED)
-                self._retired = True  # from here on nothing is queued, so nothing waits behind the end marker
-                self._queue.put(_RETIRE)
-        for ticket in waiting:
-            ticket.done.set()
+        try:
+            with self._lock:
+                if not self._retired:
+                    waiting = tuple(sorted(self._waiting, key=lambda ticket: ticket.record.seq))
+                    for ticket in waiting:  # named before the end marker, so the sink still takes each override
+                        self._override(ticket, Reason.RETIRED)
+                    try:
+                        self._end()
+                    except BaseException:  # the put may have failed, and no later retire would put the marker
+                        self._end()
+                        raise
+        finally:
+            for ticket in waiting:
+                ticket.done.set()
         if timeout is not None and threading.get_ident() != self._worker.ident:
             self._worker.join(timeout)

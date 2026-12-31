@@ -46,22 +46,38 @@ def control_host_persistence_status(control: Any) -> dict[str, Any]:
     return hostos_hooks.status_of(control)
 
 
-def _close_server_keeping_lock(server: Any) -> bool:
+def _note(failure: BaseException, label: str, exc: BaseException) -> None:
+    """Keep ``exc`` as a note on ``failure``. Its ``repr`` may raise, and the steps left must still run."""
+
+    try:
+        shown = repr(exc)
+    except Exception:  # noqa: BLE001
+        shown = type(exc).__name__
+    failure.add_note(f"{label} also failed: {shown}")
+
+
+def _close_server_keeping_lock(server: Any, owed: list[Any]) -> None:
     """Stop accepting connections and drain workers, keeping the socket lock if supported.
 
-    Returns True when the caller still needs to invoke ``server.release_lock()`` after stores close.
+    Appends ``server.release_lock`` to ``owed`` when the caller must still invoke it after stores close:
+    always for a deferred release, even if ``close`` raises, and for any other server whose ``close`` raises.
     """
 
-    if server is None:
-        return False
     close_fn = getattr(server, "close", None)
     if not callable(close_fn):
-        return False
-    if getattr(server, "SUPPORTS_DEFERRED_LOCK_RELEASE", False) and callable(getattr(server, "release_lock", None)):
+        return
+    release_fn = getattr(server, "release_lock", None)
+    if not callable(release_fn):
+        close_fn()
+    elif getattr(server, "SUPPORTS_DEFERRED_LOCK_RELEASE", False):
+        owed.append(release_fn)
         close_fn(release_lock=False)
-        return True
-    close_fn()
-    return False
+    else:
+        try:
+            close_fn()
+        except BaseException:
+            owed.append(release_fn)
+            raise
 
 
 def _collides_with_runtime_lock(state_dir: Any, runtime_dir: Any) -> bool:
@@ -133,17 +149,22 @@ def start_composition_runtime(
     hostos_svc = None
     mcp_server = None
 
-    def release() -> None:
-        teardown_composition(
-            hooks=hooks,
-            context=context,
-            server=server,
-            mcp_server=mcp_server,
-            door=door,
-            plugins=plugins,
-            breaker=breaker,
-            hostos_svc=hostos_svc,
-        )
+    def release(cause: BaseException) -> None:
+        """Roll back. ``cause``, why the start failed, is what the caller raises, whatever the rollback meets."""
+        try:
+            teardown_composition(
+                hooks=hooks,
+                context=context,
+                server=server,
+                mcp_server=mcp_server,
+                door=door,
+                plugins=plugins,
+                breaker=breaker,
+                hostos_svc=hostos_svc,
+            )
+        except BaseException as exc:  # noqa: BLE001 - kept as a note: every teardown step has run by now
+            if exc is not cause:
+                _note(cause, "startup rollback", exc)
 
     try:
         hostos_svc = start_composition_locks(
@@ -159,13 +180,13 @@ def start_composition_runtime(
                 type(exc).__name__,
             )
         hooks.start_services(context)
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         server.start()
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         lineage = RunLineageStore(state_dir=state_dir)
@@ -181,13 +202,13 @@ def start_composition_runtime(
                 control_socket=getattr(server, "path", None),
                 lineage=lineage,
             )
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     try:
         door.publish()  # only now: the socket lock is ours, so no live daemon's token file is replaced
-    except BaseException:
-        release()
+    except BaseException as cause:
+        release(cause)
         raise
     return hostos_svc, mcp_server
 
@@ -208,7 +229,7 @@ def _close_stores(plugins: Any, breaker: Any) -> None:
             except BaseException as exc:
                 if failure is None:
                     raise
-                failure.add_note(f"breaker close also failed: {exc!r}")
+                _note(failure, "breaker close", exc)
 
 
 def teardown_composition(
@@ -222,43 +243,40 @@ def teardown_composition(
     hostos_svc: Any = None,
     mcp_server: Any = None,
 ) -> None:
-    """Shut down a composition while keeping all locks held until every store is closed."""
+    """Shut down a composition while keeping all locks held until every store is closed.
+
+    Every step runs even when an earlier one raises. The first failure is raised, later ones are notes on it.
+    """
 
     resolved_hostos = hostos_svc if hostos_svc is not None else hostos_hooks.find_service(hooks)
-    lock_deferred = False
-    mcp_lock_deferred = False
-    try:
-        if hooks is not None:
-            hooks.begin_close()
-    finally:
+    owed: list[Any] = []
+    failure: BaseException | None = None
+
+    def attempt(label: str, step: Any, *args: Any) -> None:
+        nonlocal failure
         try:
-            mcp_lock_deferred = _close_server_keeping_lock(mcp_server)
+            step(*args)
+        except BaseException as exc:  # noqa: BLE001 - every later step still runs; the first failure is raised below
+            if failure is None:
+                failure = exc
+            else:
+                _note(failure, label, exc)
+
+    if hooks is not None:
+        attempt("hooks begin_close", hooks.begin_close)
+    attempt("engine MCP server close", _close_server_keeping_lock, mcp_server, owed)
+    attempt("server close", _close_server_keeping_lock, server, owed)
+    if hooks is not None:
+        attempt("hooks finish_close", hooks.finish_close, context)
+    if door is not None:
+        attempt("door close", door.close)
+    attempt("store close", _close_stores, plugins, breaker)
+    if resolved_hostos is not None:
+        attempt("host lock release", resolved_hostos.release_for_composition)
+    for release_fn in owed:
+        attempt("socket lock release", release_fn)
+    if failure is not None:
+        try:
+            raise failure
         finally:
-            try:
-                lock_deferred = _close_server_keeping_lock(server)
-            finally:
-                try:
-                    if hooks is not None:
-                        hooks.finish_close(context)
-                finally:
-                    try:
-                        if door is not None:
-                            door.close()
-                    finally:
-                        try:
-                            _close_stores(plugins, breaker)
-                        finally:
-                            try:
-                                if resolved_hostos is not None:
-                                    resolved_hostos.release_for_composition()
-                            finally:
-                                try:
-                                    if mcp_lock_deferred and mcp_server is not None:
-                                        release_mcp = getattr(mcp_server, "release_lock", None)
-                                        if callable(release_mcp):
-                                            release_mcp()
-                                finally:
-                                    if lock_deferred and server is not None:
-                                        release_fn = getattr(server, "release_lock", None)
-                                        if callable(release_fn):
-                                            release_fn()
+            failure = None  # no reference cycle through this frame

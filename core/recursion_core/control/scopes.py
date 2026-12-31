@@ -227,6 +227,10 @@ class Authorizer:
                  page_scopes: frozenset[str] = PAGE_SCOPES) -> None:
         if not callable(scope_of) or not callable(in_subtree):
             raise TypeError("scope_of and in_subtree must be callable")
+        # A mapping would give its keys whatever their values say ({"approve": False}), a str its letters.
+        if (not any(type(page_scopes) is allowed for allowed in (frozenset, set, list, tuple))
+                or any(type(scope) is not str for scope in page_scopes)):
+            raise TypeError("page_scopes must be a plain set, list or tuple of scope names")
         self._scope_of, self._credentials, self._run_record = scope_of, credentials, run_record
         self._in_subtree = in_subtree
         self._page_scopes = frozenset(page_scopes)   # cut to the device ceiling by held(), like every set
@@ -274,7 +278,11 @@ class Authorizer:
             held = self._credentials.held(kind, pid)   # host-attributed: the identity's live grants
         else:
             held = frozenset()   # a device, session or agent principal holds only what its own grant gives
-        return held & _credential("ceiling")(kind)
+        if type(held) is not frozenset and type(held) is not set:
+            # A mapping's keys are not grants, and a set subclass could answer the cut below itself: such a store
+            # cannot be read (``credentials_unavailable``).
+            raise TypeError("a credential store answers a plain set of scopes")
+        return _credential("ceiling")(kind) & held
 
     def __call__(self, principal, method, params) -> Verdict:
         SCOPE_REFUSED, ALL_SCOPES = _credential("SCOPE_REFUSED"), _credential("ALL_SCOPES")
@@ -297,7 +305,9 @@ class Authorizer:
         scope = self._scope_of(method) if type(method) is str else None
         if scope is None:
             return None if held >= ALL_SCOPES else (SCOPE_REFUSED, "method_not_in_table")
-        if not isinstance(scope, str) or scope not in ALL_SCOPES:
+        if issubclass(type(scope), str):
+            scope = str.__str__(scope)   # its text, as for the method: a row's own comparison opens nothing
+        if type(scope) is not str or scope not in ALL_SCOPES:
             return (SCOPE_REFUSED, "scope_unknown")   # a table row naming no known scope opens nothing
         if scope not in held:
             return (SCOPE_REFUSED, f"needs_{scope}")
@@ -325,12 +335,12 @@ class Authorizer:
         if not isinstance(launch, dict) or not isinstance(pid, str) or not pid:
             return (SCOPE_REFUSED, "run_not_owned")
         if kind == "plugin":
-            owner = _get(launch, "owner")
-            if isinstance(owner, str) and owner and owner != HOST_OWNER and owner == pid:
+            owner = _exact(_get(launch, "owner"))   # as a principal's id: no comparison of the record's own
+            if owner and owner != HOST_OWNER and owner == pid:
                 return None
             return (SCOPE_REFUSED, "run_not_owned")
-        session = _get(launch, "session_id")
-        if isinstance(session, str) and session:
+        session = _exact(_get(launch, "session_id"))
+        if session:
             try:
                 if self._in_subtree(session, pid) is True:
                     return None

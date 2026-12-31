@@ -26,7 +26,7 @@ Every refusal is ``Refused(code, detail)`` with ``code`` one of, for the store's
     P_untrusted   a link; not a regular file (or not a folder); another owner; group or world write;
                   the same for an existing ``-wal``, ``-shm`` or ``-journal`` beside it; a folder
                   above the store's that another user could change (see below); a path that is not
-                  absolute
+                  absolute; on Windows, a path with a name in it that Windows reads as another
     P_invalid     it cannot be opened or read as that store (not SQLite, no ``meta``, another magic);
                   create only: the factory refused its input (the detail is the factory's code, such
                   as ``malformed_public_key`` for an anchor that is not a public key)
@@ -68,6 +68,7 @@ on Windows too, where non-reparse stores continue to open as before.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -117,7 +118,18 @@ def _absolute(path: object, prefix: str) -> str:
         os.fsencode(text)  # a lone surrogate no file name can hold would make os.lstat raise
     except UnicodeEncodeError:
         raise Refused(f"{prefix}_untrusted", "the path cannot be written as a file name") from None
+    if os.name == "nt" and _nt_alias(text):
+        raise Refused(f"{prefix}_untrusted", "the path has a name in it that Windows reads as another name")
     return text
+
+
+def _nt_alias(text: str) -> bool:
+    """Whether a name on the path ends in a dot or a space, which Windows drops, or names a stream (a colon).
+
+    SQLite opens ``store.db.`` as ``store.db`` and writes ``store.db-wal``, while the checks here would
+    look at ``store.db.-wal``: a link planted at the real side file would never be seen."""
+    names = re.split(r"[\\/]", os.path.splitdrive(text)[1])
+    return any(":" in name or (name.endswith((".", " ")) and name != "." and name != "..") for name in names)
 
 
 def _is_reparse(info: os.stat_result) -> bool:
@@ -274,8 +286,8 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     ``meta.magic`` and finding ``magic``. The caller owns the connection.
     """
     prefix = _prefix(magic)
+    path = _absolute(path, prefix)  # read once: a path object could name another file the second time
     check_store(path, magic)
-    path = os.fspath(path)  # check_store accepted it, so it is an absolute str or names one
     refuse_sqlite_wal_bug()  # before SQLite opens the file
     # mode=rw: a file removed after the check is an error here, not a new empty database.
     uri = Path(path).as_uri() + "?mode=rw"
@@ -288,9 +300,11 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     try:
         db.execute("PRAGMA synchronous=FULL")  # SQLite's usual default, stated so a build with another one still syncs
         row = db.execute("SELECT v FROM meta WHERE k='magic'").fetchone()
-    except sqlite3.Error:
+    except BaseException as exc:  # an interrupt too: no caller holds this connection yet
         db.close()
-        raise Refused(f"{prefix}_invalid", "not a readable store") from None
+        if isinstance(exc, sqlite3.Error):
+            raise Refused(f"{prefix}_invalid", "not a readable store") from None
+        raise
     if row is None or row[0] != magic:
         db.close()
         raise Refused(f"{prefix}_invalid", "another store's magic")
@@ -318,6 +332,19 @@ def create_revocation_store(path) -> None:
     _create(path, REVOCATION_MAGIC, factory)
 
 
+def _remove_temporaries(tmp: str) -> OSError | None:
+    """Remove ``tmp`` and its side files, trying every one. Returns the first failure, or ``None``."""
+    failed = None
+    for leftover in (tmp, *(tmp + suffix for suffix in _SIDE_FILES)):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failed = failed or exc
+    return failed
+
+
 def _create(path, magic: str, factory) -> None:
     """Build the store under a temporary name in its folder, check it, then link it to ``path``.
 
@@ -334,7 +361,8 @@ def _create(path, magic: str, factory) -> None:
     place (and, for a failed removal, the temporary name still linked to it; for a failed fsync, its
     folder entry not known to be on disk). The store is not removed: a later ``open_store`` checks it
     as any store, and a later create refuses ``P_exists``. A failed removal before the link can
-    leave a temporary file too, and a process killed part-way can leave its ``.<name>.<hex>.tmp``,
+    leave a temporary file too (every one is tried, and the error that ended the create is the one
+    raised, never the removal's), and a process killed part-way can leave its ``.<name>.<hex>.tmp``,
     which nothing opens as a store and no later create needs. The new store has the factory's mode,
     0600: a umask can only take bits away, and one that takes the owner's own makes the factory fail.
     """
@@ -365,12 +393,12 @@ def _create(path, magic: str, factory) -> None:
             raise Refused(f"{prefix}_exists", os.path.basename(path)) from None
         except OSError as exc:
             raise Refused(f"{prefix}_invalid", f"cannot link the new store: {type(exc).__name__}") from None
-    finally:
-        for leftover in (tmp, *(tmp + suffix for suffix in _SIDE_FILES)):
-            try:
-                os.unlink(leftover)
-            except FileNotFoundError:
-                pass
+    except BaseException:
+        _remove_temporaries(tmp)
+        raise
+    failed = _remove_temporaries(tmp)
+    if failed is not None:
+        raise failed
     if os.name == "nt" and not hasattr(os, "O_DIRECTORY"):
         return  # Native Windows cannot open a directory for fsync with os.open.
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)

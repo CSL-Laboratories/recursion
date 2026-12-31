@@ -109,6 +109,8 @@ def _parse(manifest_path: Path, *, allow_held_out: bool, checked=None) -> Suite:
     arms = manifest.get("arms", {})
     if not isinstance(engines, dict) or not isinstance(arms, dict):
         raise SuiteError(f"{manifest_path}: engines and arms must be objects")
+    if any(pinned is not None and not isinstance(pinned, dict) for pinned in arms.values()):
+        raise SuiteError(f"{manifest_path}: the settings of each engine in arms must be an object")
     evaluated = manifest.get("evaluated_commit")
     if frozen:
         if (runner is None or not isinstance(runner["version"], str) or not runner["version"].strip()
@@ -128,7 +130,10 @@ def _parse(manifest_path: Path, *, allow_held_out: bool, checked=None) -> Suite:
         if not isinstance(entry, dict):
             raise SuiteError(f"{manifest_path}: each task entry must be an object")
         kind, name = _task_source(entry)
-        task = task_mod.load_txtar(base / name) if kind == "file" else task_mod.load_dir(base / name)
+        try:
+            task = task_mod.load_txtar(base / name) if kind == "file" else task_mod.load_dir(base / name)
+        except (OSError, ValueError) as exc:
+            raise SuiteError(f"{manifest_path}: task {name} cannot be loaded: {exc}") from exc
         if entry.get("id") != task.id:
             raise SuiteError(f"{manifest_path}: entry {entry.get('id')!r} holds task {task.id!r}")
         if task.id in seen:

@@ -28,6 +28,10 @@ decodes the bytes itself from the spans and keeps one ``OutputSanitizer`` for th
 run, or a C1 control that opens nothing, goes straight to the output only while that parser is in ground
 state with no CR waiting, and everything else, the body of an OSC or any other control string included,
 goes through the parser, which hides it behind its marker.
+
+The spans are positions in the bytes that were scanned, so ``SwarSanitizer`` scans a copy of any chunk its caller
+could still write to: a run judged clean cannot become an escape before it is copied out. A feed or flush that is
+interrupted takes nothing: the pending bytes and the parser are as they were, and the chunk can be fed again.
 """
 
 from __future__ import annotations
@@ -73,6 +77,14 @@ def _flat(view) -> memoryview:
     flat = mv.cast("B")
     mv.release()
     return flat
+
+
+def _owned(chunk) -> bytes:
+    """The bytes of ``chunk``, which nobody else can change: bytes as they are, any other buffer copied once."""
+    if type(chunk) is bytes:
+        return chunk
+    with _flat(chunk) as mv:
+        return mv.tobytes()
 
 
 def _classify(mv, i: int, n: int) -> tuple:
@@ -159,26 +171,43 @@ def _idle(inner: OutputSanitizer) -> bool:
 class SwarSanitizer:
     """Feed str or bytes chunks; get back exactly what ``OutputSanitizer`` gives for the same chunks."""
 
-    def __init__(self) -> None:
+    def __init__(self, keep_lines: bool = False) -> None:
         self._lock = threading.Lock()
-        self._inner = OutputSanitizer()
+        self._inner = OutputSanitizer(keep_lines)
         self._pending = b""
 
+    def _whole(self, step, *args) -> str:
+        """``step``'s text, or every part of the state as it was before the step when anything interrupts it."""
+        inner, pending = self._inner, self._pending
+        saved = inner._state, inner._kind, inner._buf, inner._len, inner._cr
+        try:
+            return step(*args)
+        except BaseException:
+            self._pending = pending
+            inner._state, inner._kind, inner._buf, inner._len, inner._cr = saved
+            raise
+
     def feed(self, chunk: str | bytes | bytearray | memoryview) -> str:
+        text = isinstance(chunk, str)
+        if text and type(chunk) is not str:
+            chunk = str.__str__(chunk)  # its own characters, not what a subclass says they are
+        elif not text:
+            chunk = _owned(chunk)
         with self._lock:
-            if isinstance(chunk, str):
-                return self._inner.feed(chunk)
-            return self._feed_bytes(chunk)
+            return self._whole(self._inner.feed if text else self._feed_bytes, chunk)
 
     def flush(self) -> str:
         """End of stream: bytes that end inside a UTF-8 character are one U+FFFD, then the parser's end."""
         with self._lock:
-            out = []
-            if self._pending:
-                self._pending = b""
-                out.append(self._inner.feed(_REPLACEMENT))
-            out.append(self._inner.flush())
-            return "".join(out)
+            return self._whole(self._finish)
+
+    def _finish(self) -> str:
+        out = []
+        if self._pending:
+            self._pending = b""
+            out.append(self._inner.feed(_REPLACEMENT))
+        out.append(self._inner.flush())
+        return "".join(out)
 
     def _drain(self, out: list, batch: list) -> None:
         if batch:
@@ -194,17 +223,13 @@ class SwarSanitizer:
         else:
             out.append(self._inner.feed(text))
 
-    def _feed_bytes(self, chunk) -> str:
-        if self._pending:
-            with _flat(chunk) as tail:
-                data = self._pending + tail.tobytes()
-            self._pending = b""
-        else:
-            data = chunk
+    def _feed_bytes(self, chunk: bytes) -> str:
+        data = self._pending + chunk if self._pending else chunk
+        self._pending = b""
         out: list[str] = []
         batch: list[str] = []
         inner = self._inner
-        with _flat(data) as mv:
+        with memoryview(data) as mv:
             n = mv.nbytes
             pos = 0
             for start, end, kind in find_controls(mv):

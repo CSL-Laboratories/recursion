@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import threading
+from bisect import bisect_right
 from collections.abc import Callable
 
 TYPE_CHECKING = False
@@ -45,6 +46,7 @@ else:
 EMPTY, POPULATED, TIMEOUT, UNKNOWN = "empty", "populated", "timeout", "unknown"
 REMOVED = "removed"
 ATTESTED_PROOFS = (EMPTY, REMOVED)
+_PID_MAX = 0xFFFFFFFF  # the widest pid of any platform (a Windows DWORD); 0 and below name no one process
 
 
 class StaleGeneration(Exception):
@@ -112,6 +114,8 @@ class OwnerLockTable:
     def acquire(self, owner: str, keys: list[str]) -> None:
         if not isinstance(owner, str) or not owner:
             raise ValueError("owner")
+        if isinstance(keys, (str, bytes)):  # its letters would be locked, and the key it names left free
+            raise ValueError("keys")
         ordered = sorted(set(keys))
         if not ordered:
             return
@@ -194,7 +198,9 @@ def _plain_copy(value, depth: int, seen: set[int]):
         for key, item in value.items():
             if type(key) is not str:
                 raise _NotPlain
-            copied[key] = _plain_copy(item, depth + 1, seen)
+            kind = type(item)  # most fields: answered here as the call below would, without the call
+            copied[key] = (item if kind is str or item is None or kind is int or kind is float
+                           else _plain_copy(item, depth + 1, seen))
         return copied
     if kind is list:
         ident = id(value)
@@ -213,6 +219,29 @@ def _copy_record(rec: dict) -> dict:
         return _plain_copy(rec, 0, set())
     except _NotPlain:
         return copy.deepcopy(rec)
+
+
+class _PageRow:
+    """One stored record on its way into a page: ``copy.deepcopy`` of it is ``_copy_record`` of the record.
+
+    ``list_page`` keeps its one ``copy.deepcopy`` call per row (test_list_page.py counts them to hold a page to
+    ``limit + 1`` copies), and each such call costs a plain copy."""
+
+    __slots__ = ("_rec",)
+
+    def __init__(self, rec: dict) -> None:
+        self._rec = rec
+
+    def __deepcopy__(self, memo: dict) -> dict:
+        return _copy_record(self._rec)
+
+
+class _ProofNeeded(Exception):
+    """A stop passed every check but its members' liveness, which is asked for with the registry lock released."""
+
+    def __init__(self, current: dict, members: list[dict]) -> None:
+        super().__init__("proof")
+        self.current, self.members = current, members
 
 
 class RunRegistry(Protocol):
@@ -245,10 +274,16 @@ class InMemoryRunRegistry:
     first-seen order. Changing or clearing the first record's key leaves the next record that still
     carries that key (bot review 4517642164).
 
-    ``processes`` is ``pid -> bool`` (alive). With no table, a member that has a pid cannot be proved
-    gone, so a stop that still lists that member is refused. ``commit_gate``, when set, is called with
+    ``processes`` is ``pid -> bool`` (alive). Only exactly ``False`` shows a process is gone: ``None`` and any
+    other answer do not. It is called without the registry lock, so it may read the registry. With no table, a
+    member that has a pid cannot be proved gone, so a stop that still lists that member is refused.
+    ``commit_gate``, when set, is called with
     a snapshot after the generation check and before the store, and the check is repeated afterwards,
     so tests can park two writers on one generation.
+
+    A stored record is never changed in place: every write stores a new dict. So ``list`` and ``list_page``
+    take the records they answer with under ``_lock`` and copy them after it is released, and a long listing
+    does not hold up a Stop.
     """
 
     def __init__(self, records: list[dict] | None = None, *,
@@ -257,12 +292,16 @@ class InMemoryRunRegistry:
         self.locks = OwnerLockTable()
         self._processes = processes
         self._marker = 0
-        self._member_refusal: str | None = None
         self.commit_gate: Callable[[dict], None] | None = None
         self._runs: dict[str, dict] = {}
+        self._order: list[str] = []  # the run ids, as the last listing sorted them
+        self._order_stale = False  # an id was stored since then
+        self._order_exact_str = True  # every id ever stored is exactly a ``str``, so ``_order`` can be bisected
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
-        for raw in records or []:
-            rec = copy.deepcopy(raw)
+        loaded = [copy.deepcopy(raw) for raw in records or []]
+        for rec in loaded:  # all of them first: a marker given to one must not be another's
+            self._reserve_marker(rec.get("cgroup_marker"))
+        for rec in loaded:
             self._load_record(rec)
             self._store(rec)
 
@@ -276,6 +315,7 @@ class InMemoryRunRegistry:
         exception does not leave ``__init__``. A proof older than the record, naming members the row
         has already dropped, is kept.
         """
+        _check_run_id(rec)
         rec.setdefault("generation", 1)
         rec.setdefault("members", [])
         rec.setdefault("stop_attestation", None)
@@ -290,8 +330,7 @@ class InMemoryRunRegistry:
             _check_pids(rec)
             return
         run_id = str(rec.get("run_id") or "")
-        if (not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS
-                or attestation.get("cgroup") != rec.get("cgroup")):
+        if not _attests(attestation, rec):
             raise StopUnattested(run_id, "cgroup_changed")
         marker = attestation.get("cgroup_marker")
         if marker is None:
@@ -303,7 +342,7 @@ class InMemoryRunRegistry:
         if type(proof_gen) is not int or type(record_gen) is not int or not 1 <= proof_gen <= record_gen:
             raise StopUnattested(run_id, "cgroup_changed")
         member_ids = attestation.get("member_ids")
-        if not isinstance(member_ids, list):
+        if not isinstance(member_ids, list) or not all(isinstance(member_id, str) for member_id in member_ids):
             raise StopUnattested(run_id, "cgroup_changed")
         proved = set(member_ids)
         checked: list[dict] = []
@@ -312,11 +351,12 @@ class InMemoryRunRegistry:
             # row has already dropped; that history stays valid. Liveness goes through the same
             # proof ``put`` uses, so a process-table Exception is a refusal, not an escape.
             if (not isinstance(member, dict) or type(member.get("pid")) is not int
-                    or member.get("member_id") not in proved):
+                    or not isinstance(member.get("member_id"), str) or member["member_id"] not in proved):
                 raise StopUnattested(run_id, "cgroup_changed")
             checked.append(member)
-        if not self._members_proved_gone(checked):
-            raise StopUnattested(run_id, self._member_refusal or "cgroup_changed")
+        refusal = self._member_refusal(checked)
+        if refusal is not None:
+            raise StopUnattested(run_id, refusal)
 
     def process_alive(self, pid: int | None) -> bool:
         """True when ``pid`` is a member we cannot show is gone."""
@@ -326,7 +366,7 @@ class InMemoryRunRegistry:
             raise ValueError("pid")
         if self._processes is None:
             return True
-        return bool(self._processes(pid))
+        return self._processes(pid) is not False
 
     def _store(self, rec: dict) -> None:
         old = self._runs.get(rec["run_id"])
@@ -335,6 +375,11 @@ class InMemoryRunRegistry:
         if old_key is not None and old_key != new_key:
             self._unlink_start(old_key, rec["run_id"])
         self._runs[rec["run_id"]] = rec
+        if old is None:
+            # Only the flag: freeing a list of 40,000 ids here would cost this write more than the write itself.
+            self._order_stale = True
+            if type(rec["run_id"]) is not str:
+                self._order_exact_str = False
         if new_key is None:
             return
         ids = self._starts.setdefault(new_key, [])
@@ -368,9 +413,27 @@ class InMemoryRunRegistry:
             rec = self._runs.get(run_id)
             return _copy_record(rec) if rec is not None else None
 
+    def _sorted_ids(self) -> list[str]:
+        """Every run id in order. The caller holds ``_lock``, does not keep the answer, and holds the old ``_order``
+        until it has released the lock, so a list replaced here is not freed under it.
+
+        Exact strings are sorted once per change of the id set. A subclass may order itself by anything, so a set
+        that ever held any other id is sorted on every call.
+        """
+        # The length: ids dropped other than by ``_store``.
+        if self._order_stale or not self._order_exact_str or len(self._order) != len(self._runs):
+            self._order = sorted(self._runs)
+            self._order_stale = False
+        return self._order
+
     def list(self) -> list[dict]:
         with self._lock:
-            return [_copy_record(self._runs[k]) for k in sorted(self._runs)]
+            if not self._runs:
+                return []
+            replaced = self._order
+            runs = [self._runs[k] for k in self._sorted_ids()]
+        del replaced
+        return [_copy_record(rec) for rec in runs]
 
     def list_page(self, after: str | None, limit: int):
         """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
@@ -383,12 +446,22 @@ class InMemoryRunRegistry:
         """
         if type(self).list is not InMemoryRunRegistry.list or "list" in vars(self):
             return None
+        if type(limit) is not int or limit < -1:  # below -1 the slice would count from the end: nearly every run
+            raise ValueError("limit")
         with self._lock:
             if after is not None and after not in self._runs:
                 return False, []
-            keys = sorted(self._runs)
-            start = 0 if after is None else keys.index(after) + 1
-            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
+            replaced = self._order
+            keys = self._sorted_ids()
+            if after is None:
+                start = 0
+            elif self._order_exact_str and type(after) is str:
+                start = bisect_right(keys, after)
+            else:  # an id or a cursor that may order itself its own way: only equality finds its place
+                start = keys.index(after) + 1
+            runs = [self._runs[k] for k in keys[start:start + limit + 1]]
+        del replaced
+        return True, [copy.deepcopy(_PageRow(rec)) for rec in runs]
 
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.
@@ -401,14 +474,10 @@ class InMemoryRunRegistry:
         loaded. Returns the stored copy.
         """
         if self.commit_gate is None:
-            with self._lock:
-                return self._commit_locked(record)
-        with self._lock:
-            self._commit_locked(record, store=False)
-            snapshot = {"op": "put", "run_id": record["run_id"], "generation": record.get("generation")}
-        self.commit_gate(snapshot)
-        with self._lock:
-            return self._commit_locked(record)
+            return self._commit(record)
+        self._commit(record, store=False)
+        self.commit_gate({"op": "put", "run_id": record["run_id"], "generation": record.get("generation")})
+        return self._commit(record)
 
     def compare_and_swap(self, run_id: str, expected_generation: int, record: dict) -> dict:
         """Store ``record`` only when the run's generation is still ``expected_generation``.
@@ -433,7 +502,7 @@ class InMemoryRunRegistry:
         The same ``(member_id, pid)`` is idempotent and does not bump the generation. A new member
         bumps it, so a stop attestation built from the previous generation cannot commit over the join.
         """
-        if not isinstance(member_id, str) or not member_id or type(pid) is not int:
+        if not isinstance(member_id, str) or not member_id or not _is_pid(pid):
             raise JoinRefused(run_id, "member")
 
         def attempt() -> dict:
@@ -450,7 +519,7 @@ class InMemoryRunRegistry:
         return attempt()
 
     def reap_orphans(self, is_alive: Callable[[int], bool]) -> list[dict]:
-        """Drop members whose process is gone, and index ids that name no run.
+        """Drop members whose process is gone (``is_alive`` answered exactly False), and index ids that name no run.
 
         A reaped member bumps that run's generation and clears a stop attestation, so an in-flight
         stop has to be proved again. Reaping does not itself record ``stopped``.
@@ -461,7 +530,7 @@ class InMemoryRunRegistry:
         for run_id, rec in snapshot:
             live, dead = [], []
             for member in rec.get("members") or []:
-                (live if is_alive(member["pid"]) else dead).append(member)
+                (live if is_alive(member["pid"]) is not False else dead).append(member)
             if not dead:
                 continue
             with self._lock:
@@ -478,14 +547,29 @@ class InMemoryRunRegistry:
             reaped.extend(self._drop_dangling_index())
         return reaped
 
-    def _commit_locked(self, record: dict, *, store: bool = True) -> dict:
+    def _commit(self, record: dict, *, store: bool = True) -> dict:
+        """One checked write. The record is copied once, before any check: a caller that changes its dict meanwhile
+        cannot have one state checked and another stored. Liveness is asked for between two holds of the lock;
+        an answer counts only while the stored record it was asked for is still the current one."""
+        record = _copy_record(record)
+        _check_run_id(record)
+        proved: tuple[dict, str | None] | None = None
+        while True:
+            with self._lock:
+                try:
+                    return self._commit_locked(record, proved, store=store)
+                except _ProofNeeded as exc:
+                    current, members = exc.current, exc.members
+            proved = (current, self._member_refusal(members))
+
+    def _commit_locked(self, record: dict, proved: tuple[dict, str | None] | None, *, store: bool = True) -> dict:
         run_id = record["run_id"]
         current = self._runs.get(run_id)
         expected = record.get("generation")
         if current is None:
             if expected is not None and (type(expected) is not int or expected != 0):
                 raise StaleGeneration(run_id, expected, None)
-            stored = self._apply(None, 0, record)
+            stored = self._apply(None, 0, record, proved)
         else:
             if type(expected) is not int or expected != current["generation"]:
                 raise StaleGeneration(run_id, expected if type(expected) is int else None, current["generation"])
@@ -493,7 +577,7 @@ class InMemoryRunRegistry:
             # different state, so the compare fails and the stop stays terminal.
             if current.get("state") == "stopped" and record.get("state") != "stopped":
                 raise StaleGeneration(run_id, expected, current["generation"])
-            stored = self._apply(current, expected, record)
+            stored = self._apply(current, expected, record, proved)
         if store:
             self._store(stored)
         return _copy_record(stored)
@@ -501,6 +585,13 @@ class InMemoryRunRegistry:
     def _new_marker(self) -> str:
         self._marker += 1
         return f"cg-{self._marker}"
+
+    def _reserve_marker(self, marker: object) -> None:
+        """Count past a marker this counter could hand out again: it names one cgroup, never a later one too."""
+        if isinstance(marker, str) and marker.startswith("cg-") and len(marker) <= 18:
+            number = marker[3:]
+            if number.isascii() and number.isdigit():
+                self._marker = max(self._marker, int(number))
 
     def _bind_cgroup(self, current: dict | None, stored: dict) -> None:
         """Give ``stored`` a cgroup marker. A new path does not keep the previous path's marker."""
@@ -516,11 +607,13 @@ class InMemoryRunRegistry:
             return
         if isinstance(supplied, str) and supplied and supplied != previous_marker:
             stored["cgroup_marker"] = supplied
+            self._reserve_marker(supplied)
             return
         stored["cgroup_marker"] = self._new_marker()
 
-    def _apply(self, current: dict | None, expected: int, record: dict) -> dict:
-        stored = _copy_record(record)
+    def _apply(self, current: dict | None, expected: int, record: dict,
+               proved: tuple[dict, str | None] | None) -> dict:
+        stored = dict(record)  # ``_commit``'s own copy: what it holds is replaced below, never changed in place
         stored.pop("generation", None)
         if current is not None and current.get("state") == "stopped":
             if stored.get("cgroup") != current.get("cgroup"):
@@ -529,8 +622,7 @@ class InMemoryRunRegistry:
             if supplied not in (None, current.get("cgroup_marker")):
                 raise StopUnattested(stored["run_id"], "cgroup_changed")
             attestation = current.get("stop_attestation")
-            if (not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS
-                    or attestation.get("cgroup") != current.get("cgroup")
+            if (not _attests(attestation, current)
                     or attestation.get("cgroup_marker") != current.get("cgroup_marker")):
                 raise StopUnattested(stored["run_id"], "cgroup_changed")
             stored["cgroup"] = current["cgroup"]
@@ -550,10 +642,13 @@ class InMemoryRunRegistry:
             minted = current is None or current.get("cgroup") != stored.get("cgroup") or not current.get("cgroup_marker")
             if (minted and isinstance(attestation, dict) and attestation.get("cgroup_marker") is None
                     and attestation.get("cgroup") == stored.get("cgroup")):
-                attestation["cgroup_marker"] = stored.get("cgroup_marker")
-                stored["stop_attestation"] = attestation
+                stored["stop_attestation"] = {**attestation, "cgroup_marker": stored.get("cgroup_marker")}
             if not self._attestation_ok(stored, members, expected):
-                raise StopUnattested(stored.get("run_id", ""), self._member_refusal or "cgroup_changed")
+                raise StopUnattested(stored["run_id"], "cgroup_changed")
+            if proved is None or proved[0] is not current:
+                raise _ProofNeeded(current, members)
+            if proved[1] is not None:
+                raise StopUnattested(stored["run_id"], proved[1])
             stored["members"] = []  # proved gone; a stopped run does not keep member rows
         else:
             stored["members"] = members
@@ -562,39 +657,32 @@ class InMemoryRunRegistry:
         return stored
 
     def _attestation_ok(self, record: dict, members: list[dict], expected: int) -> bool:
-        self._member_refusal = None
-        attestation = record.get("stop_attestation")
-        if not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS:
+        """Whether the record's attestation covers this generation, cgroup and member set. Not their liveness."""
+        attestation, cgroup = record.get("stop_attestation"), record.get("cgroup")
+        if not _attests(attestation, record) or not isinstance(cgroup, str) or not cgroup:
             return False
-        if (expected < 1 or type(attestation.get("generation")) is not int or attestation["generation"] != expected
-                or attestation.get("cgroup") != record.get("cgroup")):
+        if expected < 1 or type(attestation.get("generation")) is not int or attestation["generation"] != expected:
             return False
-        if not record.get("cgroup") or attestation.get("cgroup_marker") != record.get("cgroup_marker"):
+        if attestation.get("cgroup_marker") != record.get("cgroup_marker"):
             return False
-        member_ids = attestation.get("member_ids")
-        if member_ids != sorted(member["member_id"] for member in members):
-            return False
-        return self._members_proved_gone(members)
+        return attestation.get("member_ids") == sorted(member["member_id"] for member in members)
 
-    def _members_proved_gone(self, members: list[dict]) -> bool:
-        """True when every member's process is shown to be gone.
+    def _member_refusal(self, members: list[dict]) -> str | None:
+        """None when every member's process is shown to be gone, else the pending reason.
 
         A process-table ``Exception`` is not that proof. ``put`` and ``_load_record`` then
-        refuse with ``StopUnattested`` instead of letting that exception leave. The pending
-        reason is left on ``_member_refusal``: ``member_alive``, or ``cleanup_error:<type>``
-        when the table raised. An interruption still propagates.
+        refuse with ``StopUnattested`` instead of letting that exception leave. The reason
+        is ``member_alive``, or ``cleanup_error:<type>`` when the table raised. An
+        interruption still propagates.
         """
-        self._member_refusal = None
         for member in members:
             try:
                 alive = self.process_alive(member.get("pid"))
             except Exception as err:
-                self._member_refusal = f"cleanup_error:{type(err).__name__}"
-                return False
+                return f"cleanup_error:{type(err).__name__}"
             if alive:
-                self._member_refusal = "member_alive"
-                return False
-        return True
+                return "member_alive"
+        return None
 
     def _join_locked(self, run_id: str, expected_generation: int, member_id: str, pid: int,
                      *, store: bool = True) -> dict:
@@ -633,9 +721,30 @@ class InMemoryRunRegistry:
             return None
 
 
+def _is_pid(pid: object) -> bool:
+    return type(pid) is int and 0 < pid <= _PID_MAX
+
+
+def _check_run_id(record: dict) -> None:
+    """One id that is not a str cannot be ordered with the others, and every later listing would raise."""
+    if not isinstance(record["run_id"], str):
+        raise ValueError("run_id")
+
+
+def _attests(attestation: object, record: dict) -> bool:
+    """An attestation whose proof is one of ``ATTESTED_PROOFS`` (exactly a str) and which names the record's cgroup."""
+    return (isinstance(attestation, dict) and type(attestation.get("proof")) is str
+            and attestation["proof"] in ATTESTED_PROOFS and attestation.get("cgroup") == record.get("cgroup"))
+
+
 def _check_pids(record: dict) -> None:
-    for member in record.get("members") or []:
-        if not isinstance(member, dict) or type(member.get("pid")) is not int:
+    """Every member has a named id and a pid; one stored without either could never be stopped or updated again."""
+    members = record.get("members") or []
+    if not isinstance(members, (list, tuple)):
+        raise JoinRefused(record["run_id"], "member")
+    for member in members:
+        if (not isinstance(member, dict) or not _is_pid(member.get("pid"))
+                or not isinstance(member.get("member_id"), str) or not member["member_id"]):
             raise JoinRefused(record["run_id"], "member")
 
 
@@ -645,6 +754,9 @@ def _member(member: dict) -> dict:
 
 def _start_index_key(rec: dict) -> tuple[str, str] | None:
     key = rec.get("start_key")
+    tenant = rec.get("tenant")
     if not isinstance(key, dict) or not isinstance(key.get("client_key"), str):
         return None
-    return (rec.get("tenant"), key["client_key"])
+    if tenant is not None and not isinstance(tenant, str):
+        return None  # one that cannot be hashed would raise with the record already half stored; 1 and True are one key
+    return (tenant, key["client_key"])

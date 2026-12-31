@@ -96,6 +96,20 @@ def _model_version_ok(value: object) -> bool:
     return ConnectionBreaker.model_recordable(value)
 
 
+def _same(given: object, signed: object) -> bool:
+    """Whether a call's value is the signed text. Exact ``str`` on both sides: a subclass answers ``==`` itself,
+    and a signed ``null`` must not match a caller's ``None``."""
+    return type(given) is str and type(signed) is str and given == signed
+
+
+def _same_scope(given: object, signed: dict) -> bool:
+    """``_same`` for a scope, over one private copy: another thread can change the caller's dict."""
+    if type(given) is not dict:
+        return False
+    held = given.copy()
+    return all(type(k) is str and type(v) is str for k, v in held.items()) and held == signed
+
+
 def create_ledger(path: str, anchor_public_key: str) -> None:
     """Installer step: create the ledger bound to one anchor. Refuses if it exists."""
     parse_public_key(anchor_public_key)
@@ -113,7 +127,7 @@ def create_ledger(path: str, anchor_public_key: str) -> None:
             db.execute("INSERT INTO meta VALUES ('magic', ?), ('anchor', ?)",
                        (_LEDGER_MAGIC, key_id(anchor_public_key)))
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):  # the error that ended the create is the one raised
             os.unlink(path)
         raise
 
@@ -139,18 +153,22 @@ class Authority:
             if refusal.code in ("ledger_missing", "ledger_invalid"):
                 raise Refused(refusal.code) from None  # the codes and empty detail this class always raised
             raise
-        except sqlite3.Error:
+        except BaseException as error:  # an interrupt too: no caller holds this connection yet
             if self._db is not None:
                 self._db.close()
-            raise Refused("ledger_invalid") from None
+            if isinstance(error, sqlite3.Error):
+                raise Refused("ledger_invalid") from None
+            raise
         if meta.get("magic") != _LEDGER_MAGIC or meta.get("anchor") != self._anchor_id:
             self._db.close()
             raise Refused("ledger_anchor_mismatch")
         try:
             self._db.execute(_CHARGES_INDEX)  # ledgers created before the index gain it here
-        except sqlite3.Error:
+        except BaseException as error:
             self._db.close()
-            raise Refused("ledger_invalid") from None
+            if isinstance(error, sqlite3.Error):
+                raise Refused("ledger_invalid") from None
+            raise
         self._lock = threading.Lock()
         # Positive Ed25519 verdicts for this instance's fixed anchor, keyed by the exact
         # (signature hex, canonical bytes) pair; LRU, bounded, own lock (free-threaded safe).
@@ -181,7 +199,11 @@ class Authority:
         return True
 
     def _check_profile(self, envelope: object) -> tuple[dict, str]:
-        if type(envelope) is not dict or set(envelope) != {"profile", "signature"}:
+        if type(envelope) is not dict:
+            raise Refused("profile_envelope")
+        # One private pair: a member removed or replaced after this check cannot be the one read below.
+        envelope = envelope.copy()
+        if set(envelope) != {"profile", "signature"}:
             raise Refused("profile_envelope")
         caller_profile = envelope["profile"]
         try:
@@ -237,6 +259,16 @@ class Authority:
             raise Refused("profile_window")
         return profile, hashlib.sha256(raw).hexdigest()
 
+    def _now(self) -> int:
+        """The clock as an exact int; one that raises is the same refusal as one that gives anything else."""
+        try:
+            now = self._clock()
+        except Exception:
+            raise Refused("clock_invalid") from None
+        if type(now) is not int:
+            raise Refused("clock_invalid")
+        return now
+
     def charge(self, envelope: object, *, plugin_id: str, artifact_sha256: str, scope: dict,
                kind: str, provider: str, model_version: str, currency: str, amount_minor: object,
                idempotency_key: str, commit_guard: ContextManager[object] | None = None) -> dict:
@@ -260,22 +292,20 @@ class Authority:
         for one.
         """
         profile, digest = self._check_profile(envelope)
-        now = self._clock()
-        if type(now) is not int:
-            raise Refused("clock_invalid")
+        now = self._now()
         if now < profile["not_before"]:
             raise Refused("profile_not_yet_valid")
         if now >= profile["expires_at"]:
             raise Refused("profile_expired")
-        if (profile["plugin_id"], profile["artifact_sha256"]) != (plugin_id, artifact_sha256):
+        if not _same(plugin_id, profile["plugin_id"]) or not _same(artifact_sha256, profile["artifact_sha256"]):
             raise Refused("profile_plugin_mismatch")
-        if profile["scope"] != scope:
+        if not _same_scope(scope, profile["scope"]):
             raise Refused("profile_scope_mismatch")
-        if (profile["provider"], profile["model_version"]) != (provider, model_version):
+        if not _same(provider, profile["provider"]) or not _same(model_version, profile["model_version"]):
             raise Refused("profile_model_mismatch")
-        if kind not in profile["actions"]:
+        if type(kind) is not str or kind not in profile["actions"]:
             raise Refused("profile_action_not_permitted")
-        if currency != profile["budgets"]["currency"]:
+        if not _same(currency, profile["budgets"]["currency"]):
             raise Refused("profile_currency_mismatch")
         if not _int(amount_minor, 1) or amount_minor > MAX_INT:
             raise Refused("amount_invalid")
@@ -285,8 +315,9 @@ class Authority:
             raise Refused("idempotency_key_invalid")
         failure: BaseException | None = None
         with self._lock, contextlib.ExitStack() as guarded:
-            self._db.execute("BEGIN IMMEDIATE")
             try:
+                # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
+                self._db.execute("BEGIN IMMEDIATE")
                 if commit_guard is not None:
                     guarded.enter_context(commit_guard)
                 row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
@@ -301,14 +332,8 @@ class Authority:
                 # The signed window is read again here, under the ledger's lock, its write transaction
                 # and the commit guard, so a profile that expired (or a clock that moved) while the
                 # charge waited for any of them refuses and writes nothing. The read before the lock
-                # stays: it refuses early, before the lock is waited for (PS2). A clock that raises
-                # on this re-read is the same typed refusal as a clock that is not an int.
-                try:
-                    now = self._clock()
-                except Exception:
-                    raise Refused("clock_invalid") from None
-                if type(now) is not int:
-                    raise Refused("clock_invalid")
+                # stays: it refuses early, before the lock is waited for (PS2).
+                now = self._now()
                 if now < profile["not_before"]:
                     raise Refused("profile_not_yet_valid")
                 if now >= profile["expires_at"]:

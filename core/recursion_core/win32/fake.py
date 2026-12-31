@@ -50,6 +50,11 @@ def _upcase(name: str) -> str:
     return "".join(up if len(up := ch.upper()) == 1 and up.lower() == ch else ch for ch in name)
 
 
+def _check_sddl(sddl: str) -> None:
+    if type(sddl) is not str or "\0" in sddl:
+        raise Win32Refused("dacl_refused")
+
+
 class _Object:
     def __init__(self, is_dir: bool, is_reparse: bool, owner: str | None, dacl: str | None,
                  links: int = 1, local: bool = True) -> None:
@@ -130,14 +135,22 @@ class RecordingFake:
         """
 
         with _TREE_LOCK:
-            parent, name = self._parent(path)
+            parent, name = self._parent(path, create=False)
             obj = parent.child(name)
             if obj is None:
                 raise FileNotFoundError(path)
+            if obj.exclusive:
+                raise SharingViolation(path)
+            source = _upcase(normalize_windows_path(path))
+            dest = _upcase(normalize_windows_path(to))
+            if dest.startswith(source + "\\") or source.startswith(dest + "\\"):
+                raise Win32Refused("path_refused")
             folder, target = self._parent(to)
             replaced = folder.child(target)
-            if obj.exclusive or (replaced is not None and replaced.exclusive):
+            if replaced is not None and replaced.exclusive:
                 raise SharingViolation(path)
+            if replaced is not None and replaced is not obj and (replaced.children or replaced.is_dir != obj.is_dir):
+                raise Win32Refused("path_refused")
             del parent.children[next(key for key, child in parent.children.items() if child is obj)]
             self._attach(to, obj)
 
@@ -166,6 +179,8 @@ class RecordingFake:
 
     def open_root(self, path: str) -> int:
         with _TREE_LOCK:
+            if type(path) is not str or "\0" in path:
+                raise Win32Refused("path_refused")
             self.calls.append(("open_root", path))
             obj = self.tree.get(path)
             if obj is None:
@@ -184,6 +199,7 @@ class RecordingFake:
         return self._opened(obj, path)
 
     def create_dir(self, parent: int, name: str, sddl: str) -> int:
+        _check_sddl(sddl)
         with _TREE_LOCK:
             folder, path = self._named(parent, name)
             self.calls.append(("create_dir", path, sddl))
@@ -193,6 +209,7 @@ class RecordingFake:
         return self._opened(obj, path)
 
     def open_lock(self, parent: int, name: str, sddl: str) -> int:
+        _check_sddl(sddl)
         with _TREE_LOCK:
             folder, path = self._named(parent, name)
             self.calls.append(("open_lock", path, sddl))
@@ -203,17 +220,23 @@ class RecordingFake:
                 raise Win32Refused("path_refused")
         return self._opened(obj, path)
 
+    def _lookup(self, handle: int) -> tuple[_Object, str]:
+        if type(handle) is not int:
+            raise KeyError(handle)
+        return self._handles[handle]
+
     def describe(self, handle: int) -> Probe:
         with _TREE_LOCK:
-            obj, path = self._handles[handle]
+            obj, path = self._lookup(handle)
             self.calls.append(("describe", path))
             if obj.is_reparse:
                 return Probe(obj.is_dir, True, None, None)
             return Probe(obj.is_dir, False, obj.owner, obj.dacl)
 
     def apply_handle(self, handle: int, sddl: str) -> None:
+        _check_sddl(sddl)
         with _TREE_LOCK:
-            obj, path = self._handles[handle]
+            obj, path = self._lookup(handle)
             self.calls.append(("apply_handle", path, sddl))
             if obj.is_reparse:
                 raise Win32Refused("reparse_point")
@@ -223,20 +246,22 @@ class RecordingFake:
 
     def links(self, handle: int) -> int:
         with _TREE_LOCK:
-            obj, path = self._handles[handle]
+            obj, path = self._lookup(handle)
             self.calls.append(("links", path))
             return obj.links
 
     def local_volume(self, handle: int) -> bool:
         with _TREE_LOCK:
-            obj, path = self._handles[handle]
+            obj, path = self._lookup(handle)
             self.calls.append(("local_volume", path))
             return obj.local
 
     def lock(self, handle: int) -> int:
         with _TREE_LOCK:
-            obj, path = self._handles[handle]
+            obj, path = self._lookup(handle)
             self.calls.append(("lock", path))
+            if obj.is_dir:
+                raise Win32Refused("path_refused")
             if obj.locked_by is not None:
                 raise SharingViolation(path)
             held = self._new_handle(obj, path)
@@ -245,21 +270,29 @@ class RecordingFake:
 
     def release_handle(self, handle: int) -> None:
         with _TREE_LOCK:
-            self.calls.append(("release_handle", self._handles[handle][1]))
+            self.calls.append(("release_handle", self._lookup(handle)[1]))
             self._close(handle)
 
     def _folder(self) -> _Object:
         return _Object(True, False, self.user_sid, protected_sddl(self.user_sid))
 
-    def _parent(self, path: str) -> tuple[_Object, str]:
+    def _parent(self, path: str, *, create: bool = True) -> tuple[_Object, str]:
         root, names = split_root(normalize_windows_path(path))
         if not names:
             raise ValueError(path)
-        node = self.tree.setdefault(root, self._folder())
+        node = self.tree.get(root)
+        if node is None:
+            if not create:
+                raise FileNotFoundError(path)
+            node = self.tree[root] = self._folder()
         for name in names[:-1]:
             found = node.child(name)
             if found is None:
+                if not create:
+                    raise FileNotFoundError(path)
                 found = node.children[name] = self._folder()
+            if not found.is_dir:
+                raise Win32Refused("path_refused")
             node = found
         return node, names[-1]
 
@@ -274,14 +307,16 @@ class RecordingFake:
         parent.children[name] = obj
 
     def _named(self, parent: int, name: str) -> tuple[_Object, str]:
-        if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
+        if type(name) is not str or name in ("", ".", "..") or any(ch in name for ch in "\\/:\0"):
             raise Win32Refused("path_refused")
         try:
             if len(name.encode("utf-16-le")) + 2 > 0xFFFF:
                 raise Win32Refused("path_refused")
         except UnicodeEncodeError:
             raise Win32Refused("path_refused") from None
-        folder, path = self._handles[parent]
+        folder, path = self._lookup(parent)
+        if not folder.is_dir:
+            raise Win32Refused("path_refused")
         return folder, _join(path, name)
 
     def _opened(self, obj: _Object, path: str) -> int:

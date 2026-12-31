@@ -326,19 +326,13 @@ def _expand_ace(match: re.Match) -> str:
 
 
 def _expand_dacl_trustees(sddl: str) -> str:
-    """``sddl`` with each ACE trustee written as an alias replaced by its numeric SID.
-
-    ``ConvertSecurityDescriptorToStringSecurityDescriptorW`` writes a SID that has
-    an alias as the alias (``S-1-5-21-...-500`` as ``LA``, ``S-1-1-0`` as ``WD``),
-    while the owner comes back from ``ConvertSidToStringSidW`` as a number. A
-    trustee already numeric, an empty one, an ACE that does not have six fields,
-    and an alias that ``ConvertStringSidToSidW`` refuses are left unchanged.
-    """
-
+    """Expand known alias trustees to numeric SIDs, leaving other ACEs unchanged."""
     return _ACE_TEXT.sub(_expand_ace, sddl)
 
 
 def _sddl_to_sd(sddl: str) -> ctypes.c_void_p:
+    if type(sddl) is not str or "\0" in sddl:
+        raise Win32Refused("dacl_refused")
     sd = ctypes.c_void_p()
     if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, SDDL_REVISION_1, ctypes.byref(sd), None,
@@ -365,8 +359,9 @@ def _release(handle: object, *, check: bool = False) -> None:
 
 
 def _one_name(name: str) -> str:
-    """A single name below a held folder: no separator, no NUL, not ``.`` or ``..``."""
-    if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
+    """A single component below a held folder, without an alternate data stream."""
+    if (type(name) is not str or name in ("", ".", "..") or len(name) > 32766
+            or "\\" in name or "/" in name or ":" in name or "\0" in name):
         raise Win32Refused("path_refused")
     return name
 
@@ -410,6 +405,8 @@ def _utf16_name(name: str, *, _use_tls: bool | None = None) -> tuple[int, int, c
 def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
              sd: object = None, attributes: int = 0, share: int = FILE_SHARE_ALL) -> tuple[int, int | None]:
     """Open relative to root (empty name reopens root). Return (NTSTATUS, non-inheritable handle or None)."""
+    if type(name) is not str or name:
+        _one_name(name)
     s = _TLS
     use_tls = _NATIVE_WIN32_DLLS and s.open_depth == 0
     try:
@@ -431,11 +428,15 @@ def _nt_open(root: object, name: str, access: int, disposition: int, options: in
             attrs = _OBJECT_ATTRIBUTES(Length=_OA_SIZE, ObjectName=ctypes.pointer(text), Attributes=OBJ_CASE_INSENSITIVE)
         text.Length, text.MaximumLength, text.Buffer = nbytes, maxbytes, ctypes.addressof(buf)
         attrs.RootDirectory, attrs.SecurityDescriptor = root, sd
-        status = _ntdll.NtCreateFile(
-            ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
-            attributes, share, disposition, options, None, 0,
-        )
-        return (status, None) if status >= 0x80000000 else (status, handle.value)
+        try:
+            status = _ntdll.NtCreateFile(
+                ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
+                attributes, share, disposition, options, None, 0,
+            )
+            return (status, None) if status >= 0x80000000 else (status, handle.value)
+        except BaseException:
+            _release(handle.value)
+            raise
     finally:
         if use_tls:
             s.open_depth = 0
@@ -483,6 +484,8 @@ class Api:
         return self._open_root_access(path, FILE_READ_ATTRIBUTES)
 
     def _open_root_access(self, path: str, access: int) -> object:
+        if type(path) is not str or "\0" in path:
+            raise Win32Refused("path_refused")
         handle = _kernel32.CreateFileW(
             path, access, FILE_SHARE_ALL, None, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
@@ -510,14 +513,21 @@ class Api:
             raise Win32Refused("path_refused")
         raise _status_error(status, "NtCreateFile (open folder)")
 
-    def create_dir(self, parent: object, name: str, sddl: str) -> object:
-        sd = _sddl_to_sd(sddl)
+    @staticmethod
+    def _create(parent, name, sddl, access, disposition, options, attributes=0):
+        sd, handle = _sddl_to_sd(sddl), None
         try:
-            status, handle = _nt_open(
-                parent, _one_name(name), _FOLDER_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE | _NOFOLLOW, sd=sd,
-            )
-        finally:
-            _kernel32.LocalFree(sd)
+            try:
+                status, handle = _nt_open(parent, _one_name(name), access, disposition, options | _NOFOLLOW, sd, attributes)
+            finally:
+                _kernel32.LocalFree(sd)
+            return status, handle
+        except BaseException:
+            _release(handle)
+            raise
+
+    def create_dir(self, parent: object, name: str, sddl: str) -> object:
+        status, handle = self._create(parent, name, sddl, _FOLDER_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE)
         if handle is not None:
             return handle
         if status == STATUS_OBJECT_NAME_COLLISION:
@@ -525,14 +535,8 @@ class Api:
         raise _status_error(status, "NtCreateFile (create folder)")
 
     def open_lock(self, parent: object, name: str, sddl: str) -> object:
-        sd = _sddl_to_sd(sddl)
-        try:
-            status, handle = _nt_open(
-                parent, _one_name(name), _FILE_ACCESS, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | _NOFOLLOW,
-                sd=sd, attributes=FILE_ATTRIBUTE_NORMAL,
-            )
-        finally:
-            _kernel32.LocalFree(sd)
+        status, handle = self._create(parent, name, sddl, _FILE_ACCESS, FILE_OPEN_IF,
+                                      FILE_NON_DIRECTORY_FILE, FILE_ATTRIBUTE_NORMAL)
         if handle is not None:
             return handle
         if status == STATUS_FILE_IS_A_DIRECTORY:
@@ -597,73 +601,68 @@ class Api:
 
     def final_path_dos(self, handle: object) -> str | None:
         """Return the ``VOLUME_NAME_DOS`` final path of ``handle``, or ``None`` if unavailable."""
-        size = 512
-        buf = ctypes.create_unicode_buffer(size)
-        needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
-        if needed == 0:
-            return None
-        if needed >= size:
-            size = needed + 1
-            buf = ctypes.create_unicode_buffer(size)
-            needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
-            if needed == 0 or needed >= size:
-                return None
-        return buf.value
+        return self._path_text(_kernel32.GetFinalPathNameByHandleW, handle, 512, VOLUME_NAME_DOS)
 
     def long_path_name(self, path: str) -> str | None:
         """Expand 8.3 short path components via ``GetLongPathNameW`` without resolving reparse points."""
-        size = max(512, len(path) + 64)
-        buf = ctypes.create_unicode_buffer(size)
-        needed = int(_kernel32.GetLongPathNameW(path, buf, size))
-        if needed == 0:
-            return None
-        if needed >= size:
-            size = needed + 1
+        if type(path) is not str or "\0" in path:
+            raise Win32Refused("path_refused")
+        return self._path_text(_kernel32.GetLongPathNameW, path, max(512, len(path) + 64))
+
+    @staticmethod
+    def _path_text(query, value, size, *flags):
+        for _ in range(2):
             buf = ctypes.create_unicode_buffer(size)
-            needed = int(_kernel32.GetLongPathNameW(path, buf, size))
-            if needed == 0 or needed >= size:
+            needed = int(query(value, buf, size, *flags))
+            if not needed:
                 return None
-        return buf.value
+            if needed < size:
+                return buf.value
+            size = needed + 1
+        return None
 
     def read_handle_bounded(
         self, handle: object, max_bytes: int, *, hint_size: int | None = None,
         strict_limit: bool = False, regular_file: bool = False,
     ) -> bytes:
         """Read up to ``max_bytes + 1`` bytes via ``ReadFile`` without over-allocating large buffers."""
+        if (type(max_bytes) is not int or max_bytes < 0
+                or type(strict_limit) is not bool or type(regular_file) is not bool
+                or hint_size is not None and (type(hint_size) is not int or hint_size < 0)):
+            raise ValueError("invalid read bound")
         if strict_limit and hint_size is not None and hint_size > max_bytes:
             raise Win32Refused("file_too_large")
         limit = max_bytes + 1
-        chunk_cap = min(limit, 65536)
+        cap = min(limit, 65536)
         use_tls = _NATIVE_WIN32_DLLS and _TLS.read_depth == 0
-        if use_tls: _TLS.read_depth += 1
         try:
-            buf, read = (_TLS.read_buf, _TLS.read_n) if use_tls else (ctypes.create_string_buffer(chunk_cap), wintypes.DWORD(0))
-            if regular_file and limit <= 65536:
-                if not _kernel32.ReadFile(handle, buf, limit, ctypes.byref(read), None): raise _last_error("ReadFile")
+            if use_tls: _TLS.read_depth = 1
+            buf, read = (_TLS.read_buf, _TLS.read_n) if use_tls else (ctypes.create_string_buffer(cap), wintypes.DWORD())
+            want = cap
+            if hint_size is not None and not regular_file:
+                want = min(cap, max(64, hint_size + 1))
+            data = None
+            while True:
+                if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None):
+                    raise _last_error("ReadFile")
                 got = read.value
-                if got > max_bytes and strict_limit: raise Win32Refused("file_too_large")
-                return buf[:got]
-            if hint_size is not None and 0 <= hint_size < chunk_cap and hint_size <= max_bytes:
-                buf_len = min(limit, len(buf), max(hint_size + 1, 64))
-                if not _kernel32.ReadFile(handle, buf, buf_len, ctypes.byref(read), None): raise _last_error("ReadFile")
-                got = read.value
-                if got <= hint_size and got < buf_len: return buf[:got]
-                if got > max_bytes:
-                    if strict_limit: raise Win32Refused("file_too_large")
-                    return buf[:limit]
-                chunks, total = [buf[:got]], got
-            else:
-                chunks, total = [], 0
-            while total < limit:
-                want = min(chunk_cap, limit - total)
-                if not _kernel32.ReadFile(handle, buf, want, ctypes.byref(read), None): raise _last_error("ReadFile")
-                got = int(read.value)
-                if got == 0: break
-                chunks.append(buf[:got]); total += got
-                if total > max_bytes and strict_limit: raise Win32Refused("file_too_large")
-            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                if got > want:
+                    raise OSError("invalid ReadFile count")
+                total = (len(data) if data else 0) + got
+                if strict_limit and total > max_bytes:
+                    raise Win32Refused("file_too_large")
+                done = not got or total == limit or (
+                    regular_file and got < want and (hint_size is None or total >= hint_size))
+                if data is None:
+                    if done:
+                        return buf[:got]
+                    data = bytearray()
+                data.extend(buf[:got])
+                if done:
+                    return bytes(data)
+                want = min(cap, limit - total)
         finally:
-            if use_tls: _TLS.read_depth -= 1
+            if use_tls: _TLS.read_depth = 0
 
     def read_security_cached(self, handle: object) -> tuple[str, str]:
         """Read live owner and expanded DACL via ``GetSecurityInfo``, caching self-relative SD decoding."""

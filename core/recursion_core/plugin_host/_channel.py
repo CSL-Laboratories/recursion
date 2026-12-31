@@ -28,6 +28,17 @@ def _codec():
     return getattr(pkg, "hc", hc)
 
 
+@contextmanager
+def _duplicate(fd, mode):
+    duplicate = os.dup(fd)
+    try:
+        # Keep ownership even when construction of the buffered stream fails.
+        with os.fdopen(duplicate, mode, closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(duplicate)
+
+
 class _Channel:
     """Own the two streams and carry the channel codec over them."""
 
@@ -40,7 +51,7 @@ class _Channel:
     @classmethod
     @contextmanager
     def from_stdio(cls):
-        with os.fdopen(os.dup(0), "rb") as reader, os.fdopen(os.dup(1), "wb") as writer:
+        with _duplicate(0, "rb") as reader, _duplicate(1, "wb") as writer:
             for stream in (reader, writer):
                 os.set_inheritable(stream.fileno(), False)
             # Plugin code gets the null device on all three standard descriptors, so a stray read
@@ -56,12 +67,23 @@ class _Channel:
                 2, "w", encoding="utf-8", errors="backslashreplace", buffering=1, closefd=False)
             yield cls(reader, writer)
 
+    def _chunk(self, size):
+        chunk = self._reader.read(size)
+        if chunk is None:
+            raise BlockingIOError("frame input would block")
+        if type(chunk) is not bytes:
+            with memoryview(chunk) as view:
+                if view.nbytes > size:
+                    raise OSError("frame input exceeded request")
+                return view.tobytes()
+        if len(chunk) > size:
+            raise OSError("frame input exceeded request")
+        return chunk
+
     def _read(self, size):
         data = bytearray()
         while len(data) < size:
-            chunk = self._reader.read(size - len(data))
-            if chunk is None:
-                raise BlockingIOError("frame input would block")
+            chunk = self._chunk(size - len(data))
             if not chunk:
                 break
             if len(chunk) == size:
@@ -81,7 +103,7 @@ class _Channel:
         if length > codec.frame_limit("daemon"):
             # Consume this frame so the next header is still at a frame boundary.
             while length:
-                chunk = self._reader.read(min(length, io.DEFAULT_BUFFER_SIZE))
+                chunk = self._chunk(min(length, io.DEFAULT_BUFFER_SIZE))
                 if not chunk:
                     break
                 length -= len(chunk)
@@ -97,7 +119,7 @@ class _Channel:
         pending = memoryview(frame)
         while pending:
             written = self._writer.write(pending)
-            if not written:
-                raise OSError("frame output made no progress")
+            if type(written) is not int or not 0 < written <= len(pending):
+                raise OSError("invalid frame output count")
             pending = pending[written:]
         self._writer.flush()

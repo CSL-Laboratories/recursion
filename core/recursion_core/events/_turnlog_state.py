@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import json
-import math
 import threading
 from typing import Callable
 
@@ -45,7 +44,7 @@ def _fold(state: dict, record: dict, *, open_map: dict | None = None, undo: list
         tid = record['turn_id']
         if open_map is not None:
             if undo is not None:
-                undo.append(('open_map_add', tid, tid in open_map))
+                undo.append(('open_map_add', tid, open_map.get(tid, _MISSING)))
             open_map[tid] = record.get('seq', state['count'])
         else:
             state['open_approvals'].append(tid)
@@ -53,9 +52,9 @@ def _fold(state: dict, record: dict, *, open_map: dict | None = None, undo: list
         opened = record['payload'].get('approval')
         if open_map is not None:
             if isinstance(opened, str) and opened in open_map:
-                saved_seq = open_map.pop(opened)
                 if undo is not None:
-                    undo.append(('open_map_del', opened, saved_seq))
+                    undo.append(('open_map_del', opened, open_map[opened]))
+                del open_map[opened]
         elif opened in state['open_approvals']:
             state['open_approvals'].remove(opened)
 
@@ -78,8 +77,10 @@ def _rollback_state(state: dict, open_map: dict, undo: list) -> None:
             else:
                 state['latest'][entry[1]] = entry[2]
         elif tag == 'open_map_add':
-            if not entry[2]:
+            if entry[2] is _MISSING:
                 open_map.pop(entry[1], None)
+            else:
+                open_map[entry[1]] = entry[2]
         elif tag == 'open_map_del':
             open_map[entry[1]] = entry[2]
             need_sort = True
@@ -97,46 +98,39 @@ def _copy_state(state: dict) -> dict:
     return json.loads(json.dumps(state))
 
 
-def _check_finite(val, refusal_cls) -> None:
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise refusal_cls('snapshot_state_invalid')
-    elif isinstance(val, list):
-        for item in val:
-            _check_finite(item, refusal_cls)
-    elif isinstance(val, dict):
-        for item in val.values():
-            _check_finite(item, refusal_cls)
-
-
 def _check_state(state, refusal_cls) -> None:
     if not isinstance(state, dict) or set(state) != {'count', 'kinds', 'latest', 'open_approvals'}:
         raise refusal_cls('snapshot_state_invalid')
-    if not isinstance(state['count'], int) or isinstance(state['count'], bool) or state['count'] < 0:
+    if type(state['count']) is not int or not 0 <= state['count'] <= C.MAX_SEQ:
         raise refusal_cls('snapshot_state_invalid')
     if not isinstance(state['latest'], dict) or not isinstance(state['kinds'], dict):
         raise refusal_cls('snapshot_state_invalid')
     for k, v in state['kinds'].items():
-        if not isinstance(k, str) or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        if type(k) is not str or k not in C.KINDS or type(v) is not int or v <= 0:
             raise refusal_cls('snapshot_state_invalid')
+    if sum(state['kinds'].values()) != state['count']:
+        raise refusal_cls('snapshot_state_invalid')
     oa = state['open_approvals']
-    if not isinstance(oa, list):
+    if not isinstance(oa, list) or len(oa) > state['kinds'].get('approval.open', 0):
         raise refusal_cls('snapshot_state_invalid')
     seen_oa: set[str] = set()
     for tid in oa:
         if not isinstance(tid, str) or not C._TURN_ID.fullmatch(tid) or tid in seen_oa:
             raise refusal_cls('snapshot_state_invalid')
         seen_oa.add(tid)
-    for entry in state['latest'].values():
+    for name, entry in state['latest'].items():
+        if type(name) is not str or not C._FIELD.fullmatch(name):
+            raise refusal_cls('snapshot_state_invalid')
         if not isinstance(entry, dict) or len(entry) != 1 or not ({'v'} == set(entry) or {'ref'} == set(entry)):
             raise refusal_cls('snapshot_state_invalid')
-        if 'ref' in entry:
-            try:
+        try:
+            if 'ref' in entry:
                 C._check_ref(entry['ref'])
-            except C.TurnFrameError:
-                raise refusal_cls('snapshot_state_invalid') from None
-        else:
-            _check_finite(entry['v'], refusal_cls)
+            else:
+                # Each latest value can come from a different frame.
+                C._check_value(entry['v'], 1, [C.MAX_LENGTH])
+        except (C.TurnFrameError, RecursionError):
+            raise refusal_cls('snapshot_state_invalid') from None
 
 
 class EffectTicket:
@@ -157,6 +151,9 @@ class EffectTicket:
         return self._done.is_set()
 
     def wait(self, timeout: float | None = None) -> bool:
+        if timeout is not None and ((type(timeout) is not int and type(timeout) is not float)
+                                    or not 0 <= timeout <= threading.TIMEOUT_MAX):
+            raise ValueError("invalid ticket timeout")
         return self._done.wait(timeout)
 
     def _settle(self, seq: int) -> None:

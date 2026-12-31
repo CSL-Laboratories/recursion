@@ -58,11 +58,15 @@ def _window_station_name(slot) -> str:
     name = slot.winsta_name
     if name is not None:
         if (type(name) is not str or not name.strip() or len(name) > 240
+                or len(name.encode("utf-16-le")) > 480
                 or any(ch in "\\/" or ord(ch) < 0x20 for ch in name)):
             raise ValueError("invalid window station name")
         return name
+    index = slot.slot_id
+    if type(index) is not int or not 0 <= index <= 0xFFFFFFFF:
+        raise ValueError("invalid window station name")
     tag = hashlib.sha256(slot.appcontainer_name.encode("utf-8")).hexdigest()[:16]
-    return f"csl-ws-{tag}-{slot.slot_id}"
+    return f"csl-ws-{tag}-{index}"
 
 
 def _limits(flags, required):
@@ -84,23 +88,61 @@ def _sid_under(sid, prefix: str) -> bool:
     return is_canonical_sid(sid) and sid.startswith(prefix)
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
 def _request(argv) -> bytes:
     import json
-    return json.dumps({"argv": argv}, allow_nan=False).encode() + b"\n"
+    if type(argv) is tuple and all(type(arg) is str for arg in argv):
+        # The usual flat command can use the C encoder after bounding its input.
+        if len(argv) > REQUEST_MAX // 3 or sum(map(len, argv)) > REQUEST_MAX:
+            raise ValueError("invalid command argv")
+        line = json.dumps({"argv": argv}).encode("ascii") + b"\n"
+        if len(line) > REQUEST_MAX:
+            raise ValueError("invalid command argv")
+        return line
+    data = bytearray()
+    for part in json.JSONEncoder(allow_nan=False).iterencode({"argv": argv}):
+        if len(data) + len(part) >= REQUEST_MAX:
+            raise ValueError("invalid command argv")
+        data.extend(part.encode("ascii"))
+    data.append(10)
+    return bytes(data)
 
 
 def _command(argv) -> tuple:
     """``argv`` as a tuple that one request line can carry. Refused here, a bad call costs no worker."""
-    if isinstance(argv, (str, bytes, bytearray)):
+    import json
+    if isinstance(argv, (str, bytes, bytearray, memoryview)):
         raise ValueError("invalid command argv")
     try:
-        argv = tuple(argv)
-        size = len(_request(argv))
+        # Bound collection before asking an iterator for its next argument.
+        remaining = REQUEST_MAX - len(b'{"argv": []}\n')
+        args = []
+        for arg in argv:
+            if args:
+                remaining -= 2  # comma and space
+            if isinstance(arg, str):
+                remaining -= str.__len__(arg) + 2
+                if str.__contains__(arg, "\0"):
+                    raise ValueError("invalid command argv")
+            else:
+                remaining -= 1  # at least a single digit
+            if remaining < 0:
+                raise ValueError("invalid command argv")
+            args.append(arg)
+        argv = tuple(args)
+        data = _request(argv)
+        if all(type(arg) is str for arg in argv):
+            return argv
+        # Own nested values before the pool waits for a worker.
+        return tuple(json.loads(data, object_pairs_hook=_unique_object)["argv"])
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError("invalid command argv") from exc
-    if size > REQUEST_MAX:
-        raise ValueError("invalid command argv")
-    return argv
 
 
 def _worker_executable(argv) -> str:
@@ -118,6 +160,8 @@ class Win32LpacBackendBase:
     """Caller-supplied persistent worker uses one JSON request and response per line."""
 
     def __init__(self, worker_argv=(), *, native_loader):
+        if isinstance(worker_argv, (str, bytes, bytearray, memoryview)):
+            raise LpacRefused("E_LPAC_PLATFORM", "invalid worker argument")
         self.c, self.k, self.a, self.u, self.env, self.lsa = native_loader()
         self._argv, self._workers = tuple(worker_argv), {}
         self._created_profiles: set[str] = set()
@@ -151,13 +195,16 @@ class Win32LpacBackendBase:
         data = self._job_info()
         data.basic.flags, data.basic.active = limits, 1
         job = self._ok(k.CreateJobObjectW(None, None))
-        if not k.SetInformationJobObject(c.c_void_p(job), 9, c.byref(data), c.sizeof(data)):
-            error = c.WinError(c.get_last_error())
+        try:
+            self._ok(k.SetInformationJobObject(c.c_void_p(job), 9, c.byref(data), c.sizeof(data)))
+        except BaseException:
             k.CloseHandle(c.c_void_p(job))
-            raise error
+            raise
         return job
 
     def create_profile(self, name):
+        if type(name) is not str or not name or "\0" in name:
+            raise LpacRefused("E_LPAC_PLATFORM", "invalid profile name")
         c, api = self.c, self.env
         sid, text = c.c_void_p(), c.c_wchar_p()
         status = api.CreateAppContainerProfile(name, name, name, None, 0, c.byref(sid))
@@ -166,15 +213,14 @@ class Win32LpacBackendBase:
             status = api.DeriveAppContainerSidFromAppContainerName(name, c.byref(sid))
         if status:
             raise c.WinError(status)
-        if created_new:
-            with self._lock:
-                self._created_profiles.add(name)
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.a.FreeSid, sid)
+            if created_new:
+                with self._lock:
+                    self._created_profiles.add(name)
+            cleanup.callback(self.k.LocalFree, text)
             self._ok(self.a.ConvertSidToStringSidW(sid, c.byref(text)))
             return text.value
-        finally:
-            self.k.LocalFree(text)
-            self.a.FreeSid(sid)
 
     def _descriptor(self, sddl):
         ptr = self.c.c_void_p()
@@ -190,16 +236,18 @@ class Win32LpacBackendBase:
         c, u = self.c, self.u
         ws_name = _window_station_name(slot)
         # The SID goes into the SDDL as text. An empty one makes no ACE there: the conversion refuses it.
-        if slot.appcontainer_sid and not _sid_under(slot.appcontainer_sid, "S-1-15-2-"):
+        sid = slot.appcontainer_sid
+        if type(sid) is not str or (sid and (not _sid_under(sid, "S-1-15-2-")
+                                             or sid in (ALL_APP_PACKAGES_SID, ALL_RESTRICTED_APP_PACKAGES_SID))):
             raise LpacRefused("E_LPAC_PLATFORM", "invalid package SID")
 
         class SECURITY_ATTRIBUTES(c.Structure):
             _fields_ = [("length", c.c_uint), ("sd", c.c_void_p), ("inherit", c.c_int)]
 
-        sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;GA;;;{slot.appcontainer_sid})")
-        attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), sd, False)
-        station = desk = None
-        try:
+        with ExitStack() as rollback, ExitStack() as temporary:
+            sd = self._descriptor(f"D:P(A;;GA;;;OW)(A;;GA;;;{sid})")
+            temporary.callback(self.k.LocalFree, sd)
+            attr = SECURITY_ATTRIBUTES(c.sizeof(SECURITY_ATTRIBUTES), sd, False)
             with _NATIVE_LOCK:
                 old = self._ok(u.GetProcessWindowStation())
                 station = u.CreateWindowStationW(ws_name, CWF_CREATE_ONLY, 0xF037F, c.byref(attr))
@@ -215,20 +263,16 @@ class Win32LpacBackendBase:
                         ) from cause
                     raise LpacRefused("E_LPAC_PLATFORM",
                                       f"CreateWindowStationW({ws_name!r}) failed (winerror={err})") from cause
+                rollback.callback(u.CloseWindowStation, c.c_void_p(station))
                 self._ok(u.SetProcessWindowStation(c.c_void_p(station)))
                 try:
                     desk = self._ok(u.CreateDesktopW("csl-desk", None, None, 0, 0xF01FF, c.byref(attr)))
+                    rollback.callback(u.CloseDesktop, c.c_void_p(desk))
                 finally:
                     self._ok(u.SetProcessWindowStation(c.c_void_p(old)))
+            temporary.close()
+            rollback.pop_all()
             return station, desk
-        except BaseException:
-            if desk:
-                u.CloseDesktop(c.c_void_p(desk))
-            if station:
-                u.CloseWindowStation(c.c_void_p(station))
-            raise
-        finally:
-            self.k.LocalFree(sd)
 
     def _attributes(self, attrs, handles, stack):
         c, k, a = self.c, self.k, self.a
@@ -304,6 +348,8 @@ class Win32LpacBackendBase:
             parent.callback(k.TerminateProcess, ptr(pi.process), 1)
             times = [c.c_uint64() for _ in range(4)]
             self._ok(k.GetProcessTimes(ptr(pi.process), *(c.byref(t) for t in times)))
+            # An error closing a child pipe must still unwind the suspended process.
+            child.close()
             slot.worker_start_time = times[0].value
             slot.worker_handle, slot.worker_pid = pi.process, pi.pid
             with self._lock:
@@ -357,7 +403,10 @@ class Win32LpacBackendBase:
 
     def dispatch(self, slot, argv):
         import json
-        data = _request(argv)
+        try:
+            data = _request(argv)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise LpacRefused("E_LPAC_SLOT_QUARANTINED") from exc
         with ExitStack() as pipes:
             # Own both descriptors during I/O so a concurrent abort cannot recycle them.
             with self._lock:
@@ -367,13 +416,14 @@ class Win32LpacBackendBase:
                 incoming = os.dup(recv)
                 pipes.callback(os.close, incoming)
             stream = pipes.enter_context(os.fdopen(incoming, "rb", closefd=False))
-            if len(data) > REQUEST_MAX or os.write(output, data) != len(data):
+            if os.write(output, data) != len(data):
                 raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
             reply = stream.readline(65537)
         if len(reply) > 65536 or not reply.endswith(b"\n"):
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
         try:
-            return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float)
+            return json.loads(reply.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float,
+                              object_pairs_hook=_unique_object)
         except (ValueError, RecursionError) as exc:
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED", "malformed worker reply") from exc
 
@@ -408,6 +458,7 @@ class Win32LpacBackendBase:
 
         # Register in reverse so every job precedes its desktop and station, pool last.
         # While the pool job stays open another slot still runs: only the profiles of these slots go.
+        slots = tuple(slots)
         closing = {slot.appcontainer_name for slot in slots}
         with ExitStack() as cleanup:
             with self._lock:

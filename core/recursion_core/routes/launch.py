@@ -64,7 +64,7 @@ def require_free_threaded(is_gil_enabled: Callable[[], bool] | None = None) -> N
     check = is_gil_enabled if is_gil_enabled is not None else getattr(sys, "_is_gil_enabled", None)
     if check is None:
         raise GilBuildRefused("interpreter has no sys._is_gil_enabled: not a free-threaded build")
-    if check():
+    if check() is not False:  # only an exact False says the GIL is off
         raise GilBuildRefused("the GIL is enabled: start the core on python3.14t with -X gil=0")
 
 
@@ -87,6 +87,7 @@ NT_BASE_ENV = (
 
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_MAX_ENV_NAMES = 4096
 _LINE_SEPARATORS = frozenset(("\u2028", "\u2029"))
 
 
@@ -129,6 +130,8 @@ def _check_name_collection(names: object, label: str) -> tuple[str, ...]:
             break
         except Exception:
             raise InvalidEnvError(f"invalid {label}s") from None
+        if len(out) >= _MAX_ENV_NAMES:
+            raise InvalidEnvError(f"invalid {label}s")
         out.append(_check_env_name(name, label))
     return tuple(out)
 

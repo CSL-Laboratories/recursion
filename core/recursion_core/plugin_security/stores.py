@@ -26,7 +26,7 @@ Every refusal is ``Refused(code, detail)`` with ``code`` one of, for the store's
     P_untrusted   a link; not a regular file (or not a folder); another owner; group or world write;
                   the same for an existing ``-wal``, ``-shm`` or ``-journal`` beside it; a folder
                   above the store's that another user could change (see below); a path that is not
-                  absolute
+                  absolute; on Windows, a path with a name in it that Windows reads as another
     P_invalid     it cannot be opened or read as that store (not SQLite, no ``meta``, another magic);
                   create only: the factory refused its input (the detail is the factory's code, such
                   as ``malformed_public_key`` for an anchor that is not a public key)
@@ -68,6 +68,7 @@ on Windows too, where non-reparse stores continue to open as before.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -117,7 +118,18 @@ def _absolute(path: object, prefix: str) -> str:
         os.fsencode(text)  # a lone surrogate no file name can hold would make os.lstat raise
     except UnicodeEncodeError:
         raise Refused(f"{prefix}_untrusted", "the path cannot be written as a file name") from None
+    if os.name == "nt" and _nt_alias(text):
+        raise Refused(f"{prefix}_untrusted", "the path has a name in it that Windows reads as another name")
     return text
+
+
+def _nt_alias(text: str) -> bool:
+    """Whether a name on the path ends in a dot or a space, which Windows drops, or names a stream (a colon).
+
+    SQLite opens ``store.db.`` as ``store.db`` and writes ``store.db-wal``, while the checks here would
+    look at ``store.db.-wal``: a link planted at the real side file would never be seen."""
+    names = re.split(r"[\\/]", os.path.splitdrive(text)[1])
+    return any(":" in name or (name.endswith((".", " ")) and name != "." and name != "..") for name in names)
 
 
 def _is_reparse(info: os.stat_result) -> bool:
@@ -274,8 +286,8 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     ``meta.magic`` and finding ``magic``. The caller owns the connection.
     """
     prefix = _prefix(magic)
+    path = _absolute(path, prefix)  # read once: a path object could name another file the second time
     check_store(path, magic)
-    path = os.fspath(path)  # check_store accepted it, so it is an absolute str or names one
     refuse_sqlite_wal_bug()  # before SQLite opens the file
     # mode=rw: a file removed after the check is an error here, not a new empty database.
     uri = Path(path).as_uri() + "?mode=rw"

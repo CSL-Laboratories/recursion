@@ -21,6 +21,7 @@ from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon import TERMINAL as _DAEMON_TERMINAL
 from recursion_core.daemon._in_process_launcher import _find_active_launcher_handle, _is_publish_failed, in_process_run_id
+from recursion_core.daemon._run_observers import ObserverList
 
 log = lazy_logger(__name__)
 _START_CTX = threading.local()
@@ -45,56 +46,24 @@ RESERVED_CONTROL_METHODS = frozenset({
 })
 
 
-class ResultObserverRegistry:
+class ResultObserverRegistry(ObserverList):
     """Thread-safe registry of fail-safe background route-result observers."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._observers: list = []
-
-    def add(self, observer) -> None:
-        with self._lock:
-            if observer not in self._observers:
-                self._observers.append(observer)
-
-    def remove(self, observer) -> None:
-        with self._lock:
-            self._observers = [item for item in self._observers if item != observer]
+    def _failed(self, args) -> None:
+        log.debug('run result observer failed for %s', args[0], exc_info=True)
 
     def notify(self, run_id: str, result) -> None:
-        with self._lock:
-            observers = tuple(self._observers)
-        for observer in observers:
-            try:
-                observer(run_id, result)
-            except Exception:  # noqa: BLE001 - a result observer never disrupts route settlement
-                log.debug('run result observer failed for %s', run_id, exc_info=True)
+        self._deliver(run_id, result)
 
 
-class PreStartObserverRegistry:
+class PreStartObserverRegistry(ObserverList):
     """Thread-safe registry of fail-safe pre-start/cleanup observers for ``run.start``."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._observers: list = []
-
-    def add(self, observer) -> None:
-        with self._lock:
-            if observer not in self._observers:
-                self._observers.append(observer)
-
-    def remove(self, observer) -> None:
-        with self._lock:
-            self._observers = [item for item in self._observers if item != observer]
+    def _failed(self, args) -> None:
+        log.debug('pre-start flight observer failed on %s', args[0], exc_info=True)
 
     def notify(self, stage: str, token: str, params) -> None:
-        with self._lock:
-            observers = tuple(self._observers)
-        for observer in observers:
-            try:
-                observer(stage, token, params)
-            except Exception:  # noqa: BLE001 - a pre-start observer never disrupts daemon control
-                log.debug('pre-start flight observer failed on %s', stage, exc_info=True)
+        self._deliver(stage, token, params)
 
 
 def current_start_workspace() -> str | None:
@@ -132,7 +101,7 @@ def resolve_launch_workspace(
     """Validate and canonicalize a ``run.start`` workspace directory for production launch."""
     if not _valid_workspace_hint(raw_ws) or not os.path.isabs(raw_ws):
         return None
-    if _is_link_or_reparse_path(raw_ws):
+    if _is_link_or_reparse_path(os.path.abspath(raw_ws)):  # lstat of ``link/`` or ``link/.`` answers for its target
         return None
     try:
         real = os.path.realpath(os.path.abspath(raw_ws), strict=True)
@@ -220,11 +189,17 @@ def _read_persisted_workspace_binding(state_dir: Path | None, run_id: str) -> tu
     runs_dir = state_dir / 'runs'
     run_dir = runs_dir / run_id
     path = run_dir / _WORKSPACE_BINDING_FILE
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return False, None
+    except OSError as exc:  # a run whose binding cannot be read is not an unbound run
+        raise ValueError(f'workspace_binding_unreadable:{type(exc).__name__}') from None
     if _is_link_or_reparse_path(state_dir) or _is_link_or_reparse_path(runs_dir) or _is_link_or_reparse_path(run_dir) or _is_link_or_reparse_path(path):
         raise ValueError('workspace_binding_symlink')
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    # O_NONBLOCK: the open of a FIFO waits for a writer, and the caller holds the lock every start takes.
+    flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_CLOEXEC', 0))
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -242,7 +217,7 @@ def _read_persisted_workspace_binding(state_dir: Path | None, run_id: str) -> tu
         raise ValueError('workspace_binding_too_large')
     try:
         doc = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         raise ValueError('workspace_binding_corrupt') from None
     if not isinstance(doc, dict) or doc.get('run_id') != run_id:
         raise ValueError('workspace_binding_mismatch')
@@ -253,7 +228,10 @@ def _read_persisted_workspace_binding(state_dir: Path | None, run_id: str) -> tu
 
 
 def _ensure_private_subdir(parent: Path, name: str) -> Path | None:
-    if _is_link_or_reparse_path(parent) or not parent.is_dir():
+    try:
+        if _is_link_or_reparse_path(parent) or not parent.is_dir():
+            return None
+    except OSError:  # is_dir raises for a folder this process may not look into
         return None
     target = parent / name
     if not os.path.lexists(target):
@@ -311,12 +289,14 @@ def _write_persisted_workspace_binding(state_dir: Path | None, run_id: str, norm
             finally:
                 os.close(dfd)
         return True
-    except OSError:
+    except BaseException as exc:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        return False
+        if isinstance(exc, OSError):
+            return False
+        raise
 
 
 def _workspace_tables(control) -> tuple[dict, OrderedDict]:
@@ -598,10 +578,14 @@ def dispatch_run_api(control, method: str, params) -> dict:
         control._flight_observers.notify(method, params, answer)
         return answer
     finally:
-        _finalize_start_key_workspace(control, reserved_key, reserved_ws)
-        if ws_hint is not None:
-            control._flight_pre_start_observers.notify('after', token, params)
-        _START_CTX.workspace = prev_ws
+        try:
+            _finalize_start_key_workspace(control, reserved_key, reserved_ws)
+        finally:
+            try:
+                if ws_hint is not None:
+                    control._flight_pre_start_observers.notify('after', token, params)
+            finally:
+                _START_CTX.workspace = prev_ws  # or this thread's next start would inherit this one's workspace
 
 
 class ServiceControlRegistry:
@@ -622,7 +606,10 @@ class ServiceControlRegistry:
     def unregister(self, method: str, handler=None) -> None:
         with self._lock:
             entry = self._handlers.get(method)
-            if entry is not None and (handler is None or entry[0] == handler):
+        if entry is None or not (handler is None or entry[0] == handler):  # compared outside the lock
+            return
+        with self._lock:
+            if self._handlers.get(method) is entry:
                 self._handlers.pop(method, None)
 
     def names(self) -> tuple[str, ...]:

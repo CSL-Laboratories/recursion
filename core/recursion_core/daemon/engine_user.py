@@ -44,6 +44,16 @@ SESSION_LAUNCHERS = frozenset({
     'ssh', 'sshd', 'systemd-run0', 'run0',
 })
 PAM_PROPERTY = re.compile(r'PAMName=', re.IGNORECASE)
+# systemd-run's options that take the next word as their value (systemd-run(1)). A ``--`` standing there
+# is that value and does not end the options.
+_RUN_VALUE_FLAGS = 'CEpu'
+_RUN_VALUE_OPTIONS = (
+    '--background', '--capsule', '--description', '--expand-environment', '--gid', '--job-mode', '--json', '--nice',
+    '--on-active', '--on-boot', '--on-calendar', '--on-startup', '--on-unit-active', '--on-unit-inactive',
+    '--path-property', '--property', '--service-type', '--setenv', '--slice', '--socket-property',
+    '--timer-property', '--uid', '--unit', '--working-directory',
+)
+_MAX_UID = 2 ** 32 - 2  # (uid_t)-1 names no user, and a larger number wraps, 2**32 to root
 
 
 class EngineManagerPresent(RuntimeError):
@@ -59,18 +69,72 @@ def refuse_session_launch(argv):
 
     For the later cross-uid engine spawn (B7, CSL-734), not for same-uid operator runs.
     """
-    if not argv or not all(isinstance(a, str) for a in argv):
+    # A str is a sequence of one-character strings, so it is refused by its type, not by its items.
+    if (not isinstance(argv, (list, tuple)) or not argv
+            or not all(type(a) is str and '\0' not in a for a in argv)):
         raise SessionLaunchRefused('argv must be a non-empty list of strings')
-    name = os.path.basename(argv[0])
-    if name in SESSION_LAUNCHERS:
+    # Under its own name and under the name of the file a link leads to.
+    names = {os.path.basename(argv[0]), os.path.basename(os.path.realpath(argv[0]))}
+    for name in sorted(names & SESSION_LAUNCHERS):
         raise SessionLaunchRefused(f'{name} opens a PAM/logind session; refused')
-    if name == 'systemd-run':
-        # Inside systemd-run, only options before the command matter; a property
-        # PAMName= opens a PAM session for the unit.
-        head = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-        for arg in head:
-            if PAM_PROPERTY.search(arg):
-                raise SessionLaunchRefused(f'systemd-run {arg} opens a PAM session; refused')
+    if 'systemd-run' in names:
+        _refuse_session_options(argv[1:])
+
+
+def _refuse_session_options(words):
+    """Refuse the systemd-run options that open a PAM session. Only the words before the command matter.
+
+    A property PAMName= opens one for the unit. ``--machine=user@.host`` reaches that user's manager through
+    a login session, and ``--host`` through ssh.
+    """
+    value = False  # this word is the value of the option before it
+    for word in words:
+        if word == '--' and not value:
+            return
+        if PAM_PROPERTY.search(word):
+            raise SessionLaunchRefused(f'systemd-run {word} opens a PAM session; refused')
+        if value:
+            value = False
+        elif word.startswith('--'):
+            name, given, _ = word.partition('=')  # getopt takes any unambiguous start of a name
+            if '--machine'.startswith(name) or '--host'.startswith(name):
+                raise SessionLaunchRefused(f'systemd-run {name} opens a session; refused')
+            value = not given and any(option.startswith(name) for option in _RUN_VALUE_OPTIONS)
+        elif word.startswith('-'):
+            for end, flag in enumerate(word[1:], 2):
+                if flag in 'HM':
+                    raise SessionLaunchRefused(f'systemd-run -{flag} opens a session; refused')
+                if flag in _RUN_VALUE_FLAGS:
+                    value = end == len(word)
+                    break
+
+
+def _positive_uid(uid):
+    return type(uid) is int and 0 < uid <= _MAX_UID
+
+
+def _account_uid(user):
+    """The uid the password database gives ``user``, or None when it names no such account."""
+    try:
+        import pwd
+        return pwd.getpwnam(user).pw_uid
+    except (ImportError, KeyError):
+        return None
+
+
+def _refuse_present(path, found):
+    """Raise unless nothing stands at ``path``.
+
+    ``os.path.lexists`` also answers False for a path it may not look at, and another user's
+    ``/run/user/<uid>`` is mode 0700: that is doubt, never absence.
+    """
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (OSError, ValueError) as exc:
+        raise EngineManagerPresent(f'{path} could not be looked at: {type(exc).__name__}') from exc
+    raise EngineManagerPresent(f'{path} exists: {found}')
 
 
 def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subprocess.run,
@@ -83,10 +147,15 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     a probe that cannot run, fails closed. Masking user@<uid>.service is not part of
     the bar: it is proposed hardening, unmeasured.
     """
-    if not isinstance(user, str) or not USER.fullmatch(user):
+    if type(user) is not str or not USER.fullmatch(user) or user == 'root':
         raise ValueError('invalid engine user name')
-    if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+    if not _positive_uid(uid):
         raise ValueError('engine uid must be a positive int (never root)')
+    # The probe reads linger by name and the manager by uid: both must be one account's.
+    if _account_uid(user) not in (None, uid):
+        raise ValueError('engine user name and uid are two different accounts')
+    if operator_uid is not None and (type(operator_uid) is not int or operator_uid < 0):
+        raise ValueError('operator uid must be an int')
     if operator_uid is None:
         if not hasattr(os, 'getuid'):  # Windows: no uid to compare, so no pass
             raise EngineManagerPresent('platform_unsupported: no os.getuid to name the operator uid')
@@ -99,7 +168,7 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
                       check=False, text=True, capture_output=True, timeout=15)
         active = call(['systemctl', 'is-active', f'user@{uid}.service'],
                       check=False, text=True, capture_output=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         raise EngineManagerPresent(f'probe could not run: {type(exc).__name__}') from exc
 
     out, err = (linger.stdout or '').strip(), (linger.stderr or '').strip()
@@ -117,8 +186,7 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     evidence['user_manager'] = 'inactive'
 
     socket = Path(runtime_root) / str(uid) / 'systemd' / 'private'
-    if os.path.lexists(socket):
-        raise EngineManagerPresent(f'{socket} exists: an engine user manager is listening')
+    _refuse_present(socket, 'an engine user manager is listening')
     evidence['manager_socket'] = 'absent'
     return evidence
 
@@ -136,16 +204,20 @@ def signin_without_session_bus(engine_env, uid, runtime_root=Path('/run/user')):
     is at best `pending`, because only an operator-attended signed-in run of each engine
     can confirm that its login still works with the bus absent.
     """
+    if not _positive_uid(uid):
+        raise ValueError('engine uid must be a positive int (never root)')
     leaked = sorted(name for name in SESSION_BUS_NAMES if name in engine_env)
     if leaked:
         raise EngineManagerPresent(f'engine env names a session bus: {", ".join(leaked)}')
     runtime = engine_env.get('XDG_RUNTIME_DIR')
     buses = [Path(runtime_root) / str(uid) / 'bus']
-    if runtime:
+    if runtime is not None:
+        if type(runtime) is not str or not os.path.isabs(runtime):
+            # The engine would resolve it in its own working directory, which this check cannot look at.
+            raise EngineManagerPresent('engine XDG_RUNTIME_DIR is not an absolute path')
         buses.append(Path(runtime) / 'bus')  # sd-bus falls back to $XDG_RUNTIME_DIR/bus
     for bus in buses:
-        if os.path.lexists(bus):
-            raise EngineManagerPresent(f'{bus} exists: a session bus is reachable for the engine')
+        _refuse_present(bus, 'a session bus is reachable for the engine')
     return {
         'session_bus': 'absent from engine env',
         'xdg_runtime_dir': 'unset' if runtime is None else 'set (not a bus address)',

@@ -13,7 +13,6 @@ ownership, protected DACL, and single hard-link count before returning.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-import json
 import os
 import re
 import secrets
@@ -23,6 +22,7 @@ import tomllib
 from typing import Any
 
 from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_options import McpInjectionError as _err, _has_bad_chars, loads_unique
 
 __all__ = [
     "check_gemini_system_settings_absent",
@@ -40,16 +40,6 @@ _MAX_PATH_LEN = 4096
 _MAX_CREATE_ATTEMPTS = 4
 _MAX_VERIFY_BYTES = 65536
 _MAX_CLEANUP_DEPTH = 32
-
-
-def _err(detail: str) -> c.RouteError:
-    from recursion_core.routes._mcp_inject import McpInjectionError
-
-    return McpInjectionError(detail)
-
-
-def _has_bad_chars(value: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
 def _validate_ephemeral_filename(name: object) -> str:
@@ -154,6 +144,8 @@ def _write_posix_ephemeral_bundle(
         raise _err("mcp_config_dir_invalid")
     if ".." in base_dir.split("/"):
         raise _err("mcp_config_dir_invalid")
+    # lstat and O_NOFOLLOW both follow a link spelled "link/" or "link/.": judge the name itself.
+    base_dir = os.path.normpath(base_dir)
     try:
         base_st = os.lstat(base_dir)
     except FileNotFoundError:
@@ -230,11 +222,12 @@ def _write_win32_file(
     file_handle = real.open_lock(sub_handle, name, sddl)
     try:
         win32_paths.check_owned(real, file_handle, sid, sddl)
-        write_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+        # No O_TRUNC: the path is resolved again here, so nothing changes before it proves to be the checked file.
+        write_flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
         fd = os.open(full_path, write_flags)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or real.file_info_with_id(file_handle)[3] != (st.st_dev, st.st_ino):
                 raise _err("mcp_config_file_untrusted")
             _write_all(fd, data)
             if os.fstat(fd).st_size != len(data):
@@ -339,6 +332,8 @@ def write_ephemeral_bundle(
 ) -> tuple[str, str, str | None]:
     """Create an owner-only per-run directory, optional ``lineage.grant``, and rendered config file."""
     file_name = _validate_ephemeral_filename(file_name)
+    if type(base_dir) is not str:
+        raise _err("mcp_config_dir_invalid")
     if lineage_grant is not None:
         from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME, is_valid_grant
 
@@ -373,6 +368,8 @@ def _is_reparse_nt(path: str) -> bool:
 
 def read_verified_ephemeral_file(config_path: str) -> bytes:
     """Read an ephemeral owner-only config file without following symlinks or reparse points."""
+    if type(config_path) is not str:
+        raise _err("mcp_config_path_invalid")
     run_dir = os.path.dirname(config_path)
     file_name = os.path.basename(config_path)
     if not run_dir or not file_name:
@@ -384,9 +381,10 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
             norm = win32_paths.normalize_windows_path(config_path)
             real = win32_paths.backend()
             sid = real.current_user_sid()
-            sddl = win32_paths.protected_sddl(sid)
         except win32_paths.Win32Refused:
             raise _err("mcp_config_untrusted") from None
+        from recursion_core.win32 import _api as wapi
+
         root, parts = win32_paths.split_root(norm)
         if len(parts) < 2:
             raise _err("mcp_config_path_invalid")
@@ -407,24 +405,20 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
                     desc = real.describe(h)
                     if desc.is_reparse or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
                         raise _err("mcp_config_untrusted")
-            leaf = real.open_lock(h, parts[-1], sddl)
+            # An existing file only, by its name in the folder just checked; the bytes come from this same handle.
+            _status, leaf = wapi._nt_open(
+                h, parts[-1], wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
+                wapi.FILE_OPEN,
+                wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            )
+            if leaf is None:
+                raise _err("mcp_config_untrusted")
             desc = real.describe(leaf)
             if desc.is_reparse or desc.is_dir or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
                 raise _err("mcp_config_untrusted")
             if real.links(leaf) != 1:
                 raise _err("mcp_config_untrusted")
-            read_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-            fd = os.open(norm, read_flags)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_VERIFY_BYTES:
-                    raise _err("mcp_config_untrusted")
-                data = os.read(fd, _MAX_VERIFY_BYTES + 1)
-            finally:
-                os.close(fd)
-            if len(data) > _MAX_VERIFY_BYTES:
-                raise _err("mcp_config_untrusted")
-            return data
+            return real.read_handle_bounded(leaf, _MAX_VERIFY_BYTES, strict_limit=True)
         except c.RouteError:
             raise
         except (win32_paths.Win32Refused, OSError):
@@ -443,7 +437,8 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
         dir_st = os.fstat(dir_fd)
         if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid() or (dir_st.st_mode & 0o077) != 0:
             raise _err("mcp_config_untrusted")
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # O_NONBLOCK: opening a FIFO put in the file's place returns at once instead of waiting for a writer.
+        file_flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         file_fd = os.open(file_name, file_flags, dir_fd=dir_fd)
         try:
             st = os.fstat(file_fd)
@@ -662,7 +657,7 @@ def check_gemini_system_settings_absent(parent_env: Any = None) -> None:
             os.lstat(path)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a NUL or a lone surrogate, a path nothing can rule out
             raise _err("mcp_gemini_system_settings_present") from None
         raise _err("mcp_gemini_system_settings_present")
 
@@ -719,7 +714,7 @@ def read_verified_ephemeral_json(config_path: object, *, filename: str, prefix: 
         raise _err(f"{prefix}_untrusted_path")
     raw = read_verified_ephemeral_file(checked)
     try:
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = loads_unique(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise _err(f"{prefix}_invalid_json") from None
     if not isinstance(parsed, dict):
@@ -743,7 +738,7 @@ def validate_ephemeral_grok_home(
     raw = read_verified_ephemeral_file(os.path.join(checked_dir, "config.toml"))
     try:
         parsed = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+    except (ValueError, RecursionError):  # not UTF-8, not TOML, or nested past the recursion limit
         raise _err("mcp_grok_home_invalid_toml") from None
     if not isinstance(parsed, dict) or set(parsed) != {"mcp_servers"}:
         raise _err("mcp_grok_home_disallowed_keys")

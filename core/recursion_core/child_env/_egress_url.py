@@ -100,13 +100,23 @@ def _bad_bracket_host(host: str) -> bool:
     return False
 
 
+def _valid_name(host: str) -> bool:
+    name = host.removesuffix(".")
+    return len(name) <= 253 and all(1 <= len(label) <= 63 for label in name.split("."))
+
+
 def _base_url_problem(match: re.Match[str] | None) -> str | None:
     if match is None or match["scheme"].lower() not in ("http", "https"):
         return "base_url_malformed"
     if match["userinfo"] is not None:
         return "base_url_userinfo"
-    if _bad_bracket_host(match["host"]):
-        return "base_url_malformed"
+    host = match["host"]
+    if host not in _LOOPBACK:
+        if host.startswith("["):
+            if _bad_bracket_host(host):
+                return "base_url_malformed"
+        elif not _valid_name(host):
+            return "base_url_malformed"
     if match["port"] is not None and not 0 < int(match["port"]) < 65536:
         return "base_url_malformed"
     if ".." in (match["path"] or "").split("/"):
@@ -148,6 +158,8 @@ _LOOPBACK = ("127.0.0.1", "localhost", "::1", "[::1]")
 
 def _parse_ip(bare_host: str, *, literal: bool = False) -> _url.ipaddress.IPv4Address | _url.ipaddress.IPv6Address | str | None:
     # A validated loopback URL can use the canonical text directly for pinning.
+    if type(bare_host) is not str or not bare_host:
+        return None
     if literal and bare_host in _LOOPBACK:
         return None if bare_host == "localhost" else bare_host
     try:
@@ -159,6 +171,8 @@ def _parse_ip(bare_host: str, *, literal: bool = False) -> _url.ipaddress.IPv4Ad
 def _is_canonical_loopback(host: str, *, parsed_ip: _url.ipaddress.IPv4Address | _url.ipaddress.IPv6Address | str | None = None,
                            _parsed_bare: str | None = None) -> bool:
     """``parsed_ip`` is ``_parse_ip(_parsed_bare)``, reused only when the text parsed here is exactly ``_parsed_bare``."""
+    if type(host) is not str:
+        return False
     lowered = host.lower()
     if lowered in _LOOPBACK:
         return True
@@ -177,3 +191,50 @@ def _is_canonical_loopback(host: str, *, parsed_ip: _url.ipaddress.IPv4Address |
         return True
     addr = parsed_ip if _parsed_bare is not None and bare == _parsed_bare else _parse_ip(bare)
     return isinstance(addr, ipaddress.IPv4Address) and addr.is_loopback
+
+
+class _Frozen:
+    __slots__ = ()
+
+    def __setattr__(self, name, value): raise AttributeError(f"cannot assign to field {name!r}")
+    def __delattr__(self, name): raise AttributeError(f"cannot delete field {name!r}")
+    def _values(self): return tuple(getattr(self, name) for name in self.__slots__)
+    def __hash__(self): return hash(self._values())
+    def __reduce__(self): return type(self), self._values()
+    def __eq__(self, other):
+        return self._values() == other._values() if type(self) is type(other) else NotImplemented
+    def _replace(self, **changes):
+        values = {k: getattr(self, k) for k in self.__slots__}
+        values.update(changes)
+        return type(self)(**values)
+    __replace__ = _replace
+
+
+def _text_tuple(values, name):
+    """Snapshot a collection of strings, never the characters of a single string."""
+    if isinstance(values, (str, bytes, bytearray)):
+        raise TypeError(name)
+    items = tuple(values)
+    for value in items:
+        if type(value) is not str or not value:
+            raise TypeError(name)
+    return items
+
+
+def _http_host(target) -> str | None:
+    """Format the authority for Host, including for caller-constructed targets."""
+    if target.transport == "uds":
+        return "localhost"
+    host, port = target.host, target.port
+    if type(host) is not str:
+        return None
+    if type(port) is not int or not 1 <= port <= 65535:
+        return None
+    if host not in ("127.0.0.1", "localhost"):
+        if ":" in host:
+            if not re.fullmatch(r"[A-Fa-f0-9:.]+", host) or _bad_bracket_host(f"[{host}]"):
+                return None
+            host = f"[{host}]"
+        elif not re.fullmatch(r"[A-Za-z0-9._-]+", host) or not _valid_name(host):
+            return None
+    return host if target.transport == "https" and port == 443 else f"{host}:{port}"

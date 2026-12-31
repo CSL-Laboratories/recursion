@@ -71,8 +71,11 @@ def milliseconds(timestamp: object) -> int:
 
 def timestamp_of(seconds: float) -> str:
     """Epoch seconds as a record timestamp (UTC, milliseconds)."""
-    moment = datetime.datetime.fromtimestamp(int(seconds * 1000) / 1000, datetime.timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
+    if type(seconds) is not int and type(seconds) is not float:
+        raise ValueError("timestamp")
+    # Avoid platform time_t limits, unpadded years and a second float rounding.
+    moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(milliseconds=int(seconds * 1000))
+    return moment.isoformat(timespec="milliseconds") + "Z"
 
 
 def _one_of(value, words: tuple) -> bool:
@@ -139,9 +142,9 @@ def _engine_effect_problem(effect):
         return "effect.session_id"
     if not _id(effect["run_id"], _RUN_ID):
         return "effect.run_id"
-    if type(effect["tool"]) is not str or not 1 <= len(effect["tool"]) <= 256:
+    if not _text(effect["tool"]) or not 1 <= len(effect["tool"]) <= 256:
         return "effect.tool"
-    if not (effect["cwd"] is None or (type(effect["cwd"]) is str and len(effect["cwd"]) >= 1)):
+    if not (effect["cwd"] is None or (_text(effect["cwd"]) and effect["cwd"] and "\0" not in effect["cwd"])):
         return "effect.cwd"
     if type(effect["input"]) is not dict:
         return "effect.input"
@@ -159,13 +162,13 @@ def _plugin_effect_problem(effect):
     if not _id(effect["plugin_id"], _PLUGIN_ID):
         return "effect.plugin_id"
     for name in ("run_id", "connection"):
-        if type(effect[name]) is not str or not effect[name]:
+        if not _text(effect[name]) or not effect[name]:
             return "effect." + name
     scope = effect["scope"]
     if not _members(scope, {"account", "venue", "contract_family", "adapter", "environment"}):
         return "effect.scope"
     for name, value in scope.items():
-        if type(value) is not str or not value:
+        if not _text(value) or not value:
             return "effect.scope." + name
     if not _id(effect["currency"], _CURRENCY):
         return "effect.currency"

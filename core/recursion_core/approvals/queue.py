@@ -79,17 +79,13 @@ import sqlite3
 import threading
 import time
 import weakref
-
-TYPE_CHECKING = False
-if TYPE_CHECKING:
-    from typing import Callable
+from collections.abc import Callable, Mapping
 
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.model import ApprovalRefused
-from recursion_core.approvals.record import (APPROVAL_DEADLINE_SECONDS, SURFACES, binding_problem, milliseconds,
-                                             timestamp_of)
+from recursion_core.approvals.record import APPROVAL_DEADLINE_SECONDS, binding_problem, milliseconds, timestamp_of
 
 try:  # EVENTS' store: a COMMIT that raised may or may not have been made durable
     from recursion_core.events.db import CommitUnknown as _CommitUnknown, require_no_transaction
@@ -151,6 +147,10 @@ def _wake_waiters_of(store, approval_ids) -> None:
         queue._wake_waiters(approval_ids)
 
 
+def _snapshot(value):
+    return value.copy() if type(value) is dict else value
+
+
 class _Generation:
     def __init__(self):
         self.wake = threading.Event()
@@ -189,7 +189,14 @@ class ApprovalQueue:
                 or not 0 <= retry_seconds <= threading.TIMEOUT_MAX):
             raise ApprovalRefused("timeout")  # the worker pauses for it after a failure: a NaN there would end it
         self._clock = clock
+        if deadlines is not None and not isinstance(deadlines, Mapping):
+            raise ApprovalRefused("source")
         self._deadlines = dict(DEADLINE_SECONDS if deadlines is None else deadlines)
+        for source, seconds in self._deadlines.items():
+            if type(source) is not str or source not in DEADLINE_SECONDS:
+                raise ApprovalRefused("source")
+            if (type(seconds) is not int and type(seconds) is not float) or not 0 < seconds < 315_537_897_600:
+                raise ApprovalRefused("timestamp")  # at most the span of years 1 through 9999
         self._mint = mint or (lambda: "apr-" + os.urandom(16).hex())
         self._retry = retry_seconds
         self._store = None
@@ -246,14 +253,12 @@ class ApprovalQueue:
         return {"code": code, "says": START_SAYS[code]}
 
     def _worker_alive(self) -> bool:
-        """Whether a deadline worker this queue published still runs. It does not say whether the queue runs (its
-        record of started and not stopped does): a worker can end without a stop."""
+        """A running queue can lose its worker without a stop."""
         with self._lock:
             worker = self._worker
             return self._generation is not None and worker is not None and worker.is_alive()
 
     def _stops_here(self) -> int:
-        """How many stops this thread has made on this queue."""
         return getattr(self._stopped_here, "count", 0)
 
     def _start(self, context, stops: int) -> None:
@@ -391,9 +396,14 @@ class ApprovalQueue:
             running = self._running and self._late is None  # during a start, only its own offering is made
             if self._late is not None:
                 self._late.append((token, fn))
+        unsubscribe = self._unsubscriber(self._requested, token)
         if running:
-            self._offer_backlog(fn)
-        return self._unsubscriber(self._requested, token)
+            try:
+                self._offer_backlog(fn)
+            except BaseException:
+                unsubscribe()  # the caller never received the handle
+                raise
+        return unsubscribe
 
     def _offer_backlog(self, only=None) -> None:
         """Offer what no surface took, to every subscriber or only to ``only``. A failure is logged and changes
@@ -405,13 +415,10 @@ class ApprovalQueue:
 
     def subscribe_answered(self, fn: Callable[[dict, object], None]) -> Callable[[], None]:
         """``fn(record, binding)`` after a request is resolved: a driver answers its engine from this."""
-        return self._subscribe(self._answered, fn)
-
-    def _subscribe(self, where: list, fn) -> Callable[[], None]:
         token = object()
         with self._lock:
-            where.append((token, fn))
-        return self._unsubscriber(where, token)
+            self._answered.append((token, fn))
+        return self._unsubscriber(self._answered, token)
 
     def _unsubscriber(self, where: list, token) -> Callable[[], None]:
         def unsubscribe() -> None:
@@ -421,8 +428,6 @@ class ApprovalQueue:
 
     def now(self) -> str:
         return timestamp_of(self._clock())
-
-    # -- requests ----------------------------------------------------------------------------------------
 
     def request(self, source: str, effect: dict, *, session_id=None, run_id=None, turn_id=None,
                 engine_request_id: str | None = None, display: list = ()) -> str:
@@ -434,9 +439,14 @@ class ApprovalQueue:
         approval_id = self._mint()
         if type(source) is not str or source not in self._deadlines:
             raise ApprovalRefused("source")
+        requested_at = timestamp_of(now)
+        try:
+            expires_at = timestamp_of(now + self._deadlines[source])
+        except OverflowError:
+            raise ApprovalRefused("timestamp") from None
         record = model.new_request(approval_id=approval_id, source=source, effect=effect, session_id=session_id,
-                                   run_id=run_id, turn_id=turn_id, requested_at=timestamp_of(now),
-                                   expires_at=timestamp_of(now + self._deadlines[source]), display=display)
+                                   run_id=run_id, turn_id=turn_id, requested_at=requested_at, expires_at=expires_at,
+                                   display=display)
         binding = None
         if source == "engine_tool":
             binding = {"approval_id": approval_id, "run_id": record["effect"]["run_id"],
@@ -461,7 +471,9 @@ class ApprovalQueue:
     def ask(self, effect: dict, binding: dict, *, turn_id=None) -> str:
         """A driver's tool call (the brief's ``request(effect, binding)``): an engine-tool effect, and the
         driver's side of the binding, ``{"engine_request_id": ...}``. Returns the approval id."""
-        if type(effect) is not dict or type(binding) is not dict or set(binding) != {"engine_request_id"}:
+        effect, binding = _snapshot(effect), _snapshot(binding)
+        if (type(effect) is not dict or type(binding) is not dict or model._names_refusal(binding)
+                or model._names_refusal(effect) or set(binding) != {"engine_request_id"}):
             raise ApprovalRefused("binding_mismatch")
         return self.request("engine_tool", effect, session_id=effect.get("session_id"), run_id=effect.get("run_id"),
                             turn_id=turn_id, engine_request_id=binding["engine_request_id"])
@@ -489,20 +501,12 @@ class ApprovalQueue:
         return taken
 
     def wait(self, approval_id: str, timeout: float | None = None):
-        """The record once it is resolved, or ``None`` if ``timeout`` passed first, the id is unknown, or its row
-        could not be read once it was woken (the sweep set it aside).
-
-        The waiter is registered BEFORE the record is read, so a resolution that commits in between still
-        wakes it. A request made before a restart can be waited for too. The deadline is the worker's: a
-        pending request is resolved by an answer or by the deadline worker of a started queue, so with none
-        running only ``timeout`` ends the wait: ``None``, or a number of seconds ``threading.Event.wait`` takes
-        (finite and at most ``threading.TIMEOUT_MAX``; zero or less returns at once). Anything else is refused
-        ``timeout`` before anything is read.
-        """
+        """Register before reading. Return None on timeout, unknown id or a row set aside after the read.
+        A finite nonpositive timeout polls once."""
         if timeout is not None and (type(timeout) is not int and type(timeout) is not float
                                     or not -math.inf < timeout <= threading.TIMEOUT_MAX):
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
-        if self._store is None or type(approval_id) is not str:
+        if self._store is None or type(approval_id) is not str or not model._APPROVAL_ID.fullmatch(approval_id):
             raise ApprovalRefused("store_absent" if self._store is None else "record_invalid")
         with self._lock:
             done = self._done.setdefault(approval_id, threading.Event())
@@ -604,6 +608,14 @@ class ApprovalQueue:
 
     def _run(self, generation=None) -> None:
         """Sweep at each deadline. After a failure, withdraw readiness and retry after a pause."""
+        try:
+            self._work(generation)
+        finally:
+            with self._lock:
+                if self._generation is generation:
+                    self.ready = False
+
+    def _work(self, generation) -> None:
         self._on_a_worker.marked = True  # its start or stop calls are refused (see ``stop``)
         self._on_a_worker.signals = generation if generation is not None else self._signals
         failed = False
@@ -704,16 +716,11 @@ class ApprovalQueue:
     # -- the methods ---------------------------------------------------------------------------------------
 
     def open_in(self, tx, principal: dict, params: dict) -> dict:
-        """approval.open inside the dispatcher's transaction. Whoever calls it, what it would write is held to
-        the record's own shape first: a principal that is not an approver exactly as a record keeps one is
-        refused (``scope_refused``), and a surface that is not one of ``SURFACES`` is ``request_invalid``."""
-        refusal = model.principal_refusal(principal) or model._names_refusal(params)
+        """Validate the caller and fields before reading or changing a request."""
+        principal, params = _snapshot(principal), params.copy() if type(params) is dict else {}
+        refusal = model._direct_refusal("approval.open", principal, params)
         if refusal is not None:
             return refusal
-        if type(params) is not dict or params.get("surface") not in SURFACES:
-            return {"code": "request_invalid", "detail": "surface"}
-        if type(params.get("approval_id")) is not str:
-            return {"code": "request_invalid", "detail": "approval_id"}
         held = rows.load(tx, params["approval_id"])
         if held is None:
             return {"code": "approval_unknown", "approval_id": params["approval_id"]}
@@ -723,14 +730,11 @@ class ApprovalQueue:
         return answer
 
     def answer_in(self, tx, principal: dict, params: dict, after_commit: Callable) -> dict:
-        """approval.answer inside the dispatcher's transaction; waiters and drivers are told after commit. A
-        principal that is not an approver exactly as a record keeps one is refused here too (``scope_refused``),
-        whoever calls it."""
-        refusal = model.principal_refusal(principal) or model._names_refusal(params)
+        """Answer in the dispatcher's transaction and notify only after commit."""
+        principal, params = _snapshot(principal), params.copy() if type(params) is dict else {}
+        refusal = model._direct_refusal("approval.answer", principal, params)
         if refusal is not None:
             return refusal
-        if type(params) is not dict or type(params.get("approval_id")) is not str:
-            return {"code": "request_invalid", "detail": "approval_id"}
         held = rows.load(tx, params["approval_id"])
         if held is None:
             return {"code": "approval_unknown", "approval_id": params["approval_id"]}
@@ -747,6 +751,7 @@ class ApprovalQueue:
 
     def list_page(self, params: dict) -> dict:
         """approval.list: summaries only, showing nothing; held to its parameters whoever calls it."""
+        params = _snapshot(params)
         refusal = model.list_params_refusal(params)
         if refusal is not None:
             return refusal
@@ -760,17 +765,11 @@ class ApprovalQueue:
         return answer
 
     def consume(self, approval_id: str, revision: int, digest: str, binding) -> dict:
-        """Carry an approved effect out once; ``ApprovalRefused`` (a typed code) otherwise, and nothing changed
-        except an expiry that was already due (``store.consume_in``: an approved record at or past its end, its
-        deadline or the shorter end a plugin gate on the store declared, is written ``expired`` and refused
-        ``approval_expired``; one whose effect was vetoed is ``approval_vetoed``).
-
-        A store that runs two transactions at once refuses the second one's write; the consumption is then
-        tried again from a fresh read (a short, bounded backoff), which finds it consumed and refuses
-        ``already_consumed``. A store still refusing after that is ``store_busy``, never a raw store error.
-        """
+        """Consume once through rows.consume_in. Retry concurrent writes, then refuse store_busy."""
         if self._store is None:
             raise ApprovalRefused("store_absent")
+        if type(approval_id) is not str or not model._APPROVAL_ID.fullmatch(approval_id):
+            raise ApprovalRefused("record_invalid")
         for attempt in range(_CONSUME_ATTEMPTS):
             try:
                 with self._store.transaction() as tx:

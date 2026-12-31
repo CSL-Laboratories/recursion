@@ -68,11 +68,14 @@ def _at(at: object) -> int:
 
 def restored(record: dict) -> dict:
     """A private copy of a record as the core holds it: an engine call's numbers in their bound form."""
-    held = copy.deepcopy(record)
-    if type(held) is dict and held.get("source") == "engine_tool" and type(held.get("effect")) is dict:
-        from recursion_core.approvals import effects
-        held["effect"] = effects.normalised(held["effect"])
-    return held
+    try:
+        held = copy.deepcopy(record)
+        if type(held) is dict and held.get("source") == "engine_tool" and type(held.get("effect")) is dict:
+            from recursion_core.approvals import effects
+            held["effect"] = effects.normalised(held["effect"])
+        return held
+    except RecursionError:
+        raise ApprovalRefused("record_invalid") from None
 
 
 def principal_refusal(principal: object):
@@ -235,7 +238,7 @@ def answer_prompt(record: dict, principal: dict, params: dict, at: str) -> tuple
 
 def change(record: dict, effect: object = None, expires_at: object = None) -> dict:
     """The core changes a pending request's content: a new candidate, checked whole, or a typed refusal."""
-    if type(record) is not dict or record.get("state") not in STATES:
+    if type(record) is not dict or type(record.get("state")) is not str or record["state"] not in STATES:
         raise ApprovalRefused("record_invalid")
     if record["state"] != "pending":
         raise ApprovalRefused("resolved")
@@ -263,15 +266,19 @@ def change(record: dict, effect: object = None, expires_at: object = None) -> di
             bound = effects.bind(source, new)
         except effects.EffectRefused as refused:
             raise ApprovalRefused(refused.code) from None
-        except (KeyError, TypeError):
+        except (KeyError, TypeError, RecursionError):
             raise ApprovalRefused("effect") from None
         candidate.update(effect=bound.effect, digest=bound.digest, rendered=bound.rendered)
     if expires_at is not None:
-        _at(expires_at)
+        if _at(expires_at) <= _at(candidate["requested_at"]):
+            raise ApprovalRefused("timestamp")
         candidate["expires_at"] = expires_at
     candidate["revision"] = record["revision"] + 1
     _require_shape(candidate)
-    problems = effects.record_problems(candidate)
+    try:
+        problems = effects.record_problems(candidate)
+    except RecursionError:
+        raise ApprovalRefused("record_invalid") from None
     if problems:
         raise ApprovalRefused(problems[0])
     return candidate
@@ -290,9 +297,12 @@ def consume(record: dict, kept: object, revision: object, digest: object, bindin
     if record["state"] != "approved":
         raise ApprovalRefused("not_approved")
     from recursion_core.approvals import effects
-    if effects.record_problems(record):
-        raise ApprovalRefused("record_invalid")
-    held = copy.deepcopy(record)
+    try:
+        if effects.record_problems(record):
+            raise ApprovalRefused("record_invalid")
+        held = copy.deepcopy(record)
+    except RecursionError:
+        raise ApprovalRefused("record_invalid") from None
     # A revision is a whole number and nothing that only compares equal to one (``True``, ``1.0``); a digest is text.
     if type(revision) is not int or type(digest) is not str or (revision, digest) != (record["revision"], record["digest"]):
         raise ApprovalRefused("approval_mismatch")
@@ -314,19 +324,26 @@ def new_request(*, approval_id: str, source: str, effect: dict, session_id, run_
     """A pending record for a newly bound effect, checked whole before it exists."""
     from recursion_core.approvals import effects
 
-    if type(display) is not list and type(display) is not tuple or any(type(item) is not dict for item in display):
+    if type(display) is not list and type(display) is not tuple:
         raise ApprovalRefused("display")
+    lines = []
+    for item in display:
+        if len(lines) == 32:
+            raise ApprovalRefused("record_invalid")
+        if type(item) is not dict:
+            raise ApprovalRefused("display")
+        lines.append(item.copy())
     try:
         bound = effects.bind(source, effect)
     except effects.EffectRefused as refused:
         raise ApprovalRefused(refused.code) from None
-    _at(requested_at)
-    if _at(expires_at) <= _at(requested_at):
+    start = _at(requested_at)
+    if _at(expires_at) <= start:
         raise ApprovalRefused("timestamp")
     record = {
         "approval_id": approval_id, "session_id": session_id, "run_id": run_id, "turn_id": turn_id,
         "source": source, "effect": bound.effect, "digest_form": bound.digest_form, "digest": bound.digest,
-        "display": [dict(item) for item in display], "rendered_form": effects.LINES_FORM, "rendered": bound.rendered,
+        "display": lines, "rendered_form": effects.LINES_FORM, "rendered": bound.rendered,
         "requested_at": requested_at, "expires_at": expires_at, "state": "pending", "opened_by": [],
         "answered_by": None, "answer": None, "answered_at": None, "revision": 1,
     }

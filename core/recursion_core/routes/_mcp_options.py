@@ -1,6 +1,8 @@
 """Socket validation and direct-loop MCP admission without importing bridge dependencies."""
 
+import json
 import re
+import sys
 
 from recursion_core.routes import contract as c
 
@@ -20,6 +22,37 @@ def _has_bad_chars(value: str) -> bool:
     return _CONTROL_OR_SURROGATE.search(value) is not None
 
 
+def bad_windows_parts(parts: list[str]) -> bool:
+    """True when a drive-path component is a traversal, a stream, a reserved device or a name Windows rewrites."""
+    from recursion_core.win32.paths import is_device_name
+
+    return any(part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*')
+               or is_device_name(part) for part in parts)
+
+
+def is_windows_unc(path: str) -> bool:
+    """``//host/share`` names a remote share on Windows, although it looks like an absolute POSIX path."""
+    return path.startswith("//") and sys.platform == "win32"
+
+
+def _unique_object(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate object key")
+    return out
+
+
+def loads_unique(text: str) -> object:
+    """``json.loads`` that answers ``ValueError`` for a repeated key and for nesting past the recursion limit.
+
+    Readers disagree on which of two equal keys counts, so a document that repeats one has no single meaning.
+    """
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
 def validate_socket_path(socket_path: object) -> str:
     """Validate a control socket path; refuse control bytes, surrogates, relative paths, and traversal."""
     if type(socket_path) is not str or not socket_path:
@@ -29,7 +62,7 @@ def validate_socket_path(socket_path: object) -> str:
     if _has_bad_chars(socket_path) or socket_path.startswith("-"):
         raise McpInjectionError("mcp_socket_invalid")
     if socket_path.startswith("/"):
-        if socket_path.endswith("/") or "\\" in socket_path:
+        if socket_path.endswith("/") or "\\" in socket_path or is_windows_unc(socket_path):
             raise McpInjectionError("mcp_socket_invalid")
         parts = [part for part in socket_path.split("/") if part]
         if not parts or any(part == ".." for part in parts):
@@ -45,7 +78,7 @@ def validate_socket_path(socket_path: object) -> str:
         if body.endswith(("\\", "/")):
             raise McpInjectionError("mcp_socket_invalid")
         parts = [part for part in body[3:].replace("/", "\\").split("\\") if part]
-        if not parts or any(part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*') for part in parts):
+        if not parts or bad_windows_parts(parts):
             raise McpInjectionError("mcp_socket_invalid")
         return socket_path
     raise McpInjectionError("mcp_socket_not_absolute")
@@ -54,7 +87,10 @@ def validate_socket_path(socket_path: object) -> str:
 def prepare_direct_loop_mcp(request, env, api, socket, fallback):
     """Return a prepared bridge or a worker resolver. Overrides must fail before launch."""
     route = request["route"]
-    flag = route.get("inject_mcp", request.get("inject_mcp"))
+    env = dict(env)  # the worker resolves later: a change to the caller's mapping must not pick its socket
+    flag = route.get("inject_mcp")
+    if flag is None:
+        flag = request.get("inject_mcp")
     if flag is False:
         return None, False
 

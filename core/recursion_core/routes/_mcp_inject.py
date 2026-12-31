@@ -20,7 +20,8 @@ import weakref
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_options import (
-    MAX_SOCKET_PATH_LEN, McpInjectionError, _has_bad_chars, validate_socket_path,
+    MAX_SOCKET_PATH_LEN, McpInjectionError, _has_bad_chars, bad_windows_parts, is_windows_unc, loads_unique,
+    validate_socket_path,
 )
 
 _FS_NAMES = frozenset((
@@ -169,7 +170,8 @@ def validate_python_executable(executable: object) -> str:
         raise McpInjectionError("mcp_python_invalid")
     if executable.startswith("/"):
         parts = [p for p in executable.split("/") if p]
-        if not parts or executable.endswith("/") or "\\" in executable or any(p == ".." for p in parts):
+        if (not parts or executable.endswith("/") or "\\" in executable or any(p == ".." for p in parts)
+                or is_windows_unc(executable)):
             raise McpInjectionError("mcp_python_invalid")
         return executable
     body = executable[4:] if executable.startswith("\\\\?\\") else executable
@@ -177,7 +179,7 @@ def validate_python_executable(executable: object) -> str:
         if body.endswith(("\\", "/")):
             raise McpInjectionError("mcp_python_invalid")
         parts = [p for p in body[3:].replace("/", "\\").split("\\") if p]
-        if not parts or any(p == ".." or p.endswith((" ", ".")) or any(ch in p for ch in '<>:"|?*') for p in parts):
+        if not parts or bad_windows_parts(parts):
             raise McpInjectionError("mcp_python_invalid")
         return executable
     raise McpInjectionError("mcp_python_not_absolute")
@@ -345,7 +347,7 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
         return validate_socket_path(value)
     if name == ENV_MCP_CONFIG:
         checked = validate_socket_path(value)
-        if not checked.endswith((".json", ".toml")):
+        if not checked.endswith((".json", ".toml")) or checked.startswith("\\\\.\\pipe\\"):
             raise McpInjectionError("mcp_config_path_invalid")
         return checked
     if name == ENV_OPENCODE_CONFIG:
@@ -358,7 +360,7 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
     if name == ENV_MCP_COMMAND:
         raw = _validate_env_value(value, label="mcp_command_invalid")
         try:
-            parsed = json.loads(raw)
+            parsed = loads_unique(raw)
         except ValueError:
             raise McpInjectionError("mcp_command_invalid") from None
         if not isinstance(parsed, dict) or set(parsed) != {"command", "args"}:
@@ -403,12 +405,12 @@ def build_mcp_server_spec(
 
 
 def _lookup_opt(route: Mapping[str, Any], request: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
-    for key in keys:
-        if key in route:
-            return True, route[key]
-    for key in keys:
-        if key in request:
-            return True, request[key]
+    """The first set option, the route before the request. A null is unset: it never hides a value further on."""
+    for source in (route, request):
+        for key in keys:
+            value = source.get(key)
+            if value is not None:
+                return True, value
     return False, None
 
 
@@ -579,13 +581,16 @@ class EphemeralMcpConfig:
             if self._cleaned:
                 return
             self._cleaned = True
-            fin = self._finalizer
-            self._finalizer = None
-        if fin is not None:
-            fin()
-        else:
+        try:
             from ._mcp_fs import cleanup_ephemeral_paths
             cleanup_ephemeral_paths(self.run_dir, self.config_path)
+        except BaseException:
+            # Interrupted part way: the finalizer stays armed and a second cleanup() starts again.
+            with self._lock:
+                self._cleaned = False
+            raise
+        if self._finalizer is not None:
+            self._finalizer.detach()
 
     def __enter__(self) -> EphemeralMcpConfig:
         return self
@@ -693,8 +698,8 @@ def build_direct_loop_mcp_bridge(
             if isinstance(outcome, Mapping):
                 structured = outcome.get("structuredContent")
                 if isinstance(structured, Mapping):
-                    if outcome.get("isError") is True and "isError" not in structured:
-                        return {"isError": True, **dict(structured)}
+                    if outcome.get("isError") is True:  # the body cannot deny the failure its envelope reports
+                        return {**dict(structured), "isError": True}
                     return dict(structured)
             return outcome
         if fallback_executor is not None:

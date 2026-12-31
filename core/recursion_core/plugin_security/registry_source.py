@@ -140,14 +140,41 @@ def shown_lines(result: dict, *, status_only: bool = False) -> list:
     return lines
 
 
+def _hides(text: str) -> bool:
+    """Whether an address holds what is never shown: a sign-in, a query, a fragment, or an ``@`` past its host.
+
+    A token stands in a query as well as in a sign-in, and a password with a ``/`` puts its ``@`` past the host.
+    A ``file://`` address is a path, so only a sign-in counts there."""
+    scheme, _, rest = text.partition("://")
+    return holds_sign_in(text) or (scheme.lower() != "file" and any(mark in rest for mark in "@?#"))
+
+
 def _shown_word(key: str, value: object) -> str:
     text = str(value)
-    if key in ("given", "address") and holds_sign_in(text):
+    if key in ("given", "address"):
         head, sep, tail = text.rpartition("@")
-        if sep and head and tail and "/" not in tail and ":" not in tail and holds_sign_in(head):
-            return f"{shown_address(head, schemes=('https',), plain_path=True)}@{printable(tail)}"
-        return shown_address(text, schemes=("https",), plain_path=True)
+        if sep and head and tail and "/" not in tail and ":" not in tail:
+            if _hides(head):
+                return f"{shown_address(head, schemes=('https',), plain_path=True)}@{printable(tail)}"
+            if not holds_sign_in(text):
+                return printable(text)
+        if _hides(text):
+            return shown_address(text, schemes=("https",), plain_path=True)
     return printable(text)
+
+
+def shown_usage(text: str) -> str:
+    """A usage error's words, printable, with no address that may hold a sign-in or a token.
+
+    The parser repeats the word it could not place, and that word can be ``https://user:password@host/``. An
+    address that holds nothing but a full commit after its ``@`` stays as it was typed."""
+    words = []
+    for word in text.split(" "):
+        head, _, tail = word.rpartition("@")
+        address = head if _FULL_COMMIT.fullmatch(tail.strip("'\"")) else word
+        hidden = any(mark in address.partition("://")[2] for mark in "@?#")
+        words.append("<an address that is not shown>" if hidden else word)
+    return printable(" ".join(words))
 
 
 def registry_words(code: str, **values: str) -> str:

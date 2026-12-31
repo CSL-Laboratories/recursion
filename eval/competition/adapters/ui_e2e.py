@@ -12,10 +12,12 @@ import json
 
 from eval.competition import OFFLINE_FIXTURE_MARKER
 from eval.competition.adapters import FixtureAdapter, Observation, safe_relative, tool_write
-from eval.competition.task_protocol import Snapshot
+from eval.competition.task_protocol import JSON_INT_MAX, Snapshot, strict_json
 
 RECEIPT_FILE = "ui_e2e_receipt.v1.json"
 RECEIPT_SCHEMA = "ui_e2e_receipt.v1"
+RECEIPT_FIELDS = ("schema", "harness_version", "recursion_commit", "gate", "platform", "python_tag", "browsers",
+                  "started_at_utc", "ended_at_utc", "runtime_counters", "latency_ms", "checks", "totals", "verdict")
 CHECK_FIELDS = ("id", "surface", "engine", "verdict", "code", "ms")
 VERDICTS = ("PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE")
 COUNTERS = ("console_errors", "page_errors", "unhandled_rejections", "csp_violations", "d48_blocked_requests",
@@ -50,30 +52,30 @@ def recompute(receipt: dict) -> tuple:
 
 def project_ui_e2e_receipt(receipt) -> dict:
     """The competition projection of a receipt: its check rows in order, recomputed totals and verdict."""
-    if not isinstance(receipt, dict) or receipt.get("schema") != RECEIPT_SCHEMA:
+    if type(receipt) is not dict or receipt.keys() != set(RECEIPT_FIELDS) or receipt["schema"] != RECEIPT_SCHEMA:
         return {"ok": False, "rows": (), "verdict": "invalid"}
     rows = receipt.get("checks")
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 256:
+    if type(rows) is not list or not 1 <= len(rows) <= 256:
         return {"ok": False, "rows": (), "verdict": "invalid"}
     for row in rows:
-        if (not isinstance(row, dict) or row.keys() != set(CHECK_FIELDS)
-                or any(not isinstance(row[k], str) for k in CHECK_FIELDS if k != "ms")
+        if (type(row) is not dict or row.keys() != set(CHECK_FIELDS)
+                or any(type(row[k]) is not str for k in CHECK_FIELDS if k != "ms")
                 or row["verdict"] not in VERDICTS or type(row["ms"]) is not int
-                or not 0 <= row["ms"] <= 9007199254740991):
+                or not 0 <= row["ms"] <= JSON_INT_MAX):
             return {"ok": False, "rows": (), "verdict": "invalid"}
     counters = receipt.get("runtime_counters")
-    if (not isinstance(counters, dict) or counters.keys() != set(COUNTERS)
+    if (type(counters) is not dict or counters.keys() != set(COUNTERS)
             or any(type(v) is not int or not 0 <= v <= 1000000 for v in counters.values())):
         return {"ok": False, "rows": (), "verdict": "invalid"}
     totals, verdict = recompute(receipt)
-    ok = (totals == receipt.get("totals") and all(type(n) is int for n in receipt["totals"].values())
-          and verdict == receipt.get("verdict"))
+    ok = (type(receipt["totals"]) is dict and totals == receipt["totals"]
+          and all(type(n) is int for n in receipt["totals"].values()) and verdict == receipt.get("verdict"))
     return {"ok": ok, "rows": tuple(tuple(row[f] for f in CHECK_FIELDS) for row in rows), "verdict": verdict,
             "marker": OFFLINE_FIXTURE_MARKER}
 
 
 def _load(env) -> dict:
-    return json.loads(env.read_text(RECEIPT_FILE))
+    return strict_json(env.read_text(RECEIPT_FILE))
 
 
 def _store(env, receipt: dict) -> None:
@@ -132,8 +134,8 @@ class UiE2eFixture(FixtureAdapter):
         if data is None:
             return False
         try:
-            projection = project_ui_e2e_receipt(json.loads(data.decode("utf-8")))
-        except (ValueError, RecursionError):
+            projection = project_ui_e2e_receipt(strict_json(data.decode("utf-8")))
+        except ValueError:
             return False
         required = [check for check in self._GUI + self._TUI if check[0] in expected["checks"]]
         rows = projection["rows"]

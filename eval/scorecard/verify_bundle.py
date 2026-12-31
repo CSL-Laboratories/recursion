@@ -21,12 +21,15 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
+import stat
 import sys
 import zipfile
 from pathlib import Path
 
 from eval.competition import receipt as receipt_mod
+from eval.competition.safeio import identity
 from eval.scorecard import bundle, register
 
 MAX_BUNDLE_BYTES = 64 << 20
@@ -41,10 +44,13 @@ class VerifyError(ValueError):
 
 
 def _read_entries(data: bytes) -> dict:
-    if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_BUNDLE_BYTES:
+    # A bytes subclass could parse as one archive and compare equal to another.
+    if type(data) is bytearray:
+        data = bytes(data)
+    if type(data) is not bytes or len(data) > MAX_BUNDLE_BYTES:
         raise VerifyError("bundle_size")
     try:
-        archive = zipfile.ZipFile(io.BytesIO(bytes(data)))
+        archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
         raise VerifyError("bundle_not_zip") from None
     with archive:
@@ -75,6 +81,8 @@ def _json(data: bytes, code: str):
 
 
 def check_manifest_signature(manifest: dict, key: bytes, key_id=register.EXAMPLE_KEY_ID) -> None:
+    if type(manifest) is not dict:
+        raise VerifyError("manifest_keys")
     if manifest.get("signature") is None:
         raise VerifyError("manifest_unsigned")
     if not register.signature_ok(manifest, key, key_id):
@@ -176,10 +184,22 @@ def _verify(data: bytes, key: bytes, key_id) -> dict:
             "competition_frozen_sha256": manifest["competition_frozen_sha256"]}
 
 
+def _still_same(stream, before) -> bool:
+    """Whether the opened file is regular and is the one that was checked by name."""
+    try:
+        opened = os.fstat(stream.fileno())
+    except io.UnsupportedOperation:
+        return True  # an in-memory stream has no path that could have been swapped
+    return stat.S_ISREG(opened.st_mode) and (before is None or identity(before, opened))
+
+
 def _read_file(path: Path, limit: int, kind: str) -> bytes:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise VerifyError(kind + "_not_regular")
+    before = path.lstat() if path.exists() else None
     with path.open("rb") as stream:
+        if not _still_same(stream, before):
+            raise VerifyError(kind + "_not_regular")
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise VerifyError(kind + "_size")
@@ -200,8 +220,8 @@ def main(argv=None) -> int:
                else _read_file(Path(args.key_file), MAX_ENTRY_BYTES, "key"))
         data = _read_file(Path(args.bundle), MAX_BUNDLE_BYTES, "bundle")
         report = verify(data, key, args.key_id)
-    except (VerifyError, OSError) as err:
-        print(f"REFUSED {err}")
+    except (ValueError, OSError) as err:  # ValueError: VerifyError, or a path the OS cannot name
+        print("REFUSED " + str(err).encode("ascii", "backslashreplace").decode("ascii"))
         return 1
     print(json.dumps(report, sort_keys=True))
     return 0

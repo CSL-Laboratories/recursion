@@ -159,5 +159,6 @@ def _rewrite_frame_scalar(value, surrogate):
                 if new_item is not item:
                     changed = True
                 built.append(new_item)
-            framed[id(node)] = node if not changed else type(node)(built)
+            # A named tuple takes its fields one by one, not as one sequence.
+            framed[id(node)] = node if not changed else getattr(type(node), '_make', type(node))(built)
     return framed[id(value)]

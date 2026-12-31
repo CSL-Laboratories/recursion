@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import operator
 import sys
+from itertools import chain
 
 MAX_JSON_DEPTH = 32
 MAX_SHIFT = 65536
@@ -23,7 +24,11 @@ MAX_ALLOC_BYTES = 256 << 20
 MAX_ORDER_BYTES = 512 << 20
 _SMALL_BYTES = 56
 _NODE_BYTES = 16
+_KEY_NODES = 4096  # as codemode.MAX_KEY_NODES, for the keys that are bounded here
 _WIDE_LITERAL_BYTES = 1024
+_CHAR_BYTES = 80  # a character past Latin-1 is a new object each time a string is walked
+_INT_BYTES = 32
+_END = object()
 
 # Bytes one element adds to a sequence, at least; the exact size is charged once it is built.
 _UNIT = {str: 1, bytes: 1, bytearray: 1, list: 8, tuple: 8}
@@ -104,14 +109,20 @@ class _CellGuards:
     # -- numbers ----------------------------------------------------------------------------
 
     def bounded_int(self, *args, **kwargs):
-        return self.held(int(*args, **kwargs))
+        """``int``, held to the bit limit of every other operation: a hex string has no digit limit of its own."""
+        if args and type(args[0]) is str and len(args[0]) > MAX_INT_BITS:
+            raise _Refusal("ARITH_LIMIT")
+        number = int(*args, **kwargs)
+        if number.bit_length() > MAX_INT_BITS:
+            raise _Refusal("ARITH_LIMIT")
+        return self.held(number)
 
     def bounded_abs(self, number):
         return self.held(abs(number))
 
     def bounded_round(self, number, ndigits=None):
         """``round``, without building ``10 ** -ndigits`` when the answer is 0 or the power is huge."""
-        if type(number) in (int, bool) and type(ndigits) is int and ndigits < 0:
+        if (type(number) is int or type(number) is bool) and type(ndigits) is int and ndigits < 0:
             # 10**k > 8**k, so 3k > bits puts number below half of 10**k, which rounds to 0.
             if -3 * ndigits > number.bit_length():
                 return 0
@@ -121,17 +132,21 @@ class _CellGuards:
 
     # -- comparison -------------------------------------------------------------------------
 
-    def _bound_container(self, obj):
+    def _bound_container(self, obj, cap=None):
         """Walk a container within the node cap; return the bytes one pass of comparisons may read."""
         t0 = type(obj)
         if obj is None or t0 in (bool, int, float, str):
             return 0
-        cap = self.limit
+        cap = self.limit if cap is None else min(cap, self.limit)
         nodes = weight = 0
-        stack = [(obj, 0)]
+        # One iterator per level, so that walking a wide container holds no copy of it.
+        stack = [iter((obj,))]
         while stack:
-            item, depth = stack.pop()
-            if depth > MAX_JSON_DEPTH:
+            item = next(stack[-1], _END)
+            if item is _END:
+                stack.pop()
+                continue
+            if len(stack) - 1 > MAX_JSON_DEPTH:
                 raise _Refusal("ARITH_LIMIT")
             nodes += 1
             if nodes > cap or weight > MAX_ORDER_BYTES:
@@ -146,14 +161,11 @@ class _CellGuards:
             elif t is list or t is tuple or t is set:
                 if nodes + len(item) > cap:
                     raise _Refusal("ARITH_LIMIT")
-                for elem in item:
-                    stack.append((elem, depth + 1))
+                stack.append(iter(item))
             elif t is dict:
                 if nodes + 2 * len(item) > cap:
                     raise _Refusal("ARITH_LIMIT")
-                for k, v in item.items():
-                    stack.append((k, depth + 1))
-                    stack.append((v, depth + 1))
+                stack.append(chain.from_iterable(item.items()))
         return weight + _NODE_BYTES * nodes
 
     def _bound_order(self, *containers, passes=1):
@@ -167,8 +179,52 @@ class _CellGuards:
             self._bound_order(left, right)
         return _COMPARE[op](left, right)
 
+    def _gather(self, iterable):
+        """``iterable`` as a list, and the bytes of the values made only to fill it.
+
+        Refused before the list outgrows what is left of the budget. Only ``sorted`` keeps the list and
+        charges it; ``min`` and ``max`` drop it, so they charge nothing.
+        """
+        t = type(iterable)
+        if t is list or t is tuple or t is set or t is dict or t is str or t is range:
+            unit = 0
+            if t is range:
+                unit = _INT_BYTES
+            elif t is str and not iterable.isascii():
+                unit = _CHAR_BYTES
+            self.reserve((8 + unit) * len(iterable))
+            return list(iterable), 0
+        items, made = [], 0
+        for item in iterable:  # an enumerate makes a new pair at every step
+            made += sys.getsizeof(item)
+            self.reserve(made + 8 * len(items))
+            if (len(items) & 63) == 0:
+                self._check_deadline()
+            items.append(item)
+        return items, made
+
+    def bound_pairs(self, pairs):
+        """A dict of key and value pairs, each key bounded before it is hashed.
+
+        A tuple's hash is not cached: a small tuple that holds itself twice at every level takes
+        exponential time in one C call.
+        """
+        out = {}
+        for item in pairs:
+            pair = self._gather(item)[0]
+            if len(pair) != 2:
+                raise _Refusal("CELL_ERROR")
+            self._bound_container(pair[0], _KEY_NODES)
+            self._check_deadline()
+            out[pair[0]] = pair[1]
+            if len(out) > self.limit:
+                raise _Refusal("ARITH_LIMIT")
+        return self.held(out)
+
     def bounded_sorted(self, iterable, *, reverse=False):
-        items = self.held(list(iterable))
+        items, made = self._gather(iterable)
+        self.charge(made)
+        self.held(items)
         self._bound_order(items, passes=max(1, len(items).bit_length()))
         items.sort(reverse=reverse)
         return items
@@ -176,7 +232,7 @@ class _CellGuards:
     def _extreme(self, pick, args, kwargs):
         if kwargs:
             raise _Refusal("CELL_ERROR")
-        items = list(args[0]) if len(args) == 1 else args
+        items = self._gather(args[0])[0] if len(args) == 1 else args
         self._bound_order(items)
         return pick(items)
 
@@ -207,7 +263,7 @@ def _arith_guard(limit, meter=None):
             if type(a) is int and type(b) is int and a.bit_length() + b.bit_length() > MAX_INT_BITS:
                 raise _Refusal("ARITH_LIMIT")
         elif op == "pow":
-            if type(a) in (int, float) and type(b) is int and abs(a) > 1 and \
+            if (type(a) is int or type(a) is float) and type(b) is int and abs(a) > 1 and \
                     abs(b) * max(int(abs(a)).bit_length(), 1) > MAX_INT_BITS:
                 raise _Refusal("ARITH_LIMIT")
         elif op == "lshift":
@@ -234,6 +290,8 @@ def _aug_guard(limit, arith, meter):
             if len(a) * b > limit:
                 raise _Refusal("ARITH_LIMIT")
             meter.reserve(8 * len(a) * (b - 1))
+        elif t is dict and op == "or" and type(b) is not dict:
+            b = meter.bound_pairs(b)
         before = sys.getsizeof(a)
         a = _INPLACE[op](a, b)
         meter.charge(max(0, sys.getsizeof(a) - before))

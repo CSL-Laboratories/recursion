@@ -213,12 +213,21 @@ def _decode_output(raw: bytes | None) -> str:
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
+def _remove_special_entry(path: Path) -> None:
+    """Leave ordinary files and directories alone, including a directory at a former link."""
+    mode = os.lstat(path).st_mode
+    if stat.S_ISDIR(mode):
+        if os.path.isjunction(path):  # Windows reports junctions as directories, even with lstat.
+            os.rmdir(path)
+    elif not stat.S_ISREG(mode):
+        os.unlink(path)
+
+
 def _drop_special_file(path: Path) -> None:
-    """Unlink a FIFO, link or device a child left at path: reading it could wait forever."""
+    """Remove a FIFO, link or device a child left at path: reading it could wait forever."""
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            os.unlink(path)
-    except OSError:  # absent, or a folder: the reader of the path reports either in words
+        _remove_special_entry(path)
+    except OSError:  # The counts reader reports missing or inaccessible paths.
         pass
 
 

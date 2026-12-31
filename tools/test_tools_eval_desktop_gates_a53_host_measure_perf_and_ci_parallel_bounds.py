@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-closed bounds of the eval/desktop, A53, host, performance and parallel CI tools.
-
-Every test runs on every system without a skip. A FIFO or a swapped file is shown through the
-stat result the tool reads, and also with a real one where the system can make it.
-"""
+"""Cross-platform bounds for the eval/desktop, A53, host, performance and parallel CI tools."""
 from __future__ import annotations
 
 import contextlib
 import hashlib
-import importlib.util
 import io
 import json
 import math
@@ -35,20 +30,12 @@ DEEP = "[" * 200_000
 SubDict, SubList = type("SubDict", (dict,), {}), type("SubList", (list,), {})
 BAD_TIMEOUTS = (NAN, INF, -INF, 0, -1, True, "5", None)
 
-
-def _load(name):
-    spec = importlib.util.spec_from_file_location("bounds_" + name, HERE / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-gates = _load("check_eval_and_desktop_gates")
-a53 = _load("check_a53_dual_runtime")
-host = _load("host_measure")
-cost = _load("ci_runner_cost")
-par = _load("_ci_parallel")
 with mock.patch.object(sys, "path", [str(HERE), *sys.path]):
+    import _ci_parallel as par
+    import check_a53_dual_runtime as a53
+    import check_eval_and_desktop_gates as gates
+    import ci_runner_cost as cost
+    import host_measure as host
     import perf_bench as bench
     import perf_ci as ci
     import perf_compare as compare
@@ -65,9 +52,7 @@ def link_dir(target, link):
 
 class Scratch(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.tmp = Path(folder.name).resolve()
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def write(self, rel, data):
         path = self.tmp / rel
@@ -78,7 +63,7 @@ class Scratch(unittest.TestCase):
     def link(self, target, link):
         link.parent.mkdir(parents=True, exist_ok=True)
         link_dir(target, link)
-        self.addCleanup(os.unlink, link)
+        self.addCleanup(par._remove_special_entry, link)
 
     def quiet(self):
         out = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
@@ -150,7 +135,9 @@ class GateDiscoveryTests(Scratch):
             writer = threading.Thread(target=path.write_bytes, args=(data,), daemon=True)
             writer.start()
             failed = [row["path"] for row in gates.verify_frozen(root) if row["status"] == "failed"]
-            os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb"):
+                writer.join(timeout=5)
+                self.assertFalse(writer.is_alive())
             self.assertEqual(failed, ["eval/analyze.py"])
 
     def test_one_filter_string_is_not_split_into_characters(self):
@@ -660,6 +647,22 @@ class FakeProc:
 
 class ParallelTests(Scratch):
     STEP = par.StepSpec("tools/test_x.py", "test", "tools/test_x.py")
+
+    def test_scratch_and_counts_remove_only_junctions_with_rmdir(self):
+        for kind, mode in (("junction", stat.S_IFDIR), ("directory", stat.S_IFDIR), ("symlink", stat.S_IFLNK)):
+            path, scratch = self.tmp / kind, Scratch()
+            info = types.SimpleNamespace(st_mode=mode)
+            denied = PermissionError if kind == "junction" else None
+            with self.subTest(kind=kind), mock.patch.dict(globals(), link_dir=mock.Mock()), \
+                    mock.patch.object(os, "lstat", return_value=info), \
+                    mock.patch.object(os.path, "isjunction", return_value=kind == "junction"), \
+                    mock.patch.object(os, "unlink", side_effect=denied) as unlink, \
+                    mock.patch.object(os, "rmdir") as rmdir:
+                scratch.link(self.tmp, path)
+                self.assertTrue(scratch.doCleanups())
+                par._drop_special_file(path)
+                self.assertEqual(rmdir.call_args_list, [mock.call(path)] * (2 if kind == "junction" else 0))
+                self.assertEqual(unlink.call_args_list, [mock.call(path)] * (2 if kind == "symlink" else 0))
 
     def execute(self, timeout=30, step=STEP, read_counts=lambda _path: None):
         return par.execute_test_subprocess(

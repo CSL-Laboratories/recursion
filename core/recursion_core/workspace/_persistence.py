@@ -17,7 +17,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import json
 import os
 import re
 import sqlite3
@@ -56,6 +55,7 @@ from recursion_core.workspace._types import (
     FlightBundle,
     ToolStep,
     canonical_json,
+    strict_json,
 )
 
 __all__ = [
@@ -322,7 +322,7 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
         "schema": bundle.schema,
         "run_id": bundle.run_id,
         "outcome": bundle.outcome,
-        "hard_task": bundle.hard_task,
+        "hard_task": bool(bundle.hard_task),
         "pre_state_hash": b.pre_state_hash,
         "post_state_hash": b.post_state_hash,
         "boundary_pre_hash": b.boundary_pre_hash,
@@ -350,6 +350,42 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
         boundary_record["all_blob_shas"] = sorted(all_blobs)
     _append_chunked_turn(turns, bundle.run_id, sanitize_turn_id(bundle.run_id, "boundary"), "effect", boundary_record)
     return turns
+
+
+def _typed(payload: dict, key: str, kind: type):
+    """Return ``payload[key]`` if it is exactly a ``kind``: ``int("7")`` and ``tuple("/a")`` would repair a bad record."""
+    value = payload[key]
+    if type(value) is not kind:
+        raise ValueError(f"causal_field_invalid:{key}")
+    return value
+
+
+def _typed_names(payload: dict, key: str) -> list[str]:
+    names = _typed(payload, key, list)
+    if any(type(name) is not str for name in names):
+        raise ValueError(f"causal_field_invalid:{key}")
+    return names
+
+
+def _typed_json(payload: dict, key: str) -> dict:
+    doc = strict_json(_typed(payload, key, str))
+    if type(doc) is not dict:
+        raise ValueError(f"causal_field_invalid:{key}")
+    return doc
+
+
+def _typed_state_map(payload: dict, key: str) -> dict[str, str | None]:
+    doc = _typed_json(payload, key)
+    if any(sha is not None and type(sha) is not str for sha in doc.values()):
+        raise ValueError(f"causal_field_invalid:{key}")
+    return doc
+
+
+def _listing_entries(entries) -> tuple[tuple[str, str], ...]:
+    if type(entries) is not list or any(
+            type(e) is not list or len(e) != 2 or type(e[0]) is not str or type(e[1]) is not str for e in entries):
+        raise ValueError("causal_field_invalid:dir_listings_json")
+    return tuple((name, kind) for name, kind in entries)
 
 
 def _ro_sqlite_uri(path: str) -> str:
@@ -449,24 +485,24 @@ def reconstruct_bundle_from_turns(
                 matched_seqs.append(row_seq)
                 rkind = payload.get("record_kind")
                 if rkind == "causal_blob":
-                    raw = base64.b64decode(payload["data_b64"].encode("ascii"))
+                    raw = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
                     sha = payload["blob_sha256"]
-                    if hashlib.sha256(raw).hexdigest() != sha or len(raw) != int(payload["byte_size"]):
+                    if hashlib.sha256(raw).hexdigest() != sha or len(raw) != _typed(payload, "byte_size", int):
                         raise ValueError(f"causal_blob_digest_mismatch:{sha}")
                     blobs[sha] = raw
                 elif rkind == "causal_blob_chunk":
-                    piece = base64.b64decode(payload["data_b64"].encode("ascii"))
+                    piece = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
                     _record_chunk(
-                        blob_chunks, str(payload["blob_sha256"]), int(payload["chunk_index"]),
-                        int(payload["chunk_count"]), int(payload["byte_size"]), str(payload["blob_sha256"]),
+                        blob_chunks, _typed(payload, "blob_sha256", str), _typed(payload, "chunk_index", int),
+                        _typed(payload, "chunk_count", int), _typed(payload, "byte_size", int), payload["blob_sha256"],
                         piece, str(payload["chunk_sha256"]), "causal_blob",
                     )
                 elif rkind == "causal_field_chunk":
-                    piece = base64.b64decode(payload["data_b64"].encode("ascii"))
+                    piece = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
                     _record_chunk(
-                        field_chunks, (str(payload["parent_turn_id"]), str(payload["field_name"])),
-                        int(payload["chunk_index"]), int(payload["chunk_count"]),
-                        int(payload["byte_size"]), str(payload["full_sha256"]),
+                        field_chunks, (_typed(payload, "parent_turn_id", str), _typed(payload, "field_name", str)),
+                        _typed(payload, "chunk_index", int), _typed(payload, "chunk_count", int),
+                        _typed(payload, "byte_size", int), str(payload["full_sha256"]),
                         piece, str(payload["chunk_sha256"]), "causal_field",
                     )
                 elif rkind == "causal_boundary":
@@ -489,18 +525,19 @@ def reconstruct_bundle_from_turns(
     assembled_fields = _reassemble_chunks(field_chunks, "causal_field")
     boundary_payload = _restore_chunked_fields(boundary_turn_id or "", boundary_payload, assembled_fields)
     raw_steps = [(tid, _restore_chunked_fields(tid, p, assembled_fields)) for tid, p in raw_steps]
-    required_blob_shas = boundary_payload.get("all_blob_shas", boundary_payload["blob_shas"])
-    for required_sha in required_blob_shas:
+    blob_shas = _typed_names(boundary_payload, "blob_shas")
+    all_shas = _typed_names(boundary_payload, "all_blob_shas") if "all_blob_shas" in boundary_payload else blob_shas
+    for required_sha in all_shas:
         if required_sha not in blobs:
             raise ValueError(f"missing_persisted_blob:{required_sha}")
-    boundary_blobs = {sha: blobs[sha] for sha in boundary_payload["blob_shas"]}
+    boundary_blobs = {sha: blobs[sha] for sha in blob_shas}
     prov_obj: EvidenceProvenance | None = None
-    prov_json_raw = boundary_payload.get("provenance_json", "")
+    prov_json_raw = _typed({"provenance_json": "", **boundary_payload}, "provenance_json", str)
     if prov_json_raw:
         # The envelope loader's validator: shapes, names and kinds are checked as stored, never through str().
         # A run that read a known file may hold its content only in the boundary blobs.
-        prov_obj = deserialize_provenance_envelope(json.loads(prov_json_raw), blobs, boundary_blobs).checked()
-    amb_data = json.loads(boundary_payload["ambient_json"])
+        prov_obj = deserialize_provenance_envelope(strict_json(prov_json_raw), blobs, boundary_blobs).checked()
+    amb_data = _typed_json(boundary_payload, "ambient_json")
     ambient = AmbientBoundary.create(
         permissions=amb_data.get("permissions", ()),
         feature_flags=amb_data.get("feature_flags", {}),
@@ -509,18 +546,16 @@ def reconstruct_bundle_from_turns(
     )
     if ambient.digest() != boundary_payload["ambient_digest"]:
         raise ValueError("ambient_boundary_digest_mismatch")
-    read_pre = json.loads(boundary_payload["read_pre_json"])
-    write_pre = json.loads(boundary_payload["write_pre_json"])
-    write_post = json.loads(boundary_payload["write_post_json"])
-    dl_json_raw = boundary_payload.get("dir_listings_json", "{}")
+    read_pre = _typed_state_map(boundary_payload, "read_pre_json")
+    write_pre = _typed_state_map(boundary_payload, "write_pre_json")
+    write_post = _typed_state_map(boundary_payload, "write_post_json")
+    listed = {"dir_listings_json": "{}", **boundary_payload}
+    dl_json_raw = _typed(listed, "dir_listings_json", str)
     if boundary_payload.get("dir_listings_digest"):
         if hashlib.sha256(dl_json_raw.encode("ascii")).hexdigest() != boundary_payload["dir_listings_digest"]:
             raise ValueError("dir_listings_digest_mismatch")
-    raw_dl = json.loads(dl_json_raw)
-    dir_listings = tuple(
-        (str(d), tuple((str(n), str(k)) for n, k in ents))
-        for d, ents in sorted(raw_dl.items())
-    )
+    raw_dl = _typed_json(listed, "dir_listings_json")
+    dir_listings = tuple((d, _listing_entries(ents)) for d, ents in sorted(raw_dl.items()))
     pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
     pre_calc = compute_touched_tree_digest(pre_map, blobs, provenance=prov_obj)
     if pre_calc != boundary_payload["boundary_pre_hash"]:
@@ -531,15 +566,17 @@ def reconstruct_bundle_from_turns(
         if prov_obj is None or compute_touched_tree_digest(post_map, blobs) != boundary_payload["boundary_post_hash"]:
             raise ValueError("boundary_post_hash_mismatch")
     steps: list[ToolStep] = []
-    for turn_id, p in sorted(raw_steps, key=lambda pair: int(pair[1]["step_index"])):
+    for turn_id, p in sorted(raw_steps, key=lambda pair: _typed(pair[1], "step_index", int)):
+        for key in ("tool", "path", "output", "span_id", "parent_span_id", "pre_sha256", "post_sha256"):
+            _typed(p, key, str)
         step = ToolStep(
-            step_index=int(p["step_index"]),
+            step_index=p["step_index"],
             turn_id=turn_id,
             tool=p["tool"],
             path=p["path"] or None,
-            args=json.loads(p["args_json"]),
+            args=_typed_json(p, "args_json"),
             output=p["output"],
-            exit_code=int(p["exit_code"]),
+            exit_code=_typed(p, "exit_code", int),
             span_id=p["span_id"],
             parent_span_id=p["parent_span_id"] or None,
             pre_blob_sha256=p["pre_sha256"] or None,
@@ -548,18 +585,18 @@ def reconstruct_bundle_from_turns(
         if p.get("output_sha256") and step.output_digest != p["output_sha256"]:
             raise ValueError(f"step_output_digest_mismatch:{step.step_index}")
         steps.append(step)
-    if len(steps) != int(boundary_payload["step_count"]):
+    if len(steps) != _typed(boundary_payload, "step_count", int):
         raise ValueError(f"step_count_mismatch:{len(steps)}!={boundary_payload['step_count']}")
     boundary = BoundarySnapshot(
         pre_state_hash=boundary_payload["pre_state_hash"],
         post_state_hash=boundary_payload["post_state_hash"],
         boundary_pre_hash=boundary_payload["boundary_pre_hash"],
         boundary_post_hash=boundary_payload["boundary_post_hash"],
-        pre_generation=int(boundary_payload["pre_generation"]),
-        post_generation=int(boundary_payload["post_generation"]),
-        total_workspace_files=int(boundary_payload["total_workspace_files"]),
-        read_set=tuple(boundary_payload["read_set"]),
-        write_set=tuple(boundary_payload["write_set"]),
+        pre_generation=_typed(boundary_payload, "pre_generation", int),
+        post_generation=_typed(boundary_payload, "post_generation", int),
+        total_workspace_files=_typed(boundary_payload, "total_workspace_files", int),
+        read_set=tuple(_typed_names(boundary_payload, "read_set")),
+        write_set=tuple(_typed_names(boundary_payload, "write_set")),
         read_pre_values=read_pre,
         write_pre_values=write_pre,
         write_post_values=write_post,
@@ -570,7 +607,7 @@ def reconstruct_bundle_from_turns(
         schema=boundary_payload["schema"],
         run_id=boundary_payload["run_id"],
         outcome=boundary_payload["outcome"],
-        hard_task=bool(boundary_payload["hard_task"]),
+        hard_task=_typed(boundary_payload, "hard_task", bool),
         ambient_boundary=ambient,
         boundary=boundary,
         steps=tuple(steps),

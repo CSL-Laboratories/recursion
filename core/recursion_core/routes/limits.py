@@ -93,6 +93,22 @@ def notice(result: Mapping, route: Mapping, limits: Mapping) -> dict | None:
     }
 
 
+def record_outcome(breaker, connection: str, model: str, tenant: str, result: dict, probe: str | None) -> str:
+    """Book a result on the breaker, then every model bucket the same turn also found at its limit.
+
+    ``result["limit"]`` is the signal reported to the caller. Its ``other_limits`` are the signals of other
+    buckets: a model's own longer wait must outlast a connection-wide limit that ends sooner.
+    """
+
+    effect = breaker.record(connection, model, tenant, result, probe)
+    signal = result.get("limit") if result.get("code") == c.PLAN_LIMIT else None
+    others = signal.get("other_limits") if isinstance(signal, dict) else None
+    for other in others if isinstance(others, list) else ():
+        if isinstance(other, dict) and other.get("scope") == "model" and type(other.get("model")) is str:
+            breaker.record(connection, model, tenant, {"code": c.PLAN_LIMIT, "limit": other}, None)
+    return effect
+
+
 def _refusal_scope(result: Mapping, connection: str) -> str:
     """A breaker refusal names the key it hit in ``detail``: a model bucket key is model scope."""
 

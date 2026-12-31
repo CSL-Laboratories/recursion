@@ -5,9 +5,17 @@ from __future__ import annotations
 import threading
 import time
 
-__all__ = ["RunContext", "_current", "bound_run"]
+__all__ = ["RunContext", "_current", "bound_run", "bounded_wait_s"]
 
 _current = threading.local()
+MAX_WAIT_S = 3600.0  # no start, Stop or flush holds its caller's thread longer
+
+
+def bounded_wait_s(timeout_s):
+    """``timeout_s`` as a wait that ends: 0 for NaN (which no deadline ever reaches) or a negative value, and
+    ``MAX_WAIT_S`` for anything longer, infinity (which no lock accepts) included."""
+    wanted = float(timeout_s)
+    return min(wanted, MAX_WAIT_S) if wanted > 0.0 else 0.0
 
 
 class RunContext:
@@ -54,7 +62,7 @@ class RunContext:
 
     def wait_started(self, timeout_s):
         """True when the launch is recorded, False when the request ended or the wait ran out first."""
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + bounded_wait_s(timeout_s)
         with self.changed:
             while self.cgroup is None and self.result is None:
                 left = deadline - time.monotonic()
@@ -65,14 +73,18 @@ class RunContext:
 
 
 class bound_run:
-    """``with bound_run(ctx):`` makes ``ctx`` the run every launch on this thread belongs to."""
+    """``with bound_run(ctx):`` makes ``ctx`` the run every launch on this thread belongs to.
+
+    Leaving gives the thread back the run it had: an outer run is never left unbound, and so launched
+    without its breaker, by an inner one that ended."""
 
     def __init__(self, ctx):
-        self.ctx = ctx
+        self.ctx, self._outer = ctx, []
 
     def __enter__(self):
+        self._outer.append(getattr(_current, "ctx", None))
         _current.ctx = self.ctx
         return self.ctx
 
     def __exit__(self, *_):
-        _current.ctx = None
+        _current.ctx = self._outer.pop()

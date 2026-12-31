@@ -69,10 +69,11 @@ def decode_signature_bytes(raw: bytes | None, *, label: str = "") -> str | None:
     prefix = f"{label}: " if label else ""
     if type(raw) is not bytes and type(raw) is not bytearray:  # a subclass's ``__bytes__`` can give other bytes
         raise Refused("signature_invalid", prefix + "signature is not bytes")
+    raw = bytes(raw[:_MAX_SIGNATURE_BYTES + 1])  # one read: another thread can still grow the caller's bytearray
     if len(raw) > _MAX_SIGNATURE_BYTES:
         raise Refused("signature_invalid", prefix + "signature is too long")
     try:
-        text = bytes(raw).decode("ascii")
+        text = raw.decode("ascii")
     except UnicodeDecodeError:
         raise Refused("signature_invalid", prefix + "signature is not ASCII") from None
     if text.endswith("\r\n"):

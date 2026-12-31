@@ -52,16 +52,24 @@ def runtime_report() -> dict:
 
 
 def require_production_runtime(report: dict | None = None) -> None:
-    """Refuse to start unless this is CPython 3.14t started with ``-X gil=0`` and GIL off."""
+    """Refuse to start unless this is CPython 3.14t started with ``-X gil=0`` and GIL off.
+
+    A report is read as strictly as it is written: a field that is missing or of another type says nothing, so it
+    is refused as the field it stands for (a ``gil_enabled`` of ``None`` is not a GIL that is off)."""
     info = runtime_report() if report is None else report
-    if info["implementation"] != "cpython" or tuple(info["version"][:2]) != (3, 14):
-        raise Refused("runtime_requires_cpython_314t",
-                      "found %s %s" % (info["implementation"], ".".join(map(str, info["version"]))))
-    if not info["free_threaded_build"]:
+    if type(info) is not dict:
+        raise Refused("runtime_requires_cpython_314t", "the runtime report is not a dict")
+    name, version, option = info.get("implementation"), info.get("version"), info.get("gil_xoption")
+    if (type(name) is not str or (type(version) is not list and type(version) is not tuple)
+            or not all(type(part) is int for part in version)):
+        raise Refused("runtime_requires_cpython_314t", "the runtime report names no version")
+    if name != "cpython" or tuple(version[:2]) != (3, 14):
+        raise Refused("runtime_requires_cpython_314t", "found %s %s" % (name, ".".join(map(str, version))))
+    if info.get("free_threaded_build") is not True:
         raise Refused("runtime_gil_build_refused")
-    if info["gil_xoption"] != "0":
+    if type(option) is not str or option != "0":
         raise Refused("runtime_requires_X_gil_0")
-    if info["gil_enabled"]:
+    if info.get("gil_enabled") is not False:
         raise Refused("runtime_gil_enabled")
 
 

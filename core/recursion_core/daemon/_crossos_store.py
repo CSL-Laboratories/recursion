@@ -76,8 +76,8 @@ def _win32_open_verified_folder(folder: str) -> tuple[Any, object, str, frozense
             raise events_db.StoreError("state_dir_not_a_folder")
         for part in names[:-1]:
             child = real.open_dir(handle, part)
-            real.release_handle(handle)
-            handle = child
+            parent, handle = handle, child  # the child is owned before the release can be interrupted
+            real.release_handle(parent)
             if handle is None:
                 raise events_db.StoreError("state_dir_not_a_folder")
             seen = real.probe_attributes(handle)
@@ -380,34 +380,34 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
         folder = os.path.abspath(os.fspath(state_dir))
     except TypeError:
         raise events_db.StoreError("state_dir_not_a_folder") from None
-    if not os.path.isdir(folder):
+    if not isinstance(folder, str) or not os.path.isdir(folder):
         raise events_db.StoreError("state_dir_not_a_folder")
 
     db_path = os.path.join(folder, RUNS_DB_FILE)
-    if is_native_win32():
-        real, dir_h, sid, allowed_owners, sddl = _win32_open_verified_folder(folder)
-        try:
+    real = dir_h = conn = None
+    try:
+        if is_native_win32():
+            real, dir_h, sid, allowed_owners, sddl = _win32_open_verified_folder(folder)
             for suffix in ("", "-wal", "-shm", "-journal"):
                 _win32_check_existing_file(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, "store_path")
             _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE, sid, allowed_owners, sddl, create_if_missing=True)
             conn = _init_runs_conn(db_path)
             for suffix in ("", "-wal", "-shm"):
                 _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
-            return conn, db_path
-        except events_db.StoreError:
-            raise
-        except sqlite3.Error as exc:
+        else:
+            db_path = _posix_verify_and_prepare_runs_db(folder, RUNS_DB_FILE)
+            conn = _init_runs_conn(db_path)
+            _posix_tighten_sidecars(db_path)
+        return conn, db_path
+    except BaseException as exc:  # a file refused after the open never leaves the database held open
+        if conn is not None:
+            conn.close()
+        if isinstance(exc, sqlite3.Error):
             raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
-        finally:
+        raise
+    finally:
+        if dir_h is not None:
             real.release_handle(dir_h)
-
-    db_path = _posix_verify_and_prepare_runs_db(folder, RUNS_DB_FILE)
-    try:
-        conn = _init_runs_conn(db_path)
-    except sqlite3.Error as exc:
-        raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
-    _posix_tighten_sidecars(db_path)
-    return conn, db_path
 
 
 def _win32_close_handle(handle: Any) -> None:
@@ -462,11 +462,15 @@ def _win32_open_stdout_fd(dir_handle: Any) -> int | None:
     )
     if sh is None:
         return None
+    fd = None
     try:
-        return msvcrt.open_osfhandle(sh, os.O_WRONLY | os.O_APPEND)
+        fd = msvcrt.open_osfhandle(sh, os.O_WRONLY | os.O_APPEND)
     except OSError:
-        wapi._kernel32.CloseHandle(sh)
-        return None
+        pass
+    finally:
+        if fd is None:
+            wapi._kernel32.CloseHandle(sh)
+    return fd
 
 
 _WIN32_TRANSIENT_NTSTATUS = frozenset({0xC0000056, 0xC0000043, 0xC0000022, 0xC0000035})
@@ -483,14 +487,11 @@ def _win32_create_result_tmp(dir_handle: Any) -> Any:
     from recursion_core.win32 import _api as wapi
 
     opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
-    st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
-                          attributes=0x100, share=wapi.FILE_SHARE_ALL)
-    if h is not None:
-        return h
-    for delay in _WIN32_PUBLISH_DELAYS[:8]:
-        if st not in (0xC0000056, 0xC0000043, 0xC0000022):
-            break
-        time.sleep(delay)
+    for delay in (None, *_WIN32_PUBLISH_DELAYS[:8]):
+        if delay is not None:
+            if st not in (0xC0000056, 0xC0000043, 0xC0000022):
+                break
+            time.sleep(delay)
         st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
                               attributes=0x100, share=wapi.FILE_SHARE_ALL)
         if h is not None:
@@ -510,12 +511,9 @@ def _win32_create_result_tmp_ex(dir_handle: Any) -> tuple[Any, str]:
 
     leaf = "result.json.tmp"
     opts = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
-    st, h = wapi._nt_open(dir_handle, "result.json.tmp", 0x40100000, wapi.FILE_CREATE, opts,
-                          attributes=0x100, share=wapi.FILE_SHARE_ALL)
-    if h is not None:
-        return h, leaf
-    for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
-        if st not in _WIN32_TRANSIENT_NTSTATUS:
+    st = None
+    for attempt, delay in enumerate((0.0, *_WIN32_PUBLISH_DELAYS[:9])):
+        if attempt and st not in _WIN32_TRANSIENT_NTSTATUS:
             break
         if st in (0xC0000056, 0xC0000035):  # STATUS_DELETE_PENDING or STATUS_OBJECT_NAME_COLLISION
             leaf = f"result.durable.{attempt}.tmp"
@@ -643,10 +641,13 @@ def _win32_atomic_write_result_rel(
         _win32_delete_and_close(preopened_tmp)
         log.warning("win32 result publish failed (phase=durable_slot_refused dst=%s)", path)
         return False
-    fs = _get_win32_fs()
-    if fs is None:
-        if preopened_tmp is not None:
+    fs = None
+    try:
+        fs = _get_win32_fs()
+    finally:  # an interrupted or failed load consumes the slot too
+        if fs is None and preopened_tmp is not None:
             _win32_delete_and_close(preopened_tmp)
+    if fs is None:
         log.warning("win32 result publish failed (phase=fs_unavailable dst=%s)", path)
         return False
     tmp_leaf = "result.json.tmp"
@@ -767,28 +768,24 @@ def _win32_atomic_write_result(path: Path, payload: bytes, *, publish_hardlink: 
     if fs is None:
         log.warning("win32 result publish failed (phase=fs_unavailable dst=%s)", path)
         return False
-    k32, ctypes = fs["k32"], fs["ctypes"]
-    leaf = "result.json.tmp"
-    tmp_path = path.with_name(leaf)
-    handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
-    if handle in (None, 0, fs["invalid"]):
-        err = getattr(ctypes, "get_last_error", lambda: 0)()
-        for attempt, delay in enumerate(_WIN32_PUBLISH_DELAYS[:9], start=1):
-            if err not in _WIN32_CREATE_RETRY_DOS_ERRORS:
-                break
-            if err in (5, 80, 183):
-                leaf = f"result.durable.{attempt}.tmp"
-            if delay:
-                time.sleep(delay)
-            tmp_path = path.with_name(leaf)
-            handle = k32.CreateFileW(os.path.abspath(os.fspath(tmp_path)), 0x40000000, 7, None, 1, 0x80, None)
-            if handle not in (None, 0, fs["invalid"]):
-                break
-            err = getattr(ctypes, "get_last_error", lambda: 0)()
-        if handle in (None, 0, fs["invalid"]):
-            log.warning("win32 result temp create failed (leaf=%s winerror=%s dst=%s)", leaf, err, path)
-            return False
-    return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink, tmp_leaf=leaf)
+    leaf, err = "result.json.tmp", 0
+    for attempt, delay in enumerate((0.0, *_WIN32_PUBLISH_DELAYS[:9])):
+        if attempt and err not in _WIN32_CREATE_RETRY_DOS_ERRORS:
+            break
+        if err in (5, 80, 183):
+            leaf = f"result.durable.{attempt}.tmp"
+        if delay:
+            time.sleep(delay)
+        tmp_path = os.path.abspath(path.with_name(leaf))
+        if os.path.islink(tmp_path):  # CREATE_NEW creates the target of a dangling link: use a fresh leaf
+            err = 183
+            continue
+        handle = fs["k32"].CreateFileW(tmp_path, 0x40000000, 7, None, 1, 0x80, None)
+        if handle not in (None, 0, fs["invalid"]):
+            return _win32_write_then_publish(fs, handle, payload, path, publish_hardlink, tmp_leaf=leaf)
+        err = getattr(fs["ctypes"], "get_last_error", lambda: 0)()
+    log.warning("win32 result temp create failed (leaf=%s winerror=%s dst=%s)", leaf, err, path)
+    return False
 
 
 __all__ = [

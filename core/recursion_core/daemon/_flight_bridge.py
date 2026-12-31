@@ -7,10 +7,12 @@ nested-effect checks uniformly for registered S13 service methods (such as ``fli
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import stat
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -83,9 +85,18 @@ def _is_link_or_reparse_path(path: Path | str) -> bool:
     )
 
 
+def _fold_path(path: str) -> str:
+    """One spelling for every name this system reads as the same path."""
+    folded = os.path.normcase(os.path.normpath(path))
+    if sys.platform == 'darwin':  # its volumes ignore case and composition, and realpath keeps the spelling it was given
+        import unicodedata
+        folded = unicodedata.normalize('NFD', unicodedata.normalize('NFD', folded).casefold())
+    return folded
+
+
 def _same_or_under(candidate: str, ancestor: str) -> bool:
-    c_norm = os.path.normcase(os.path.normpath(candidate))
-    a_norm = os.path.normcase(os.path.normpath(ancestor))
+    c_norm = _fold_path(candidate)
+    a_norm = _fold_path(ancestor)
     try:
         return os.path.commonpath([c_norm, a_norm]) == a_norm
     except ValueError:
@@ -118,7 +129,7 @@ def resolve_launch_workspace(
             state_real = os.path.realpath(os.path.abspath(os.fspath(state_dir)))
         except OSError:
             return None
-        if os.path.normcase(real) == os.path.normcase(state_real):
+        if _fold_path(real) == _fold_path(state_real):
             return None
         for sub in _DAEMON_INTERNAL_SUBDIRS:
             if _same_or_under(real, os.path.join(state_real, sub)):
@@ -159,16 +170,21 @@ def _normalize_workspace_binding(ws_hint: str | None) -> str | None:
     return None if ws_hint is None else os.path.normcase(os.path.normpath(ws_hint))
 
 
-def _find_retained_start(control, tenant: str, client_key: str) -> dict | None:
+def _read_retained_start(control, tenant: str, client_key: str) -> dict | None:
+    """The run retained for this key, or None. A registry that cannot be read raises its own error."""
     reg = getattr(control, 'registry', None)
     finder = getattr(reg, 'find_start', None)
     if not callable(finder):
         return None
+    found = finder(tenant, client_key)
+    return found if isinstance(found, Mapping) and isinstance(found.get('run_id'), str) else None
+
+
+def _find_retained_start(control, tenant: str, client_key: str) -> dict | None:
     try:
-        found = finder(tenant, client_key)
+        return _read_retained_start(control, tenant, client_key)
     except Exception:  # noqa: BLE001 - let ControlAPI report registry_unavailable
         return None
-    return found if isinstance(found, Mapping) and isinstance(found.get('run_id'), str) else None
 
 
 def _registry_has_run(control, run_id: str) -> bool:
@@ -211,12 +227,15 @@ def _read_persisted_workspace_binding(state_dir: Path | None, run_id: str) -> tu
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BINDING_BYTES:
             raise ValueError('workspace_binding_invalid_file')
         raw = os.read(fd, _MAX_BINDING_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f'workspace_binding_unreadable:{type(exc).__name__}') from None
     finally:
         os.close(fd)
     if len(raw) > _MAX_BINDING_BYTES:
         raise ValueError('workspace_binding_too_large')
+    from recursion_core.control._integrity import loads as strict_loads  # of two "workspace_dir" the last would win
     try:
-        doc = json.loads(raw.decode('utf-8'))
+        doc = strict_loads(raw.decode('utf-8'))
     except (ValueError, RecursionError):
         raise ValueError('workspace_binding_corrupt') from None
     if not isinstance(doc, dict) or doc.get('run_id') != run_id:
@@ -277,7 +296,10 @@ def _write_persisted_workspace_binding(state_dir: Path | None, run_id: str, norm
         try:
             view = memoryview(payload)
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if written <= 0:  # no progress is an error, never an endless loop under the lock every start takes
+                    raise OSError(errno.EIO, 'short write')
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -360,7 +382,10 @@ def _reserve_start_key_workspace(
                 return None, None, {'code': 'request_invalid', 'detail': 'client_key_reused'}
             inflight[key] = (active_ws, count + 1)
             return key, norm_ws, None
-        prior = _find_retained_start(control, tenant, client_key)
+        try:
+            prior = _read_retained_start(control, tenant, client_key)
+        except Exception as exc:  # noqa: BLE001 - the API reads again: a run found only then has no compared binding
+            return None, None, {'code': 'registry_unavailable', 'detail': f'find_start:{type(exc).__name__}'}
         if prior is not None:
             ok, bound_ws = _lookup_run_workspace_locked(control, cache, prior['run_id'])
             if not ok or bound_ws != norm_ws:
@@ -546,11 +571,12 @@ def dispatch_run_api(control, method: str, params) -> dict:
         api_params, ws_hint, err = _extract_start_api_params(params)
         if err is not None:
             return err
+    token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
+    prev_ws = getattr(_START_CTX, 'workspace', None)
+    # Reserved last: only the cleanup below gives a reservation back, so nothing may fail in between.
     reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
     if key_err is not None:
         return key_err
-    token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
-    prev_ws = getattr(_START_CTX, 'workspace', None)
     _START_CTX.workspace = ws_hint
     try:
         if ws_hint is not None:

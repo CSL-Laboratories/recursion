@@ -28,6 +28,18 @@ def _is_unconfigured_mock_identity(registry, identity):
     return isinstance(base, type) and isinstance(registry, base) and isinstance(identity, base)
 
 
+def _launchable(arg):
+    """Text a process can be given: exact, with no NUL and no lone surrogate but those that spell a POSIX byte."""
+    if type(arg) is not str or '\0' in arg:
+        return False
+    if not arg.isascii():
+        try:
+            arg.encode('utf-8', 'surrogateescape')
+        except UnicodeEncodeError:
+            return False
+    return True
+
+
 class UnitNotLoaded(subprocess.SubprocessError):
     """systemctl stop reported the unit as not loaded (exit 5, "Unit <unit> not loaded.")."""
     def __init__(self, unit):
@@ -83,10 +95,10 @@ class Daemon:
 
     def start(self, run_id, argv):
         # Before the registry row: a launch that can never run must not leave a run nothing can end.
-        if not isinstance(argv, (list, tuple)) or not argv or not all(
-                type(arg) is str and '\0' not in arg for arg in argv):
+        # Copied before it is checked: the caller's list may change at any time.
+        argv = list(argv) if isinstance(argv, (list, tuple)) else None
+        if not argv or not all(map(_launchable, argv)):
             raise ValueError('argv must be a non-empty list of strings')
-        argv = list(argv)  # the caller's list may change while this waits for the lock
         with self.lock:
             self._open()
             boot = self.boot_id()
@@ -159,6 +171,8 @@ class Daemon:
         remove = getattr(self.manager, 'remove_cleared_cgroup', None)
         if not callable(remove):
             return 'absent'
+        if type(cgroup) is not str:  # a subclass can say it equals the recorded path and name another
+            return 'empty'
         with self.lock:
             self._open()
             run = self.registry.get(run_id)
@@ -287,7 +301,7 @@ class Daemon:
             end = {'unit_result': None, 'exit': None, 'memory_kills': None,
                    'memory_kills_unknown': f'the end could not be read ({type(exc).__name__})'}
         kills = end.get('memory_kills')
-        end['end_cause'] = 'memory_kill' if isinstance(kills, int) and kills > 0 else 'ended'
+        end['end_cause'] = 'memory_kill' if type(kills) is int and kills > 0 else 'ended'
         self._write_end_record(run.run_id, end)
         said = _override("end_words", end_words)(end)
         return f'{said}; {detail}' if said and detail else (said or detail)

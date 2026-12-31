@@ -83,10 +83,29 @@ class RightsRefused(ValueError):
         self.word = word
 
 
-def _shown(word: object) -> str:
+def shown_word(word: object) -> str:
     """A refused word for the refusal's text: bounded, and never another object's own ``repr`` (that of a deep
     list or of an int past the digit limit raises instead of answering)."""
     return ascii(word[:64]) if type(word) is str else f"of type {type(word).__name__}"
+
+
+def listed_words(words: Iterable[str]) -> tuple:
+    """The items of a list of rights, none of them checked yet, read one at a time and never past the first one
+    over the vocabulary's own size: a longer list names a right twice or a word no table has. One string, a
+    mapping and what is no list are refused (``RightsRefused``); a length an iterator claims is not read."""
+    if isinstance(words, (str, bytes)):
+        raise RightsRefused(words, "rights are a list of words, not one string")
+    if isinstance(words, Mapping):
+        raise RightsRefused(words, "rights are a list of words, not a mapping")
+    items: list = []
+    try:
+        for word in words:
+            items.append(word)
+            if len(items) > len(RIGHTS) + len(METHOD_RIGHTS):
+                raise RightsRefused(words, "more words than there are rights and methods")
+    except TypeError:
+        raise RightsRefused(words, "rights are a list of words") from None
+    return tuple(items)
 
 
 def key_rights(words: Iterable[str]) -> tuple[str, ...]:
@@ -94,19 +113,12 @@ def key_rights(words: Iterable[str]) -> tuple[str, ...]:
     (table order). An empty list, a repeated word and a word that is neither a right nor a method of the
     table are refused (``RightsRefused``); so is one string in place of a list, and a mapping, whose keys
     alone would be read (``{"manage": False}`` would hold manage)."""
-    if isinstance(words, (str, bytes)):
-        raise RightsRefused(words, "rights are a list of words, not one string")
-    if isinstance(words, Mapping):
-        raise RightsRefused(words, "rights are a list of words, not a mapping")
-    try:
-        items = tuple(words)
-    except TypeError:
-        raise RightsRefused(words, "rights are a list of words") from None
+    items = listed_words(words)
     if not items:
         raise RightsRefused(items, "a key needs at least one right")
     for word in items:
         if type(word) is not str or (word not in ALL_RIGHTS and word not in METHOD_RIGHTS):
-            raise RightsRefused(word, f"unknown right {_shown(word)}")
+            raise RightsRefused(word, f"unknown right {shown_word(word)}")
     if len(set(items)) != len(items):
         raise RightsRefused(items, "a right is named twice")
     return (tuple(right for right in RIGHTS if right in items)

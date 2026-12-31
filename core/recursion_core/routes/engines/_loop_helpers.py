@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 import inspect
 import json
-import math
 import threading
 import time
 from typing import Any
 
+from recursion_core.routes import contract as c
 from recursion_core.routes import serving_profile as sp
 from recursion_core.routes import usage as u
-from recursion_core.routes.engines.local_uds import StreamCancelled, StreamTimeout, ToolCallDelta
+from recursion_core.routes.engines._http_framing import strict_json
+from recursion_core.routes.engines.local_uds import (
+    StreamCancelled, StreamLimitExceeded, StreamTimeout, ToolCallDelta,
+)
 
 __all__ = [
     "CombinedCancel",
@@ -27,6 +30,7 @@ __all__ = [
     "openai_messages",
     "openai_tools",
     "run_tool_cancellable",
+    "snapshot_inputs",
     "tool_arguments",
     "tool_output",
     "usage_event",
@@ -34,6 +38,23 @@ __all__ = [
 
 _TOOL_POLL_S = 0.02
 _CANCEL_GRACE_S = 0.05
+_MAX_TOOL_CALLS = 1024  # distinct calls one reply may open: each costs a slot here and a run of the executor
+_MAX_TOOL_OUTPUT_CHARS = 4 * 1024 * 1024  # one result past the plan's request limit would fail every later turn
+
+
+def snapshot_inputs(tools: Any, rules: Any, facts: Any) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...], dict | None]:
+    """Deep copies of a caller's tools, rules and facts. ValueError where one text or one mapping stands for a
+    list: iterated, it would become its characters or its keys."""
+    taken: list[tuple] = []
+    for name, items, kind in (("tools", tools, Mapping), ("rules", rules, str)):
+        if isinstance(items, (str, bytes, bytearray, Mapping)) or not isinstance(items, Iterable):
+            raise ValueError(f"{name} must be a list")
+        taken.append(tuple(items))
+        if not all(isinstance(item, kind) for item in taken[-1]):
+            raise ValueError(f"{name} holds an entry of the wrong type")
+    if facts is not None and not isinstance(facts, Mapping):
+        raise ValueError("facts must be a mapping")
+    return tuple(deepcopy(dict(tool)) for tool in taken[0]), taken[1], None if facts is None else deepcopy(dict(facts))
 
 
 class CombinedCancel:
@@ -63,6 +84,8 @@ class CombinedCancel:
             ev.set()
 
     def wait(self, timeout: float | None = None) -> bool:
+        if timeout is not None and timeout != timeout:  # as threading.Event: a wait of NaN seconds never ends
+            raise ValueError("timeout is not a number")
         if self.is_set():
             return True
         if len(self._events) == 1:
@@ -175,7 +198,12 @@ def run_tool_cancellable(
     """Run one tool invocation with cancellation-aware waiting and deadline enforcement."""
     if cancel_event is not None and cancel_event.is_set():
         raise StreamCancelled("cancelled before tool call")
-    if clock() >= deadline_at:
+
+    def _time_left() -> float:
+        rem = deadline_at - clock() if c.finite_number(deadline_at) else 0.0
+        return rem if rem > 0 else 0.0  # NaN too: it bounds nothing, so the deadline has passed
+
+    if not _time_left():
         raise StreamTimeout("deadline exceeded before tool call")
     pass_cancel = accepts_cancel_event(executor)
     tool_cancel = threading.Event()
@@ -196,7 +224,7 @@ def run_tool_cancellable(
         try:
             if effective_cancel.is_set():
                 raise StreamCancelled("cancelled before worker entry")
-            if clock() >= deadline_at:
+            if not _time_left():
                 box["expired"] = True
                 return
             if pass_cancel:
@@ -205,7 +233,7 @@ def run_tool_cancellable(
                 box["output"] = executor(name, args)
         except StreamCancelled:
             box["cancelled"] = True
-        except Exception as exc:  # noqa: BLE001 - tool exceptions become structured error payloads
+        except BaseException as exc:  # noqa: BLE001 - structured error; a tool's SystemExit is no empty success
             box["error"] = type(exc).__name__
         finally:
             done.set()
@@ -227,25 +255,29 @@ def run_tool_cancellable(
             on_worker_done(worker)
         raise
 
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            tool_cancel.set()
-            done.wait(_CANCEL_GRACE_S)
-            raise StreamCancelled("cancelled during tool call")
-        rem = deadline_at - clock()
-        if rem <= 0:
-            tool_cancel.set()
-            done.wait(_CANCEL_GRACE_S)
-            raise StreamTimeout("deadline exceeded during tool call")
-        if done.wait(min(_TOOL_POLL_S, rem)):
-            break
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                tool_cancel.set()
+                done.wait(_CANCEL_GRACE_S)
+                raise StreamCancelled("cancelled during tool call")
+            rem = _time_left()
+            if not rem:
+                tool_cancel.set()
+                done.wait(_CANCEL_GRACE_S)
+                raise StreamTimeout("deadline exceeded during tool call")
+            if done.wait(min(_TOOL_POLL_S, rem)):
+                break
+    except BaseException:
+        tool_cancel.set()  # whatever ended the wait (an interrupt too), the tool is told to stop
+        raise
 
     if cancel_event is not None and cancel_event.is_set():
         tool_cancel.set()
         raise StreamCancelled("cancelled after tool call")
     if box.get("cancelled"):
         raise StreamCancelled("tool signalled cancellation")
-    if box.get("expired") or clock() >= deadline_at:
+    if box.get("expired") or not _time_left():
         tool_cancel.set()
         raise StreamTimeout("deadline exceeded after tool call")
     if "error" in box:
@@ -302,8 +334,10 @@ class TurnUsageAccumulator:
             self._pending_call = None
             return
         for key, val in clean.items():
-            self._totals[key] = min(u.MAX_EXACT, self._totals.get(key, 0) + val)
-            self._key_rounds[key] = self._key_rounds.get(key, 0) + 1
+            total = self._totals.get(key, 0) + val
+            self._totals[key] = min(u.MAX_EXACT, total)
+            if total <= u.MAX_EXACT:  # a capped total is only a lower bound: the round stays uncounted
+                self._key_rounds[key] = self._key_rounds.get(key, 0) + 1
         self._pending_call = clean
 
     def emit_call(self, events: list[dict]) -> None:
@@ -321,7 +355,7 @@ class TurnUsageAccumulator:
         if self._emitted:
             return
         if self._totals:
-            partial = frozenset(k for k, cnt in self._key_rounds.items() if cnt < self._rounds)
+            partial = frozenset(k for k in self._totals if self._key_rounds.get(k, 0) < self._rounds)
             ev, reuse = usage_event(
                 self._engine, self._totals, self._conn, self._model, self._profile,
                 span="turn", call_usage=self._pending_call, partial_keys=partial,
@@ -347,6 +381,8 @@ class ToolCallAccumulator:
     def add(self, delta: ToolCallDelta) -> None:
         slot = self._by_index.get(delta.index)
         if slot is None:
+            if len(self._by_index) >= _MAX_TOOL_CALLS:
+                raise StreamLimitExceeded("tool call count exceeded limit")
             slot = self._by_index[delta.index] = {"id": f"call_{delta.index}", "name": "", "parts": []}
         if delta.call_id:
             slot["id"] = delta.call_id
@@ -388,17 +424,10 @@ def openai_messages(system_prompt: str, pinned_rules: Sequence[str], facts: Mapp
     return messages
 
 
-def _finite_number(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("nonfinite tool argument")
-    return value
-
-
 def tool_arguments(raw: str) -> Mapping[str, Any] | None:
     try:
-        parsed = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number) if raw.strip() else {}
-    except (ValueError, RecursionError):
+        parsed = strict_json(raw) if raw.strip() else {}
+    except ValueError:
         return None
     return parsed if isinstance(parsed, Mapping) else {"value": parsed}
 
@@ -407,10 +436,12 @@ def tool_output(output: Any) -> str:
     try:
         if isinstance(output, str):
             output.encode("utf-8")
-            return output
-        return json.dumps(output, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            text = output
+        else:
+            text = json.dumps(output, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return '{"error":"invalid_tool_output"}'
+    return text if len(text) <= _MAX_TOOL_OUTPUT_CHARS else '{"error":"tool_output_too_large"}'
 
 
 def openai_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

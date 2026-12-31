@@ -18,7 +18,8 @@ paths of named project folders. The model passes the shared value rule
 ``/`` ``-``, 64 characters at most), no other string value in that file, under any key,
 of 4 characters or more, equal to it or contained in it (a Codex profile's copy of the
 model is not counted), and no key shape (a credential prefix, a long part that starts
-with one, or a random run). A key-shaped folder path is not copied. Environment values,
+with one, or a random run). A key-shaped folder path is not copied, nor is one that holds
+a value stored under a secret's name (``_secret_name``). Environment values,
 header values, command arguments, hooks and MCP commands are not copied. A file mode
 without the owner-read bit is left unread, and so is a file the caller does not own or
 that has a group- or world-write bit (the shared gate).
@@ -42,8 +43,14 @@ from recursion_core.setup.open_guard import inside_root, nameable, read_regular_
 _MAX_BYTES = 1024 * 1024
 _PATH_CAP = 4096
 _FOLDER_CAP = 64
-# Control characters, line separators and lone surrogates: no folder path that holds one is proposed.
-_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+# Each folder path is compared with every secret of the file, so both counts are bounded. Past the first no folder is
+# copied; past the second the rest are not looked at.
+_SECRET_CAP = 4096
+_LOOK_CAP = 1024
+# Control characters, line separators, lone surrogates, and the invisible marks that reorder or hide text, so that
+# a person reads another path than the one they trust: no folder path that holds one is proposed.
+_UNPRINTABLE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 # The model field does not consult _SECRET_KEYS: it passes the shared value rule.
 # Folder paths still refuse a value stored under one of these keys (compared after
 # case folding), and a key-shaped path.
@@ -52,6 +59,11 @@ _SECRET_KEYS = frozenset({
     "credentials", "env", "headers", "hook", "hooks", "http_headers", "id_token",
     "key", "password", "refresh_token", "secret", "secrets", "token", "tokens",
 })
+# The same names as tools spell them: accessToken, OPENAI_API_KEY, x-api-key, client_secret.
+_SECRET_ENDINGS = (
+    "accesskey", "apikey", "authorization", "cookie", "credential", "credentials", "headers", "passphrase",
+    "passwd", "password", "privatekey", "secret", "secretkey", "secrets", "token", "tokens",
+)
 # Engine ids match the route contract. Cursor has no engine id there.
 _SOURCES = {
     "claude": ("claude_code", ((".claude/settings.json", "json"),)),
@@ -184,6 +196,8 @@ def _parse(data: bytes, kind: str):
         if kind == "json":
             parsed = json.loads(text, object_pairs_hook=_no_repeats)
         elif kind == "toml":
+            if not value_rule.toml_keys_bounded(text):
+                return None
             parsed = tomllib.loads(text)
         else:
             return None
@@ -216,9 +230,10 @@ def _pick(parsed: dict) -> dict:
         found["model"] = model
     projects = parsed.get("projects")
     folders = []
-    if type(projects) is dict:
-        for key in sorted((key for key in projects if type(key) is str)):
-            if not _folder_path(key) or _tainted(key, secrets) or value_rule.credential_shaped(key):
+    if type(projects) is dict and len(secrets) <= _SECRET_CAP:
+        paths = sorted(key for key in projects if type(key) is str and _folder_path(key))
+        for key in paths[:_LOOK_CAP]:
+            if _tainted(key, secrets) or value_rule.credential_shaped(key):
                 continue
             folders.append({"path": key, "trust": "user_choice"})
             if len(folders) == _FOLDER_CAP:
@@ -234,12 +249,17 @@ def _collect_secrets(node, secret: bool, found: set) -> None:
         node, secret = stack.pop()
         if type(node) is dict:
             for key, value in node.items():
-                hidden = secret or (type(key) is str and key.lower() in _SECRET_KEYS)
+                hidden = secret or (type(key) is str and _secret_name(key))
                 stack.append((value, hidden))
         elif type(node) is list:
             stack.extend((item, secret) for item in node)
         elif secret and type(node) is str and node:
             found.add(node)
+
+
+def _secret_name(key: str) -> bool:
+    folded = key.casefold()
+    return folded in _SECRET_KEYS or re.sub(r"[-_. ]", "", folded).endswith(_SECRET_ENDINGS)
 
 
 def _model_blocked(parsed: dict, model: str) -> bool:

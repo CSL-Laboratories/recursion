@@ -1,12 +1,12 @@
 """A word-at-a-time (SWAR) scan for the bytes ``sanitize.OutputSanitizer`` must look at, and a streaming
 sanitizer that uses it to pass clean ASCII through without a per-character decision.
 
-``find_controls`` reads its input eight bytes at a time as one 64-bit little-endian word and builds exact
+``find_controls`` scans printable runs eight bytes at a time as a 64-bit little-endian word and builds exact
 per-byte masks with no carry between bytes:
 
 * high bit: ``word & 0x80..80``, every byte at or above 0x80;
 * C0: ``~(((word & 0x7f..7f) + 0x60..60) | word) & 0x80..80``, every byte below 0x20 (ESC, 0x1b, among them);
-* DEL: the zero-byte test on ``word ^ 0x7f..7f``, every byte equal to 0x7f.
+* DEL: adding one to the low seven bits sets bit 7 only for 0x7f on ASCII lanes.
 
 A word with no bit set in any mask is eight bytes of printable ASCII and is skipped whole. Otherwise the
 lowest set bit gives the first byte to look at, and that byte opens one span, ``(start, end, kind)``:
@@ -43,6 +43,7 @@ from recursion_core.tui.sanitize import _GROUND, OutputSanitizer, _char_marker
 
 _HIGH = 0x8080808080808080
 _LOW7 = 0x7F7F7F7F7F7F7F7F
+_ONES = 0x0101010101010101
 _TO_20 = 0x6060606060606060  # 0x80 - 0x20 in every byte: low seven bits + 0x60 reach bit 7 exactly at 0x20
 _ESC = 0x1B1B1B1B1B1B1B1B
 _WORD = struct.Struct("<Q")
@@ -130,25 +131,23 @@ def find_controls(view: bytes | bytearray | memoryview) -> list[tuple[int, int, 
         unpack = _WORD.unpack_from
         i = 0
         while i < n:
-            if i + 8 <= n:
+            if 0x20 <= mv[i] < 0x7F:
+                if i + 8 > n:
+                    i += 1
+                    continue
                 word = unpack(mv, i)[0]
                 high = word & _HIGH
-                below = ~(((word & _LOW7) + _TO_20) | word) & _HIGH
-                dels = ~((((word ^ _LOW7) & _LOW7) + _LOW7) | (word ^ _LOW7)) & _HIGH
-                mask = high | below | dels
+                low = word & _LOW7
+                # On ASCII lanes only DEL reaches bit 7 with +1, and only C0 misses it with +0x60.
+                controls = (~(low + _TO_20) | (low + _ONES)) & ~word & _HIGH
+                mask = high | controls
                 if not mask:
                     i += 8
                     continue
                 i += ((mask & -mask).bit_length() - 1) >> 3
-                low_byte = mv[i]
-                if 0x20 <= low_byte < 0x7F:
-                    # The masks are exact, so this byte is never printable; if a mask were wrong, no
-                    # span opens on a printable byte.
+                if 0x20 <= mv[i] < 0x7F:
                     i += 1
                     continue
-            elif 0x20 <= mv[i] < 0x7F:
-                i += 1
-                continue
             end, kind = _classify(mv, i, n)
             spans.append((i, end, kind))
             i = end

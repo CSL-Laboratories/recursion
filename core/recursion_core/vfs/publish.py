@@ -30,8 +30,9 @@ How files land:
   ``rollback_incomplete``. An incomplete rollback preserves staging and reports its recovery path.
 * Windows (``platform == "nt"``): a multi-file publish is refused (``windows_multi_file``) before anything
   is written, since NTFS offers no exchange and no directory handles to Python. A single file is checked,
-  staged beside its target and swapped with ``os.replace`` (``os.rename`` for an added file, which never
-  replaces on Windows).
+  staged beside its target and moved in with ``os.rename``, which never replaces on Windows. A modified file
+  keeps its read-only attribute. A parent directory the host spells otherwise is refused (``case_conflict``).
+  A failure undoes every step, new directories included, or names what is left (``rollback_incomplete``).
 
 After a publish the mount's base no longer matches the host: capture again for further work.
 """
@@ -48,8 +49,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from recursion_core.vfs import names
-from recursion_core.vfs.guard import PathGuard
-from recursion_core.vfs.capture import CaptureRefused, capture_tree, FILE_ATTRIBUTE_REPARSE_POINT, MAX_DIRS
+from recursion_core.vfs.guard import PathGuard, discard, identity, plain_path, same_file
+from recursion_core.vfs.capture import CaptureRefused, capture_tree, MAX_DIRS
 from recursion_core.vfs.overlay import Branch, Mount
 
 LINES_VERSION = "lazy_vfs.publish.v1"
@@ -621,11 +622,12 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
 
 # -- Windows: one file, by path ----------------------------------------------------------------------------------
 
-def _plain(info, path) -> bool:
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
-        return False
-    isjunction = getattr(os.path, "isjunction", None)
-    return not os.path.islink(path) and not (isjunction is not None and isjunction(path))
+def _check_spelling(parent, part) -> None:
+    """Refuse ``part`` when ``parent`` lists it in another case, or only under another (8.3) name."""
+    found = os.listdir(parent)
+    if part not in found and (os.path.lexists(os.path.join(parent, part))
+                              or part.lower() in {entry.lower() for entry in found}):
+        raise PublishRefused("case_conflict", "the host spells the directory %s otherwise" % part)
 
 
 def _publish_by_path(plan: PublishPlan, nonce: str) -> str:
@@ -640,37 +642,37 @@ def _publish_path_guarded(plan, nonce, guard):
     change, = plan.changes
     flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0)
     root_info = os.lstat(plan.root)
-    if not _plain(root_info, plan.root) or (root_info.st_dev, root_info.st_ino) != plan.mount.base.identity:
+    if not plain_path(root_info, plan.root) or (root_info.st_dev, root_info.st_ino) != plan.mount.base.identity:
         raise PublishRefused("host_changed", "the root is another directory than the one captured")
     parts = names.components(change.name)
     current = plan.root
     made = []
-    temp = None
-    displaced = None
+    temp = displaced = staged = mode = None  # what a rollback may touch: set only for what this publish made
     try:
         for part in parts[:-1]:
-            current = os.path.join(current, part)
+            parent, current = current, os.path.join(current, part)
             try:
                 info = os.lstat(current)
             except FileNotFoundError:
                 if change.action != "add":
                     raise PublishRefused("host_changed", "%s lost its directory" % change.name) from None
+                _check_spelling(parent, part)
                 os.mkdir(current, STAGE_DIR_MODE)
                 made.append(current)
-                guard.pin(current)
-                continue
-            if not _plain(info, current) or not stat.S_ISDIR(info.st_mode):
+                info = os.lstat(current)
+            if not plain_path(info, current) or not stat.S_ISDIR(info.st_mode):
                 raise PublishRefused("host_changed", "%s is not a plain directory" % current)
             guard.pin(current)
+            _check_spelling(parent, part)  # once pinned, its name cannot change
         target = os.path.join(current, parts[-1])
 
-        def check_file(path, expected_id=None):
+        def check_file(path, expected_id=None, sha=change.old_sha256):
             guard.verify()
             try:
                 info = os.lstat(path)
             except FileNotFoundError:
                 raise PublishRefused("host_changed", "%s is gone from the host" % change.name) from None
-            if not _plain(info, path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if not plain_path(info, path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PublishRefused("host_changed", "%s is no longer a plain file" % change.name)
             fd = os.open(path, os.O_RDONLY | flags)
             try:
@@ -680,7 +682,7 @@ def _publish_path_guarded(plan, nonce, guard):
                 same = ident == (info.st_dev, info.st_ino)
                 if expected_id is not None and ident != expected_id:
                     same = False
-                if not same or _sha_of_fd(fd) != change.old_sha256:
+                if not same or _sha_of_fd(fd) != sha:
                     raise PublishRefused("host_changed", "%s changed on the host during review" % change.name)
                 return ident
             finally:
@@ -701,18 +703,30 @@ def _publish_path_guarded(plan, nonce, guard):
                 os.link(src, dst)
                 os.unlink(src)
 
+        def displace():
+            nonlocal displaced, mode
+            displaced = backup  # before the move: an interrupt may follow it at once
+            try:
+                os.rename(target, backup)
+            except OSError:
+                displaced = None
+                raise
+            check_file(backup, expected_id)
+            mode = stat.S_IMODE(os.lstat(backup).st_mode)
+
+        backup = os.path.join(current, STAGE_PREFIX + nonce + ".bak")
         expected_id = check()
         if change.action == "delete":
-            backup = os.path.join(current, STAGE_PREFIX + nonce + ".bak")
-            os.rename(target, backup)
-            displaced = backup
-            check_file(backup, expected_id)
-            os.remove(backup)
-            displaced = None
+            displace()
+            same_file(backup, expected_id)
+            discard(backup)
             return "remove"
-        temp = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
+        staging = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
         try:
+            temp = staging
+            info = os.fstat(fd)
+            staged = info.st_dev, info.st_ino
             guard.verify_fd(fd)
             data = memoryview(plan.blobs[change.new_sha256].data)
             while data:
@@ -721,45 +735,65 @@ def _publish_path_guarded(plan, nonce, guard):
         finally:
             os.close(fd)
         expected_id = check()
-        if change.action == "add":
-            move_without_overwrite(temp, target)
-            temp = None
-            return "replace"
-        backup = os.path.join(current, STAGE_PREFIX + nonce + ".bak")
-        os.rename(target, backup)
-        displaced = backup
-        check_file(backup, expected_id)
+        if change.action == "modify":
+            displace()
+        same_file(temp, staged)
+        if displaced is not None:
+            os.chmod(temp, mode)
         move_without_overwrite(temp, target)
-        temp = None
-        os.remove(backup)
-        displaced = None
+        if displaced is not None:
+            same_file(backup, expected_id)
+            discard(backup)
         return "replace"
     except BaseException as exc:
-        restored_err = None
-        if displaced is not None:
-            try:
-                if os.name == "nt":
-                    os.rename(displaced, target)
-                else:
-                    os.link(displaced, target)
-                    os.unlink(displaced)
-                displaced = None
-            except OSError as err:
-                restored_err = err
-        if temp is not None:
-            try:
-                os.remove(temp)
-            except OSError:
-                pass
+        left, notes, bare, original = [], [], False, False
+        try:  # the state is read from the disk: an interrupt can fall between a step and its record
+            original = displaced is not None and identity(displaced) is not None
+            if displaced is not None and (original or identity(target) != expected_id):
+                same_file(displaced, expected_id)  # else nothing to put back: the new content stays where it is
+            if original and mode is not None and stat.S_IMODE(os.lstat(displaced).st_mode) != mode:
+                try:
+                    os.chmod(displaced, mode)
+                except OSError:
+                    bare = True
+            if staged is not None and identity(target) == staged:
+                check_file(target, staged, change.new_sha256)
+                move_without_overwrite(target, temp)
+                try:  # another writer's edit may have landed between that check and the move
+                    check_file(temp, staged, change.new_sha256)
+                except (OSError, PublishRefused):
+                    move_without_overwrite(temp, target)
+                    raise
+            if original:
+                same_file(displaced, expected_id)
+                move_without_overwrite(displaced, target)
+                same_file(target, expected_id)
+            displaced = None  # the original is back, or never left
+            if temp is not None and os.path.lexists(temp):
+                same_file(temp, staged)
+                discard(temp)
+        except (OSError, PublishRefused) as why:  # the staged file is kept too while the original is not back
+            left += [path for path in (displaced, temp) if path is not None and os.path.lexists(path)] or [target]
+            if displaced is not None and not os.path.lexists(displaced):
+                notes.append("original=discarded")
+            if getattr(why, "errno", None) == errno.ESTALE:
+                notes.append("replaced=" + str(why.filename))
+        if bare:
+            notes.append("attributes=" + (displaced if displaced and os.path.lexists(displaced) else target))
         for path in reversed(made):
             try:
+                guard.unpin(path)  # Windows removes no directory that is held open
                 os.rmdir(path)
             except OSError:
-                pass
+                left.append(path)
+        left = [path for path in left if os.path.lexists(path)]
+        detail = "; ".join((["recovery=" + ", ".join(left)] if left else []) + notes)
         if not isinstance(exc, Exception):
+            if detail:
+                exc.add_note("rollback_incomplete: " + detail)
             raise
-        if restored_err is not None:
-            raise PublishRefused("rollback_incomplete", "recovery=" + displaced) from None
+        if detail:
+            raise PublishRefused("rollback_incomplete", detail) from None
         if isinstance(exc, PublishRefused):
             raise
         raise PublishRefused("rolled_back", type(exc).__name__) from None

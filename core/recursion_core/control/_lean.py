@@ -4,11 +4,11 @@
 socket call itself and returns the exit status; for every other argv it returns None and the entry runs
 ``cli.run`` as before, so nothing else changes:
 
-* ``status RUN_ID`` and ``stop RUN_ID`` (``RUN_ID`` not empty and not starting with ``-``, which argparse would
-  read as an option) send what ``cli.main`` sends through ``SocketAPI``: ``run.status`` or ``run.stop`` with
-  ``{"run_id": RUN_ID}``. The answer is printed as ``cli.main`` prints it (``json.dumps(result,
-  sort_keys=True)``) and mapped to the same exit codes: 0 ok/started/stopped, 3 pending, 4 run_unknown,
-  1 anything else.
+* ``status RUN_ID`` and ``stop RUN_ID`` (``RUN_ID`` not blank, which ``cli.run`` refuses, and not starting with
+  ``-``, which argparse would read as an option) send what ``cli.main`` sends through ``SocketAPI``:
+  ``run.status`` or ``run.stop`` with ``{"run_id": RUN_ID}``. The answer is printed as ``cli.main`` prints it
+  (``json.dumps(result, sort_keys=True)``) and mapped to the same exit codes: 0 ok/started/stopped, 3 pending,
+  4 run_unknown, 1 anything else, 130 interrupted (Ctrl-C; nothing is printed).
 * ``ping`` (no other word) sends the transport's liveness op ``{"op": "ping"}`` and prints
   ``{"code": "ok", "op": "pong"}`` with exit 0 when the daemon answers ``pong``. ``cli.run`` has no ``ping``
   command: this verb is new, and it is the only argv whose answer differs from before.
@@ -38,7 +38,9 @@ from recursion_core.control_transport import framing
 LEAN_VERBS = ("status", "ping", "stop")
 UNAVAILABLE = "control_api_unavailable"
 DEFAULT_TIMEOUT_S = 60.0  # client.DEFAULT_TIMEOUT_S: a Stop waits for its confirmation
+TIMEOUT_MAX_S = 2_000_000.0  # client.TIMEOUT_MAX_S
 EXIT_OK, EXIT_ERROR, EXIT_PENDING, EXIT_UNKNOWN = 0, 1, 3, 4
+EXIT_INTERRUPTED = 130
 EXIT = {"ok": EXIT_OK, "started": EXIT_OK, "stopped": EXIT_OK, "pending": EXIT_PENDING, "run_unknown": EXIT_UNKNOWN}
 
 SOCKET_DIR = "recursion"
@@ -138,7 +140,7 @@ def shape(argv):
 
 
 def _plain(word):
-    return isinstance(word, str) and word != "" and not word.startswith("-")
+    return isinstance(word, str) and word.strip() != "" and not word.startswith("-")
 
 
 def try_run(argv, *, host=None, out=None, timeout_s=DEFAULT_TIMEOUT_S):
@@ -149,14 +151,23 @@ def try_run(argv, *, host=None, out=None, timeout_s=DEFAULT_TIMEOUT_S):
     method, params = found
     try:
         result = call(method, params, host=host or Host(), timeout_s=timeout_s)
+        try:
+            text = framing.json.dumps(result, sort_keys=True)
+        except RecursionError:  # free-threaded 3.14 reads a reply nested deeper than it can write
+            result = {"code": UNAVAILABLE, "delivered": True, "detail": "daemon:invalid_reply"}
+            text = framing.json.dumps(result, sort_keys=True)
+        print(text, file=out or sys.stdout)
+        return EXIT.get(result.get("code"), EXIT_ERROR)
     except _NotLean:
         return None
-    print(framing.json.dumps(result, sort_keys=True), file=out or sys.stdout)
-    return EXIT.get(result.get("code"), EXIT_ERROR)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
 
 
 def call(method, params, *, host, timeout_s=DEFAULT_TIMEOUT_S):
     """One request: what ``SocketAPI(...).call(method, params)`` answers, or the ping's answer."""
+    if (type(timeout_s) is not int and type(timeout_s) is not float) or not 0 < timeout_s <= TIMEOUT_MAX_S:
+        raise ValueError("timeout_s must be a positive number of seconds")
     try:
         path = socket_path(host)
     except _Unavailable as refused:
@@ -261,10 +272,13 @@ def _exchange(path, frame, host, timeout_s):
             sock.settimeout(timeout_s)
             try:
                 sock.sendall(frame)
-            except OSError:
-                pending = _pending_refusal(sock)
-                if pending is not None:
-                    raise pending from None
+            except OSError as err:
+                # Not after a timeout: part of the request may have left, and the deadline has passed.
+                now = framing.time.monotonic()
+                if not isinstance(err, TimeoutError) and now < deadline:
+                    pending = _pending_refusal(sock, min(deadline, now + 0.5))
+                    if pending is not None:
+                        raise pending from None
                 raise
             reply = framing.read_frame(sock, deadline=deadline)
             if reply is None:
@@ -302,9 +316,9 @@ def _transport_refusal(reply):
     return None
 
 
-def _pending_refusal(sock):
+def _pending_refusal(sock, deadline):
     try:
-        reply = framing.read_frame(sock, deadline=framing.time.monotonic() + 0.5)
+        reply = framing.read_frame(sock, deadline=deadline)
     except (OSError, framing.FrameError):
         return None
     return _transport_refusal(reply) if reply is not None else None

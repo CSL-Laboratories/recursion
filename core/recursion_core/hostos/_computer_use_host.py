@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import math
 import os
 import stat
 import struct
@@ -35,6 +36,7 @@ __all__ = [
     "TRUSTED_POSIX_BIN_DIRS",
     "XDOTOOL_KEYSYMS",
     "HostDesktopBackend",
+    "checked_input_arguments",
 ]
 
 TRUSTED_POSIX_BIN_DIRS: tuple[str, ...] = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
@@ -109,6 +111,42 @@ _XDOTOOL_KEYSYMS: dict[str, str] = {
 XDOTOOL_KEYSYMS = _XDOTOOL_KEYSYMS
 
 
+def checked_input_arguments(action: str, arguments: Mapping[str, Any], width: int, height: int) -> dict[str, Any]:
+    """A detached copy of one input action's arguments, held to the driver's own allowlists and bounds.
+
+    The last gate before an OS event. The driver normalizes what a client sends, but an escrow actuator hands its
+    caller's arguments straight to ``execute``, so a control character, a letter named as a modifier, or a huge click
+    count must be refused here too. The copy is what is checked and what is sent, whatever the caller does meanwhile.
+    """
+    from recursion_core.hostos.computer_use import (
+        MAX_SCREEN_DIM, MUTATING_ACTIONS, ComputerUseError, normalize_action_arguments,
+    )
+
+    if type(action) is not str or action not in MUTATING_ACTIONS:
+        raise ComputerUseError("request_invalid", "unknown_action", "not an input action")
+    try:
+        raw = dict(arguments) if isinstance(arguments, Mapping) else None
+    except Exception:  # noqa: BLE001 - a foreign mapping may raise anything
+        raw = None
+    if raw is None:
+        raise ComputerUseError("request_invalid", "invalid_argument", "arguments must be an object")
+    pairs = [("x", "y")] if action in ("move", "click", "drag") or (action == "scroll" and ("x" in raw or "y" in raw)) else []
+    if action == "drag":
+        pairs.append(("to_x", "to_y"))
+    for kx, ky in pairs:
+        xv, yv = raw.get(kx), raw.get(ky)
+        if type(xv) is not int or type(yv) is not int or not (0 <= xv < width and 0 <= yv < height):
+            raise ComputerUseError(
+                "request_invalid",
+                "coordinate_out_of_bounds",
+                f"{action} coordinates ({kx}, {ky}) outside active screen {width}x{height}",
+            )
+    try:
+        return normalize_action_arguments(action, raw, max_width=MAX_SCREEN_DIM, max_height=MAX_SCREEN_DIM)
+    except (TypeError, ValueError):  # a name that is no text, or a refused value too long to print (10**5000)
+        raise ComputerUseError("request_invalid", "invalid_argument", f"invalid {action} argument") from None
+
+
 class HostDesktopBackend:
     """Default-deny cross-OS native desktop probe, capture, and input adapter."""
 
@@ -125,14 +163,21 @@ class HostDesktopBackend:
         platform: str | None = None,
         native_api: object | None = None,
     ) -> None:
-        from recursion_core.hostos.computer_use import MAX_SCREEN_DIM
+        from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError, _clamp_limit
 
+        # Default-deny holds only for exact settings: bool("false") is True, and tuple("/opt/bin") trusts "/".
+        if native_desktop is not None and type(native_desktop) is not bool:
+            raise ComputerUseError("request_invalid", "invalid_argument", "native_desktop must be a bool or None")
+        if type(timeout_s) is not int and not (type(timeout_s) is float and math.isfinite(timeout_s)):
+            raise ComputerUseError("request_invalid", "invalid_argument", "timeout_s must be a finite number")
+        if trusted_bin_dirs is not None and type(trusted_bin_dirs) is not tuple and type(trusted_bin_dirs) is not list:
+            raise ComputerUseError("request_invalid", "invalid_argument", "trusted_bin_dirs must be a tuple of folders")
         self._bounds_explicit = (width is not None or height is not None)
         self._bounds_synced = False
         self._bounds_gen = 0
-        self._width = min(max(1, int(1920 if width is None else width)), MAX_SCREEN_DIM)
-        self._height = min(max(1, int(1080 if height is None else height)), MAX_SCREEN_DIM)
-        self._timeout_s = max(0.2, min(float(timeout_s), 30.0))
+        self._width = _clamp_limit(1920 if width is None else width, "width", MAX_SCREEN_DIM)
+        self._height = _clamp_limit(1080 if height is None else height, "height", MAX_SCREEN_DIM)
+        self._timeout_s = float(max(0.2, min(timeout_s, 30.0)))
         self._trusted_bin_dirs = TRUSTED_POSIX_BIN_DIRS if trusted_bin_dirs is None else tuple(trusted_bin_dirs)
         self._native_desktop = native_desktop
         self._platform_override = platform
@@ -164,7 +209,7 @@ class HostDesktopBackend:
 
     def _native_desktop_enabled(self) -> bool:
         if self._native_desktop is not None:
-            return bool(self._native_desktop)
+            return self._native_desktop
         if self._native_api is not None:
             return True
         return self._effective_platform().startswith("linux")
@@ -323,8 +368,9 @@ class HostDesktopBackend:
     def check_available(self, action: str) -> None:
         from recursion_core.hostos.computer_use import ALL_ACTIONS, MUTATING_ACTIONS, ComputerUseError
 
-        if action not in ALL_ACTIONS:
-            raise ComputerUseError("request_invalid", "unknown_action", str(action))
+        if type(action) is not str or action not in ALL_ACTIONS:
+            shown = action[:64] if type(action) is str else type(action).__name__
+            raise ComputerUseError("request_invalid", "unknown_action", f"unsupported action {shown!r}")
         plat = self._effective_platform()
         if not self._native_desktop_enabled():
             raise ComputerUseError(
@@ -398,7 +444,7 @@ class HostDesktopBackend:
                     argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     bufsize=0,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:  # ValueError: an argument with a NUL or a lone surrogate
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
             timer = threading.Timer(self._timeout_s, _on_timeout)
             timer.daemon = True
@@ -551,25 +597,6 @@ class HostDesktopBackend:
             "data_base64": base64.b64encode(raw).decode("ascii"),
         }
 
-    def _check_input_coords(self, action: str, arguments: Mapping[str, Any], width: int, height: int) -> None:
-        from recursion_core.hostos.computer_use import ComputerUseError
-
-        pairs: list[tuple[str, str]] = []
-        if action in ("move", "click"):
-            pairs.append(("x", "y"))
-        elif action == "drag":
-            pairs.extend((("x", "y"), ("to_x", "to_y")))
-        elif action == "scroll" and ("x" in arguments or "y" in arguments):
-            pairs.append(("x", "y"))
-        for kx, ky in pairs:
-            xv, yv = arguments.get(kx), arguments.get(ky)
-            if type(xv) is not int or type(yv) is not int or not (0 <= xv < width and 0 <= yv < height):
-                raise ComputerUseError(
-                    "request_invalid",
-                    "coordinate_out_of_bounds",
-                    f"{action} coordinates ({xv!r}, {yv!r}) outside active screen {width}x{height}",
-                )
-
     def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from recursion_core.hostos.computer_use import ComputerUseError
 
@@ -584,7 +611,7 @@ class HostDesktopBackend:
                 from recursion_core.hostos import _desktop_native
 
                 scr_w, scr_h = self.query_screen_size()
-                self._check_input_coords(action, arguments, scr_w, scr_h)
+                arguments = checked_input_arguments(action, arguments, scr_w, scr_h)
                 return _desktop_native.darwin_execute_input(
                     action,
                     arguments,
@@ -596,6 +623,6 @@ class HostDesktopBackend:
             if xdotool is None:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {plat}")
             scr_w, scr_h = self.screen_bounds()
-            self._check_input_coords(action, arguments, scr_w, scr_h)
+            arguments = checked_input_arguments(action, arguments, scr_w, scr_h)
             self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
             return {"executed": True, "action": action}

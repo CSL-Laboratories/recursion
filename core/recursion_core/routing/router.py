@@ -42,6 +42,11 @@ class _Refuse(Exception):
         self.code, self.reason = code, reason
 
 
+def _plain(value: object) -> object:
+    """A string as an exact ``str``, whose equality and hash are its text's; anything else as it is."""
+    return str.__str__(value) if isinstance(value, str) else value
+
+
 def _entry_ok(engine: object, entry: object) -> bool:
     if not isinstance(engine, str) or engine not in ENGINES or not isinstance(entry, Mapping):
         return False
@@ -74,8 +79,12 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
     out: dict[str, dict] = {}
     for eng, row in rows.items():
         try:
-            entry = {"routable": row.get("routable"), "reason": row.get("reason")} if isinstance(row, Mapping) else None
+            entry = ({"routable": row.get("routable"), "reason": _plain(row.get("reason"))}
+                     if isinstance(row, Mapping) else None)
         except (KeyError, RuntimeError):
+            return None, "detection_malformed"
+        eng = _plain(eng)
+        if eng in out:  # two keys with one text: neither row can be trusted
             return None, "detection_malformed"
         if not _entry_ok(eng, entry):
             return None, "detection_malformed"
@@ -109,7 +118,9 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
     except (KeyError, RuntimeError):
         raise _Refuse("bad_task", "task changed") from None
     if isinstance(tags, list):
-        tags = tags.copy()
+        tags = [_plain(tag) for tag in tags.copy()]
+    if isinstance(kind, str) and kind:
+        kind = _plain(kind)
     if kind is not None and not (isinstance(kind, str) and kind):
         raise _Refuse("bad_task", "task_kind")
     if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) and t for t in tags)):
@@ -128,7 +139,7 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
         hand = dict(hand)
     except (KeyError, RuntimeError):
         raise _Refuse("bad_hand_pick", "hand_pick changed") from None
-    engine, model = hand.get("engine"), hand.get("model")
+    engine, model = _plain(hand.get("engine")), _plain(hand.get("model"))
     if set(hand) - {"engine", "model"} or not isinstance(engine, str) or engine not in ENGINES:
         raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
     if model is not None and not _model_ok(model):

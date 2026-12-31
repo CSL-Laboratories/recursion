@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sqlite3
 import stat
@@ -212,6 +213,7 @@ def _create_store_without_dirfd(
     stores._check_entry(store_dir, "revocation_store", folder=True, required=True)
     refuse_sqlite_wal_bug()
     tmp = os.path.join(store_dir, f".{REVOCATION_FILE}.{os.urandom(8).hex()}.tmp")
+    linked = False
     try:
         manifest_create_revocation_store(tmp)
         for check in range(2):
@@ -230,12 +232,19 @@ def _create_store_without_dirfd(
                 os.link(tmp, rev_path)
         except FileExistsError:
             raise SecurityRefused("revocation_store_exists", REVOCATION_FILE) from None
+        linked = True
     finally:
+        # Each name is tried, and one that stays never replaces the refusal already on its way out.
+        kept = None
         for leftover in (tmp, *(tmp + suffix for suffix in _SIDE_FILES)):
             try:
                 os.unlink(leftover)
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                kept = exc if kept is None else kept
+        if linked and kept is not None:
+            raise kept
 
 
 def _open_store_win32(state_abs: Path, cfg_abs: Path, store_dir: Path, rev_path: Path) -> str:
@@ -310,7 +319,7 @@ class CrossOSPluginLoaderHost:
         self.core = None
         self._call_lock = threading.Lock()
         self._close_lock = threading.Lock()
-        self.records: tuple[dict[str, Any], ...] = tuple(dict(r) for r in records)
+        self.records: tuple[dict[str, Any], ...] = tuple(copy.deepcopy(dict(r)) for r in records)
         self.registries: tuple[Any, ...] = ()
         self.verification = verification
         self._trust = trust
@@ -338,7 +347,7 @@ class CrossOSPluginLoaderHost:
 
     def inventory(self) -> dict[str, Any]:
         plugins = []
-        for item in (dict(r) for r in self.records):
+        for item in copy.deepcopy(self.records):  # the caller's to change, findings included
             if item["state"] == "loaded" and self.loader is not None:
                 item["permissions"] = list(self.loader.permissions(item["plugin_id"]))
             plugins.append(item)
@@ -348,7 +357,7 @@ class CrossOSPluginLoaderHost:
                 "containment": "none: plugins run in the daemon process and uid"}
 
     def status(self, plugin_id: Any) -> dict[str, Any]:
-        if not isinstance(plugin_id, str) or not plugin_id:
+        if type(plugin_id) is not str or not plugin_id:  # a subclass brings its own ==
             return {"code": "request_invalid", "detail": "plugin_id"}
         rows = [item for item in self.inventory()["plugins"] if item.get("plugin_id") == plugin_id]
         if not rows:

@@ -44,6 +44,8 @@ STOP = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, 
 START = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
 
 STOP_TOOL = "recursion_run_stop"
+UNAVAILABLE = "control_api_unavailable"
+NAME_SHOWN_MAX = 128  # characters of an unknown tool's name that its refusal repeats
 
 # The ONE place that says which answer codes are not errors (``isError`` false), per control method. A Stop
 # that answers ``pending`` (a member still lives) or ``ended`` (the run had ended already), and an interrupt that
@@ -102,11 +104,17 @@ def descriptors() -> list[dict]:
 
 def call_tool(api: ControlAPI, name: str, arguments: dict | None) -> dict:
     """``tools/call``: forward to the control API and return its answer verbatim as structured content. ``isError``
-    is ``is_error(method, answer)``: a Stop answering ``pending`` or ``ended`` is not an error."""
+    is ``is_error(method, answer)``: a Stop answering ``pending`` or ``ended`` is not an error.
 
-    tool = next((t for t in TOOLS if t["name"] == name), None)
+    ``name`` is exactly a ``str``: a subclass's own equality could pick a tool its text does not name. An answer
+    that is no object, or that JSON cannot encode, reads ``control_api_unavailable`` with ``delivered: "unknown"``:
+    the call was made, and what it did is not known. A non-finite number goes through as it came: the server's
+    strict writer refuses that whole reply (``mcp/server.py``, "the answer is not JSON")."""
+
+    tool = next((t for t in TOOLS if t["name"] == name), None) if type(name) is str else None
     if tool is None:
-        return {"content": [{"type": "text", "text": json.dumps({"code": "method_unknown", "detail": name})}],
+        detail = name[:NAME_SHOWN_MAX] if type(name) is str else "tool_name_invalid"
+        return {"content": [{"type": "text", "text": json.dumps({"code": "method_unknown", "detail": detail})}],
                 "isError": True}
     try:  # the advertised inputSchema is enforced here, before the API is called at all
         arguments = control_params(tool["method"], arguments)
@@ -114,5 +122,12 @@ def call_tool(api: ControlAPI, name: str, arguments: dict | None) -> dict:
         result = {"code": REQUEST_INVALID, "detail": str(err)}
     else:
         result = api.call(tool["method"], arguments)
-    return {"content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+    if not isinstance(result, dict):
+        result = {"code": UNAVAILABLE, "delivered": "unknown", "detail": "answer_not_object"}
+    try:
+        text = json.dumps(result, sort_keys=True)
+    except (TypeError, ValueError, RecursionError):
+        result = {"code": UNAVAILABLE, "delivered": "unknown", "detail": "answer_not_serializable"}
+        text = json.dumps(result, sort_keys=True)
+    return {"content": [{"type": "text", "text": text}],
             "structuredContent": result, "isError": is_error(tool["method"], result)}

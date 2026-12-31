@@ -59,6 +59,7 @@ import contextvars
 import datetime as dt
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -107,6 +108,11 @@ _SQLITE_FIRST_WAL = (3, 7, 0)
 _WSL_AUTOMOUNT = "/mnt/"
 _GROUND_STEP = ("set XDG_STATE_HOME to a folder on a local Linux file system such as ext4 and run recursiond "
                 "install (or upgrade)")
+# Terminal text to drop: CSI, OSC/DCS/SOS/PM/APC up to its BEL or ST (ECMA-48 allows 0x08-0x0d inside one), other
+# ESC sequences, and each C0/C1 control that is not a line break or tab (``_one_line`` makes those a space).
+_TERMINAL = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+                       r"|(?:\x1b[]PX^_]|[\x90\x98\x9d-\x9f])[^\x00-\x07\x0e-\x1f\x7f-\x9f]*(?:\x07|\x1b\\|\x9c)"
+                       r"|\x1b[ -/]*[0-~]|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f]")
 _UNIT_NAME = "recursion-daemon.service"
 _STORE_DIR = "plugin-security"
 _LEDGER_FILE = "ledger.sqlite3"
@@ -264,27 +270,22 @@ def text(report: dict) -> str:
             continue
         subject = check.get("subject")
         name = check.get("id", "")
-        if isinstance(subject, str) and subject:
-            name = f"{name} ({subject})"
-        lines.append(f"{name}: {check.get('state')}  {check.get('detail')}")
+        if isinstance(subject, str) and (shown := _one_line(subject, None)).strip():
+            name = f"{name} ({shown})"
+        # The report keeps a probe's own text as it is; what is printed adds no line and no control sequence.
+        lines.append(f"{name}: {check.get('state')}  {_one_line(str(check.get('detail')), None)}")
         step = check.get("fix")
-        if isinstance(step, str) and step:
-            lines.append(f"  next: {step}")
-    if not lines:
-        return ""
-    return "\n".join(lines) + "\n"
+        if isinstance(step, str) and (shown := _one_line(step, None)).strip():
+            lines.append(f"  next: {shown}")
+    return "".join(f"{line}\n" for line in lines)
 
 
 def _invoke(check_id: str, probes) -> list:
     try:
-        if probes is None:
-            raw = _LIVE[check_id]()
-        else:
-            raw = probes[check_id]()
+        raw = (_LIVE if probes is None else probes)[check_id]()
     except Exception as exc:
-        return [_row(check_id, "unknown", f"{type(exc).__name__}: {exc}", None, None)]
-    rows = raw if type(raw) is list else [raw]
-    return [_coerce(check_id, item) for item in rows]
+        return [_row(check_id, "unknown", _one_line(f"{type(exc).__name__}: {exc}", None), None, None)]
+    return [_coerce(check_id, item) for item in (raw if type(raw) is list else [raw])]
 
 
 def _coerce(check_id: str, item) -> dict:
@@ -294,8 +295,6 @@ def _coerce(check_id: str, item) -> dict:
     detail = item.get("detail")
     subject = item.get("subject", None)
     step = item.get("fix", None)
-    if state not in _STATES:
-        state = "unknown"
     if type(detail) is not str:
         state = "unknown"
         detail = "the probe returned no detail"
@@ -324,8 +323,9 @@ def _now() -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{millis:03d}Z"
 
 
-def _one_line(text: str, limit: int = 200) -> str:
-    return " ".join(text.split())[:limit]
+def _one_line(text: str, limit: int | None = 200) -> str:
+    # Printable spaces stay as they are: ``/srv/a  b`` and ``/srv/a b`` are two paths.
+    return " ".join(filter(None, re.split(r"[\t-\r\x1c-\x1f\x85\u2028\u2029]+", _TERMINAL.sub("", text))))[:limit]
 
 
 def _probe_linux():
@@ -380,7 +380,7 @@ def _probe_user_manager():
         return _body("unknown", "systemctl --user is-system-running timed out")
     except OSError as exc:
         return _body("unknown", f"{type(exc).__name__}: {exc}")
-    lines = (done.stdout or "").strip().splitlines()
+    lines = _TERMINAL.sub("", done.stdout or "").strip().splitlines()
     word = lines[0].strip() if lines else ""
     if word == "running":
         return _body("ok", "systemd user manager is running")
@@ -391,7 +391,7 @@ def _probe_user_manager():
                      "start a user session; `loginctl enable-linger` keeps the user manager")
     if word in ("initializing", "starting"):
         return _body("unknown", f"systemd user manager is {word}")
-    err = (done.stderr or "").strip().splitlines()
+    err = _TERMINAL.sub("", done.stderr or "").strip().splitlines()
     shown = word or (err[0] if err else "no answer")
     return _body("unknown", f"systemd user manager: {_one_line(shown)}")
 
@@ -1178,8 +1178,8 @@ def _version(engine: str, binary: str):
         shutil.rmtree(scratch, ignore_errors=True)
     if done.returncode != 0:
         return _body("unknown", f"{binary} --version exited {done.returncode}", _ENGINE_NEXT, engine)
-    lines = (done.stdout or done.stderr or "").strip().splitlines()
-    shown = _one_line(lines[0]) if lines else "no version text"
+    lines = _TERMINAL.sub("", done.stdout or done.stderr or "").strip().splitlines()
+    shown = _one_line(lines[0].rstrip()) if lines else "no version text"
     return _body("ok", shown or "no version text", None, engine)
 
 

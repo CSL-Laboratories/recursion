@@ -25,6 +25,7 @@ delivered, and invite a duplicate.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, BinaryIO
 
@@ -107,18 +108,64 @@ def _hides_a_lone_surrogate(body: bytes) -> bool:
     return False
 
 
+def _any_int(text: str) -> int | float:
+    """An int of any length: one past the interpreter's digit limit is JSON all the same, and is read as
+    infinity, which no frame can carry back (``copyable_id``)."""
+    try:
+        return int(text)
+    except ValueError:
+        return math.inf
+
+
+class _Repeated(dict):
+    """An object of a refused body that names one of its keys more than once."""
+
+
+def _marked_pairs(pairs: list[tuple[str, Any]]) -> dict:
+    """The object ``pairs`` make, as a ``_Repeated`` when a key stands in it twice."""
+    made = dict(pairs)
+    return made if len(made) == len(pairs) else _Repeated(made)
+
+
+def _holds_a_repeated_key(value: Any) -> bool:
+    """True when an object anywhere in ``value`` names a key twice. An object a later duplicate overwrote is
+    not looked at: the object that held it is itself a ``_Repeated``."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _Repeated):
+            return True
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def _refused(body: bytes, exc: Exception) -> RefusedFrame:
     """The refused frame's id, read with a plain parse only to find it, or ``exc`` when the body is not one
-    JSON object at all (no sound boundary: the caller ends the session)."""
+    JSON object at all (no sound boundary: the caller ends the session).
+
+    An ``id`` or ``op`` written twice is not kept, nor an ``id`` with a key written twice anywhere inside it:
+    the answer would name a request, or take a relay op, that only one of two readers of the frame sees. A key
+    written twice elsewhere in the frame leaves the ``id`` as it is."""
+    names: list[str] = []
+
+    def pairs_of(pairs: list[tuple[str, Any]]) -> dict:
+        names[:] = [name for name, _ in pairs]  # the outermost object is read last, so its names stay
+        return _marked_pairs(pairs)
+
     try:
-        message = json.loads(body.decode("utf-8"))
+        message = json.loads(body.decode("utf-8"), object_pairs_hook=pairs_of, parse_int=_any_int)
     except (RecursionError, UnicodeDecodeError, ValueError):
         raise exc from None
     if not isinstance(message, dict):
         raise exc from None
-    kept = {"id": message["id"]} if "id" in message else {}
+    kept = {}
+    if names.count("id") == 1 and not _holds_a_repeated_key(message["id"]):
+        kept["id"] = message["id"]
     op = message.get("op")
-    if type(op) is str and op.startswith(RELAY_OP_PREFIX):
+    if names.count("op") == 1 and type(op) is str and op.startswith(RELAY_OP_PREFIX):
         kept["op"] = op  # answered by the relay as before: a relay op never reaches the daemon
     return RefusedFrame("frame_not_json", kept)
 
@@ -127,12 +174,15 @@ def read_exact(stream: BinaryIO, n: int) -> bytes | None:
     """Read exactly ``n`` bytes from a blocking byte stream; ``None`` on end of stream before the first.
 
     A pipe may hand back fewer bytes than asked for; this keeps reading. End of stream inside the
-    ``n`` bytes is ``FrameError("frame_truncated")``.
+    ``n`` bytes is ``FrameError("frame_truncated")``. ``None`` from the stream is no end of it: a pipe left
+    non-blocking (sshd's own can be) has no bytes yet. It is ``BlockingIOError``, never a clean end.
     """
     chunks: list[bytes] = []
     got = 0
     while got < n:
         chunk = stream.read(n - got)
+        if chunk is None:
+            raise BlockingIOError("the stream is not a blocking one")
         if not chunk:
             if got == 0:
                 return None
@@ -140,6 +190,13 @@ def read_exact(stream: BinaryIO, n: int) -> bytes | None:
         chunks.append(chunk)
         got += len(chunk)
     return b"".join(chunks)
+
+
+def _byte_limit(max_bytes: object) -> int:
+    """``max_bytes``, exactly a positive ``int``: no length is over NaN, so a frame of any size would pass it."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive whole number")
+    return max_bytes
 
 
 def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Message | None:
@@ -150,7 +207,8 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
     not JSON or not one object (``frame_not_json``, ``frame_not_object``), and a truncated one.
 
     A whole body that is one JSON object but holds a value the control socket refuses on read (NaN,
-    Infinity, a number too large for a float, a lone surrogate written as an escape) leaves the boundary
+    Infinity, a number too large for a float, an int past the interpreter's digit limit, a repeated key, a
+    lone surrogate written as an escape) leaves the boundary
     sound. It is returned as a ``RefusedFrame`` that keeps only the frame's id (and an op of the relay's
     own, which the relay answers itself and never forwards), so that the relay refuses
     that one frame (``bad_frame``, not delivered, its id kept when it can be framed again), sends nothing,
@@ -159,6 +217,7 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
     frame made from a body the socket refuses. A lone-surrogate escape under an overwritten key is
     refused the same way, although the socket's own reader keeps only the later value.
     """
+    _byte_limit(max_bytes)
     header = read_exact(stream, HEADER.size)
     if header is None:
         return None
@@ -181,7 +240,7 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
 
 def write_message(stream: BinaryIO, message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> None:
     """Write one frame and flush. Encoding fails before a byte is written (``FrameError``)."""
-    data = memoryview(encode_frame(message, max_bytes=max_bytes))
+    data = memoryview(encode_frame(message, max_bytes=_byte_limit(max_bytes)))
     while data:
         written = stream.write(data)
         if written is None or written <= 0:
@@ -304,7 +363,7 @@ def relay_error_of(reply: Message) -> dict[str, Any] | None:
 
 def _is_delivered_value(value: object) -> bool:
     # bool is a subclass of int: compare by identity, so that 0 and 1 are not read as False and True.
-    return value is False or value is True or value == "unknown"
+    return value is False or value is True or (type(value) is str and value == "unknown")
 
 
 def daemon_reply(reply: Message) -> Message:

@@ -34,7 +34,8 @@ Paths. A root is absolute: POSIX (``/srv/data``) or a Windows drive (``C:\\data`
 letter is upper-cased and Windows separators become ``/``; empty and ``.`` components are dropped. Refused:
 relative and drive-relative paths, UNC and device paths (``\\\\server\\share``, ``//server``, ``\\\\?\\``,
 ``\\\\.\\``), any ``..`` component, a colon after the drive (an alternate data stream), a backslash in a POSIX
-path, a component ending in a dot or a space, a Windows device name in any case and with any extension,
+path, a component ending in a dot or a space, a Windows device name in any case and with any extension (spaces
+before the extension included: Windows reads ``nul .txt`` as ``nul``),
 an 8.3 short name (``PROGRA~1``), and any character outside a small ASCII set. Coverage compares text
 exactly, case included: on a case-insensitive volume that can only report EXPANDED where the authority
 did not grow, never NARROWED or UNCHANGED where it did. Two roots of one record that differ only by case
@@ -144,8 +145,8 @@ def _path(text: str, where: str) -> str:
             raise _refuse(INVALID_RULE, where, "a component outside the allowed characters")
         if part[-1] in ". " or part[0] == " ":
             raise _refuse(INVALID_RULE, where, "a component that starts with a space or ends in a dot or a space")
-        lowered = part.lower()
-        if _WINDOWS_DEVICE.fullmatch(lowered) or _MORE_DEVICES.fullmatch(lowered):
+        stem = part.lower().partition(".")[0].rstrip(" ")  # Windows drops both before it looks for a device
+        if _WINDOWS_DEVICE.fullmatch(stem) or _MORE_DEVICES.fullmatch(stem):
             raise _refuse(INVALID_RULE, where, "a Windows device name")
         if _SHORT_NAME.search(part):
             raise _refuse(INVALID_RULE, where, "an 8.3 short name")
@@ -155,7 +156,7 @@ def _path(text: str, where: str) -> str:
 def _filesystem(item: object, where: str) -> tuple[str, str]:
     if type(item) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "a filesystem rule is an object")
-    _keys(item, _FS_KEYS, where)
+    item = _keys(item, _FS_KEYS, where)
     root, mode = item["root"], item["mode"]
     if type(root) is not str or type(mode) is not str:
         raise _refuse(MALFORMED_RECORD, where, "root and mode are text")
@@ -303,7 +304,10 @@ def _sort_key(axis: str, rule):
 # A whole record.
 
 
-def _keys(value: dict, allowed: frozenset, where: str) -> None:
+def _keys(value: dict, allowed: frozenset, where: str) -> dict:
+    """A private copy of ``value``, holding exactly the ``allowed`` keys. Only the copy is read afterwards: another
+    thread can change the caller's, and what is compared and hashed must be what was checked."""
+    value = value.copy()
     for key in value:
         if type(key) is not str:
             raise _refuse(MALFORMED_RECORD, where, "a key is text")
@@ -312,13 +316,15 @@ def _keys(value: dict, allowed: frozenset, where: str) -> None:
         raise _refuse(UNKNOWN_CAPABILITY, where, f"{len(unknown)} unknown key(s)")
     if len(value) != len(allowed):
         raise _refuse(MALFORMED_RECORD, where, "a required key is missing")
+    return value
 
 
 def _axis(axis: str, items: object, where: str) -> tuple:
-    if type(items) is not list or len(items) > _MAX_RULES:
+    items = items[:_MAX_RULES + 1] if type(items) is list else None  # one read: the caller's list can still grow
+    if items is None or len(items) > _MAX_RULES:
         raise _refuse(MALFORMED_RECORD, where, f"a list of at most {_MAX_RULES} rules")
     rules: list = []
-    for index, item in enumerate(list(items)):
+    for index, item in enumerate(items):
         here = f"{where}[{index}]"
         if axis == "filesystem":
             rule = _filesystem(item, here)
@@ -344,7 +350,7 @@ def _axis(axis: str, items: object, where: str) -> tuple:
 def _budgets(value: object, where: str) -> tuple:
     if type(value) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "budgets is an object")
-    _keys(value, frozenset(BUDGET_KEYS), where)
+    value = _keys(value, frozenset(BUDGET_KEYS), where)
     caps = []
     for key in BUDGET_KEYS:
         cap = value[key]
@@ -385,7 +391,7 @@ def _instant(text: object, where: str) -> tuple[int, int]:
 def _record(record: object, where: str) -> dict:
     if type(record) is not dict:
         raise _refuse(MALFORMED_RECORD, where, "a record is an object")
-    _keys(record, _TOP_KEYS, where)
+    record = _keys(record, _TOP_KEYS, where)
     if type(record["schema"]) is not str or record["schema"] != SCHEMA:
         raise _refuse(MALFORMED_RECORD, where + ".schema", f"schema is {SCHEMA}")
     plugin_id = record["plugin_id"]
@@ -398,7 +404,7 @@ def _record(record: object, where: str) -> dict:
     caps = record["capabilities"]
     if type(caps) is not dict:
         raise _refuse(MALFORMED_RECORD, where + ".capabilities", "capabilities is an object")
-    _keys(caps, frozenset(AXES), where + ".capabilities")
+    caps = _keys(caps, frozenset(AXES), where + ".capabilities")
     rules = {}
     for axis in AXES:
         here = f"{where}.capabilities.{axis}"

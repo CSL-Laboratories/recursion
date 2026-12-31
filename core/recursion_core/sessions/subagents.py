@@ -17,8 +17,20 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
-from recursion_core.sessions._session_budgets import session_page, status_reply, turn_view
+from recursion_core.sessions._session_budgets import (
+    StopTarget,
+    await_reply,
+    clip_detail,
+    launch_reply,
+    next_to_stop,
+    session_page,
+    settle_subagent_stop,
+    status_reply,
+    stop_confirmed,
+    turn_reply,
+)
 from recursion_core.sessions.store import (
+    MAX_MESSAGE_BYTES,
     MAX_THREAD_INBOX,
     SESSION_STATUSES,
     TERMINAL_SESSION_STATUSES,
@@ -27,6 +39,7 @@ from recursion_core.sessions.store import (
     SessionRecord,
     SessionStore,
     SubagentRecord,
+    checked_metadata,
     family_for_engine,
     strict_text,
 )
@@ -34,6 +47,11 @@ from recursion_core.sessions.store import (
 DEFAULT_AWAIT_TIMEOUT_MS = 30_000
 MAX_TIMEOUT_MS = 300_000
 AWAIT_REFRESH_INTERVAL_S = 0.025
+DEFAULT_RECV_LIMIT = 64
+# The codes that say a command took effect. A refusal never carries one, whoever names it.
+ACCEPTED_CODES = frozenset({"ok", "start_unconfirmed", "stopped", "ended", "pending"})
+# What a route policy may not call its refusal: those, and what control/recovery.py SUCCESS renders as OK.
+RESERVED_CODES = ACCEPTED_CODES | {"started"}
 
 if TYPE_CHECKING:
     Starter = Callable[[dict[str, Any]], Any]
@@ -60,6 +78,21 @@ def _timeout_ms(value: object, default: int) -> int:
     if type(value) is not int or not 0 <= value <= MAX_TIMEOUT_MS:
         raise SessionError("request_invalid", "timeout_ms")
     return value
+
+
+def _reason(value: object, default: Any, *, allow_empty: bool = False, max_bytes: int | None = None) -> Any:
+    """value when it is text a reply can carry, else default."""
+
+    try:
+        return strict_text(value, field="detail", allow_empty=allow_empty, max_bytes=max_bytes)
+    except SessionError:
+        return default
+
+
+def _launch_detail(launched: Mapping[str, Any], default: str) -> str:
+    """What a starter says about its launch, cut so that the reply still fits once the run is live."""
+
+    return clip_detail(_reason(launched.get("detail"), default))
 
 
 class CrossFamilyOrchestrator:
@@ -153,15 +186,12 @@ class CrossFamilyOrchestrator:
         if verdict is None:
             return
         if type(verdict) is str and verdict:
-            raise SessionError("launch_refused", verdict)
-        if (
-            isinstance(verdict, tuple)
-            and len(verdict) == 2
-            and type(verdict[0]) is str
-            and verdict[0]
-            and type(verdict[1]) is str
-        ):
-            raise SessionError(verdict[0], verdict[1])
+            verdict = ("launch_refused", verdict)
+        code, detail = verdict if isinstance(verdict, tuple) and len(verdict) == 2 else (None, None)
+        code = _reason(code, None, max_bytes=MAX_MESSAGE_BYTES)
+        detail = _reason(detail, None, allow_empty=True, max_bytes=MAX_MESSAGE_BYTES)
+        if code is not None and code not in RESERVED_CODES and detail is not None:
+            raise SessionError(code, detail)
         raise SessionError("launch_refused", "route_policy_invalid")
 
     def register_root_thread(
@@ -227,31 +257,31 @@ class CrossFamilyOrchestrator:
                 return {"code": "session_unknown", "detail": session_id}
             with self._turn_lock(session_id):
                 run_id, ses_preview, commit_fn, abort_fn = None, None, None, None
-                turn_unconfirmed, unconfirmed_detail = False, None
+                unconfirmed_detail = None
                 if self._turn_starter is not None:
                     ses_preview = self.store.preview_turn(
                         session_id, prompt, expected_revision=expected_revision, metadata=meta, expected_stop_gen=stop_gen,
                     )
-                    client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
+                    meta = checked_metadata(meta)  # detached: what was accepted here is what is recorded below
+                    keys = (_reason(data.get(name), None) for name in ("client_key", "client_request_id", "command_id"))
+                    client_key = next((key for key in keys if key is not None), None)
                     try:
                         launched = self._turn_starter({
                             "session_id": ses_preview.session_id, "thread_id": ses_preview.thread_id,
                             "tenant": ses_preview.tenant, "engine": ses_preview.engine, "family": ses_preview.family,
-                            "prompt": prompt, "client_key": client_key if type(client_key) is str and client_key else None,
+                            "prompt": prompt, "client_key": client_key,
                         })
                     except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
                         return {"code": "start_failed", "detail": type(exc).__name__}
                     if not isinstance(launched, Mapping) or launched.get("code") not in ("ok", "start_unconfirmed"):
-                        d = launched.get("detail") if isinstance(launched, Mapping) else None
-                        return {"code": "start_failed", "detail": d if type(d) is str and d else "turn_start_failed"}
+                        said = launched if isinstance(launched, Mapping) else {}
+                        return {"code": "start_failed", "detail": _launch_detail(said, "turn_start_failed")}
                     rid = launched.get("run_id")
                     if type(rid) is str and rid:
                         run_id = rid
                         launch_meta["run_id"] = rid
                     if launched.get("unconfirmed") or launched.get("code") == "start_unconfirmed":
-                        turn_unconfirmed = True
-                        ud = launched.get("detail")
-                        unconfirmed_detail = ud if type(ud) is str and ud else "start_unconfirmed"
+                        unconfirmed_detail = _launch_detail(launched, "start_unconfirmed")
                         launch_meta["unconfirmed"] = True
                     commit_fn = launched.get("commit") if callable(launched.get("commit")) else None
                     abort_fn = launched.get("abort") if callable(launched.get("abort")) else None
@@ -268,15 +298,7 @@ class CrossFamilyOrchestrator:
                         commit_fn()
                     except Exception:  # noqa: BLE001 - post-commit hook stays non-throwing
                         pass
-            answer: dict[str, Any] = {
-                "code": "start_unconfirmed" if turn_unconfirmed else "ok",
-                "session": turn_view(rec, turn), "turn": turn,
-            }
-            if run_id is not None:
-                answer["run_id"] = run_id
-            if turn_unconfirmed and unconfirmed_detail:
-                answer["detail"] = unconfirmed_detail
-            return answer
+            return turn_reply(rec, turn, run_id, unconfirmed_detail)
         except SessionError as err:
             return err.answer()
 
@@ -325,56 +347,55 @@ class CrossFamilyOrchestrator:
         except SessionError as err:
             return err.answer()
 
-    def _stop_descendants(self, thread_id: str) -> tuple[list[str], list[str]]:
-        """Stop every active descendant subagent in thread_id truthfully."""
+    def _stop_descendants(
+        self, thread_id: str, stopper: Stopper | None = None, active: list[SubagentRecord] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Stop active, or else every active descendant subagent in thread_id, truthfully.
 
-        active = self.store.descendant_subagents(thread_id, active_only=True)
+        stopper is the one the Stop began with. A detach may have unwired it since, and without it the
+        children not yet reached would be reported stopped while their runs go on.
+        """
+
+        if active is None:
+            active = self.store.descendant_subagents(thread_id, active_only=True)
         # Stop deepest leaves first so child trees wind down cleanly.
         active.sort(key=lambda sub: (-sub.depth, sub.created_at, sub.subagent_id))
-        stopped_ids: list[str] = []
-        pending_ids: list[str] = []
+        ids: dict[str, list[str]] = {"stopped": [], "stopping": []}
         for sub in active:
-            confirmed = True
-            if self._stopper is not None:
-                try:
-                    verdict = self._stopper(sub)
-                except Exception:  # noqa: BLE001 - unconfirmed stop is pending, never stopped
-                    confirmed = False
-                else:
-                    if isinstance(verdict, Mapping):
-                        code = verdict.get("code")
-                        if code not in ("stopped", "ended", None):
-                            confirmed = False
-            if confirmed:
-                final = self.store.complete_subagent(sub.subagent_id, status="stopped", error=None)
-                if final.status == "stopped":
-                    stopped_ids.append(sub.subagent_id)
-            else:
-                final = self.store.mark_subagent_stopping(sub.subagent_id)
-                if final.status == "stopping":
-                    pending_ids.append(sub.subagent_id)
-        return stopped_ids, pending_ids
+            left, ask = next_to_stop(self.store, sub)  # it may have finished while an earlier one was stopped
+            while ask is not None:  # again when its launch bound a run id while the stopper was asked
+                left, ask = settle_subagent_stop(self.store, ask, stop_confirmed(stopper or self._stopper, ask))
+            if left is not None:
+                ids[left].append(sub.subagent_id)
+        return ids["stopped"], ids["stopping"]
 
     def stop_thread(self, thread_id: str) -> dict[str, Any]:
         """Propagate a truthful cascading Stop to thread_id and all active descendants."""
 
         try:
-            self.refresh(thread_id if type(thread_id) is str else None)
-            root_tid = self.store.mark_thread_stopping(thread_id)
-            ses = self.store.get_session_by_thread(root_tid)
-            is_root = thread_id == root_tid
-            already_ended = False
-            if is_root and ses is not None:
-                if ses.status in TERMINAL_SESSION_STATUSES:
-                    already_ended = True
-                else:
-                    self.store.mark_session_status(ses.session_id, "stopping")
-            stopped_ids, pending_ids = self._stop_descendants(thread_id)
-            parent_pending = False
-            parent_stopped_any = False
-            if is_root and ses is not None and self._session_stopper is not None:
+            tid = strict_text(thread_id, field="thread_id")
+        except SessionError as err:
+            return err.answer()
+        return self._stop_target(StopTarget(self, thread_id=tid))
+
+    def _stop_target(self, target: StopTarget) -> dict[str, Any]:
+        """Stop what target named when it was read, and nothing that has taken its ids since."""
+
+        try:
+            self.refresh(target.thread_id)
+            begun = target.begin()
+            if begun is None:
+                return target.unknown()
+            ses, active = begun
+            thread_id, root_tid = target.thread_id, target.root_id
+            own = ses if thread_id == root_tid else None  # a Stop of a child's thread leaves the session alone
+            already_ended = own is not None and own.status in TERMINAL_SESSION_STATUSES
+            stopped_ids, pending_ids = self._stop_descendants(thread_id, target.stopper, active)
+            parent_pending = parent_stopped_any = False
+            target.session_stopper = target.session_stopper or self._session_stopper
+            if own is not None:
                 try:
-                    verdict = self._session_stopper(ses)
+                    verdict = target.stop_parent(own)
                 except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
                     parent_pending = True
                 else:
@@ -384,56 +405,46 @@ class CrossFamilyOrchestrator:
                             parent_pending = True
                         elif code == "stopped" and verdict.get("stopped_runs"):
                             parent_stopped_any = True
-            if is_root and ses is not None:
+            with self.store._lock:
+                # A child stopped before its run id was known, by this Stop or an earlier one, is stopping again
+                # until the daemon confirms that run, so every descendant is read again.
+                reopened = target.stopping()
+                stopped_ids = [sub_id for sub_id in stopped_ids if sub_id not in reopened]
+                pending_ids += [sub_id for sub_id in reopened if sub_id not in pending_ids]
                 if pending_ids or parent_pending:
-                    if ses.status != "stopping":
-                        self.store.mark_session_status(ses.session_id, "stopping")
-                elif not already_ended or parent_stopped_any or stopped_ids:
-                    self.store.mark_session_status(ses.session_id, "stopped")
-            if pending_ids or parent_pending:
-                return {
-                    "code": "pending",
-                    "thread_id": thread_id,
-                    "root_thread_id": root_tid,
-                    "session_id": ses.session_id if ses is not None else None,
-                    "stopped_subagents": stopped_ids,
-                    "pending_subagents": pending_ids,
-                }
-            if already_ended and not stopped_ids and not parent_stopped_any:
-                return {
-                    "code": "ended",
-                    "thread_id": thread_id,
-                    "root_thread_id": root_tid,
-                    "session_id": ses.session_id if ses is not None else None,
-                    "stopped_subagents": [],
-                    "pending_subagents": [],
-                }
+                    code = "pending"
+                    if own is not None and own.status != "stopping":
+                        target.mark(own, "stopping")
+                elif already_ended and not stopped_ids and not parent_stopped_any:
+                    code = "ended"
+                else:
+                    code = "stopped"
+                    if own is not None:
+                        target.mark(own, "stopped")
             return {
-                "code": "stopped",
+                "code": code,
                 "thread_id": thread_id,
                 "root_thread_id": root_tid,
                 "session_id": ses.session_id if ses is not None else None,
                 "stopped_subagents": stopped_ids,
-                "pending_subagents": [],
+                "pending_subagents": pending_ids,
             }
         except SessionError as err:
             return err.answer()
 
-    def session_stop(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    def session_stop(self, params: Mapping[str, Any] | None, target: StopTarget | None = None) -> dict[str, Any]:
+        """Stop the session or thread params names. target is that, when the caller had to refresh before this."""
+
         try:
             data = _mapping(params)
-            if "session_id" in data and data["session_id"] is not None:
-                sid = strict_text(data["session_id"], field="session_id")
-                self.refresh(sid)
-                rec = self.store.get_session(sid)
-                if rec is None:
-                    return {"code": "session_unknown", "session_id": sid}
-                return self.stop_thread(rec.thread_id)
-            if "thread_id" in data and data["thread_id"] is not None:
-                tid = strict_text(data["thread_id"], field="thread_id")
-                self.refresh(tid)
-                return self.stop_thread(tid)
-            raise SessionError("request_invalid", "session_id")
+            field = "session_id" if data.get("session_id") is not None else "thread_id"
+            if data.get(field) is None:
+                raise SessionError("request_invalid", "session_id")
+            named = strict_text(data[field], field=field)
+            if target is None:
+                target = StopTarget(self, **{field: named})
+            self.refresh(named)
+            return self._stop_target(target) if target.known() else target.unknown()
         except SessionError as err:
             return err.answer()
 
@@ -491,71 +502,70 @@ class CrossFamilyOrchestrator:
                 "target_engine": rec.target_engine, "family": rec.target_family,
                 "target_family": rec.target_family, "role": rec.role, "prompt": rec.prompt, "depth": rec.depth,
             }
-            spawn_detail = None
-            if self._starter is not None:
+            spawn_detail, stopper, starter = None, self._stopper, self._starter
+            if starter is not None:
                 try:
-                    launched = self._starter(launch_payload)
+                    launched = starter(launch_payload)
                 except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
-                    self.store.complete_subagent(
-                        rec.subagent_id, status="failed", error=f"starter_error:{type(exc).__name__}",
-                    )
-                    return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": type(exc).__name__}
+                    return self._fail_launch(rec, type(exc).__name__)
+                except BaseException as exc:  # an interrupt goes on, but not with the slot still taken
+                    self._fail_launch(rec, type(exc).__name__)
+                    raise
                 if isinstance(launched, Mapping):
                     if launched.get("start_failed"):
-                        detail = launched.get("detail")
-                        text = detail if type(detail) is str and detail else "start_failed"
-                        self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{text}")
-                        return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": text}
+                        return self._fail_launch(rec, _launch_detail(launched, "start_failed"))
                     try:
-                        rec, spawn_detail = self._bind_launched_child(rec, launched)
+                        rec, spawn_detail = self._bind_launched_child(rec, launched, stopper)
                     except Exception as exc:  # noqa: BLE001 - a registered subagent always leaves with a truthful state
-                        return self._reject_launched_child(rec, launched, exc)
+                        return self._reject_launched_child(rec, launched, exc, stopper)
             handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
             rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)
-            ans: dict[str, Any] = {
-                "code": "start_unconfirmed" if spawn_detail else "ok",
-                "subagent_id": rec.subagent_id, "parent_run_id": rec.parent_run_id,
-                "parent_thread_id": rec.parent_thread_id, "child_thread_id": rec.child_thread_id,
-                "root_thread_id": rec.root_thread_id, "parent_engine": rec.parent_engine,
-                "parent_family": rec.parent_family, "target_engine": rec.target_engine,
-                "target_family": rec.target_family, "role": rec.role,
-                "depth": rec.depth, "status": rec.status, "child_run_id": rec.child_run_id, "handoff_ms": handoff_ms,
-            }
-            if spawn_detail:
-                ans["detail"] = spawn_detail
-            return ans
+            return launch_reply(rec, spawn_detail)
         except SessionError as err:
             return err.answer()
 
-    def _bind_launched_child(self, rec: SubagentRecord, launched: Mapping[str, Any]) -> tuple[SubagentRecord, str | None]:
-        """Apply a starter's answer to rec. Returns (record, why the start is unconfirmed, or None)."""
+    def _fail_launch(self, rec: SubagentRecord, detail: str) -> dict[str, Any]:
+        """Free the slot of a subagent whose launch failed and return the refusal."""
 
+        try:
+            self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{detail}")
+        except SessionError:  # stopped and evicted with its session while its starter ran
+            pass
+        return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": detail}
+
+    def _bind_launched_child(
+        self, rec: SubagentRecord, launched: Mapping[str, Any], stopper: Stopper | None,
+    ) -> tuple[SubagentRecord, str | None]:
+        """Apply a starter's answer to rec. Returns (record, why the start is unconfirmed, or None).
+
+        stopper is the one wired when the launch began, for a child whose launch outlives a detach.
+        """
+
+        stopper = stopper or self._stopper
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
         if type(child_run_id) is not str or not child_run_id:
             child_run_id = None
         # Also without a run id: this raises when the record was evicted while its child was launching.
-        rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
-        if rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id):
-            if self._stopper is not None and rec.child_run_id:
-                try:
-                    verdict = self._stopper(rec)
-                    confirmed = not isinstance(verdict, Mapping) or verdict.get("code") in ("stopped", "ended", None)
-                except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
-                    confirmed = False
-                if confirmed:
-                    rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
-                else:
-                    rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
-            return rec, None
+        with self.store._lock:
+            rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
+            stop = rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id)
+            ask = stop and stopper is not None and rec.child_run_id is not None
+            if ask:  # in one step with the run id: a Stop of the parent must not settle on "stopped" while this waits
+                rec = self.store.mark_subagent_stopping(rec.subagent_id, allow_from_stopped=True)
+        if ask and stop_confirmed(stopper, rec):
+            rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
+        if stop:  # unconfirmed, it is stopping still, unless another Stop of the same run was confirmed meanwhile
+            return self.store.get_subagent(rec.subagent_id) or rec, None
         status = launched.get("status")
         if type(status) is str and status in TERMINAL_SUBAGENT_STATUSES:
+            error = launched.get("error")
             rec = self.store.complete_subagent(
-                rec.subagent_id, status=status, result=launched.get("result"), error=launched.get("error"),
+                rec.subagent_id, status=status, result=launched.get("result"),
+                error=None if error is None else _reason(error, "invalid_error", allow_empty=True),
                 allow_from_stopping=(status != "completed"),
             )
         elif launched.get("unconfirmed"):
-            detail = launched.get("detail")
-            return rec, detail if type(detail) is str and detail else "start_unconfirmed"
+            return rec, _launch_detail(launched, "start_unconfirmed")
         elif status is None and "result" in launched and not launched.get("async"):
             rec = self.store.complete_subagent(
                 rec.subagent_id, status="completed", result=launched.get("result"), allow_from_stopping=False,
@@ -563,16 +573,14 @@ class CrossFamilyOrchestrator:
         return rec, None
 
     def _reject_launched_child(
-        self, rec: SubagentRecord, launched: Mapping[str, Any], exc: Exception,
+        self, rec: SubagentRecord, launched: Mapping[str, Any], exc: Exception, stopper: Stopper | None,
     ) -> dict[str, Any]:
         """Fail a subagent whose launch cannot be recorded, which frees its slot, then stop what was launched."""
 
         detail = (exc.detail or exc.code) if isinstance(exc, SessionError) else type(exc).__name__
         child_run_id = launched.get("run_id") or launched.get("child_run_id")
-        try:
-            self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{detail}")
-        except SessionError:  # evicted with its session, but what was launched still has to be stopped
-            pass
+        stopper = stopper or self._stopper
+        self._fail_launch(rec, detail)  # even when it was evicted, what was launched still has to be stopped
         bound = self.store.get_subagent(rec.subagent_id)
         if bound is None:  # binding could not check the run id, so look for another agent holding it here
             bound = rec
@@ -580,8 +588,8 @@ class CrossFamilyOrchestrator:
         try:
             if callable(launched.get("abort")):
                 launched["abort"]()
-            elif self._stopper is not None and detail != "run_exists":  # a duplicate id names another agent's run
-                self._stopper(bound if bound.child_run_id else bound._replace(child_run_id=child_run_id))
+            elif stopper is not None and detail != "run_exists":  # a duplicate id names another agent's run
+                stopper(bound if bound.child_run_id else bound._replace(child_run_id=child_run_id))
         except Exception:  # noqa: BLE001 - best-effort cleanup of a rejected child run
             pass
         return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": detail}
@@ -595,6 +603,10 @@ class CrossFamilyOrchestrator:
         error: str | None = None,
     ) -> dict[str, Any]:
         try:
+            strict_text(subagent_id, field="subagent_id")
+            strict_text(status, field="status")
+            if error is not None:
+                strict_text(error, field="error", allow_empty=True)
             rec = self.store.complete_subagent(subagent_id, status=status, result=result, error=error)
             return {"code": "ok", "subagent": rec.to_dict()}
         except SessionError as err:
@@ -634,24 +646,7 @@ class CrossFamilyOrchestrator:
                     "target_engine": rec.target_engine,
                     "target_family": rec.target_family,
                 }
-            return {
-                "code": "ok",
-                "subagent_id": rec.subagent_id,
-                "parent_run_id": rec.parent_run_id,
-                "parent_thread_id": rec.parent_thread_id,
-                "child_thread_id": rec.child_thread_id,
-                "root_thread_id": rec.root_thread_id,
-                "parent_engine": rec.parent_engine,
-                "parent_family": rec.parent_family,
-                "target_engine": rec.target_engine,
-                "target_family": rec.target_family,
-                "role": rec.role,
-                "depth": rec.depth,
-                "status": rec.status,
-                "result": copy.deepcopy(rec.result),
-                "error": rec.error,
-                "completed_at": rec.completed_at,
-            }
+            return await_reply(rec)
         except SessionError as err:
             return err.answer()
 
@@ -683,7 +678,7 @@ class CrossFamilyOrchestrator:
         try:
             data = _mapping(params)
             timeout_ms = _timeout_ms(data.get("timeout_ms"), 0)
-            limit = data.get("limit", 64)
+            limit = data.get("limit", min(DEFAULT_RECV_LIMIT, self.store._max_inbox))
             if type(limit) is not int or not 1 <= limit <= MAX_THREAD_INBOX:
                 raise SessionError("request_invalid", "limit")
             root_tid, agent_id, messages = self.store.recv_messages(

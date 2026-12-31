@@ -40,14 +40,15 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 ACK_STATUSES = ("recorded", "discarded")
 
-# Field kinds: "id" (1 to 64 letters, digits, "_" or "-"), "u64" (an int from 0 to 2**64 - 1), "epoch"
-# (an int from 1 to 2**64 - 1), "code" (a lower case word), "status" (one of ACK_STATUSES), "text" (any
-# string that is valid UTF-8; the byte cap bounds it).
+# Field kinds: "id" (1 to 64 letters, digits, "_" or "-"), "seq" (an int from 0 to 2**64 - 2) and "length" (an
+# int from 0 to MAX_FRAME_BYTES), both what a snapshot can carry and no more: a reader that makes room for an
+# announced chunk is never asked for more than one frame. "epoch" (an int from 1 to 2**64 - 1), "code" (a lower
+# case word), "status" (one of ACK_STATUSES), "text" (any string that is valid UTF-8; the byte cap bounds it).
 CONTROL_SCHEMAS = {
     "stop": {"epoch": "epoch"},
     "resume": {"epoch": "epoch"},
-    "chunk": {"job": "id", "seq": "u64", "length": "u64"},
-    "ack": {"job": "id", "seq": "u64", "status": "status"},
+    "chunk": {"job": "id", "seq": "seq", "length": "length"},
+    "ack": {"job": "id", "seq": "seq", "status": "status"},
     "refusal": {"job": "id", "code": "code", "detail": "text"},
 }
 _COMMON = ("v", "kind")
@@ -134,8 +135,14 @@ def canonical_json(value) -> bytes:
     try:
         text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         return text.encode("utf-8")
-    except (TypeError, ValueError, UnicodeEncodeError) as error:
+    except (TypeError, ValueError, RecursionError) as error:  # a lone surrogate's error is a ValueError
         raise FrameRefused("bad_control", f"not canonical JSON ({type(error).__name__})") from None
+
+
+def holds_exactly(body: dict, fields) -> bool:
+    """Whether the keys of ``body`` are exactly ``fields``, each an exact ``str``: a subclass could equal a
+    field it does not spell."""
+    return all(type(key) is str for key in body) and set(body) == set(fields)
 
 
 def _pairs(pairs):
@@ -153,9 +160,12 @@ def _field(kind: str, value, what: str):
     if kind == "id":
         if type(value) is not str or not _ID.fullmatch(value):
             raise FrameRefused("bad_control", f"{what} is 1 to 64 letters, digits, '_' or '-'")
-    elif kind == "u64":
-        if type(value) is not int or not 0 <= value <= U64:
-            raise FrameRefused("bad_control", f"{what} is an int from 0 to {U64}")
+    elif kind == "seq":
+        if type(value) is not int or not 0 <= value <= U64 - 1:
+            raise FrameRefused("bad_control", f"{what} is an int from 0 to {U64 - 1}")
+    elif kind == "length":
+        if type(value) is not int or not 0 <= value <= MAX_FRAME_BYTES:
+            raise FrameRefused("bad_control", f"{what} is an int from 0 to {MAX_FRAME_BYTES}")
     elif kind == "epoch":
         if type(value) is not int or not 1 <= value <= U64:
             raise FrameRefused("bad_control", f"{what} is an int from 1 to {U64}")
@@ -167,6 +177,8 @@ def _field(kind: str, value, what: str):
             raise FrameRefused("bad_control", f"{what} is one of {', '.join(ACK_STATUSES)}")
     elif type(value) is not str:
         raise FrameRefused("bad_control", f"{what} is a string")
+    elif len(value) > MAX_CONTROL_BYTES:  # a character is a byte or more: refused before it is written out
+        raise FrameRefused("control_too_large", f"a control message is at most {MAX_CONTROL_BYTES} bytes")
     return value
 
 
@@ -174,11 +186,13 @@ def _checked(message) -> dict:
     if type(message) is not dict:
         raise FrameRefused("bad_control", "a control message is one JSON object")
     message = dict(message)
+    if not all(type(key) is str for key in message):
+        raise FrameRefused("bad_fields", "a control message's field names are strings")
     kind = message.get("kind")
     if type(kind) is not str or kind not in CONTROL_SCHEMAS:
         raise FrameRefused("unknown_kind", "the control message's kind is not one this codec knows")
     schema = CONTROL_SCHEMAS[kind]
-    if set(message) != set(_COMMON) | set(schema):
+    if not holds_exactly(message, (*_COMMON, *schema)):
         raise FrameRefused("bad_fields", f"a {kind} message holds exactly v, kind and {', '.join(sorted(schema))}")
     if type(message["v"]) is not int or message["v"] != CONTROL_VERSION:
         raise FrameRefused("bad_version", f"a control message is version {CONTROL_VERSION}")

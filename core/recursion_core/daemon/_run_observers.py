@@ -15,34 +15,72 @@ log = lazy_logger(__name__)
 _UNIT_MARKER_MAX = 16384
 
 
-class RunObserverRegistry:
-    """Thread-safe registry of non-throwing run-lifecycle observers on DaemonControl."""
+class ObserverList:
+    """Observers in the order they were added, each once. The list is replaced, never changed in place.
+
+    No lock is held while an observer runs or is compared: its ``__eq__`` may use this registry.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._observers: list = []
 
+    def _replace(self, change) -> None:
+        while True:
+            with self._lock:
+                seen = self._observers
+            changed = change(seen)
+            with self._lock:
+                if self._observers is seen:
+                    self._observers = changed
+                    return
+
+    def add(self, observer) -> None:
+        if not callable(observer):
+            raise TypeError('observer must be callable')
+        self._replace(lambda seen: seen if observer in seen else [*seen, observer])
+
+    def remove(self, observer) -> None:
+        self._replace(lambda seen: [item for item in seen if item != observer])
+
+    def _failed(self, args) -> None:
+        raise NotImplementedError
+
+    def _deliver(self, *args) -> None:
+        """Call every observer. One that raises never keeps the next from its call.
+
+        An ``Exception`` is logged. The first interruption (``SystemExit``, a cancellation) is raised at the end.
+        """
+        with self._lock:
+            observers = self._observers
+        interruption = None
+        for observer in observers:
+            try:
+                observer(*args)
+            except Exception:  # noqa: BLE001 - an observer failure never breaks what it observes
+                self._failed(args)
+            except BaseException as exc:  # noqa: BLE001 - raised below, once every observer was called
+                if interruption is None:
+                    interruption = exc
+        if interruption is not None:
+            try:
+                raise interruption
+            finally:
+                interruption = None  # no reference cycle through this frame
+
+
+class RunObserverRegistry(ObserverList):
+    """Thread-safe registry of non-throwing run-lifecycle observers on DaemonControl."""
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._observers)
 
-    def add(self, observer) -> None:
-        with self._lock:
-            if observer not in self._observers:
-                self._observers.append(observer)
-
-    def remove(self, observer) -> None:
-        with self._lock:
-            self._observers = [item for item in self._observers if item != observer]
+    def _failed(self, args) -> None:
+        log.exception('run observer failed on %s', args[0])
 
     def notify(self, method: str, params, answer) -> None:
-        with self._lock:
-            observers = tuple(self._observers)
-        for observer in observers:
-            try:
-                observer(method, params, answer)
-            except Exception:  # noqa: BLE001 - an observer failure never breaks control replies
-                log.exception('run observer failed on %s', method)
+        self._deliver(method, params, answer)
 
 
 def observe_run_record(control, record, *, full: bool = True) -> dict | None:
@@ -50,7 +88,9 @@ def observe_run_record(control, record, *, full: bool = True) -> dict | None:
 
     if not isinstance(record, Mapping):
         return None
-    copy_rec = dict(record)
+    from recursion_core.control.registry import _copy_record
+
+    copy_rec = _copy_record(dict(record))  # nested members too: neither side can change the other's
     observe = getattr(control, '_observe', None) if control is not None else None
     if callable(observe):
         try:

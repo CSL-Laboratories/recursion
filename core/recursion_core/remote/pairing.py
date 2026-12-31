@@ -30,7 +30,10 @@ The rules, each with a test that fails without it:
 * At most eight offers are open at once.
 * Failed tries are limited per source in a sliding window, and all sources together too.
 * A clock that gives no finite time (NaN, an infinity, an int no float holds, not a number) decides nothing:
-  issuing, redeeming and accepting are refused ``bad_clock``. Cancelling an open offer still works.
+  issuing, redeeming and accepting are refused ``bad_clock``. Cancelling an open offer still works, also when
+  the clock raises. A time before an offer's, an assertion's or a pairing's own start is of a clock that started
+  again: what it dates has ended, since on that clock it would outlive its own bound.
+* The code and the ids are drawn whole or not at all: a random source that gives fewer bytes issues nothing.
 
 Nothing here asks for a second factor, at pairing or per approval: there is no passkey in this package,
 so a device is never given a scope that would need one.
@@ -51,13 +54,15 @@ import ipaddress
 import math
 import re
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from recursion_core.remote.rights import METHOD_RIGHTS, RIGHTS, RightsRefused, key_rights
+from recursion_core.remote.rights import (METHOD_RIGHTS, RIGHTS, RightsRefused, key_rights, listed_words,
+                                          shown_word)
 
 # Settled pairing values of csl-research record 20261115-csl238-harness-dr-09-phone-pairing-01.
 # One block, and the only place these numbers are named. A pairing lasts at most 30 days, and
@@ -78,6 +83,8 @@ MAX_WRONG_CODES = 5
 MAX_OPEN_OFFERS = 8
 _MAX_RETAINED_OFFERS = 1024
 _MAX_RETAINED_ASSERTIONS = 4096
+# The longest name of where a try came from (an overlay address is far shorter): each is kept by the limiter.
+_SOURCE_MAX_CHARS = 256
 
 OPEN, REDEEMED, EXPIRED, LOCKED, CANCELLED = "open", "redeemed", "expired", "locked", "cancelled"
 # Printable ASCII, no leading or trailing space: no control or bidirectional characters in a label.
@@ -114,17 +121,15 @@ def device_scopes(scopes: Iterable[str]) -> tuple[str, ...]:
     ``DEVICE_SCOPES``). There is no passkey in this package, so a device may only watch (``read``, and
     single methods whose right is read) and Stop (``run.stop``).
     """
-    if isinstance(scopes, (str, bytes)):
-        raise PairingRefused("scope_invalid", "scopes are a list of words, not one string")
     try:
-        items = tuple(scopes)
-    except TypeError:
-        raise PairingRefused("scope_invalid", "scopes are a list of words") from None
+        items = listed_words(scopes)  # a mapping is refused here: read by its keys, {"read": False} grants read
+    except RightsRefused as exc:
+        raise PairingRefused("scope_invalid", str(exc)) from None
     if not items:
         raise PairingRefused("scope_invalid", "a device needs at least one scope")
     for scope in items:
         if type(scope) is not str:
-            raise PairingRefused("scope_invalid", f"unknown scope {scope!r}")
+            raise PairingRefused("scope_invalid", f"unknown scope {shown_word(scope)}")
         right = METHOD_RIGHTS.get(scope, scope)  # a single method stands under its own row's right
         if right == MANAGE:
             raise PairingRefused("scope_refused", "pairing never grants manage")
@@ -174,25 +179,59 @@ def read_clock(clock: Callable[[], float]) -> float:
     return _checked_time(clock())
 
 
+def time_or_none(clock: Callable[[], float]) -> float | None:
+    """One reading of ``clock``, or ``None`` when it raises or gives no finite time: for the steps that only
+    take something away (a cancel, a revocation), which no broken clock may stop."""
+    try:
+        now = clock()
+    except Exception:  # noqa: BLE001 - whatever the clock raises, the step goes on without a time
+        return None
+    return now if finite_number(now) else None
+
+
+def _drawn(random_bytes: Callable[[int], bytes], count: int, code: str) -> str:
+    """``count`` random bytes as URL-safe text, or the refusal ``code``: a short draw is a code one can guess."""
+    raw = random_bytes(count)
+    if type(raw) is not bytes or len(raw) != count:
+        raise PairingRefused(code, "the random source did not give the bytes asked for")
+    return _urlsafe(raw)
+
+
 def _count(value: object, least: int) -> bool:
     return type(value) is int and value >= least
+
+
+def _checked_offer_id(offer_id: object) -> str:
+    """``offer_id``, or the refusal ``OfferBook.redeem`` gives it, before a lookup could hash or compare it."""
+    if type(offer_id) is not str:
+        raise PairingRefused("pairing_code_invalid", "an offer id is a string")
+    return offer_id
+
+
+def is_device_id(value: object) -> bool:
+    """A device id is 1 to 64 letters, digits, ``_`` or ``-``, exactly a ``str``: what ``redeem`` draws and what a
+    relay key's forced command can name (``relay.check_device_id``)."""
+    return type(value) is str and _TOKEN.fullmatch(value) is not None
 
 
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
     """True at the 30-day cap, or at 7 days with no accepted call since pairing or since the last one.
 
     ``last_accepted_at is None`` means there has been no accepted call since pairing, so the
-    unused bound is measured from ``paired_at``. At the bound the pairing has lapsed.
+    unused bound is measured from ``paired_at``. At the bound the pairing has lapsed. So it has at a time
+    before either of them: the clock started again, and on it the pairing would outlive both bounds.
     """
     idle_from = paired_at if last_accepted_at is None else last_accepted_at
     if not all(finite_number(value) for value in (paired_at, idle_from, now)):
+        return True
+    if now < paired_at or now < idle_from:
         return True
     return now >= paired_at + PAIRING_MAX_AGE_S or now >= idle_from + PAIRING_UNUSED_AGE_S
 
 
 def device_label(label: object) -> str:
     """A device's name as the owner typed it: 1 to 64 printable ASCII characters, no edge spaces."""
-    if not isinstance(label, str) or not _LABEL.fullmatch(label):
+    if type(label) is not str or not _LABEL.fullmatch(label):
         raise PairingRefused("label_invalid", "a label is 1 to 64 printable ASCII characters")
     return label
 
@@ -213,7 +252,7 @@ def pairing_link(origin: str, offer_id: str, code: str) -> str:
     address, and a port from 1 to 65535 when one is given. The ``/pair`` path is provisional: the phone door
     that answers it is a later slice.
     """
-    match = _ORIGIN.fullmatch(origin) if isinstance(origin, str) else None
+    match = _ORIGIN.fullmatch(origin) if type(origin) is str else None
     if match is None or len(match.group("host")) > _HOST_MAX_CHARS:
         raise PairingRefused("origin_invalid", "the pairing origin is https://host[:port] and nothing else")
     if match.group("ipv6") is not None:
@@ -225,7 +264,7 @@ def pairing_link(origin: str, offer_id: str, code: str) -> str:
     if port is not None and not 1 <= int(port) <= 65535:
         raise PairingRefused("origin_invalid", "a port is 1 to 65535")
     for value in (offer_id, code):
-        if not isinstance(value, str) or not _TOKEN.fullmatch(value):
+        if type(value) is not str or not _TOKEN.fullmatch(value):
             raise PairingRefused("offer_invalid", "offer ids and codes are URL-safe base64")
     authority = match.group("host") + (f":{port}" if port is not None else "")
     return f"https://{authority}/pair#offer={offer_id}&code={code}"
@@ -233,10 +272,11 @@ def pairing_link(origin: str, offer_id: str, code: str) -> str:
 
 @dataclass(frozen=True)
 class IssuedOffer:
-    """What the owner is shown once when an offer is issued; the code is not kept anywhere else."""
+    """What the owner is shown once when an offer is issued; the code is not kept anywhere else, and is left
+    out of the ``repr``, which a log or a traceback would keep."""
 
     offer_id: str
-    code: str
+    code: str = field(repr=False)
     scopes: tuple[str, ...]
     label: str
     deadline: float
@@ -285,7 +325,8 @@ class AttemptLimiter:
     """Failed tries in a sliding window: at most ``per_source`` from one source, ``overall`` from all.
 
     Not thread-safe on its own; ``OfferBook`` calls it under its lock. At most ``max_sources`` sources are
-    tracked; the least recently seen is dropped first, and the overall limit still holds for all of them.
+    tracked; the least recently seen is dropped first, and the overall limit still holds for all of them. Only
+    the newest failures a limit can count are kept, however many are recorded.
     """
 
     def __init__(self, *, per_source: int = 5, overall: int = 30, window_s: float = 60.0,
@@ -296,7 +337,7 @@ class AttemptLimiter:
             raise ValueError("limits must be positive: window_s is a finite number of seconds")
         self.per_source, self.overall, self.window_s, self.max_sources = per_source, overall, window_s, max_sources
         self._by_source: OrderedDict[str, deque[float]] = OrderedDict()
-        self._all: deque[float] = deque()
+        self._all: deque[float] = deque(maxlen=min(overall, sys.maxsize))
 
     def _prune(self, times: deque[float], now: float) -> None:
         while times and times[0] <= now - self.window_s:
@@ -318,7 +359,7 @@ class AttemptLimiter:
         self._all.append(now)
         times = self._by_source.pop(source, None)
         if times is None:
-            times = deque()
+            times = deque(maxlen=min(self.per_source, sys.maxsize))
         times.append(now)
         self._by_source[source] = times  # most recently seen last
         while len(self._by_source) > self.max_sources:
@@ -356,8 +397,8 @@ class OfferBook:
             now = read_clock(self.clock)
             if sum(1 for offer in self._offers.values() if self._state(offer, now) == OPEN) >= self.max_open:
                 raise PairingRefused("pairing_busy", f"at most {self.max_open} offers are open at once")
-            offer_id = _urlsafe(self.random_bytes(9))
-            code = _urlsafe(self.random_bytes(CODE_BYTES))
+            offer_id = _drawn(self.random_bytes, 9, "pairing_busy")
+            code = _drawn(self.random_bytes, CODE_BYTES, "pairing_busy")
             if offer_id in self._offers:
                 raise PairingRefused("pairing_busy", "offer id collision")
             if len(self._offers) >= _MAX_RETAINED_OFFERS:
@@ -372,18 +413,21 @@ class OfferBook:
     def redeem(self, offer_id: object, code: object, *, source: str) -> PairingGrant:
         """Redeem an offer once. Every refusal but the rate limit counts as a failed try from ``source``.
 
-        ``source`` is the door's name for where the try came from (the overlay peer's address, say): a string.
+        ``source`` is the door's name for where the try came from (the overlay peer's address, say): exactly a
+        ``str``, since the failed tries are counted by it, of at most ``_SOURCE_MAX_CHARS`` characters.
         """
-        if not isinstance(source, str):
-            raise PairingRefused("source_invalid", "a source is a string")
+        if type(source) is not str or len(source) > _SOURCE_MAX_CHARS:
+            raise PairingRefused("source_invalid", f"a source is a string of at most {_SOURCE_MAX_CHARS} characters")
         with self._lock:
             now = read_clock(self.clock)
             if not self.limiter.allow(source, now):
                 raise PairingRefused("pairing_rate_limited")
-            offer = self._offers.get(offer_id) if isinstance(offer_id, str) else None
+            offer = self._offers.get(offer_id) if type(offer_id) is str else None
             if offer is None:
                 self._fail(source, now, "pairing_code_invalid")
             state = self._state(offer, now)
+            if state == OPEN and now < offer.issued_at:
+                state = EXPIRED  # an earlier clock's offer: its deadline would come late, or never
             if state != OPEN:
                 self._fail(source, now, {REDEEMED: "pairing_code_used", EXPIRED: "pairing_code_expired",
                                          LOCKED: "pairing_offer_locked", CANCELLED: "pairing_offer_cancelled"}[state])
@@ -394,25 +438,29 @@ class OfferBook:
                 self._fail(source, now, "pairing_code_invalid")
             # The device id is drawn before the offer is marked redeemed, inside the window a racing redemption
             # would use; tests/test_pairing.py stands in that window through ``random_bytes``.
-            device_id = "dev_" + _urlsafe(self.random_bytes(12))
+            device_id = "dev_" + _drawn(self.random_bytes, 12, "pairing_busy")
             offer.state, offer.redeemed_at = REDEEMED, now
             return PairingGrant(offer.offer_id, device_id, offer.label, offer.scopes, now)
 
     def cancel(self, offer_id: str) -> bool:
-        """End an open offer; ``False`` when it was not open. A clock with no finite time does not stop it."""
+        """End an open offer; ``False`` when it was not open. A clock with no finite time, or one that raises,
+        does not stop it."""
+        key = _checked_offer_id(offer_id)
         with self._lock:
-            offer = self._offers.get(offer_id)
+            offer = self._offers.get(key)
             if offer is None or offer.state != OPEN:
                 return False
-            now = self.clock()
-            if finite_number(now) and self._state(offer, now) != OPEN:
+            now = time_or_none(self.clock)
+            if now is not None and self._state(offer, now) != OPEN:
                 return False
             offer.state = CANCELLED
             return True
 
     def state(self, offer_id: str) -> str | None:
+        """The offer's state now; ``None`` when the book holds no offer of that id."""
+        key = _checked_offer_id(offer_id)
         with self._lock:
-            offer = self._offers.get(offer_id)
+            offer = self._offers.get(key)
             return None if offer is None else self._state(offer, read_clock(self.clock))
 
     def _state(self, offer: _Offer, now: float) -> str:
@@ -422,8 +470,8 @@ class OfferBook:
 
     @staticmethod
     def _code_matches(offer: _Offer, code: object) -> bool:
-        # How long a posted code may be is bounded by the door's request size, not here.
-        if not isinstance(code, str) or not code.isascii():
+        # Longer than any code is wrong as it stands: hashing it would hold the book's lock for the length of it.
+        if type(code) is not str or len(code) > _TOKEN_MAX_CHARS or not code.isascii():
             return False
         return hmac.compare_digest(_digest(code), offer.code_digest)
 
@@ -462,11 +510,11 @@ class AssertionBook:
 
     def issue(self, action: str) -> str:
         """A new assertion id for one dangerous action. Watch and Stop take none."""
-        if not isinstance(action, str) or action not in DANGEROUS_ACTIONS:
+        if type(action) is not str or action not in DANGEROUS_ACTIONS:
             raise PairingRefused("action_not_dangerous", "only a dangerous action takes an assertion")
         with self._lock:
             now = read_clock(self.clock)
-            assertion_id = _urlsafe(self.random_bytes(9))
+            assertion_id = _drawn(self.random_bytes, 9, "assertion_busy")
             if assertion_id in self._by_id:
                 raise PairingRefused("assertion_busy", "assertion id collision")
             if len(self._by_id) >= _MAX_RETAINED_ASSERTIONS:
@@ -484,14 +532,14 @@ class AssertionBook:
         The clock is read under the lock, before the assertion is marked used, so a second
         caller either waits and is then refused or does not run inside this one.
         """
-        if not isinstance(action, str):
+        if type(action) is not str:
             raise PairingRefused("action_invalid", "an action is a string")
         with self._lock:
             now = read_clock(self.clock)
             record = self._by_id.get(assertion_id) if type(assertion_id) is str else None
             if record is None:
                 raise PairingRefused("assertion_invalid")
-            if now >= record.issued_at + DANGEROUS_ASSERTION_TTL_S:
+            if not record.issued_at <= now < record.issued_at + DANGEROUS_ASSERTION_TTL_S:
                 raise PairingRefused("assertion_expired")
             if record.used:
                 raise PairingRefused("assertion_replayed")

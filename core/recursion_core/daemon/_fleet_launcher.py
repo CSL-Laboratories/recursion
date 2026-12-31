@@ -33,6 +33,7 @@ OUTPUT_LIMIT_FILE = 'output.limit.json'
 _GUARDED_ENGINE_NAME = re.compile(r'[a-z][a-z0-9_]*')
 _GUARDED_ROUTE_CREDS = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY')
 _END_RECORD_MAX_BYTES = 65536
+_EXIT_DIGITS = re.compile(r'[0-9]{1,10}')
 
 
 def freeze_cgroup(cgroup_root, group):
@@ -54,14 +55,22 @@ def freeze_cgroup(cgroup_root, group):
 
 
 def record_output_limit(run_dir, record):
-    """Write ``run_dir``/output.limit.json once per run (O_EXCL temp, fsync, atomic rename)."""
+    """Write ``run_dir``/output.limit.json once per run (O_EXCL temp, fsync, atomic rename).
+
+    Only a regular file is a record already made: a link or a FIFO at that name is the run's, and is replaced.
+    """
     path = Path(run_dir) / OUTPUT_LIMIT_FILE
-    if os.path.lexists(path):
-        return True
-    tmp = Path(run_dir) / f'.{OUTPUT_LIMIT_FILE}.tmp-{os.getpid()}-{threading.get_ident()}'
-    data = json.dumps(record, sort_keys=True).encode('utf-8')
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        if stat.S_ISREG(os.lstat(path).st_mode):
+            return True
+    except OSError:
+        pass  # absent, or the write below fails too
+    # Random: a temp file left by a daemon that died with these ids would make the O_EXCL open fail.
+    tmp = Path(run_dir) / f'.{OUTPUT_LIMIT_FILE}.tmp-{os.getpid()}-{threading.get_ident()}-{os.urandom(4).hex()}'
+    data = json.dumps(record, sort_keys=True).encode('utf-8')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
         try:
             view = memoryview(data)
             while view:
@@ -70,18 +79,21 @@ def record_output_limit(run_dir, record):
         finally:
             os.close(fd)
         os.replace(tmp, path)
-        folder = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
+        if hasattr(os, 'O_DIRECTORY'):
+            folder = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
         return True
-    except OSError:
-        log.exception('output.limit.json of %s could not be written', run_dir)
+    except BaseException as exc:
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        if not isinstance(exc, OSError):
+            raise
+        log.exception('output.limit.json of %s could not be written', run_dir)
         return False
 
 
@@ -92,13 +104,13 @@ def exit_code_from_end_record(end):
     raw_exit = end.get('exit')
     code = None
     if type(raw_exit) is int:
-        code = raw_exit
-    elif isinstance(raw_exit, str):
-        if raw_exit.isdigit():
+        code = raw_exit if raw_exit.bit_length() <= 32 else None
+    elif isinstance(raw_exit, str):  # [0-9] alone: str.isdigit takes digits int() refuses, and any number of them
+        if _EXIT_DIGITS.fullmatch(raw_exit):
             code = int(raw_exit)
         elif raw_exit.startswith('signal '):
             sig = raw_exit[len('signal '):].split(',', 1)[0].strip()
-            if sig.isdigit() and int(sig) > 0:
+            if _EXIT_DIGITS.fullmatch(sig) and int(sig) > 0:
                 code = -int(sig)
     if code is None:
         return None
@@ -113,7 +125,9 @@ def _read_end_json(run_dir):
     if run_dir is None:
         return None
     path = Path(run_dir) / END_RECORD
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    # O_NONBLOCK: the open of a FIFO at that name waits for a writer that never comes.
+    flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_CLOEXEC', 0))
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -131,7 +145,7 @@ def _read_end_json(run_dir):
         return None
     try:
         data = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -154,7 +168,7 @@ def read_unit_exit_code(daemon, run_id, run_dir):
 
 def validate_guarded_engine(engine):
     """Validate a guarded fleet engine name or raise ValueError."""
-    if not isinstance(engine, str) or not _GUARDED_ENGINE_NAME.fullmatch(engine):
+    if type(engine) is not str or not _GUARDED_ENGINE_NAME.fullmatch(engine):
         raise ValueError(engine)
     return engine
 
@@ -237,7 +251,8 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             folded_mcp[ENV_GROK_HOME.lower()] = ENV_GROK_HOME
         seen_folded = {}
         for k in list(parent):
-            low = k.lower()
+            # Fold ASCII only, as Windows does here: str.lower also turns U+212A (the Kelvin sign) into "k".
+            low = k.lower() if k.isascii() else k
             if low in folded_mcp:
                 if low in seen_folded or k != folded_mcp[low]:
                     raise refused_fn(f'child_env:{folded_mcp[low]}:env_name_ambiguous')

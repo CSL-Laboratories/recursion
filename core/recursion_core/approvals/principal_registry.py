@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import json
 import os
 import re
+import stat
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -24,6 +26,7 @@ E_CARD_AGENT_APPROVER = "E_CARD_AGENT_APPROVER"
 AGENT_TRAILER, HUMAN_TRAILER = "Agent-Principal:", "Approved-By:"
 _SIGNOFF = b"csl.human-signoff.v1\x00"
 _TTL, _CAP = 300_000, 16_384
+_TOKEN = re.compile(r"[!-~]{1,256}")  # a digest, a key id or a group: nothing a reader cannot see, and bounded
 _PRINCIPAL = re.compile(r"(agent|human):[a-z0-9][a-z0-9._-]{0,63}")
 _TX_DEFERRED = threading.local()
 
@@ -47,6 +50,10 @@ class PrincipalRecord:
     hardware_backed: bool = False; multisig_group: str | None = None
 
 
+def _token(value) -> bool:
+    return type(value) is str and _TOKEN.fullmatch(value) is not None
+
+
 def _kind(principal_id):
     match = type(principal_id) is str and _PRINCIPAL.fullmatch(principal_id)
     return match.group(1) if match else None
@@ -67,14 +74,17 @@ class PrincipalRegistry:
         self._consumed_signoffs, self._watermark = OrderedDict(), 0
         self._expiry_heap: list[tuple[int, str]] = []
         self._path, self._latch = replay_path, TaintLatch()
+        self._consumer = None  # the thread inside _consume_lock, which is not re-entrant
 
     def _emit_plane_b(self, code, detail, **extra):
         event = dict(code=code, detail=detail, **extra)
         with self._lock:
             self.plane_b_events.append(event)
             del self.plane_b_events[:-512]
-        if self.on_plane_b is not None:
-            self.on_plane_b(event.copy())
+        sink, copied = self.on_plane_b, event.copy()
+        # Inside a consumption the sink is told once its locks are released: one that asked for a sign-off would hang.
+        if sink is not None and not defer_post_consume(lambda: sink(copied)):
+            sink(copied)
 
     def refuse(self, code, detail):
         self._emit_plane_b(code, detail)
@@ -103,26 +113,30 @@ class PrincipalRegistry:
 
     def _register(self, kind, principal_id, pubkey_b64u, key_alg, override,
                   hardware_backed=False, multisig_group=None):
-        if (_kind(principal_id) != kind or key_alg != "ed25519" or type(hardware_backed) is not bool
-                or multisig_group is not None and type(multisig_group) is not str
-                or override is not None and (type(override) is not str or not override.strip())):
+        if (_kind(principal_id) != kind or type(key_alg) is not str or key_alg != "ed25519" or type(hardware_backed) is not bool
+                or multisig_group is not None and not _token(multisig_group)
+                or override is not None and not _token(override)):
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid principal or key metadata")
         try:
             if type(pubkey_b64u) is not str or len(pubkey_b64u) != 43:
                 raise ValueError
             raw = _decode(pubkey_b64u)
-            kid = signing.key_id(raw.hex()) if override is None else override
+            own = signing.key_id(raw.hex())
+            kid = own if override is None else override
         except (ValueError, EffectCardError, Refused):
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid public key")
         record = PrincipalRecord(principal_id, kind, key_alg, pubkey_b64u, kid, hardware_backed, multisig_group)
         store = self._agent_keys if kind == "agent" else self._human_keys
         with self._lock:
-            # Index the bytes separately so an overridden key id cannot hide a shared key.
+            # Index the bytes separately so an overridden key id cannot hide a shared key, and the key's own id
+            # beside an override, so no other principal can be pinned under it.
             if (self._key_ids.get(kid, principal_id) == principal_id
+                    and self._key_ids.get(own, principal_id) == principal_id
+                    and (principal_id in store or len(store) < _CAP)
                     and self._pubkeys.get(pubkey_b64u, principal_id) == principal_id
                     and store.get(principal_id, record) == record):
                 store[principal_id] = record
-                self._key_ids[kid] = self._pubkeys[pubkey_b64u] = principal_id
+                self._key_ids[kid] = self._key_ids[own] = self._pubkeys[pubkey_b64u] = principal_id
                 return record
         self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key or principal already pinned")
 
@@ -282,10 +296,26 @@ class PrincipalRegistry:
                         if first_exc is None and not failed: first_exc = exc
                 if first_exc is not None: raise first_exc
 
+    @contextlib.contextmanager
+    def _consuming(self):
+        with self._consume_lock:
+            self._consumer = threading.get_ident()
+            try: yield
+            finally: self._consumer = None
+
+    @staticmethod
+    def _plain_ledger(path) -> bool:
+        """A ledger that is no regular file is refused before it is locked or read: a link would keep its spent
+        nonces under another name's lock (or, dangling, none), and a pipe would never be read to its end."""
+        try: return stat.S_ISREG(os.lstat(path).st_mode)
+        except FileNotFoundError: return True
+        except OSError: return False
+
     def _consume_locked(self, key, now, expiry, before_commit=None):
         # Hold _consume_lock and ledger lock across before_commit while keeping _lock released.
         path = self._path
-        with self._consume_lock:
+        if self._consumer == threading.get_ident(): return False, None  # asked by before_commit: the lock never comes
+        with self._consuming():
             if path is None:
                 with self._lock:
                     watermark = max(now, self._watermark)
@@ -302,6 +332,7 @@ class PrincipalRegistry:
                     self._consumed_signoffs[key] = expiry
                     heapq.heappush(self._expiry_heap, (expiry, key))
                 return True, outcome
+            if not self._plain_ledger(path): return False, None
             try:
                 with locked_ledger(path, self._latch) as disk:
                     with self._lock: base_entries, base_watermark = self._consumed_signoffs.copy(), self._watermark
@@ -372,9 +403,9 @@ class PrincipalRegistry:
                              params_digest=None, now_ms=None, verifier=None, before_commit=None) -> dict:
         rec, now = self.get_human(principal_id), _now(now_ms)
         if (rec is None or user_presence_attested is not True or type(nonce) is not str
-                or not re.fullmatch(r"[!-~]{1,128}", nonce) or decision not in ("approve", "deny")
-                or type(card_digest) is not str or not card_digest.strip()
-                or params_digest is not None and (type(params_digest) is not str or not params_digest.strip())):
+                or not re.fullmatch(r"[!-~]{1,128}", nonce) or type(decision) is not str or decision not in ("approve", "deny")
+                or not _token(card_digest)
+                or params_digest is not None and not _token(params_digest)):
             self.refuse(E_CARD_AGENT_APPROVER, "invalid sign-off fields")
         try:
             if type(message) is str: message = message.encode()

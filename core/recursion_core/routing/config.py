@@ -113,6 +113,13 @@ def _copy_document(value):
     return copy.deepcopy(value)
 
 
+@dataclass(frozen=True)
+class _OwnedDocument:
+    """An already detached loader snapshot, safe to publish without a second traversal."""
+
+    value: Mapping
+
+
 class _DetachedMapping:
     """Keep the public dataclass field for replace and matching, but copy on read."""
 
@@ -132,7 +139,8 @@ class _DetachedMapping:
         return MappingProxyType(document) if self.readonly else document
 
     def __set__(self, instance, value):
-        object.__setattr__(instance, self.storage, value)
+        document = value.value if isinstance(value, _OwnedDocument) else _own(value, self.storage)
+        object.__setattr__(instance, self.storage, document)
 
 
 @dataclass(frozen=True)
@@ -162,10 +170,25 @@ class Config:
     undetected_rule: str
     routes: Mapping = _DetachedMapping(readonly=True)
 
+    def __post_init__(self):
+        object.__setattr__(self, "logins", MappingProxyType(dict(self.logins)))
+        object.__setattr__(self, "engine_login", MappingProxyType(dict(self.engine_login)))
+        object.__setattr__(self, "rules", tuple(self.rules))
+
     def __deepcopy__(self, memo):
         # The two login proxies contain only immutable values and cannot be pickled.
         return Config(self.logins, self.engine_login, copy.deepcopy(self.default, memo),
                       copy.deepcopy(self.rules, memo), self.undetected_rule, self.routes)
+
+
+def _text(value: str, where: str) -> str:
+    value = str.__str__(value)
+    if not value.isascii():
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ConfigError("bad_config", f"{where}: invalid Unicode") from None
+    return value
 
 
 def _own(value: object, where: str, *, shared: str | None = None, exact: bool = False, depth: int = 0,
@@ -185,7 +208,9 @@ def _own(value: object, where: str, *, shared: str | None = None, exact: bool = 
     if depth > _MAX_JSON_DEPTH:
         raise ConfigError("bad_config", f"{where}: nesting too deep")
     kind = type(value)
-    if value is None or kind is str or kind is bool or kind is int:
+    if kind is str:
+        return _text(value, where)
+    if value is None or kind is bool or kind is int:
         return value
     if kind is float:
         if not math.isfinite(value):
@@ -194,7 +219,7 @@ def _own(value: object, where: str, *, shared: str | None = None, exact: bool = 
     if exact and kind is not dict and kind is not list:
         raise ConfigError("bad_config", f"{where}: invalid JSON value")
     if isinstance(value, str):
-        return str.__str__(value)
+        return _text(value, where)
     if isinstance(value, Mapping):
         try:
             pairs = list((dict.copy(value) if isinstance(value, dict) else value).items())
@@ -204,7 +229,7 @@ def _own(value: object, where: str, *, shared: str | None = None, exact: bool = 
         for name, child in pairs:
             if not isinstance(name, str) or (exact and type(name) is not str):
                 raise ConfigError("bad_config", f"{where}: non-string member name")
-            name = str.__str__(name)
+            name = _text(name, where)
             if name in out:
                 raise ConfigError("bad_config", f"{where}: duplicate member name")
             out[name] = child if name == shared else _own(child, where, shared=shared, exact=exact,
@@ -241,16 +266,16 @@ def _connection(route: object) -> tuple[str, str] | None:
     kind, ident = conn.get("kind"), conn.get("id")
     if not isinstance(kind, str) or not isinstance(ident, str):
         return None
-    return kind, ident
+    return str.__str__(kind), str.__str__(ident)
 
 
 def _sign_in_vendor(engine: object, route: Mapping) -> str | None:
-    vendor = SIGN_IN_VENDOR.get(engine) if isinstance(engine, str) else None
+    vendor = SIGN_IN_VENDOR.get(str.__str__(engine)) if isinstance(engine, str) else None
     if vendor is not None:
         return vendor
     profile = route.get("profile")
     label = profile.get("provider") if isinstance(profile, Mapping) else None
-    return PROFILE_SIGN_IN_VENDOR.get(_normalize_sign_in(label)) if isinstance(label, str) else None
+    return PROFILE_SIGN_IN_VENDOR.get(_normalize_sign_in(str.__str__(label))) if isinstance(label, str) else None
 
 
 def catalog(routes: object, keys: object) -> dict:
@@ -327,7 +352,7 @@ def _route(raw: object, where: str) -> Route:
             raise ConfigError("bad_limits", f"{where}.limits: {err.detail}") from None
         except (TypeError, ValueError, AttributeError, RecursionError):
             raise ConfigError("bad_limits", f"{where}.limits") from None
-    return Route(engine, model, limits)
+    return Route(engine, model, _OwnedDocument(limits) if limits is not None else None)
 
 
 def _login(raw: object, i: int) -> Login:
@@ -433,6 +458,13 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
         lg = logins[login_id]
         if _connection(entry.get("route") if isinstance(entry, Mapping) else None) != (lg.kind, lg.connection_id):
             raise ConfigError("login_route_mismatch", f"{eng}: routes.json launches another connection than {lg.id}")
+        route = entry["route"]
+        if route.get("engine", eng) != eng or (lg.kind == "subscription" and _sign_in_vendor(eng, route) != lg.vendor):
+            raise ConfigError("login_route_mismatch", eng)
+        if "deadline_s" in entry:
+            deadline = entry["deadline_s"]
+            if not contract.finite_number(deadline) or deadline <= 0:
+                raise ConfigError("bad_config", f"routes.json {eng}.deadline_s")
     default = _route(raw.get("default"), "default")
     raw_rules = raw.get("rules")
     if not isinstance(raw_rules, list):
@@ -453,7 +485,7 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     policy = raw.get("undetected_rule", "skip")
     if policy not in UNDETECTED_RULES:
         raise ConfigError("bad_undetected_rule", "undetected_rule")
-    return Config(MappingProxyType(logins), MappingProxyType(engine_login), default, tuple(rules), policy, routes)
+    return Config(logins, engine_login, default, tuple(rules), policy, _OwnedDocument(routes))
 
 
 def _fallbacks_are_logins(default: Route, rules: list, routes: Mapping, logins: Mapping, engine_login: Mapping) -> None:
@@ -500,21 +532,27 @@ def read_routing_file(path: os.PathLike | str) -> object | None:
     """
     if not hasattr(os, "geteuid"):
         raise RoutingUnreadable("the routing file needs an owner check, which this platform lacks")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_NONBLOCK", 0):
+        raise RoutingUnreadable("the routing file needs no-follow and non-blocking open")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(os.fspath(path), flags)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         raise RoutingUnreadable(f"routing file unreadable: {type(exc).__name__}") from None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise RoutingUnreadable("routing file must be an operator-owned regular file, not group/other writable")
-        with os.fdopen(fd, "rb", closefd=False) as fh:
-            data = fh.read(_MAX_ROUTING_BYTES + 1)
-        if len(data) > _MAX_ROUTING_BYTES:
+        if info.st_size > _MAX_ROUTING_BYTES:
             raise RoutingUnreadable("routing file unreadable: larger than 1 MiB")
+        data = bytearray()
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while chunk := fh.read(min(65536, _MAX_ROUTING_BYTES + 1 - len(data))):
+                data.extend(chunk)
+                if len(data) > _MAX_ROUTING_BYTES:
+                    raise RoutingUnreadable("routing file unreadable: larger than 1 MiB")
         text = data.decode("utf-8")
         parsed = json.loads(text, object_pairs_hook=_no_duplicate_members)
     except (OSError, ValueError, RecursionError) as exc:
@@ -544,10 +582,15 @@ def load(config_dir: os.PathLike | str, keys: object) -> Config | None:
     """
     from recursion_core.daemon.control_adapter import ROUTES_FILE, RoutesUnreadable, load_routes  # Linux only
 
-    folder = Path(config_dir)
+    try:
+        folder = Path(config_dir)
+        if "\x00" in str(folder):
+            raise ValueError
+    except (OSError, TypeError, ValueError):
+        raise RoutingUnreadable("invalid configuration directory") from None
     try:
         routes = load_routes(folder / ROUTES_FILE)
-    except RoutesUnreadable as exc:
+    except (RoutesUnreadable, OSError) as exc:
         raise RoutingUnreadable(f"routes.json: {exc}") from None
     raw = read_routing_file(folder / CONFIG_FILE)
     if raw is None:

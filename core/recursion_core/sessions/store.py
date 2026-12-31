@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import copy
 import re
+import sys
 import threading
 import time
 import uuid
@@ -20,8 +21,9 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
+from recursion_core.routes.contract import finite_number
 from recursion_core.sessions._session_budgets import (
-    MAX_TERMINAL_SESSIONS, detached_metadata, evict_terminal_sessions, take_messages,
+    MAX_TERMINAL_SESSIONS, SessionTarget, detached_metadata, evict_terminal_sessions, take_messages,
 )
 
 MAX_SUBAGENT_DEPTH = 4
@@ -31,6 +33,7 @@ MAX_SESSION_TURNS = 1024
 MAX_THREAD_INBOX = 256
 MAX_THREAD_HISTORY = 1024
 LIST_LIMIT_MAX = 1000
+_DEFAULT_LIMIT = object()
 
 SESSION_STATUSES = frozenset({"active", "idle", "stopping", "stopped", "ended"})
 TERMINAL_SESSION_STATUSES = frozenset({"stopped", "ended"})
@@ -61,10 +64,10 @@ class MetadataError(SessionError, TypeError):
     """Refused turn metadata. Also a TypeError: callers of the store saw one for a value that cannot be copied."""
 
 
-def checked_metadata(metadata: object) -> dict[str, Any] | None:
+def checked_metadata(metadata: object, *, launcher: bool = False) -> dict[str, Any] | None:
     """Return a detached JSON copy of a turn's metadata, refusing what no reply could carry."""
 
-    clean, refusal = detached_metadata(metadata)
+    clean, refusal = detached_metadata(metadata, launcher=launcher)
     if refusal is not None:
         raise MetadataError("request_invalid", refusal)
     return clean or None
@@ -73,6 +76,8 @@ def checked_metadata(metadata: object) -> dict[str, Any] | None:
 def strict_text(value: object, *, field: str, allow_empty: bool = False, max_bytes: int | None = None) -> str:
     """Validate that value is an exact UTF-8 str within optional byte bounds."""
 
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise SessionError("request_invalid", "max_bytes")
     if type(value) is not str or (not allow_empty and not value):
         raise SessionError("request_invalid", field)
     try:
@@ -113,9 +118,30 @@ def _agent_entry(
     }
 
 
+def _wait_seconds(value: object) -> float:
+    # A direct wait may be unbounded (+inf), or a poll (negative or NaN).
+    if type(value) is float or (type(value) is int and finite_number(value)):
+        return max(0.0, float(value))
+    raise SessionError("request_invalid", "timeout_s")
+
+
 class _FrozenRecord:
     """Value semantics shared by the three immutable snapshots."""
     __slots__ = ()
+
+    def _init_fields(self, values):
+        for name, slot in zip(self.__match_args__, self.__slots__):
+            object.__setattr__(self, slot, values[name])
+
+    def _fields(self):
+        """Internal view. Public access to turns and result always returns a copy."""
+        return {name: getattr(self, slot) for name, slot in zip(self.__match_args__, self.__slots__)}
+
+    def _updated(self, **owned):
+        # Store updates share the immutable history prefix without walking it.
+        record = object.__new__(type(self))
+        record._init_fields(self._fields() | owned)
+        return record
 
     def __setattr__(self, name, value):
         raise AttributeError(f"cannot assign to field {name!r}")
@@ -124,27 +150,23 @@ class _FrozenRecord:
         raise AttributeError(f"cannot delete field {name!r}")
 
     def _values(self):
-        return tuple(getattr(self, name) for name in self.__slots__)
+        return tuple(getattr(self, name) for name in self.__match_args__)
 
     def __eq__(self, other):
-        if type(other) is not type(self):
-            return NotImplemented
-        return self._values() == other._values()
+        return self._values() == other._values() if type(other) is type(self) else NotImplemented
 
     def __hash__(self):
         return hash(self._values())
 
     def __repr__(self):
-        fields = ", ".join(f"{name}={getattr(self, name)!r}" for name in self.__slots__)
+        fields = ", ".join(f"{name}={getattr(self, name)!r}" for name in self.__match_args__)
         return f"{type(self).__qualname__}({fields})"
 
     def __reduce__(self):
         return type(self), self._values()
 
     def _replace(self, **changes):
-        values = {name: getattr(self, name) for name in self.__slots__}
-        values.update(changes)
-        return type(self)(**values)
+        return type(self)(**(self._fields() | changes))
 
     __replace__ = _replace
 
@@ -157,19 +179,19 @@ class SessionRecord(_FrozenRecord):
         turns: tuple[dict[str, Any], ...], created_at: float, updated_at: float,
         tenant: str = "default", revision: int = 1, parent_session_id: str | None = None,
     ) -> None:
-        values = locals()
-        for name in self.__slots__:
-            object.__setattr__(self, name, values[name])
+        turns = copy.deepcopy(turns)
+        self._init_fields(locals())
 
-    # The typed constructor declares the fields in their public order.
-    __annotations__ = __init__.__annotations__.copy()
-    del __annotations__["return"]
-    __slots__ = __match_args__ = tuple(__annotations__)
+    __annotations__ = {k: v for k, v in __init__.__annotations__.items() if k != "return"}
+    __match_args__ = tuple(__annotations__)
+    __slots__ = tuple("_turns" if name == "turns" else name for name in __match_args__)
+
+    @property
+    def turns(self) -> tuple[dict[str, Any], ...]:
+        return copy.deepcopy(self._turns)
 
     def to_dict(self) -> dict[str, Any]:
-        out = {k: getattr(self, k) for k in self.__slots__}
-        out["turns"] = copy.deepcopy(list(self.turns))
-        return out
+        return self._fields() | {"turns": list(self.turns)}
 
 
 class SubagentRecord(_FrozenRecord):
@@ -182,18 +204,19 @@ class SubagentRecord(_FrozenRecord):
         parent_engine: str = "", parent_family: str = "", root_thread_id: str = "",
         child_run_id: str | None = None, handoff_ms: float = 0.0,
     ) -> None:
-        values = locals()
-        for name in self.__slots__:
-            object.__setattr__(self, name, values[name])
+        result = copy.deepcopy(result)
+        self._init_fields(locals())
 
-    __annotations__ = __init__.__annotations__.copy()
-    del __annotations__["return"]
-    __slots__ = __match_args__ = tuple(__annotations__)
+    __annotations__ = {k: v for k, v in __init__.__annotations__.items() if k != "return"}
+    __match_args__ = tuple(__annotations__)
+    __slots__ = tuple("_result" if name == "result" else name for name in __match_args__)
+
+    @property
+    def result(self) -> Any:
+        return copy.deepcopy(self._result)
 
     def to_dict(self) -> dict[str, Any]:
-        out = {k: getattr(self, k) for k in self.__slots__}
-        out["result"] = copy.deepcopy(self.result)
-        return out
+        return self._fields() | {"result": self.result}
 
 
 class ThreadMessage(_FrozenRecord):
@@ -203,16 +226,12 @@ class ThreadMessage(_FrozenRecord):
         self, message_id: str, thread_id: str, from_agent_id: str, to_agent_id: str,
         from_family: str, to_family: str, body: str, seq: int, created_at: float,
     ) -> None:
-        values = locals()
-        for name in self.__slots__:
-            object.__setattr__(self, name, values[name])
+        self._init_fields(locals())
 
-    __annotations__ = __init__.__annotations__.copy()
-    del __annotations__["return"]
+    __annotations__ = {k: v for k, v in __init__.__annotations__.items() if k != "return"}
     __slots__ = __match_args__ = tuple(__annotations__)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {k: getattr(self, k) for k in self.__slots__}
+    to_dict = _FrozenRecord._fields
 
 
 class SessionStore:
@@ -224,6 +243,11 @@ class SessionStore:
         max_message_bytes: int = MAX_MESSAGE_BYTES, max_inbox: int = MAX_THREAD_INBOX,
         max_session_turns: int = MAX_SESSION_TURNS, max_terminal_sessions: int = MAX_TERMINAL_SESSIONS,
     ) -> None:
+        for name, value in (("max_depth", max_depth), ("max_thread_subagents", max_thread_subagents),
+                            ("max_message_bytes", max_message_bytes), ("max_inbox", max_inbox),
+                            ("max_session_turns", max_session_turns), ("max_terminal_sessions", max_terminal_sessions)):
+            if type(value) is not int or not 0 <= value <= sys.maxsize:
+                raise SessionError("request_invalid", name)
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._clock, self._monotonic = clock, monotonic
@@ -320,7 +344,7 @@ class SessionStore:
             raise SessionError("request_invalid", "limit")
         if after is not None:
             strict_text(after, field="after")
-        if status is not None and status not in SESSION_STATUSES:
+        if status is not None and (type(status) is not str or status not in SESSION_STATUSES):
             raise SessionError("request_invalid", "status")
         with self._lock:
             # The cursor's session may have left the status filter, or been evicted, since the last page.
@@ -344,32 +368,34 @@ class SessionStore:
             rec = self._sessions.get(session_id) if type(session_id) is str else None
             return self._thread_stop_gen.get(rec.thread_id, 0) if rec is not None else 0
 
-    def _validate_turn_locked(self, sid: str, expected_revision: int | None, expected_stop_gen: int | None) -> SessionRecord:
+    def _validate_turn_locked(self, sid: str, expected_revision: int | None, expected_stop_gen: int | None, target: SessionTarget | None) -> SessionRecord:
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            raise SessionError("request_invalid", "expected_revision")
         rec = self._sessions.get(sid)
-        if rec is None:
+        if rec is None or (target is not None and not target.known()):
             raise SessionError("session_unknown", sid)
         # Only an ended session's turn may lift the stop flag; on a live one it is a Stop in progress.
         if rec.status in ("stopping", "stopped") or (rec.status != "ended" and rec.thread_id in self._thread_stopped):
             raise SessionError("conflict", "session_not_active")
+        if expected_stop_gen is not None and (type(expected_stop_gen) is not int or expected_stop_gen < 0):
+            raise SessionError("request_invalid", "expected_stop_gen")
         if expected_stop_gen is not None and self._thread_stop_gen.get(rec.thread_id, 0) != expected_stop_gen:
             raise SessionError("conflict", "session_stopped")
         if expected_revision is not None and rec.revision != expected_revision:
             raise SessionError("conflict", "stale_revision")
-        if len(rec.turns) >= self._max_session_turns:
+        if len(rec._turns) >= self._max_session_turns:
             raise SessionError("conflict", "max_turns_exceeded")
         return rec
 
     def preview_turn(
         self, session_id: str, prompt: str, *, expected_revision: int | None = None,
-        metadata: dict[str, Any] | None = None, expected_stop_gen: int | None = None,
+        metadata: dict[str, Any] | None = None, expected_stop_gen: int | None = None, _target: SessionTarget | None = None,
     ) -> SessionRecord:
         sid = strict_text(session_id, field="session_id")
         strict_text(prompt, field="prompt", max_bytes=self._max_message_bytes)
-        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
-            raise SessionError("request_invalid", "expected_revision")
         checked_metadata(metadata)
         with self._lock:
-            rec = self._validate_turn_locked(sid, expected_revision, expected_stop_gen)
+            rec = self._validate_turn_locked(sid, expected_revision, expected_stop_gen, _target)
             self._touch_terminal_locked(sid)  # an ended session about to resume is not the next one to evict
             return rec
 
@@ -390,25 +416,23 @@ class SessionStore:
     def record_turn(
         self, session_id: str, prompt: str, *, expected_revision: int | None = None,
         metadata: dict[str, Any] | None = None, run_id: str | None = None,
-        launch_metadata: dict[str, Any] | None = None, expected_stop_gen: int | None = None,
+        launch_metadata: dict[str, Any] | None = None, expected_stop_gen: int | None = None, _target: SessionTarget | None = None,
     ) -> tuple[SessionRecord, dict[str, Any]]:
         """Append one turn. launch_metadata is the launcher's own, outside the size cap on metadata, so a
         turn that passed preview_turn is not refused for it once its run is live."""
 
         sid, body = strict_text(session_id, field="session_id"), strict_text(prompt, field="prompt", max_bytes=self._max_message_bytes)
         rid = strict_text(run_id, field="run_id") if run_id is not None else None
-        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
-            raise SessionError("request_invalid", "expected_revision")
-        meta = {**(checked_metadata(metadata) or {}), **(launch_metadata or {})}
+        meta = {**(checked_metadata(metadata) or {}), **(checked_metadata(launch_metadata, launcher=True) or {})}
         now = float(self._clock())
         with self._lock:
-            rec = self._validate_turn_locked(sid, expected_revision, expected_stop_gen)
-            turn: dict[str, Any] = {"turn_id": f"turn-{uuid.uuid4().hex[:12]}", "index": len(rec.turns) + 1, "prompt": body, "created_at": now}
+            rec = self._validate_turn_locked(sid, expected_revision, expected_stop_gen, _target)
+            turn: dict[str, Any] = {"turn_id": f"turn-{uuid.uuid4().hex[:12]}", "index": len(rec._turns) + 1, "prompt": body, "created_at": now}
             if meta:
                 turn["metadata"] = meta
             # Everything that can fail comes first; from the run id on, each step commits.
             answer = copy.deepcopy(turn)
-            updated = rec._replace(status="active", turns=rec.turns + (turn,), updated_at=now, revision=rec.revision + 1)
+            updated = rec._updated(status="active", turns=rec._turns + (turn,), updated_at=now, revision=rec.revision + 1)
             if rid is not None:
                 self._register_session_run_locked(rec, rid)
             self._sessions[sid] = updated
@@ -418,14 +442,14 @@ class SessionStore:
             return updated, answer
 
     def mark_session_status(self, session_id: str, status: str) -> SessionRecord:
-        if status not in SESSION_STATUSES:
+        if type(status) is not str or status not in SESSION_STATUSES:
             raise SessionError("request_invalid", "status")
         now = float(self._clock())
         with self._lock:
             rec = self._sessions.get(session_id)
             if rec is None:
                 raise SessionError("session_unknown", session_id)
-            updated = rec._replace(status=status, updated_at=now, revision=rec.revision + 1)
+            updated = rec._updated(status=status, updated_at=now, revision=rec.revision + 1)
             self._sessions[session_id] = updated
             if status in ("stopping", "stopped", "ended"):
                 self._thread_stopped.add(rec.thread_id)
@@ -525,11 +549,13 @@ class SessionStore:
 
     def register_subagent(
         self, *, parent_run_id: str, parent_thread_id: str, target_engine: str, role: str, prompt: str,
-        target_family: str | None = None, depth: int | None = None,
+        target_family: str | None = None, depth: int | None = None, _target: SessionTarget | None = None,
     ) -> SubagentRecord:
         p_run, p_tid, t_eng, t_fam, clean_role, clean_prompt = self._parse_spawn_args(parent_run_id, parent_thread_id, target_engine, role, prompt, target_family, depth)
         now = float(self._clock())
         with self._lock:
+            if _target is not None and not _target.known():
+                raise SessionError("thread_unknown", p_tid)
             root_tid, canonical_parent, canonical_p_tid, p_eng, p_fam, effective_depth = self._validate_spawn_locked(p_run, p_tid, depth)
             sub_id, child_tid = f"sub-{uuid.uuid4().hex[:16]}", f"thr-{uuid.uuid4().hex[:16]}"
             rec = SubagentRecord(
@@ -540,12 +566,13 @@ class SessionStore:
             self._active_subagents_by_root.setdefault(root_tid, set()).add(sub_id)
             self._child_thread_to_subagent[child_tid], self._parent_of[sub_id] = sub_id, canonical_parent
             self._children.setdefault(canonical_parent, []).append(sub_id)
-            self._children.setdefault(canonical_p_tid, []).append(sub_id)
             self._thread_agents[root_tid][sub_id] = _agent_entry(sub_id, "subagent", clean_role, t_eng, t_fam, effective_depth, "running", canonical_parent, root_tid, canonical_p_tid, child_tid)
             self._cond.notify_all()
             return rec
 
     def update_subagent_launch(self, subagent_id: str, *, child_run_id: str | None = None, handoff_ms: float | None = None) -> SubagentRecord:
+        if handoff_ms is not None and (not finite_number(handoff_ms) or handoff_ms < 0):
+            raise SessionError("request_invalid", "handoff_ms")
         if child_run_id is not None:
             strict_text(child_run_id, field="child_run_id")
         with self._lock:
@@ -558,7 +585,7 @@ class SessionStore:
                         or (child_run_id in self._subagents and child_run_id != subagent_id)
                         or child_run_id in self._root_runs or child_run_id in self._sessions):
                     raise SessionError("conflict", "run_exists")
-            updated = rec._replace(child_run_id=child_run_id if child_run_id is not None else rec.child_run_id, handoff_ms=handoff_ms if handoff_ms is not None else rec.handoff_ms)
+            updated = rec._updated(child_run_id=child_run_id if child_run_id is not None else rec.child_run_id, handoff_ms=handoff_ms if handoff_ms is not None else rec.handoff_ms)
             self._subagents[subagent_id] = updated
             if child_run_id:
                 self._run_to_subagent[child_run_id] = subagent_id
@@ -573,7 +600,7 @@ class SessionStore:
                 raise SessionError("subagent_unknown", subagent_id)
             if rec.status in TERMINAL_SUBAGENT_STATUSES and not (allow_from_stopped and rec.status == "stopped"):
                 return rec
-            updated = rec._replace(status="stopping", completed_at=None)
+            updated = rec._updated(status="stopping", completed_at=None)
             self._subagents[subagent_id] = updated
             self._active_subagents_by_root.setdefault(rec.root_thread_id, set()).add(subagent_id)
             self._thread_stopped.add(rec.child_thread_id)
@@ -584,8 +611,17 @@ class SessionStore:
         self, subagent_id: str, *, status: str = "completed", result: Any = None, error: str | None = None,
         allow_from_stopping: bool = True, stop_if_stopping: bool = False,
     ) -> SubagentRecord:
-        if status not in TERMINAL_SUBAGENT_STATUSES:
+        if error is not None:
+            strict_text(error, field="error", allow_empty=True)
+        if type(status) is not str or status not in TERMINAL_SUBAGENT_STATUSES:
             raise SessionError("request_invalid", "status")
+        if result is not None:
+            before = self.get_subagent(subagent_id)
+            if before is None:
+                raise SessionError("subagent_unknown", subagent_id)
+            if before.completed_at is not None:
+                return before
+            result = copy.deepcopy(result)  # user code can complete or stop the child, so check again under lock
         now = float(self._clock())
         with self._lock:
             rec = self._subagents.get(subagent_id)
@@ -598,13 +634,14 @@ class SessionStore:
                     status, result, error = "stopped", None, None
                 elif not allow_from_stopping:
                     return rec
-            updated = rec._replace(status=status, result=copy.deepcopy(result), error=error, completed_at=now)
+            updated = rec._updated(status=status, result=result, error=error, completed_at=now)
             self._subagents[subagent_id] = updated
             self._active_subagents_by_root[rec.root_thread_id].discard(subagent_id)
             self._touch_terminal_locked(self._thread_to_session.get(rec.root_thread_id))  # keep the result readable
             if status == "stopped":
                 self._thread_stopped.add(rec.child_thread_id)
             self._publish_status_locked(rec.root_thread_id, subagent_id, status)
+            evict_terminal_sessions(self)
             return updated
 
     def get_subagent(self, subagent_id: str) -> SubagentRecord | None:
@@ -618,77 +655,37 @@ class SessionStore:
 
         with self._lock:
             root_tid = self._thread_root.get(thread_id) if type(thread_id) is str and thread_id else None
-            starts: list[str] = []
-            run_ids: list[str] = []
-            seen_runs: set[str] = set()
-
-            def _add_run(rid: str | None) -> None:
-                if type(rid) is str and rid and rid not in seen_runs:
-                    seen_runs.add(rid)
-                    run_ids.append(rid)
-
-            def _resolve_sub(token: str | None) -> str | None:
+            run_ids: dict[str, None] = {}
+            seen: set[str] = set()
+            # Child aliases always have a direct run index. Root run ids include session ids.
+            for token in (hint, thread_id):
                 if type(token) is not str or not token:
-                    return None
-                if token in self._subagents:
-                    return token
-                by_run = self._run_to_subagent.get(token)
-                if by_run is not None:
-                    return by_run
-                by_tid = self._child_thread_to_subagent.get(token)
-                if by_tid is not None:
-                    return by_tid
-                if root_tid is not None:
-                    aliased = self._agent_aliases.get((root_tid, token))
-                    if aliased in self._subagents:
-                        return aliased
-                return None
-
-            for tok in (hint, thread_id):
-                sid = _resolve_sub(tok)
-                if sid is not None and sid not in starts:
-                    starts.append(sid)
-            if root_tid is None and type(hint) is str and hint:
-                if starts:
-                    root_tid = self._subagents[starts[0]].root_thread_id
-                else:
-                    root_tid = self._thread_root.get(hint) or self._root_runs.get(hint)
-                    if root_tid is None:
-                        ses_h = self._sessions.get(hint)
-                        if ses_h is not None:
-                            root_tid = ses_h.thread_id
-            if root_tid is not None and type(hint) is str and hint and not starts:
-                aliased = self._agent_aliases.get((root_tid, hint))
-                if aliased in self._subagents:
-                    starts.append(aliased)
-
-            seen_nodes: set[str] = set()
-            for start in starts:
-                cur: str | None = start
-                while cur is not None and cur not in seen_nodes:
-                    seen_nodes.add(cur)
+                    continue
+                cur = token if token in self._subagents else (
+                    self._run_to_subagent.get(token) or self._child_thread_to_subagent.get(token))
+                while cur is not None and cur not in seen:
+                    seen.add(cur)
                     sub = self._subagents.get(cur)
                     if sub is None:
-                        _add_run(cur)
+                        run_ids[cur] = None
                         break
-                    _add_run(sub.child_run_id)
-                    if root_tid is None:
-                        root_tid = sub.root_thread_id
+                    if sub.child_run_id:
+                        run_ids[sub.child_run_id] = None
+                    root_tid = root_tid or sub.root_thread_id
                     cur = self._parent_of.get(cur)
-
-            root_sid: str | None = None
+            if root_tid is None and type(hint) is str:
+                root_tid = self._thread_root.get(hint) or self._root_runs.get(hint)
+            root_sid = self._thread_to_session.get(root_tid)
             if root_tid is not None:
-                _add_run(root_tid)
-                root_sid = self._thread_to_session.get(root_tid)
-                for aid, info in self._thread_agents.get(root_tid, {}).items():
-                    if info.get("kind") == "session":
-                        _add_run(aid)
+                run_ids[root_tid] = None
+                # The root is inserted first and lives as long as its directory does.
+                run_ids[next(iter(self._thread_agents[root_tid]))] = None
             if root_sid is None and type(hint) is str and hint in self._sessions:
                 root_sid = hint
-            return root_sid, run_ids
+            return root_sid, list(run_ids)
 
     def await_subagent(self, subagent_id: str, timeout_s: float) -> tuple[SubagentRecord | None, bool]:
-        deadline = self._monotonic() + max(0.0, float(timeout_s))
+        deadline = self._monotonic() + _wait_seconds(timeout_s)
         with self._cond:
             rec = self._subagents.get(subagent_id)
             if rec is None:
@@ -775,11 +772,13 @@ class SessionStore:
             self._cond.notify_all()
             return msg
 
-    def recv_messages(self, *, thread_id: str, agent_id: str, timeout_s: float = 0.0, limit: int = 64) -> tuple[str, str, list[ThreadMessage]]:
+    def recv_messages(self, *, thread_id: str, agent_id: str, timeout_s: float = 0.0, limit: int = _DEFAULT_LIMIT) -> tuple[str, str, list[ThreadMessage]]:
         tid, aid = strict_text(thread_id, field="thread_id"), strict_text(agent_id, field="agent_id")
+        if limit is _DEFAULT_LIMIT:
+            limit = min(64, self._max_inbox)
         if type(limit) is not int or not 1 <= limit <= self._max_inbox:
             raise SessionError("request_invalid", "limit")
-        deadline = self._monotonic() + max(0.0, float(timeout_s))
+        deadline = self._monotonic() + _wait_seconds(timeout_s)
         with self._cond:
             root_tid = self._require_root_locked(tid)
             agent = self._canonical_agent_locked(root_tid, aid)
@@ -791,7 +790,8 @@ class SessionStore:
                 if remaining <= 0.0:
                     return root_tid, canonical_id, []
                 self._cond.wait(timeout=min(remaining, threading.TIMEOUT_MAX))
-                self._require_root_locked(tid)  # the session may have been evicted during the wait
+                if self._require_root_locked(tid) != root_tid or self._canonical_agent_locked(root_tid, aid) is not agent:
+                    raise SessionError("thread_unknown", tid)
             return root_tid, canonical_id, take_messages(self._inboxes[inbox_key], limit)
 
     def thread_messages(self, thread_id: str) -> list[ThreadMessage]:

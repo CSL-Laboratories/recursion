@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
-from recursion_core.sessions._session_budgets import StopTarget
+from recursion_core.sessions._session_budgets import SessionTarget, StopTarget
 from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
 
 __all__ = [
@@ -89,6 +89,8 @@ class SessionsService:
         bridge = None
         if control is not None or registry is not None:
             bridge = DaemonSessionsBridge(self.orchestrator, control=control, control_registry=registry)
+        if self._generation != generation:  # a context or registry property reentered the service
+            return
         with self._lock:
             self.store, self.control, self.control_registry = store, control, registry
             self._bridge, self._ready = bridge, bridge is None
@@ -159,20 +161,6 @@ def _session_id(params: object) -> str:
     return sid
 
 
-def _session_tenant(orchestrator: CrossFamilyOrchestrator):
-    """Derive receipt tenant from the target session, raising NotAccepted when absent."""
-
-    def tenant_of(_principal, params: Mapping[str, Any]) -> str:
-        sid = _session_id(params)
-        orchestrator.refresh(sid)
-        rec = orchestrator.store.get_session(sid)
-        if rec is None:
-            raise NotAccepted({"code": "session_unknown", "session_id": sid})
-        return rec.tenant or INSTALL_TENANT
-
-    return tenant_of
-
-
 def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
     """Adapt an orchestrator method to MethodTable command semantics."""
 
@@ -185,8 +173,8 @@ def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
     return wrapped
 
 
-def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
-    """Return (the tenant function, the handler) of session.stop, which share one StopTarget per command.
+def _session_command(orchestrator: CrossFamilyOrchestrator, handler: Callable, target_type=SessionTarget) -> tuple[Callable, Callable]:
+    """Resolve the tenant and execute the command against the same session, even across id reuse.
 
     Resolving the tenant refreshes, and so can wait, before the handler runs. A detach during it would leave the
     handler no stopper to ask, and its answer "stopped" with every run going on would be kept as the receipt.
@@ -197,7 +185,7 @@ def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Call
     read = threading.local()
 
     def tenant_of(_principal, params: Mapping[str, Any]) -> str:
-        target = StopTarget(orchestrator, session_id=_session_id(params))
+        target = target_type(orchestrator, session_id=_session_id(params))
         orchestrator.refresh(target.session_id)
         with orchestrator.store._lock:
             rec = orchestrator.store.get_session(target.session_id) if target.known() else None
@@ -206,11 +194,15 @@ def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Call
         read.last = params, target
         return rec.tenant or INSTALL_TENANT
 
-    def stop(params: Mapping[str, Any]) -> dict[str, Any]:
+    def execute(params: Mapping[str, Any]) -> dict[str, Any]:
         of, target = read.__dict__.pop("last", (None, None))
-        return orchestrator.session_stop(params, target if of is params else None)
+        return handler(params, target if of is params else None)
 
-    return tenant_of, _command_adapter(stop)
+    return tenant_of, _command_adapter(execute)
+
+
+def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
+    return _session_command(orchestrator, orchestrator.session_stop, StopTarget)
 
 
 def _read_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
@@ -246,10 +238,10 @@ def install(
     service = SessionsService(orch)
     hooks.service(service)
     table = handlers(orch)
-    tenant_of = _session_tenant(orch)
+    tenant_of, turn = _session_command(orch, orch.session_turn)
     hooks.methods.register("session.list", table["session.list"])
     hooks.methods.register("session.status", table["session.status"])
-    hooks.methods.register("session.turn", table["session.turn"], tenant=tenant_of)
+    hooks.methods.register("session.turn", turn, tenant=tenant_of)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
         stop_tenant_of, stop = _stop_command(orch)

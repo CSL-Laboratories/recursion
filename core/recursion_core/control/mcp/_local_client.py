@@ -33,6 +33,7 @@ from typing import Any
 
 from recursion_core.control.client import UNAVAILABLE
 from recursion_core.control.mcp import socket_check
+from recursion_core.control.mcp._ext_recovery import bounded_text
 from recursion_core.control.mcp.socket_check import PROBE, CheckedSocketAPI, SocketCheckFailed
 from recursion_core.control_transport.errors import (
     InsecureSocketPath,
@@ -183,6 +184,15 @@ def _missing_endpoint_detail() -> str:
     return "no local control endpoint configured (set XDG_RUNTIME_DIR, HOME, or RECURSION_LOCAL_ENDPOINT)"
 
 
+def _close_api(api: Any) -> None:
+    closer = getattr(api, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001 - the failure already on its way is the one the caller must see
+            pass
+
+
 def check_local(
     environ: Mapping[str, str] | None = None,
     *,
@@ -240,13 +250,15 @@ def check_local(
             else make_api(info["path"])
         )
 
-    answer = api.call(PROBE[0], dict(PROBE[1]))
-    code = answer.get("code") if isinstance(answer, dict) else None
-    if not isinstance(code, str) or code == UNAVAILABLE:
-        if isinstance(api, CheckedLocalControlAPI):
-            api.close()
-        detail = answer.get("detail") if isinstance(answer, dict) else None
-        raise SocketCheckFailed("daemon_unreachable", str(detail) if detail else "no control answer")
+    try:
+        answer = api.call(PROBE[0], dict(PROBE[1]))
+        code = answer.get("code") if isinstance(answer, dict) else None
+        if type(code) is not str or code == UNAVAILABLE:
+            detail = answer.get("detail") if isinstance(answer, dict) else None
+            raise SocketCheckFailed("daemon_unreachable", bounded_text(detail) if detail else "no control answer")
+    except BaseException:  # an interrupt during the probe too: nobody else holds this client yet
+        _close_api(api)
+        raise
     return api
 
 

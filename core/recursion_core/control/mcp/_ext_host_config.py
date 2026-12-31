@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from recursion_core.control.mcp._ext_recovery import bounded_text
 from recursion_core.hostos.computer_use import MAX_SCREEN_DIM
 
 __all__ = [
@@ -138,7 +139,7 @@ def parse_computer_use_config(raw: Any) -> ComputerUseConfig:
     if bad_keys:
         raise ValueError(
             "mcp_config_invalid: unsupported computer_use field(s): "
-            + ", ".join(sorted(repr(k) for k in bad_keys))
+            + ", ".join(sorted(repr(bounded_text(k, 64)) for k in bad_keys[:8]))
         )
     return ComputerUseConfig(
         enabled=_check_bool(raw["enabled"], "enabled") if "enabled" in raw else False,
@@ -348,7 +349,10 @@ def read_trusted_config_bytes(path: str, *, max_bytes: int = MAX_CONFIG_BYTES) -
         if (stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode)
                 or getattr(pinfo, "st_file_attributes", 0) & reparse):
             raise ValueError("mcp_config_untrusted: config parent must be a real directory")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # O_NONBLOCK: a FIFO swapped in after the lstat must reach the fstat check, not hang the open for a writer.
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
     fd = os.open(path, flags)
     try:
         finfo = os.fstat(fd)
@@ -371,7 +375,7 @@ def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"mcp_config_invalid: duplicate JSON key {key!r}")
+            raise ValueError(f"mcp_config_invalid: duplicate JSON key {bounded_text(key, 64)!r}")
         obj[key] = value
     return obj
 
@@ -394,13 +398,15 @@ def load_extensions_doc(
             parse_constant=_reject_const,
             object_pairs_hook=_unique_object_pairs,
         )
+    except RecursionError:
+        raise ValueError("mcp_config_invalid: config is nested too deeply") from None
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"mcp_config_invalid: {exc}") from None
     if type(doc) is not dict or set(doc) - CONFIG_TOP_KEYS:
         raise ValueError("mcp_config_invalid: root must be an object with schema/servers/computer_use")
     schema = doc.get("schema")
     if schema is not None and schema != MCP_EXTENSIONS_SCHEMA:
-        raise ValueError(f"mcp_config_invalid: unsupported schema {schema!r}")
+        raise ValueError(f"mcp_config_invalid: unsupported schema {bounded_text(schema, 64)!r}")
     if "servers" not in doc and "computer_use" not in doc:
         raise ValueError("mcp_config_invalid: config must declare servers and/or computer_use")
     cu_cfg = parse_computer_use_config(doc["computer_use"]) if "computer_use" in doc else None

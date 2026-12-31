@@ -404,8 +404,11 @@ def _utf16_name(name: str, *, _use_tls: bool | None = None) -> tuple[int, int, c
 
 def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
              sd: object = None, attributes: int = 0, share: int = FILE_SHARE_ALL) -> tuple[int, int | None]:
-    """Open relative to root (empty name reopens root). Return (NTSTATUS, non-inheritable handle or None)."""
-    if type(name) is not str or name:
+    """Open a full path without a root, or one child of a held root (empty name reopens it)."""
+    if root is None or (type(root) is int and root == 0):
+        if type(name) is not str or not name or len(name) > 32766 or "\0" in name:
+            raise Win32Refused("path_refused")
+    elif type(name) is not str or name:
         _one_name(name)
     s = _TLS
     use_tls = _NATIVE_WIN32_DLLS and s.open_depth == 0

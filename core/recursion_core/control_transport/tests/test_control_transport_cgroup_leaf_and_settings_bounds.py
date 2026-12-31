@@ -132,14 +132,15 @@ class Credentials(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(ValueError):
                 ct.Connection(i, peer, initial)
 
-
 class Frames(unittest.TestCase):
     def test_encode_plain_data_only_and_no_key_coercion(self):
-        for bad in (Table(), {1: 0, '1': 1}, {Text('key'): 1}, {'x': {False: 1}}, {'x': Text('v')},
-                    {'x': Number(2)}, {'x': Real(2)}, {'x': Items()}, {'x': [Table()]}, {'x': object()},
-                    {'x': math.inf}, {'x': -math.inf}, {'x': math.nan}, {'x': '\udc00'}):
-            with self.subTest(bad=bad), self.assertRaises(ct.FrameError):
+        invalid = ({False: 1}, Text('v'), Number(2), Real(2), Items(), [Table()], object())
+        cases = [(ct.FrameError, Table()), (TypeError, {1: 0, '1': 1}), (TypeError, {Text('key'): 1})]
+        cases += [(TypeError, {'x': v}) for v in invalid] + [(UnicodeEncodeError, {'x': '\udc00'})]
+        for error, bad in cases + [(ValueError, {'x': v}) for v in (math.inf, -math.inf, math.nan)]:
+            with self.assertRaises(error, msg=repr(bad)) as caught:
                 fr.encode_frame(bad)
+            self.assertIs(type(caught.exception), error)
         cycle = []
         cycle.append(cycle)
         with self.assertRaisesRegex(ct.FrameError, 'frame_too_deep'):

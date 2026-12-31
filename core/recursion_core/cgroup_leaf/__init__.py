@@ -23,12 +23,13 @@ engine linger plus an operator leaf is not containment (the owner, 2026-11-07, o
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import contextvars
 import stat
 import logging
 import math
 import os
+from os import PathLike, fspath
 from pathlib import Path
 import re
 import select
@@ -132,7 +133,7 @@ class Outcome:
 
 
 def _path(value):
-    raw = os.fspath(value)
+    raw = fspath(value)
     if type(raw) is not str or '\0' in raw or not raw.startswith('/') or '..' in raw.split('/'):
         raise PermissionError('Expected an absolute cgroup path without traversal')
     return Path(raw)
@@ -311,21 +312,34 @@ class DelegatedRoot:
             raise PermissionError('Delegated root must be an absolute path without symlinks')
         if real == self.fs.mount or not real.is_relative_to(self.fs.mount):
             raise PermissionError('Delegated root must be below the cgroup v2 mount')
-        with _directory(real) as parent:
-            self._identity = _identity(os.fstat(parent))
-            for name in ('cgroup.procs', 'cgroup.kill'):
-                try:
-                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                except FileNotFoundError:
-                    raise PermissionError(f'{name} missing: refusing to launch') from None
-                _regular(info, name)
-                if name == 'cgroup.procs' and not _owner(info):
-                    raise PermissionError('Delegated root is not owned by this uid')
         self.path = real
+        with self._root_directory() as parent:
+            info = os.lstat(real) if parent is None else os.fstat(parent)
+            if not _owner(info):
+                raise PermissionError('Delegated root is not owned by this uid')
+            self._identity = _identity(info)
+            try:
+                name = real / 'cgroup.kill' if parent is None else 'cgroup.kill'
+                kill = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                raise PermissionError('cgroup.kill missing: no kill path, refusing to launch') from None
+            if parent is None:
+                procs = os.lstat(real / 'cgroup.procs')
+            else:
+                procs = os.stat('cgroup.procs', dir_fd=parent, follow_symlinks=False)
+                _regular(kill, 'cgroup.kill')
+                _regular(procs, 'cgroup.procs')
+            if not _owner(procs):
+                raise PermissionError('Delegated root is not owned by this uid')
+
+    def _root_directory(self):
+        # Cgroup2 pins the full directory chain. Other backends use the original path interface.
+        return _directory(self.path) if isinstance(self.fs, Cgroup2) else nullcontext()
 
     def _check_root(self):
-        with _directory(self.path) as fd:
-            if _identity(os.fstat(fd)) != self._identity:
+        with self._root_directory() as parent:
+            info = os.lstat(self.path) if parent is None else os.fstat(parent)
+            if not _owner(info) or _identity(info) != self._identity:
                 raise PermissionError('Delegated root changed')
 
     def leaf(self, name: str) -> Path:
@@ -461,9 +475,11 @@ class DelegatedRoot:
 class LeafRun:
     def __init__(self, fs: Cgroup2, leaf: Path, kill_timeout: float):
         require_linux_calls()
-        self.fs, self.leaf, self.kill_timeout = fs, _path(leaf), _kill_timeout(kill_timeout)
-        if not LEAF_NAME.fullmatch(self.leaf.name):
-            raise PermissionError('Invalid leaf name')
+        self.fs, self.kill_timeout = fs, _kill_timeout(kill_timeout)
+        if isinstance(fs, Cgroup2):
+            self.leaf = fs._leaf(leaf)
+        else:
+            self.leaf = _path(leaf) if isinstance(leaf, (str, bytes, PathLike)) else leaf
         self.proc = None
         self.pidfd = None
         self._pin = None  # an adopted handle's open directory: the identity of the leaf it adopted (E02)
@@ -482,12 +498,15 @@ class LeafRun:
         try:
             if self._pin is not None:
                 return
-            fd = _open_directory(self.leaf)
+            if isinstance(self.fs, Cgroup2):
+                fd = _open_directory(self.leaf)
+            else:
+                fd = os.open(self.leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as exc:
             raise PermissionError('Leaf is not an operator-owned directory') from exc
         try:
             info = os.fstat(fd)
-            if not _owner(info) or not stat.S_ISDIR(info.st_mode):
+            if not _owner(info) or (isinstance(self.fs, Cgroup2) and not stat.S_ISDIR(info.st_mode)):
                 raise PermissionError('Leaf is not an operator-owned directory')
             self._identity = _identity(info)
             self._pin = fd

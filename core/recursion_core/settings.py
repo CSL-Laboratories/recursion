@@ -505,12 +505,10 @@ def _finite_float(text):
         raise ValueError("non-finite number")
     return value
 
-
 def _read(path: Path) -> tuple[dict | None, str | None]:
-    """The parsed file, or (None, None) when there is no file, or (None, why) when it cannot be used."""
-
+    """Diagnose bare filenames too, but open only checked absolute paths."""
     try:
-        info = _file_info(path)
+        info = os.lstat(path) if path.name == str(path) and path.name != ".." else _file_info(path)
     except FileNotFoundError:
         return None, None
     except (OSError, ValueError) as exc:
@@ -525,6 +523,8 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
         return None, f"must be a regular file (not a link) owned by this user and not group or other writable: {fault}"
     if info.st_nlink != 1:
         return None, "must not have multiple hard links; put an unlinked regular file there"
+    if not path.is_absolute():
+        return None, "cannot be opened (expected an absolute path)"
     try:
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))

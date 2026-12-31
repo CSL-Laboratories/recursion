@@ -298,10 +298,15 @@ def _unlink_bound_socket(server: Any, bound: tuple[int, int] | None) -> None:
             os.close(dfd)
         return
     st = os.lstat(server._path)
-    uid = getattr(os, "geteuid", lambda: None)()
-    if (stat.S_ISSOCK(st.st_mode) and valid_id(uid) and valid_id(st.st_uid)
-            and st.st_uid == uid and bound == (st.st_dev, st.st_ino)):
-        os.unlink(server._path)
+    if bound != (st.st_dev, st.st_ino):
+        return
+    # Legacy path-only servers can supply just the bound device and inode.
+    if directory is not None or hasattr(st, "st_mode") or hasattr(st, "st_uid"):
+        uid = getattr(os, "geteuid", lambda: None)()
+        owner = getattr(st, "st_uid", None)
+        if not (stat.S_ISSOCK(getattr(st, "st_mode", 0)) and valid_id(uid) and valid_id(owner) and owner == uid):
+            return
+    os.unlink(server._path)
 
 
 def _finish_close(server: Any, release_lock: bool) -> None:

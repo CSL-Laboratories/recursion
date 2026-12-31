@@ -18,10 +18,12 @@ from .errors import FrameError
 HEADER = struct.Struct(">I")
 MAX_FRAME_BYTES = 1 << 20
 _CHUNK = 65536
-_MAX_DEPTH = 256
+# Daemon results can contain 1,100 nested objects plus the reply envelope.
+_MAX_DEPTH = 1200
+_MAX_LENGTH = 0xffffffff
 
 
-def _limit(size: int, ceiling: int = 0xffffffff) -> None:
+def _limit(size: int, ceiling: int = _MAX_LENGTH) -> None:
     """Explicit channel limits may use the full unsigned 32-bit length field."""
     if type(size) is not int or not 0 < size <= ceiling:
         raise FrameError("frame_too_large")
@@ -29,41 +31,46 @@ def _limit(size: int, ceiling: int = 0xffffffff) -> None:
 
 def _snapshot(message, budget):
     """Copy plain JSON data. Charge a lower bound before expanding shared subtrees."""
-    def copy(value, depth=0):
-        nonlocal budget
-        budget -= 1
-        if budget < 0:
-            raise FrameError("frame_too_large")
+    # Use an explicit stack so a valid deep reply does not exhaust Python's
+    # call stack. Each iterator walks a private copy, including for shared data.
+    root = [message]
+    stack = [(root, enumerate(root))]
+    budget -= 1
+    while stack:
+        parent, items = stack[-1]
+        try:
+            key, value = next(items)
+        except StopIteration:
+            stack.pop()
+            continue
+        if type(parent) is dict:
+            if type(key) is not str:
+                raise TypeError("frame keys must be plain strings")
+            budget -= 1 + len(key)
         kind = type(value)
-        if depth >= _MAX_DEPTH and (kind is dict or kind is list or kind is tuple):
-            raise FrameError("frame_too_deep")
-        if kind is str:
+        if kind is dict or kind is list or kind is tuple:
+            if len(stack) > _MAX_DEPTH:
+                raise FrameError("frame_too_deep")
+            if len(value) > budget:
+                raise FrameError("frame_too_large")
+            child = value.copy() if kind is dict else list(value)
+            budget -= len(child)
+            parent[key] = child
+            stack.append((child, iter(child.items()) if kind is dict else enumerate(child)))
+        elif kind is str:
             budget -= len(value)
-        elif kind is dict:
-            if len(value) > budget:
-                raise FrameError("frame_too_large")
-            result = {}
-            for key, item in value.copy().items():
-                if type(key) is not str:
-                    raise FrameError("frame_not_json")
-                result[copy(key)] = copy(item, depth + 1)
-            return result
-        elif kind is list or kind is tuple:
-            if len(value) > budget:
-                raise FrameError("frame_too_large")
-            return [copy(item, depth + 1) for item in tuple(value)]
         elif kind is not int and kind is not float and kind is not bool and value is not None:
-            raise FrameError("frame_not_json")
+            raise TypeError("frame values must be plain JSON data")
         if budget < 0:
             raise FrameError("frame_too_large")
-        return value
-
-    return copy(message)
+    return root[0]
 
 
 def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
-    # The plugin load channel uses a larger explicit limit than local control.
-    _limit(max_bytes)
+    # Relay policy can exceed the wire range. Only the actual length must fit.
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise FrameError("frame_too_large")
+    max_bytes = min(max_bytes, _MAX_LENGTH)
     if type(message) is not dict:
         raise FrameError("frame_not_object")
     try:
@@ -71,10 +78,6 @@ def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -
         body = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except RecursionError:
         raise FrameError("frame_too_deep") from None
-    except FrameError:
-        raise
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise FrameError("frame_not_json") from exc
     if len(body) > max_bytes:
         raise FrameError("frame_too_large")
     return HEADER.pack(len(body)) + body
@@ -247,11 +250,5 @@ def read_frame_buffered(
 
 
 def write_frame(sock: socket.socket, message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> None:
-    try:
-        data = encode_frame(message, max_bytes=max_bytes)
-    except FrameError as exc:
-        # UnixControlServer distinguishes invalid handler data from a size failure.
-        if str(exc) == "frame_not_json":
-            raise ValueError("frame_not_json") from exc
-        raise
-    sock.sendall(data)
+    _limit(max_bytes)
+    sock.sendall(encode_frame(message, max_bytes=max_bytes))

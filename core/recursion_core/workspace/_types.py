@@ -25,7 +25,8 @@ __all__ = [
     "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
     "clone_json_value", "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
     "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
-    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths", "utf8_safe",
+    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths", "strict_json",
+    "utf8_safe",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -48,6 +49,33 @@ _CANONICAL_ENCODE = json.JSONEncoder(
 
 def canonical_json(obj) -> str:
     return _CANONICAL_ENCODE(obj)
+
+
+def _unique_keys(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return out
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+_STRICT_DECODE = json.JSONDecoder(
+    object_pairs_hook=_unique_keys, parse_float=_finite_number, parse_constant=_finite_number,
+).decode
+
+
+def strict_json(text: str):
+    """Parse JSON that this package wrote. A repeated key, a non-finite number or a too deep nest is a ``ValueError``."""
+    try:
+        return _STRICT_DECODE(text)
+    except RecursionError:
+        raise ValueError("JSON nests too deep") from None
 
 
 def utf8_safe(text: str, max_bytes: int | None = None) -> str:
@@ -104,9 +132,14 @@ class AmbientBoundary:
 
     @classmethod
     def create(cls, *, permissions=(), feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
+        if isinstance(permissions, (str, bytes)):  # one name would be split into one permission per character
+            raise ValueError("permissions must be a collection of names, not one string")
+        feature_flags = dict(feature_flags or {})
+        if any(type(v) is not bool for v in feature_flags.values()):  # bool("false") is True
+            raise ValueError("feature_flags values must be bool")
         return cls(
             permissions=tuple(sorted({str(p) for p in permissions})),
-            feature_flags=tuple(sorted((str(k), bool(v)) for k, v in (feature_flags or {}).items())),
+            feature_flags=tuple(sorted((str(k), v) for k, v in feature_flags.items())),
             env_boundary=tuple(sorted((str(k), str(v)) for k, v in (env_boundary or {}).items())),
             target_constraints=tuple(sorted((str(k), str(v)) for k, v in (target_constraints or {}).items())),
         )
@@ -121,7 +154,7 @@ class AmbientBoundary:
         return dict(self.target_constraints)
 
     def with_updates(self, *, permissions=None, feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
-        new_flags = {**self.flags_dict(), **{str(k): bool(v) for k, v in (feature_flags or {}).items()}}
+        new_flags = {**self.flags_dict(), **{str(k): v for k, v in (feature_flags or {}).items()}}
         new_env = {**self.env_dict(), **{str(k): str(v) for k, v in (env_boundary or {}).items()}}
         new_cons = {**self.constraints_dict(), **{str(k): str(v) for k, v in (target_constraints or {}).items()}}
         return AmbientBoundary.create(

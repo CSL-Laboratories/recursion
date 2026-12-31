@@ -20,6 +20,7 @@ else:
     # Keep postponed hints resolvable when typing is imported after this module.
     Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
+from recursion_core.control._integrity import _pairs as _unique_keys
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.registry import _copy_record
@@ -78,7 +79,7 @@ def _retry_close(write: Callable[[], None], deadline: float) -> None:
             if isinstance(exc, events_db.StoreError) and exc.code != "store_unavailable":
                 raise
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not remaining > 0:  # NaN too: no time is ever past it, so the retry would never end
                 raise
             time.sleep(min(delay, remaining))
             delay = min(delay * 2, 0.05)
@@ -110,9 +111,17 @@ def _sqlite_text(value: Any, field: str) -> str:
     return value
 
 
+def _record_json(rec: Any) -> str:
+    """``rec`` as stored. Nesting past the encoder is the record's own error, so it holds up no other run's row."""
+    try:
+        return json.dumps(rec, sort_keys=True)
+    except RecursionError:
+        raise ValueError("record nested too deeply") from None
+
+
 def _validate_run_record(run_id: str, rec: dict[str, Any]) -> str:
     _sqlite_text(run_id, "run_id")
-    return json.dumps(rec, sort_keys=True)
+    return _record_json(rec)
 
 
 def _freeze_run_record(run_id: str, rec: dict[str, Any] | _FrozenRunJson) -> _FrozenRunJson:
@@ -187,20 +196,33 @@ def _flush_deferred_close(
         del pending[row[0]]
 
 
+def _readable_job_name(value: Any) -> str | None:
+    """The job name of a stored row. Earlier daemons also stored one with a lone surrogate, and such a row must not
+    close the store. No job this daemon makes or opens has that name, so it is read as none: the row's next write,
+    which ``_meta_row_args`` would refuse with it, then goes through."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def _decode_meta_row(row: tuple) -> _Record:
     rid, pid, ct, pgid, cg, obs_s, res_s, ec, mem_s = row
     try:
         obs = json.loads(obs_s) if obs_s else None
         res = json.loads(res_s) if res_s else None
-        raw_mem = json.loads(mem_s) if mem_s else None
+        # Of two "clean_shutdown" the last would win. Nothing else that an earlier daemon read is refused.
+        raw_mem = json.loads(mem_s, object_pairs_hook=_unique_keys) if mem_s else None
     except (ValueError, TypeError, RecursionError):
         raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
     clean_sd = False
     job_name: str | None = None
     if isinstance(raw_mem, dict):
         clean_sd = raw_mem.get("clean_shutdown") is True
-        raw_jn = raw_mem.get("job_name")
-        job_name = raw_jn if isinstance(raw_jn, str) and raw_jn else None
+        job_name = _readable_job_name(raw_mem.get("job_name"))
         raw_items = raw_mem.get("members") or []
         if not isinstance(raw_items, list):
             raise events_db.StoreError("store_corrupt", f"invalid_meta_members:{rid}")
@@ -230,16 +252,18 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
         if cur.get(field) is not None:
             _sqlite_text(cur[field], field)
     if obs_s is None and cur.get("observed") is not None:
-        obs_s = json.dumps(cur["observed"], sort_keys=True)
+        obs_s = _record_json(cur["observed"])
     if res_s is None and cur.get("result") is not None:
-        res_s = json.dumps(cur["result"], sort_keys=True)
+        res_s = _record_json(cur["result"])
     members, clean, job = cur.get("member_pids"), cur.get("clean_shutdown"), cur.get("job_name")
     if members is not None and not isinstance(members, (list, tuple)):
         raise TypeError("member_pids")
     if clean is not None and type(clean) is not bool:
         raise TypeError("clean_shutdown")
-    if job is not None and not isinstance(job, str):
-        raise TypeError("job_name")
+    if job is not None:
+        if not isinstance(job, str):
+            raise TypeError("job_name")
+        str.encode(job, "utf-8")  # a lone surrogate names no job, and is not read back
     mem_s = None
     if members or clean or job:
         pairs = []
@@ -270,9 +294,9 @@ def _meta_args(rid: str, cur: _Record | _FrozenMetaRow, now: float) -> tuple:
 def _nonblocking_sqlite(conn: sqlite3.Connection | None):
     """Let the worker or shutdown retry loop handle contention outside SQLite."""
     timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0] if conn is not None else 0
-    if timeout:
-        conn.execute("PRAGMA busy_timeout=0")
     try:
+        if timeout:
+            conn.execute("PRAGMA busy_timeout=0")
         yield
     finally:
         if timeout:
@@ -325,7 +349,7 @@ class EphemeralSqliteFlusher:
         self._closed = False
         self._dead = False
         self._worker: threading.Thread | None = None
-        self._starting = False
+        self._starting: threading.Thread | None = None  # the worker whose start() has not returned
 
     @staticmethod
     def _merge(pending: dict[str, _Entry], run_id: str, cur: _Record | _FrozenMetaRow,
@@ -363,28 +387,31 @@ class EphemeralSqliteFlusher:
     def ensure_worker_started(self) -> None:
         """Start outside all queue/state locks, even when several producers race."""
         worker = threading.Thread(target=self._run, name="ephem-sqlite-flush", daemon=True)
-        with self._cond:
-            if self._worker is not None or self._closed or self._dead:
-                return
-            self._worker = worker
-            self._starting = True
-        try:
+        try:  # from before it is registered: an interrupt as the queue lock is released must not leave it there unstarted
+            with self._cond:
+                if self._worker is not None or self._closed or self._dead:
+                    return
+                self._worker = self._starting = worker
             worker.start()
         except BaseException as exc:
             with self._cond:
                 alive = worker.is_alive()  # an interrupt can arrive after the thread began
-                if not alive:
+                if not alive and self._worker is worker:
                     self._worker = None  # a later producer starts another; this one ends itself in _run
-                self._starting = False
-                self._cond.notify_all()
+                self._started_locked(worker)
             if alive or not isinstance(exc, Exception):
                 raise
             with self._db_lock:
                 self.flush_locked(relax=False)
         else:
             with self._cond:
-                self._starting = False
-                self._cond.notify_all()
+                self._started_locked(worker)
+
+    def _started_locked(self, worker: threading.Thread) -> None:
+        """End the start of ``worker`` alone: if it died, the worker that replaced it may still be starting."""
+        if self._starting is worker:
+            self._starting = None
+            self._cond.notify_all()
 
     def _delay_locked(self) -> float:
         due = self._retry_at
@@ -413,12 +440,17 @@ class EphemeralSqliteFlusher:
             apply_win32_worker_qos(elevate_priority=False)
         except Exception:  # noqa: BLE001
             pass
-        while self._wait_for_batch():
-            with self._db_lock:
-                try:
-                    self.flush_locked(relax=True)
-                except BaseException:  # noqa: BLE001 - the batch is queued again; without a worker it would stay there
-                    log.debug("SQLite snapshot flush failed", exc_info=True)
+        try:
+            while self._wait_for_batch():
+                with self._db_lock:
+                    try:
+                        self.flush_locked(relax=True)
+                    except BaseException:  # noqa: BLE001 - the batch is queued again; without a worker it would stay there
+                        log.debug("SQLite snapshot flush failed", exc_info=True)
+        finally:
+            with self._cond:
+                if not self._closed and not self._dead and self._worker is threading.current_thread():
+                    self._worker = None  # it died: the next producer starts another
 
     def _quarantine(self, run_id: str, exc: Exception) -> None:
         self._quarantined.append(run_id)
@@ -509,8 +541,8 @@ class EphemeralSqliteFlusher:
         """Called after releasing the database lock, including during startup."""
         if worker is None or worker is threading.current_thread():
             return
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + _wait_seconds(timeout, "timeout")
         with self._cond:
-            if not self._cond.wait_for(lambda: not self._starting, timeout) or worker is not self._worker:
+            if not self._cond.wait_for(lambda: self._starting is not worker, timeout) or worker is not self._worker:
                 return
         worker.join(timeout=max(0.0, deadline - time.monotonic()))

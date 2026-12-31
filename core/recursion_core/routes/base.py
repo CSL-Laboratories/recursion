@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_options import loads_unique
 from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
 
 TYPE_CHECKING = False
@@ -43,7 +43,8 @@ class RouteAdapter:
 
         rid = request["request_id"]
         try:
-            base_argv, base_env = self.argv(request), self.env(request)
+            base_argv = _checked_argv(self.argv(request))
+            base_env = self.env(request)
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail)
         try:
@@ -52,7 +53,7 @@ class RouteAdapter:
             return c.result(rid, err.code, detail=err.detail)
         with mcp_ctx as mcp_inj:
             try:
-                argv = self.apply_mcp_argv(base_argv, mcp_inj)
+                argv = _checked_argv(self.apply_mcp_argv(base_argv, mcp_inj))
                 env = mcp_inj.apply_env(base_env)
             except c.RouteError as err:
                 return c.result(rid, err.code, detail=err.detail)
@@ -87,8 +88,11 @@ class RouteAdapter:
                 # typed result, and the process is fenced, instead of escaping the route boundary.
                 process.fence("io_error")
                 return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
-            except BaseException:
-                process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+            except BaseException as err:
+                try:
+                    process.fence("unexpected_error")
+                except Exception as failed:
+                    err.add_note(f"fence failed: {type(failed).__name__}")
                 raise
 
     # -- subclass hooks -----------------------------------------------------------------------
@@ -111,15 +115,15 @@ class RouteAdapter:
         conn = request["route"]["connection"]
         if conn["kind"] != "api_key":
             return None
-        name = conn["credential_env"]
-        if name not in allowed:
-            raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {name} not allowed for {self.engine}")
+        name = c._exact_text(conn.get("credential_env"))
+        if name is None or type(allowed) is not tuple or name not in allowed:
+            raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {name or '':.64} not allowed for {self.engine}")
         try:
             value = self._credentials(conn["id"], name)
         except KeyError:
             value = ""
         if not isinstance(value, str) or not value:
-            raise c.RouteError(c.LAUNCH_REFUSED, f"no credential for {conn['id']}")
+            raise c.RouteError(c.LAUNCH_REFUSED, f"no credential for {conn['id']:.128}")
         return name, value
 
     def read_message(self, process: EngineProcess, deadline_at: float) -> dict | None:
@@ -144,12 +148,29 @@ class RouteAdapter:
         if line is None:
             return None
         try:
-            message = json.loads(line)
-        except (ValueError, RecursionError):
+            message = loads_unique(line)
+        except (ValueError, TypeError):
             raise _Protocol("stdout line is not JSON") from None
         if not isinstance(message, dict):
             raise _Protocol("stdout line is not a JSON object")
         return message
+
+
+def _checked_argv(argv: list[str]) -> list[str]:
+    if type(argv) is not list and type(argv) is not tuple:
+        raise c.RouteError(c.LAUNCH_REFUSED, "invalid argv")
+    args = list(argv)
+    if not args or type(args[0]) is not str or not args[0]:
+        raise c.RouteError(c.LAUNCH_REFUSED, "invalid argv")
+    try:
+        for arg in args:
+            if type(arg) is not str or "\0" in arg:
+                raise c.RouteError(c.LAUNCH_REFUSED, "invalid argv")
+            if not arg.isascii():
+                arg.encode("utf-8")
+    except UnicodeEncodeError:
+        raise c.RouteError(c.LAUNCH_REFUSED, "invalid argv") from None
+    return args
 
 
 def output_limit(process: EngineProcess) -> OutputLimit | None:

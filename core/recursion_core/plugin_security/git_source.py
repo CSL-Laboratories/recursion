@@ -11,9 +11,11 @@ What this refuses, before any byte is returned for the profile:
 
 - a branch name, a tag name, or any commit that is not 40 lowercase hex
 - a path that is absolute or contains ``..``
-- a symbolic link whose target leaves the tree, and a symbolic link at the file
+- a symbolic link whose target leaves the tree, also by way of the tree's other links, and a symbolic
+  link at the file
 - an install script in the tree, or a manifest that names one
-- for a registry: a symbolic link or a submodule anywhere in the tree
+- for a registry: a symbolic link or a submodule anywhere in the tree, and a name that another system
+  reads as another file (``_require_portable``)
 
 The scratch directory is mode 0700 and is removed on success and on failure.
 Every git step is read as it runs, to at most its figure: a step whose output
@@ -21,7 +23,10 @@ passes its figure, or whose error text passes ``_MAX_STDERR``, is ended there
 (its process group is killed) and refused, so no output is held past a figure.
 Before each fetch the objects it would bring are measured in the source with
 ``git rev-list --disk-usage``, and a fetch over ``_MAX_FETCH_BYTES`` is refused
-before any object is copied.
+before any object is copied. The source is not trusted to agree with itself: its
+``refs/replace`` are not read, its pack bitmaps do not choose what is sent, a
+repository nested in it is not read in its place, and no transport its own
+configuration names can start (``_env``, ``_upload``).
 Nothing in the fetched tree is executed. The file bytes are the git object,
 read with ``git cat-file``. The work tree is not checked out, so a filter or
 a hook in the tree has nothing to run. The scratch repository's HEAD is the
@@ -64,7 +69,11 @@ _REGISTRY_SEGMENT = re.compile(r"[A-Za-z0-9._+-]+")
 _ABS = re.compile(r"/[A-Za-z0-9._/-]+")
 # A registry's local path may also hold a space (a mirror under "Plugin Registries").
 _REGISTRY_ABS = re.compile(r"/[A-Za-z0-9._/ -]+")
-_HTTPS = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)+")
+_HTTPS = re.compile(r"https://[A-Za-z0-9.-]+(?::([0-9]{1,5}))?(/[A-Za-z0-9._-]+)+")
+# A link target that a Windows reader takes as a path of its own: a backslash anywhere, or a drive.
+_WINDOWS_TARGET = re.compile(r"[A-Za-z]:|[^\\]*\\")
+# The names Windows gives to devices, whatever extension follows.
+_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))})
 _INSTALL_SCRIPT_NAMES = frozenset({
     "install", "install.sh", "install.py", "install.bash", "install.cmd",
     "setup.sh", "setup.py", "setup.bash",
@@ -77,6 +86,10 @@ _MAX_STDERR = 64 * 1024
 # The most bytes, as the source stores them, one fetch may bring into the scratch repository (the commit and
 # its history, or a published ref beyond it). Measured in the source before the fetch starts.
 _MAX_FETCH_BYTES = 1024 * 1024 * 1024
+# The most symbolic links a plugin's tree may hold: each one is read by a git step of its own.
+_MAX_LINKS = 1024
+# The most path parts one link may be followed through. A chain past it (a loop never ends) is refused.
+_MAX_LINK_STEPS = 10000
 # Bytes taken from a git step's pipe at one read.
 _READ_CHUNK = 64 * 1024
 # Seconds one git step may take before it is ended and the fetch is refused.
@@ -137,16 +150,22 @@ def registry_address(address: object) -> tuple[str, str]:
     """``(kind, value)`` for a registry address: ``local`` with a folder path, or ``https`` with the URL.
 
     A ``file://`` address is its folder path, percent-decoded. Every other scheme, a ``git@`` path, a URL with a user,
-    a query or a fragment, and a relative path refuse ``registry_address_refused``.
+    a query or a fragment, a ``file://`` address that names a host, an ``https://`` one with a ``.`` or ``..`` part or
+    a port past 65535, and a relative path refuse ``registry_address_refused``.
     """
     if type(address) is not str or not address or "\x00" in address or "\n" in address:
         raise SourceRefused("registry_address_refused")
     lowered = address.lower()
     if lowered.startswith("file://"):
+        rest = address[len("file://"):]
+        if not rest.startswith("/") or "?" in rest or "#" in rest:  # a host, a user, a query or a fragment
+            raise SourceRefused("registry_address_refused")
         # A file:// address is percent-encoded ("%20" is a space); the decoded path is checked as any other.
-        return "local", urllib.parse.unquote(address[len("file://"):])
+        return "local", urllib.parse.unquote(rest)
     if lowered.startswith("https://"):
-        if address.startswith("https://") and _HTTPS.fullmatch(address) is not None:
+        form = _HTTPS.fullmatch(address)
+        if (form is not None and int(form[1] or 0) <= 65535
+                and not {".", ".."}.intersection(address.split("/"))):
             return "https", address
         raise SourceRefused("registry_address_refused")
     # Every other scheme, a git@ form and a relative path: none starts with a slash.
@@ -195,12 +214,14 @@ def _write_registry_tree(scratch: Path, tree: Path, records: dict) -> None:
         raise SourceRefused("registry_too_large")
     _refuse_scripts(chosen, ())
     os.mkdir(tree, 0o700)
-    total = 0
-    for name, (mode, _sha) in sorted(chosen.items()):
+    for name in sorted(chosen):
         try:
             _require_path(name, _REGISTRY_SEGMENT)
         except SourceRefused:
             raise SourceRefused("source_path_escapes", name) from None
+    _require_portable(sorted(chosen))
+    total = 0
+    for name, (mode, _sha) in sorted(chosen.items()):
         if mode not in ("100644", "100755"):
             # Defence only: git lists no other mode under these areas once links and submodules are refused.
             raise SourceRefused("source_not_regular", name)
@@ -226,6 +247,24 @@ def _write_registry_tree(scratch: Path, tree: Path, records: dict) -> None:
             os.close(fd)
 
 
+def _require_portable(names: list) -> None:
+    """Refuse a name that is another file, or no plain file, on another system.
+
+    Two names that differ only by case are one file on a macOS or Windows disk, so what was checked would not
+    be what is read; Windows drops a trailing dot and opens a device for ``nul.json``; ``.git`` is git's own.
+    ``names`` have passed ``_require_path``, so they are ASCII and hold no colon and no backslash.
+    """
+    spelled: dict = {}
+    for name in names:
+        at = ""
+        for part in name.split("/"):
+            low = part.lower()
+            at = f"{at}/{part}"
+            if (part.endswith(".") or low == ".git" or low.split(".", 1)[0] in _DEVICE_NAMES
+                    or spelled.setdefault(at.lower(), at) != at):
+                raise SourceRefused("source_path_escapes", name)
+
+
 def _require_published(scratch: Path, source: str, commit: str) -> None:
     """Refuse a commit that no ref of ``_PUBLISHED_REFS`` holds, read by name from the registry itself."""
     specs = []
@@ -237,7 +276,7 @@ def _require_published(scratch: Path, source: str, commit: str) -> None:
     names = [ref for ref in _PUBLISHED_REFS if not ref.endswith("/*")]
     _require_fetch_size(scratch, source, [*names, f"^{commit}"], "registry_too_large", globs)
     _git(scratch, "fetch", "--upload-pack", _upload(scratch), "--no-tags", "--no-recurse-submodules", "--",
-         source, *specs)
+         source, *specs, protocol="file")
     holding = _git(scratch, "for-each-ref", "--contains", commit, "--format=%(refname)", "refs/published/")
     if not holding.strip():
         raise SourceRefused("registry_commit_not_published")
@@ -260,9 +299,13 @@ def _require_fetch_size(scratch: Path, source: str, revisions: list, over: str, 
 def _upload(scratch: Path) -> str:
     # git runs --upload-pack through a shell. Every part is quoted, so a hooks
     # path that contains a semicolon, a space, a quote or a dollar sign stays data.
-    return " ".join(shlex.quote(part) for part in (
+    # This end reads the source with the source's own configuration, so it may start no transport at all (the
+    # assignment in front). --strict: without it a repository at <source>/.git is served in place of <source>,
+    # which is the one that was measured. A pack bitmap is the source's own claim of what a commit holds: with
+    # it, more can be sent than was measured, so what is sent is found by walking the objects.
+    return "GIT_ALLOW_PROTOCOL= " + " ".join(shlex.quote(part) for part in (
         _GIT, "-c", f"core.hooksPath={scratch / 'hooks'}", "-c", "core.fsmonitor=",
-        "-c", "core.sshCommand=", "upload-pack"))
+        "-c", "core.sshCommand=", "-c", "pack.useBitmaps=false", "upload-pack", "--strict"))
 
 
 def _require_commit(commit: object) -> None:
@@ -328,9 +371,14 @@ def _make_scratch() -> Path:
     return path
 
 
-def _env(scratch: Path, protocol: str | None = None) -> dict:
-    """A git environment with no user config and no prompt. Nothing is inherited."""
-    env = {
+def _env(scratch: Path, protocol: str = "") -> dict:
+    """A git environment with no user config and no prompt. Nothing is inherited.
+
+    ``protocol`` is the one protocol git may use; by default none. A step that reads the source reads its
+    configuration too, and a source that says it is a partial clone names the remote, and the command, that a
+    missing object is asked from: a git older than ``GIT_NO_LAZY_FETCH`` would run that command.
+    """
+    return {
         "PATH": "/usr/bin:/bin",
         "HOME": str(scratch / "home"),
         "TMPDIR": str(scratch / "tmp"),
@@ -339,19 +387,18 @@ def _env(scratch: Path, protocol: str | None = None) -> dict:
         "GIT_CONFIG_COUNT": "0",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": protocol,
+        # The source's refs/replace stand in for objects when it is measured, and not when it is fetched.
+        "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_LFS_SKIP_SMUDGE": "1",
         "LC_ALL": "C",
         "LANG": "C",
     }
-    if protocol is not None:
-        # A registry fetch: git may use this one protocol and no other, redirects included.
-        env["GIT_ALLOW_PROTOCOL"] = protocol
-    return env
 
 
 def _run(args: list[str], scratch: Path, *, cwd: Path | None = None, limit: int = _MAX_LISTING,
-         protocol: str | None = None, over: str = "source_unavailable") -> bytes:
+         protocol: str = "", over: str = "source_unavailable") -> bytes:
     try:
         proc = subprocess.Popen(
             args, cwd=str(cwd or scratch / "repo"), env=_env(scratch, protocol), stdin=subprocess.DEVNULL,
@@ -423,7 +470,7 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
-def _git(scratch: Path, *args: str, limit: int = _MAX_LISTING, protocol: str | None = None,
+def _git(scratch: Path, *args: str, limit: int = _MAX_LISTING, protocol: str = "",
          over: str = "source_unavailable") -> bytes:
     hooks = str(scratch / "hooks")
     return _run([
@@ -442,7 +489,7 @@ def _pin(scratch: Path, source: str, commit: str, *, over: str = "source_unavail
         raise SourceRefused("source_not_local")
     _require_fetch_size(scratch, source, [commit], over)
     _git(scratch, "fetch", "--upload-pack", _upload(scratch), "--no-tags", "--no-recurse-submodules", "--",
-         source, commit)
+         source, commit, protocol="file")
     fetched = _git(scratch, "rev-parse", "--verify", "FETCH_HEAD")
     if fetched != (commit + "\n").encode("ascii"):
         raise SourceRefused("source_commit_mismatch")
@@ -466,7 +513,7 @@ def _fetch(scratch: Path, bare: Path, commit: str, path: str, expected: str, ins
     if found is None:
         raise SourceRefused("source_unavailable")
     mode, _sha = found
-    if mode == "120000" or _symlink_record_escapes(path, mode, scratch):
+    if mode == "120000":
         raise SourceRefused("source_symlink_escapes")
     if mode not in ("100644", "100755"):
         raise SourceRefused("source_not_regular")
@@ -512,27 +559,52 @@ def _refuse_scripts(records: dict, install_scripts: tuple) -> None:
 
 
 def _refuse_symlinks(scratch: Path, records: dict) -> None:
-    for name, (mode, _sha) in records.items():
-        if mode != "120000":
-            continue
-        if _symlink_record_escapes(name, mode, scratch):
-            raise SourceRefused("source_symlink_escapes")
+    links = [name for name, (mode, _sha) in records.items() if mode == "120000"]
+    if len(links) > _MAX_LINKS:
+        raise SourceRefused("source_unavailable")
+    # Every target is read before any is followed: a link may pass through another one of the tree.
+    targets = {name: _link_target(scratch, name) for name in links}
+    if any(_leaves_tree(name, targets) for name in links):
+        raise SourceRefused("source_symlink_escapes")
 
 
-def _symlink_record_escapes(name: str, mode: str, scratch: Path) -> bool:
-    if mode != "120000":
-        return False
+def _link_target(scratch: Path, name: str) -> str:
+    """The text of the link at ``name``; refuses one that is absolute on any system or is not text."""
     target = _git(scratch, "cat-file", "blob", f"HEAD:{name}", limit=4096)
-    if b"\x00" in target or target.startswith(b"/") or target.startswith(b"\\"):
-        return True
     try:
         text = target.decode("utf-8")
     except UnicodeDecodeError:
-        return True
-    if text.startswith("/") or text.startswith("\\"):
-        return True
-    joined = posixpath.normpath(posixpath.join(posixpath.dirname(name), text))
-    return joined == ".." or joined.startswith("../") or joined.startswith("/")
+        raise SourceRefused("source_symlink_escapes") from None
+    if "\x00" in text or text.startswith("/") or _WINDOWS_TARGET.match(text) is not None:
+        raise SourceRefused("source_symlink_escapes")
+    return text
+
+
+def _leaves_tree(name: str, targets: dict) -> bool:
+    """Whether following ``name`` part by part, through each link met on the way, ever stands above the tree.
+
+    ``..`` after a link goes up from where that link leads, not from where it stands, so the text alone does not
+    say where a link ends. A link that is not at its end after ``_MAX_LINK_STEPS`` parts is taken as leaving.
+    """
+    at: list = []
+    ahead = name.split("/")[::-1]
+    for _step in range(_MAX_LINK_STEPS):
+        if not ahead:
+            return False
+        part = ahead.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not at:
+                return True
+            at.pop()
+            continue
+        here = f"{at[-1]}/{part}" if at else part
+        if here in targets:
+            ahead += targets[here].split("/")[::-1]
+        else:
+            at.append(here)
+    return True
 
 
 def _remove_tree(path: Path) -> None:

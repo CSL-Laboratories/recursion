@@ -13,7 +13,32 @@ check in ``session``.
 
 A limit that fires is a typed result the caller receives and a record handed to ``on_record``; it cuts off
 only that server's session (see ``session``, LIMITS).
+
+``bounded_seconds`` and ``whole_limit`` are how a caller's own number is held to these limits. Both take exact
+types only: a ``bool`` is an ``int`` to Python, and a NaN compares false with every limit, so neither may pass.
 """
+
+
+def bounded_seconds(deadline_s: float, limit_s: float) -> float:
+    """``deadline_s`` held to ``0 .. limit_s``. Infinity is the limit; a time already past is ``0.0``, so the
+    request it is for ends ``CALL_TIMEOUT``. Raises ``TypeError`` for what is not a number, ``ValueError`` for NaN."""
+
+    if type(deadline_s) is not float and type(deadline_s) is not int:
+        raise TypeError(f"a deadline is a number of seconds, not {type(deadline_s).__name__}")
+    if deadline_s != deadline_s:
+        raise ValueError("a deadline is a number of seconds, not NaN")
+    return max(0.0, min(deadline_s, limit_s))
+
+
+def whole_limit(value: int) -> int:
+    """``value`` when it can bound a slice: a negative one would keep all but the end of what it should cut."""
+
+    if type(value) is not int:
+        raise TypeError(f"a limit is a whole number, not {type(value).__name__}")
+    if value < 0:
+        raise ValueError("a limit is not negative")
+    return value
+
 
 # ``initialize`` must be answered within this many seconds, both requests together when the client asks a
 # second time for the older revision; past it the server is given up (``session.SERVER_START_TIMEOUT``).

@@ -6,6 +6,8 @@ class LazyLogger(str):
     __slots__ = ("_name", "_logger")
 
     def __new__(cls, name: str):
+        if not isinstance(name, str):  # what logging.getLogger says; str(None) would name a logger "None"
+            raise TypeError("A logger name must be a string")
         text = str(name)
         self = super().__new__(cls, text)
         object.__setattr__(self, "_name", text)

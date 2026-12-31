@@ -191,8 +191,9 @@ def _real(path: str) -> str | None:
 
 
 def inside_root(path: str, root: str) -> bool:
-    """True when the real path of ``path`` is strictly inside the real path of ``root``.
+    """True when the real path of ``path`` is strictly inside the real path of ``root``, an absolute path.
 
+    An empty or relative ``root`` would name the current folder: nothing is inside one.
     An ancestor symlink that leaves ``root`` is false. This is #564's ``_inside``.
     """
 
@@ -212,6 +213,8 @@ def _norm_compare(path: str) -> str:
 
 
 def _inside_real(real: str, root: str) -> bool:
+    if type(root) is not str or not os.path.isabs(root):
+        return False
     try:
         real_root = os.path.realpath(root)
     except (OSError, ValueError):

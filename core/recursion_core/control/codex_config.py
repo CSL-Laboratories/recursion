@@ -51,8 +51,12 @@ def toml_string(value: str) -> str:
 
 
 def codex_operator_snippet(server_id: str, command: str, args: list[str] | None = None) -> str:
-    """TOML for the operator's ``~/.codex/config.toml``. ``command``/``args`` launch the Control MCP server."""
+    """TOML for the operator's ``~/.codex/config.toml``. ``command``/``args`` launch the Control MCP server.
 
+    ``args`` is a list or tuple of strings. One string is refused: it would be written as one argument per letter."""
+
+    if args is not None and not isinstance(args, (list, tuple)):
+        raise TypeError("args must be a list of str")
     if type(server_id) is not str or _BARE_KEY.fullmatch(server_id) is None:
         raise ValueError("server_id must be a bare TOML key")
     lines = [

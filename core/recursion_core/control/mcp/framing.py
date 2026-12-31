@@ -16,6 +16,11 @@ Reading (``read_frames``):
 * bytes that are not strict UTF-8 yield ``NOT_UTF8``; text that is not one JSON value yields ``NOT_JSON``.
   ``NaN``, ``Infinity`` and ``-Infinity`` are not JSON and are refused, and so is nesting deep enough to
   exhaust the parser;
+* an object that repeats a key, and a number no float can hold (``1e999``, which Python would read as
+  infinity), yield ``NOT_JSON`` too, as the daemon's own frames refuse them (``control/_integrity.py``): of two
+  ``name`` keys Python keeps the last and another reader of the same line may keep the first, so the two would
+  see two different calls. This holds for ``read_frames``, the server's input; ``decode_line``, which the
+  client package uses on what a server sends, still keeps the last key and reads ``1e999`` as infinity;
 * a JSON integer longer than ``MAX_INT_DIGITS`` digits is valid JSON that this server does not read (it is
   CPython's own limit for turning digits into an int): it yields ``NUMBER_TOO_LONG``, not ``NOT_JSON``;
 * a last line with no newline before end of input is still read as a message.
@@ -71,9 +76,27 @@ def _parse_int(digits: str) -> int:
     return int(digits)
 
 
+def _refuse_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a repeated key")
+    return out
+
+
+def _refuse_non_finite(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("a number no float can hold")
+    return value
+
+
 _GET_INT_MAX_STR_DIGITS = getattr(sys, "get_int_max_str_digits", None)
 _STRICT_DECODER = json.JSONDecoder(parse_constant=_refuse_constant)
 _STRICT_INT_DECODER = json.JSONDecoder(parse_constant=_refuse_constant, parse_int=_parse_int)
+_INPUT_DECODER = json.JSONDecoder(object_pairs_hook=_refuse_repeated_keys, parse_constant=_refuse_constant,
+                                  parse_float=_refuse_non_finite)
+_INPUT_INT_DECODER = json.JSONDecoder(object_pairs_hook=_refuse_repeated_keys, parse_constant=_refuse_constant,
+                                      parse_float=_refuse_non_finite, parse_int=_parse_int)
 
 
 class _FiniteDecoderLocal(threading.local):
@@ -96,6 +119,12 @@ _FINITE_TLS = _FiniteDecoderLocal()
 def decode_line(line: bytes) -> Frame | None:
     """One line (terminator included or not) as a ``Frame``; ``None`` for a blank line."""
 
+    return _decode(line, _STRICT_DECODER, _STRICT_INT_DECODER)
+
+
+def _decode(line: bytes, fast: json.JSONDecoder, safe: json.JSONDecoder) -> Frame | None:
+    """``safe`` is ``fast`` with every integer's digits counted, for a line long enough to hold too many."""
+
     if line.endswith(b"\n"):
         line = line[:-1]
     try:
@@ -106,13 +135,13 @@ def decode_line(line: bytes) -> Frame | None:
         return None
     try:
         if len(text) <= MAX_INT_DIGITS:
-            return Frame(message=_STRICT_DECODER.decode(text))
+            return Frame(message=fast.decode(text))
         if _GET_INT_MAX_STR_DIGITS is not None and _GET_INT_MAX_STR_DIGITS() == MAX_INT_DIGITS:
             try:
-                return Frame(message=_STRICT_DECODER.decode(text))
+                return Frame(message=fast.decode(text))
             except ValueError:
-                return Frame(message=_STRICT_INT_DECODER.decode(text))
-        return Frame(message=_STRICT_INT_DECODER.decode(text))
+                return Frame(message=safe.decode(text))
+        return Frame(message=safe.decode(text))
     except _NumberTooLong:
         return Frame(error=NUMBER_TOO_LONG)
     except (ValueError, RecursionError):
@@ -168,7 +197,7 @@ def read_frames(stream: BinaryIO, *, max_bytes: int = MAX_LINE_BYTES) -> Iterato
                     break
             yield Frame(error=TOO_LARGE)
             continue
-        frame = decode_line(line)
+        frame = _decode(line, _INPUT_DECODER, _INPUT_INT_DECODER)
         if frame is not None:
             yield frame
 
@@ -202,7 +231,8 @@ class FrameWriter:
         which a raw stream returns when it would block, or a negative count) has failed, and so has one that raises any
         ``Exception``: a pipe the client stopped reading, a stream already shut, a text stream given bytes.
         One that raises an exit or an interrupt has failed too (``broken``, ``on_broken``), and that exception
-        then goes on to the caller. A message ``encode`` refuses raises before anything is written."""
+        then goes on to the caller, whatever ``on_broken`` raises. A message ``encode`` refuses raises before
+        anything is written."""
 
         return self.write_encoded(encode(message))
 
@@ -222,10 +252,12 @@ class FrameWriter:
             except BaseException as exc:  # an exit or an interrupt: the stream failed, and the exception goes on
                 raised = exc
             self.broken = True
-        if self.on_broken is not None:
-            self.on_broken()
-        if raised is not None:
-            raise raised
+        try:
+            if self.on_broken is not None:
+                self.on_broken()
+        finally:
+            if raised is not None:
+                raise raised
         return False
 
     def _write_all(self, data: bytes) -> bool:

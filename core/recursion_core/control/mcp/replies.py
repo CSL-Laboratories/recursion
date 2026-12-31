@@ -43,10 +43,11 @@ thread ends once that write does.
 from __future__ import annotations
 
 import collections
+import json
 import threading
 from collections.abc import Callable
 
-from .diagnostics import DIAGNOSTIC_DRAIN_S, DiagnosticQueue, check_seconds, join_ending
+from .diagnostics import DIAGNOSTIC_DRAIN_S, DiagnosticQueue, check_count, check_seconds, join_ending
 from .framing import FrameWriter, encode
 
 MAX_PENDING_REPLY_BYTES = 1024 * 1024
@@ -61,8 +62,7 @@ def _quiet(_event: dict) -> None:
 class ReplyQueue:
     def __init__(self, writer: FrameWriter, *, max_bytes: int = MAX_PENDING_REPLY_BYTES,
                  log: Log | None = None) -> None:
-        if max_bytes < 1:
-            raise ValueError("max_bytes must be positive")
+        check_count(max_bytes, "max_bytes", 1)
         self._writer = writer
         self._use_encoded = type(writer).write is FrameWriter.write
         self._max_bytes = max_bytes
@@ -78,14 +78,20 @@ class ReplyQueue:
         self._thread = threading.Thread(target=self._run, name="mcp-replies", daemon=True)
 
     def start(self) -> None:
-        """Start the queue's thread and its diagnostics' thread; once only (a second call does nothing)."""
+        """Start the queue's thread and its diagnostics' thread; once only (a second call does nothing). When one
+        cannot be started that raises, and a later call tries again (``DiagnosticQueue.start``)."""
 
         with self._cond:
             if self._started:
                 return
             self._started = True
-        self._diagnostics.start()
-        self._thread.start()
+        try:
+            self._diagnostics.start()
+            self._thread.start()
+        except Exception:
+            with self._cond:
+                self._started = False
+            raise
 
     def _enqueue_encoded(self, data: bytes, message: dict | None) -> bool:
         size = len(data)
@@ -115,7 +121,8 @@ class ReplyQueue:
         message JSON cannot hold raises, as ``framing.encode`` does; the reader builds none."""
 
         data = encode(message)  # what a direct write would refuse is refused here, on the reader's thread
-        return self._enqueue_encoded(data, None if self._use_encoded else message)
+        # A writer of its own kind is given what was counted, not a dict its caller may have changed since.
+        return self._enqueue_encoded(data, None if self._use_encoded else json.loads(data))
 
     def offer_encoded(self, data: bytes) -> bool:
         """Take one pre-encoded ASCII JSON-RPC frame without re-serializing."""

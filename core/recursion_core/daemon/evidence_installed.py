@@ -23,6 +23,7 @@ from pathlib import Path
 import posixpath
 import secrets
 import shutil
+import stat
 import sys
 import time
 
@@ -39,6 +40,7 @@ E2E_SPEC = 'PRODUCT.md d84cdd26 (CSLR-D-012)'
 E2E_TITLE = 'composed daemon, end to end (S12 steps 1 and 2, S34 steps 3 and 4)'
 ENGINE_LINE, PLUGINS_LINE = '- engine: ', '- plugins: '
 STANDIN_PROMPTS = ('stream until stopped', 'ticks=3')
+END_BOUND_MAX_S = 3600.0
 
 
 def new_run_tag():
@@ -77,7 +79,7 @@ def child_env(environ):
 
 
 def spec_label(pin_path=PIN):
-    pin = json.loads(Path(pin_path).read_text(encoding='utf-8'))
+    pin = e2e.strict_json(Path(pin_path).read_text(encoding='utf-8'))
     return f"{pin['path']} {pin['commit'][:8]} (contract/PRODUCT.pin.json)"
 
 
@@ -95,11 +97,36 @@ def make_private(*folders):
 
 
 def answer_of(stdout):
+    value = e2e.json_object(stdout)
+    return {'unparsed_stdout': stdout[-2000:]} if value is None else value
+
+
+def end_bound(text):
+    """``--end-bound-s``: with NaN step 9 would not wait at all, with infinity it would wait for ever."""
     try:
-        value = json.loads(stdout)
+        value = float(text)
     except ValueError:
-        return {'unparsed_stdout': stdout[-2000:]}
-    return value if isinstance(value, dict) else {'unparsed_stdout': stdout[-2000:]}
+        value = 0.0
+    if not 0.0 < value <= END_BOUND_MAX_S:
+        raise argparse.ArgumentTypeError(f'must be a number of seconds above 0, up to {END_BOUND_MAX_S:g}')
+    return value
+
+
+def is_under(path, folder):
+    """True when ``path`` is inside ``folder``, by whole names: ``/opt/venv-old`` is not inside ``/opt/venv``."""
+    return Path(os.path.normpath(path)).is_relative_to(os.path.normpath(folder))
+
+
+def routes_at(path):
+    """The routes file already at ``path``, or None. Only a regular file is read: opening a FIFO never returns."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    held = e2e.json_object(Path(path).read_text(encoding='utf-8', errors='replace')) if stat.S_ISREG(info.st_mode) else None
+    if held is not None:
+        return held
+    raise RuntimeError(f'routes_present: {path} is not a routes file; this harness does not overwrite it')
 
 
 def relabel(text, spec, engine):
@@ -154,14 +181,13 @@ class InstalledHarness(e2e.Harness):
             shutil.copyfile(e2e.STANDIN, engine)
             os.chmod(engine, 0o700)
         routes, path = routes_for(engine, self.model), self.config / 'routes.json'
-        if path.exists() and json.loads(path.read_text()) != routes:
+        if routes_at(path) not in (None, routes):
             raise RuntimeError(f'routes_present: {path} holds other routes; this harness does not overwrite it')
         make_private(self.config.parent, self.config)
-        path.write_text(json.dumps(routes, indent=2))
-        os.chmod(path, 0o600)
+        e2e.publish_text(path, json.dumps(routes, indent=2), 0o600)
         said = self.run([self.python, '-I', '-c', 'import importlib.metadata as m, recursion_core, sys; '
                          'print(recursion_core.__file__); print(m.version("csl-recursion")); '
-                         'print(sys._is_gil_enabled())']).stdout.split()
+                         'print(sys._is_gil_enabled())']).stdout.splitlines()
         self.installed = {'venv': self.venv, 'package_file': said[0] if said else None,
                           'version': said[1] if len(said) > 1 else None, 'gil_enabled': said[2] if len(said) > 2 else None,
                           'wheel': str(self.wheel), 'wheel_sha256': hashlib.sha256(Path(self.wheel).read_bytes()).hexdigest(),
@@ -169,7 +195,7 @@ class InstalledHarness(e2e.Harness):
         self.step('preconditions', **self.installed, systemd_user=self.systemctl('is-system-running'),
                   linger=self.run(['loginctl', 'show-user', os.environ.get('USER', ''), '--property=Linger']).stdout.strip())
         self.check('preconditions: recursion_core is imported from the virtual environment, not the checkout',
-                   bool(said) and said[0].startswith(self.venv) and not said[0].startswith(str(HERE.parents[1])),
+                   bool(said) and is_under(said[0], self.venv) and not is_under(said[0], HERE.parents[1]),
                    said[0] if said else 'no answer')
 
     def main(self):
@@ -285,11 +311,11 @@ class InstalledHarness(e2e.Harness):
         engine = (f'**{self.engine_binary}** (a real agent CLI, signed in by the operator)' if self.engine_binary
                   else '**stand-in engine** (evidence_standin_engine.py: no subscription, API key, model or network)')
         report_path, md_path = self.out / 'evidence.json', self.out / 'evidence.md'
-        report = json.loads(report_path.read_text())
+        report = e2e.strict_json(report_path.read_text(encoding='utf-8'))
         report.update(harness='recursion_core/daemon/evidence_installed.py', spec=spec_label(),
                       installed=self.installed, steps_written=list(STEPS))
-        report_path.write_text(json.dumps(report, indent=2, sort_keys=True, default=str))
-        md_path.write_text(relabel(md_path.read_text(), spec_label(), engine))
+        e2e.publish_text(report_path, json.dumps(report, indent=2, sort_keys=True, default=str))
+        e2e.publish_text(md_path, relabel(md_path.read_text(encoding='utf-8'), spec_label(), engine))
         return code
 
 
@@ -302,7 +328,7 @@ def main(argv=None):
     parser.add_argument('--model', default='stand-in-model')
     parser.add_argument('--long-prompt', default=STANDIN_PROMPTS[0], help='a session that runs until stopped')
     parser.add_argument('--short-prompt', default=STANDIN_PROMPTS[1], help='a session that ends by itself')
-    parser.add_argument('--end-bound-s', type=float, default=60.0, help='how long step 9 waits for the end')
+    parser.add_argument('--end-bound-s', type=end_bound, default=60.0, help='how long step 9 waits for the end')
     parser.add_argument('--disposable-host', action='store_true',
                         help='required: the run writes to the real ~/.config/recursion and state folder')
     args = parser.parse_args(argv)
@@ -324,13 +350,7 @@ def main(argv=None):
     harness = InstalledHarness(args.out, args.venv, args.wheel, args.engine_binary, args.model,
                                args.long_prompt, args.short_prompt, args.end_bound_s)
     harness.work.mkdir(parents=True)
-    try:
-        harness.main()
-    except Exception as exc:  # noqa: BLE001 - a harness crash is a failed check, with what was seen so far
-        import traceback
-        traceback.print_exc()
-        harness.check('harness completed without an exception', False, f'{type(exc).__name__}: {exc}')
-    return harness.finish()
+    return e2e.drive(harness)
 
 
 if __name__ == '__main__':

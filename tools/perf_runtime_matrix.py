@@ -18,10 +18,12 @@ import math
 import os
 import platform
 import random
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from contextlib import contextmanager
@@ -31,6 +33,8 @@ from pathlib import Path
 SCHEMA = "recursion-perf-runtime-matrix/1"
 CORE = Path(__file__).resolve().parents[1] / "core"
 SKIPPED = "skipped_native_unavailable"
+MAX_JSON_BYTES = 16 * 1024 * 1024
+_RUNTIME_LOCK = threading.RLock()
 CASES = {
     "jcs_canonical": (4, 256),
     "crc32c_and_blake3": (64, 4096, 65536),
@@ -162,19 +166,25 @@ def _switch(mode):
 
 @contextmanager
 def _runtime(mode):
-    settings = _switch(mode)
-    saved = {key: os.environ.get(key) for key in settings}
-    sys.path.insert(0, str(CORE))
-    try:
-        os.environ.update(settings)
-        yield
-    finally:
-        sys.path.remove(str(CORE))
-        for key, value in saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    # Native dispatch, sys.path, GC and tracing are process-wide settings.
+    with _RUNTIME_LOCK:
+        settings = _switch(mode)
+        saved = {key: os.environ.get(key) for key in settings}
+        added = str(CORE)
+        sys.path.insert(0, added)
+        try:
+            os.environ.update(settings)
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            for index, path in enumerate(sys.path):
+                if path is added:
+                    del sys.path[index]
+                    break
 
 
 def _round(cases, mode, iterations, trace):
@@ -214,31 +224,66 @@ def _child(cases, mode, iterations, trace):
     env = dict(os.environ, **_switch(mode), PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
     env.pop("PYTHONTRACEMALLOC", None)
     run = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=True)
-    return json.loads(run.stdout)
+    batch = _decode(run.stdout)
+    if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
+        raise ValueError("invalid worker output")
+    return batch
 
 
 def _summary(row, samples):
+    samples = list(samples)
+    if not samples or not all(_positive_number(value) for value in samples):
+        raise ValueError("invalid timing sample")
     samples.sort()
     count = len(samples)
     median = statistics.median(samples)
+    throughput = 1e9 / median
+    if not _positive_number(throughput):
+        raise ValueError("invalid throughput")
     return dict(row, rounds=count, median_ns=median,
                 p95_ns=samples[math.ceil(count * 0.95) - 1],
                 p99_ns=samples[math.ceil(count * 0.99) - 1],
-                throughput_ops_s=1e9 / median)
+                throughput_ops_s=throughput)
+
+
+def _positive_number(value):
+    if type(value) is int:
+        return 0 < value <= sys.float_info.max
+    return type(value) is float and math.isfinite(value) and value > 0
 
 
 def _validate(cases, mode, rounds, iterations):
-    if not cases or len(set(cases)) != len(cases) or any(name not in CASES for name in cases):
+    if (not cases or any(type(name) is not str or name not in CASES for name in cases)
+            or len(set(cases)) != len(cases)):
         raise ValueError("empty, unknown or duplicate case selection, see --list")
-    if mode not in ("both", "python", "native"):
+    if type(mode) is not str or mode not in ("both", "python", "native"):
         raise ValueError("invalid mode")
-    if min(rounds, iterations) < 1:
-        raise ValueError("rounds and iterations must be positive")
+    if type(rounds) is not int or type(iterations) is not int or min(rounds, iterations) < 1:
+        raise ValueError("rounds and iterations must be positive integers")
+
+
+def _snapshot(row):
+    if not isinstance(row, dict):
+        raise ValueError("invalid benchmark row")
+    row = dict.copy(row)
+    case, size, mode = row.get("case"), row.get("size"), row.get("native_mode")
+    if (type(case) is not str or not case.strip() or "\0" in case
+            or type(mode) is not str or mode not in ("native", "python")
+            or type(size) is not int or size <= 0):
+        raise ValueError("invalid benchmark identity")
+    if type(row.get("payload_bytes")) is not int or row["payload_bytes"] <= 0:
+        raise ValueError("invalid payload_bytes")
+    return (case, size, mode), row
 
 
 def run_matrix(cases, *, mode="both", rounds=3, iterations=1, in_process=False):
     """Alternate the first mode each round. Compare actual outputs before hashing."""
-    cases = list(cases)
+    if type(in_process) is not bool:
+        raise ValueError("in_process must be a boolean")
+    try:
+        cases = (cases,) if isinstance(cases, str) else tuple(cases)
+    except TypeError:
+        raise ValueError("invalid case selection") from None
     _validate(cases, mode, rounds, iterations)
     modes = ["python", "native"] if mode == "both" else [mode]
     measure = _round if in_process else _child
@@ -248,6 +293,8 @@ def run_matrix(cases, *, mode="both", rounds=3, iterations=1, in_process=False):
         order = modes[::-1] if index % 2 else modes.copy()
         for current in order:
             batch = measure(cases, current, iterations, index == 0)
+            if not isinstance(batch, list):
+                raise ValueError("invalid worker output")
             if not batch:
                 if current != "native" or index:
                     raise ValueError(f"{current}: missing measurements")
@@ -256,16 +303,27 @@ def run_matrix(cases, *, mode="both", rounds=3, iterations=1, in_process=False):
                 if not modes:
                     return dict(schema=SCHEMA, benchmarks=[], skipped=skipped)
                 continue
-            for row in batch:
-                case, size = row["case"], row["size"]
-                output = row.pop("output")
-                if outputs.setdefault((case, size), output) != output:
+            pending = {(case, size, current) for case in cases for size in CASES[case]}
+            for item in batch:
+                key, row = _snapshot(item)
+                if key not in pending:
+                    raise ValueError(f"{key}: unexpected or duplicate measurement")
+                pending.remove(key)
+                case, size, _ = key
+                output, ns = row.pop("output", None), row.pop("ns", None)
+                if type(output) is not str or not output.isascii() or not _positive_number(ns):
+                    raise ValueError(f"{key}: invalid measurement")
+                expected, payload = outputs.setdefault((case, size), (output, row["payload_bytes"]))
+                if payload != row["payload_bytes"]:
+                    raise ValueError(f"{key}: payload size mismatch")
+                if expected != output:
                     raise ValueError(f"{case}/{size}: result mismatch in {current} round {index + 1}")
-                key = case, size, current
-                samples.setdefault(key, []).append(row.pop("ns"))
+                samples.setdefault(key, []).append(ns)
                 if index == 0:
                     row["result_digest"] = hashlib.sha256(output.encode("ascii")).hexdigest()
                     rows[key] = row
+            if pending:
+                raise ValueError(f"{current}: missing measurements")
     benchmarks = [_summary(row, samples[key]) for key, row in rows.items()]
     return dict(schema=SCHEMA, benchmarks=benchmarks, skipped=skipped)
 
@@ -274,17 +332,16 @@ def _index(report):
     if not isinstance(report, dict) or report.get("schema") != SCHEMA:
         raise ValueError("invalid runtime matrix schema")
     rows = report.get("benchmarks")
-    if not isinstance(rows, list) or not rows:
+    if not isinstance(rows, list) or not (snapshot := rows.copy()):
         raise ValueError("no measurements to compare")
     indexed = {}
-    for row in rows:
-        key = row["case"], row["size"], row["native_mode"]
+    for row in snapshot:
+        key, row = _snapshot(row)
         digest = row.get("result_digest")
-        if (not isinstance(digest, str) or len(digest) != 64
+        if (type(digest) is not str or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)):
             raise ValueError(f"{key}: invalid result_digest")
-        ns = row["median_ns"]
-        if type(ns) not in (int, float) or not math.isfinite(ns) or ns <= 0:
+        if not _positive_number(row.get("median_ns")):
             raise ValueError(f"{key}: invalid median_ns")
         if key in indexed:
             raise ValueError(f"{key}: duplicate benchmark")
@@ -306,22 +363,82 @@ def compare_reports(baseline, candidate):
             raise ValueError(f"{key}: result_digest mismatch")
         if old["payload_bytes"] != new["payload_bytes"]:
             raise ValueError(f"{key}: payload size mismatch")
+        speedup = old["median_ns"] / new["median_ns"]
+        if not _positive_number(speedup):
+            raise ValueError(f"{key}: invalid speedup")
         comparisons.append(dict(case=old["case"], size=old["size"],
                                 baseline_mode=old["native_mode"], candidate_mode=new["native_mode"],
                                 baseline_ns=old["median_ns"], candidate_ns=new["median_ns"],
-                                speedup=old["median_ns"] / new["median_ns"]))
+                                speedup=speedup))
     return {"comparisons": comparisons}
 
 
+def _decode(raw):
+    def unique(pairs):
+        obj = {}
+        for name, value in pairs:
+            if name in obj:
+                raise ValueError("duplicate JSON key")
+            obj[name] = value
+        return obj
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError("runtime report too large")
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+    except RecursionError:
+        raise ValueError("runtime report nested too deeply") from None
+
+
+def _regular(path):
+    if "\0" in os.fspath(path):
+        raise ValueError("invalid report path")
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("report must be a regular file")
+
+
+def _read(path):
+    _regular(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("report must be a regular file")
+        if st.st_size > MAX_JSON_BYTES:
+            raise ValueError("runtime report too large")
+        raw = bytearray()
+        while len(raw) <= MAX_JSON_BYTES:
+            chunk = os.read(fd, min(65536, MAX_JSON_BYTES - len(raw) + 1))
+            if not chunk:
+                break
+            raw.extend(chunk)
+    finally:
+        os.close(fd)
+    return _decode(raw)
+
+
 def _write(path, text):
+    _regular(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
         with tmp:
             tmp.write(text.encode("ascii"))
         os.replace(tmp.name, path)
-    finally:
+    except BaseException:
         Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def _format(report):
@@ -360,7 +477,7 @@ def main(argv=None):
         if args.list:
             report = {"cases": list(CASES)}
         elif args.compare:
-            report = compare_reports(*(json.loads(path.read_text(encoding="utf-8")) for path in args.compare))
+            report = compare_reports(*(_read(path) for path in args.compare))
         else:
             report = run_matrix(cases, mode=args.mode, rounds=args.rounds,
                                 iterations=args.iterations, in_process=args.in_process)

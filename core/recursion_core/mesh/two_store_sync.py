@@ -43,9 +43,10 @@ _ENV_FAST = (os.environ, os.environ._data, os.environ.encodekey("RECURSION_NATIV
 
 def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
     global _HASH_CACHE
+    # Let the import lock wait for concurrent initialization before reading dispatch state.
+    from recursion_core.plugin_security import _native_dispatch as nd
+
     mods, env, ef = sys.modules, os.environ, _ENV_FAST
-    if (nd := mods.get("recursion_core.plugin_security._native_dispatch")) is None:
-        from recursion_core.plugin_security import _native_dispatch as nd
     nat, miss = nd._native, nd._MISSING; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
     raw, shadow = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
     p, tag = (nat.probe, None) if probe is None else (probe, bool(enabled))

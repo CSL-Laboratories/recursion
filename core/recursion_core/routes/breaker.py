@@ -38,6 +38,7 @@ from __future__ import annotations
 import itertools
 import math
 import re
+import sys
 import threading
 from collections.abc import Callable
 
@@ -63,6 +64,21 @@ def _finite_float(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _duration(name: str, value: object) -> float:
+    seconds = _finite_float(value)
+    if seconds is None or seconds < 0 or (name == "probe_lease_s" and seconds == 0):
+        raise ValueError(name)
+    return seconds
+
+
+def _until(now: float, seconds: float) -> float:
+    """Keep positive waits ahead of the clock even when the addition rounds down to now."""
+    end = now + seconds
+    if seconds and end == now:
+        end = math.nextafter(now, math.inf)
+    return min(end, sys.float_info.max)
+
+
 class ConnectionBreaker:
     def __init__(
         self,
@@ -76,8 +92,12 @@ class ConnectionBreaker:
         probe_grace_s: float = 30.0,
     ) -> None:
         self._clock = clock
-        self._cooldown_s, self._max_cooldown_s, self._max_open_s = cooldown_s, max_cooldown_s, max_open_s
-        self._lease_s, self._short_s, self._grace_s = probe_lease_s, short_fault_s, probe_grace_s
+        self._cooldown_s = _duration("cooldown_s", cooldown_s)
+        self._max_cooldown_s = _duration("max_cooldown_s", max_cooldown_s)
+        self._max_open_s = _duration("max_open_s", max_open_s)
+        self._lease_s = _duration("probe_lease_s", probe_lease_s)
+        self._short_s = _duration("short_fault_s", short_fault_s)
+        self._grace_s = _duration("probe_grace_s", probe_grace_s)
         self._lock = threading.Lock()
         # Slot is (connection,) or (connection, model). A string key would let a connection id that
         # contains "#model:" collide with another connection's model bucket.
@@ -111,12 +131,20 @@ class ConnectionBreaker:
         return tuple(slots)
 
     # -- admission ----------------------------------------------------------------------------
+    def _now(self) -> float:
+        now = _finite_float(self._clock())
+        if now is None:
+            raise ValueError("invalid breaker clock")
+        return now
+
     def probe_lease_s(self, deadline_s: float | None = None) -> float:
         """How long a probe with this run deadline holds its lease: the deadline plus grace. A deadline that is
         not a finite number gets the default lease, so it can neither hold the key for ever nor free it at once."""
 
         deadline = _finite_float(deadline_s)
-        return self._lease_s if deadline is None else deadline + self._grace_s
+        if deadline is None or deadline <= 0:
+            return self._lease_s
+        return min(deadline + self._grace_s, sys.float_info.max)
 
     def admit(self, connection: str, model: str, tenant: str, *, deadline_s: float | None = None) -> dict:
         """Decide whether one request may launch. Returns ``{"admitted", "code", "probe", "retry_at", "key"}``.
@@ -125,7 +153,7 @@ class ConnectionBreaker:
         """
 
         with self._lock:
-            now = self._clock()
+            now = self._now()
             # Open and half-open keys first: a short fault never hides a real connection or model limit
             # from its tenant (grill Q23), so that tenant still gets the limit notice and its on_limit.
             probe_key = None
@@ -147,7 +175,7 @@ class ConnectionBreaker:
                 return {"admitted": True, "code": None, "probe": None, "retry_at": None, "key": None}
             rec = self._keys[probe_key]
             token = f"probe-{next(self._tokens)}"
-            rec.update(state=HALF_OPEN, probe=token, lease_until=now + self.probe_lease_s(deadline_s))
+            rec.update(state=HALF_OPEN, probe=token, lease_until=_until(now, self.probe_lease_s(deadline_s)))
             return {"admitted": True, "code": None, "probe": token, "retry_at": None, "key": self._display(probe_key)}
 
     # -- outcomes -----------------------------------------------------------------------------
@@ -156,40 +184,37 @@ class ConnectionBreaker:
         ``probe_released`` or ``none``. Only ``outcome["limit"]`` on a PLAN_LIMIT opens a key."""
 
         code = outcome.get("code")
+        limit = _signal(outcome.get("limit")) if code == c.PLAN_LIMIT else None
         with self._lock:
-            now = self._clock()
-            if code == c.PLAN_LIMIT and _is_signal(outcome.get("limit")):
-                limit = outcome["limit"]
-                until = self._open(connection, limit, now, probe)
-                if until != _finite_float(limit.get("reset_at")):
+            now = self._now()
+            # A probe can report a limit on a different bucket. Release its own
+            # lease in that case too, without touching any unrelated connection.
+            effect = self._release(connection, model, probe, success=code is None)
+            if limit is not None:
+                until = self._open(connection, limit, now)
+                if until != limit["reset_at"] or outcome.get("retry_at") is not None:
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
+                until = _until(now, self._short_s)
                 if now >= self._next_sweep:
                     self._short = {k: end for k, end in self._short.items() if end > now}
-                    self._next_sweep = now + self._short_s
-                self._short[(connection, model, tenant)] = now + self._short_s
-                return self._release(probe, now) or "short_fault"
-            if code is None:
-                return self._close_probe(probe) or "none"
-            # Deadlines, engine errors, auth, protocol, exit: request-local. A probe that ends this way
-            # proved nothing, so its lease is released for the next request to probe.
-            return self._release(probe, now) or "none"
+                    self._next_sweep = until
+                self._short[(connection, model, tenant)] = until
+                return effect or "short_fault"
+            return effect or "none"
 
-    def _open(self, connection: str, signal: dict, now: float, probe: str | None = None) -> float:
-        reset_at = _finite_float(signal.get("reset_at"))
+    def _open(self, connection: str, signal: dict, now: float) -> float:
+        reset_at = signal["reset_at"]
         slot = self._slot(connection, None if signal["scope"] == "connection" else signal["model"])
-        # The limit can land on the other key than the one the probe leased (a model-scoped limit on a
-        # connection probe, or the reverse). That probe is over either way: free its lease so the key
-        # it held does not refuse with PROBE_IN_FLIGHT while no probe runs.
-        self._release(probe, now)
         rec = self._keys.setdefault(slot, {"state": CLOSED, "failures": 0, "probe": None, "lease_until": None})
         rec["failures"] += 1
         shift = min(rec["failures"] - 1, 1000)  # 2**1000 is a float; 2**1024 is not (OverflowError from 1025 on)
         backoff = min(self._cooldown_s * 2 ** shift, self._max_cooldown_s)
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.
-        until = min(reset_at, now + self._max_open_s) if reset_at is not None and reset_at > now else now + backoff
+        until = (min(reset_at, _until(now, self._max_open_s)) if reset_at is not None and reset_at > now
+                 else _until(now, backoff))
         if rec["state"] == OPEN:  # a run admitted before the key opened can report late: never cut the wait short
             until = max(until, rec["open_until"])
         rec.update(state=OPEN, open_until=until, probe=None, lease_until=None, source=signal["source"])
@@ -200,19 +225,20 @@ class ConnectionBreaker:
             return None
         return next((rec for rec in self._keys.values() if rec.get("probe") == probe), None)
 
-    def _close_probe(self, probe: str | None) -> str | None:
-        rec = self._find_probe(probe)
-        if rec is None:
+    def _release(self, connection: str, model: str, probe: str | None, *, success: bool) -> str | None:
+        if type(probe) is not str:
             return None
-        rec.update(state=CLOSED, failures=0, probe=None, lease_until=None)
-        return "closed"
-
-    def _release(self, probe: str | None, now: float) -> str | None:
-        rec = self._find_probe(probe)
-        if rec is None:
-            return None
-        rec.update(probe=None, lease_until=None)  # stays half-open; next admit leases a new probe
-        return "probe_released"
+        for slot in self._slots_for(connection, model):
+            rec = self._keys.get(slot)
+            if rec is not None and rec["probe"] == probe:
+                if success:
+                    # Service interrupt recovery holds a reference to this record.
+                    rec.update(state=CLOSED, failures=0, probe=None, lease_until=None)
+                    del self._keys[slot]
+                    return "closed"
+                rec.update(probe=None, lease_until=None)
+                return "probe_released"
+        return None
 
     # -- operator -----------------------------------------------------------------------------
     def reset(self, connection: str, model: str | None = None) -> None:
@@ -234,18 +260,20 @@ class ConnectionBreaker:
             rec = self._keys.get(self._slot(connection, model))
             if rec is None or rec["state"] == CLOSED:
                 return CLOSED
-            if rec["state"] == OPEN and self._clock() < rec["open_until"]:
+            if rec["state"] == OPEN and self._now() < rec["open_until"]:
                 return OPEN
             return HALF_OPEN
 
 
-def _is_signal(value: object) -> bool:
-    return (
-        isinstance(value, dict)
-        and value.get("scope") in ("connection", "model")
-        and isinstance(value.get("source"), str)
-        and (value["scope"] == "connection" or isinstance(value.get("model"), str))
-    )
+def _signal(value: object) -> dict | None:
+    if not issubclass(type(value), dict):
+        return None
+    fields = dict.copy(value)
+    scope, source = c._exact_text(fields.get("scope")), c._exact_text(fields.get("source"))
+    model = c._exact_text(fields.get("model")) if scope == "model" else None
+    if scope not in ("connection", "model") or source is None or (scope == "model" and model is None):
+        return None
+    return {"scope": scope, "model": model, "source": source, "reset_at": _finite_float(fields.get("reset_at"))}
 
 
 def _refused(code: str, retry_at: float, key: str) -> dict:

@@ -38,24 +38,53 @@ _ROUTE_KEYS = {"engine", "model", "connection", "profile", "home", "bare", "api_
 def validate_limits(limits: object, *, allowed_engines: Collection[str] | None = None) -> dict:
     """Return a normalised copy or raise ``RouteError(REQUEST_INVALID)``."""
 
-    if not isinstance(limits, Mapping) or set(limits) - {"on_limit", "fallback"}:
+    if allowed_engines is not None and (isinstance(allowed_engines, (str, bytes, bytearray, memoryview))
+                                        or not isinstance(allowed_engines, Collection)):
+        raise c.RouteError(c.REQUEST_INVALID, "allowed_engines")
+    if not isinstance(limits, Mapping):
         raise c.RouteError(c.REQUEST_INVALID, "route.limits")
-    on_limit = limits.get("on_limit", "ask")
+    try:
+        limits = dict(limits)
+    except Exception:
+        raise c.RouteError(c.REQUEST_INVALID, "route.limits") from None
+    if limits.keys() - {"on_limit", "fallback"}:
+        raise c.RouteError(c.REQUEST_INVALID, "route.limits")
+    on_limit = c._exact_text(limits.get("on_limit", "ask"))
     fallback = limits.get("fallback", [])
     if on_limit not in ON_LIMIT:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.on_limit")
-    if not isinstance(fallback, list) or len(fallback) > MAX_FALLBACK:
+    if type(fallback) is not list:
+        raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback")
+    fallback = fallback[:MAX_FALLBACK + 1]
+    if len(fallback) > MAX_FALLBACK:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback")
     if on_limit == "fallback" and not fallback:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback is empty: nothing the user chose to switch to")
-    routes = []
-    for entry in fallback:
-        if not isinstance(entry, Mapping) or set(entry) - _ROUTE_KEYS:
-            raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback entry")
-        probe = {"contract": c.CONTRACT_VERSION, "request_id": "limits", "tenant": "limits", "prompt": "-",
-                 "deadline_s": 1.0, "route": dict(entry)}
-        routes.append(c.validate_request(probe, allowed_engines=allowed_engines)["route"])  # same rules as a primary route
+    routes = [_fallback_route(entry, allowed_engines) for entry in fallback]
     return {"on_limit": on_limit, "fallback": routes}
+
+
+def _fallback_route(entry: object, allowed_engines: Collection[str] | None) -> dict:
+    # Service defaults can survive many requests. Keep no caller-owned
+    # profile or connection data, using the service's bounded container copy.
+    from recursion_core.routes.service import _clone_result
+
+    try:
+        if not isinstance(entry, Mapping):
+            raise ValueError
+        route = dict(entry)
+        if route.keys() - _ROUTE_KEYS:
+            raise ValueError
+        probe = {"contract": c.CONTRACT_VERSION, "request_id": "limits", "tenant": "limits", "prompt": "-",
+                 "deadline_s": 1.0, "route": route}
+        validated = c.validate_request(probe, allowed_engines=allowed_engines)["route"]
+        if isinstance(validated.get("profile"), Mapping):
+            validated["profile"] = dict(validated["profile"])
+        return _clone_result(validated)
+    except c.RouteError:
+        raise
+    except (LookupError, TypeError, ValueError, RuntimeError, OverflowError):
+        raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback entry") from None
 
 
 def describe(route: Mapping) -> dict:
@@ -73,8 +102,10 @@ def notice(result: Mapping, route: Mapping, limits: Mapping) -> dict | None:
     if not isinstance(signal, Mapping):
         signal = {}
     reset_at = result.get("retry_at")
-    if reset_at is None:
+    if not c.finite_number(reset_at):
         reset_at = signal.get("reset_at")
+        if not c.finite_number(reset_at):
+            reset_at = None
     here = describe(route)
     choices = [{"action": "wait", "until": reset_at}]
     choices += [{"action": "switch", "route": describe(r)} for r in limits["fallback"]]
@@ -100,12 +131,32 @@ def record_outcome(breaker, connection: str, model: str, tenant: str, result: di
     buckets: a model's own longer wait must outlast a connection-wide limit that ends sooner.
     """
 
-    effect = breaker.record(connection, model, tenant, result, probe)
     signal = result.get("limit") if result.get("code") == c.PLAN_LIMIT else None
     others = signal.get("other_limits") if isinstance(signal, dict) else None
-    for other in others if isinstance(others, list) else ():
-        if isinstance(other, dict) and other.get("scope") == "model" and type(other.get("model")) is str:
-            breaker.record(connection, model, tenant, {"code": c.PLAN_LIMIT, "limit": other}, None)
+    if type(others) is not list or not others:
+        return breaker.record(connection, model, tenant, result, probe)
+    from recursion_core.routes._fleet_drivers import _MAX_TURN_LIMITS
+    from recursion_core.routes.breaker import _signal
+
+    # As in the fleet driver, retain the newest buckets and the latest
+    # reset for each. Only charge one failure per bucket on the backoff ladder.
+    primary = _signal(signal)
+    if primary is None:
+        return breaker.record(connection, model, tenant, result, probe)
+    buckets = {}
+    for raw in others[-(_MAX_TURN_LIMITS - 1):]:
+        other = _signal(raw)
+        if other is None or other["scope"] != "model":
+            continue
+        name, reset = other["model"], other["reset_at"]
+        previous = buckets.get(name, primary if name == primary["model"] else None)
+        if previous is None or (reset is not None and (previous["reset_at"] is None or reset > previous["reset_at"])):
+            buckets[name] = other
+    if repeated := buckets.pop(primary["model"], None):
+        result["limit"] = dict(signal, reset_at=repeated["reset_at"])
+    effect = breaker.record(connection, model, tenant, result, probe)
+    for other in buckets.values():
+        breaker.record(connection, model, tenant, {"code": c.PLAN_LIMIT, "limit": other}, None)
     return effect
 
 

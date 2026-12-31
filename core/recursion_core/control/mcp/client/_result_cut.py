@@ -11,7 +11,8 @@ escape (``\\x1b``, ``\\t``, ``\\udfff``).
 ONE TOOL RESULT. Everything a model reads of a tool result shares ``MAX_TOOL_RESULT_TEXT_BYTES``.
 Its text comes first (UTF-8, cut on a whole character where the budget ends; an item whose every
 text finds the budget spent is left out). Then ``structuredContent``, annotations, and ``_meta``
-are measured as compact UTF-8 JSON and left out whole when what is left does not hold them.
+are measured as compact UTF-8 JSON and left out whole when what is left does not hold them, or when
+they are nested deeper than the encoder can measure (a decoder can take more than an encoder does).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .limits import MAX_SERVER_TEXT_CHARS, MAX_TOOL_RESULT_TEXT_BYTES
+from .limits import MAX_SERVER_TEXT_CHARS, MAX_TOOL_RESULT_TEXT_BYTES, whole_limit
 
 LATEST_PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOL = "2025-06-18"
@@ -60,8 +61,8 @@ def _server_text(value: Any, *, max_chars: int | None = None) -> str:
 
     if not isinstance(value, str):
         return f"(not text: {'null' if value is None else type(value).__name__})"
-    limit = MAX_SERVER_TEXT_CHARS if max_chars is None else max_chars
-    cut = value[:limit]  # first: nothing longer is ever escaped or printed
+    limit = whole_limit(MAX_SERVER_TEXT_CHARS if max_chars is None else max_chars)
+    cut = str.__getitem__(value, slice(limit))  # first: nothing longer is ever escaped or printed
     if cut.isprintable():
         return cut
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in cut)
@@ -101,8 +102,30 @@ class ToolList(list):
     reason: str | None = None
 
 
+def _own_copy(value: Any) -> Any:
+    """A copy of a decoded JSON value that shares no object or array with it, at any depth (no recursion)."""
+
+    if not isinstance(value, (dict, list)):
+        return value
+    top: Any = {} if isinstance(value, dict) else []
+    stack = [(value, top)]
+    while stack:
+        source, copy = stack.pop()
+        keyed = isinstance(source, dict)
+        for key, item in source.items() if keyed else enumerate(source):
+            if isinstance(item, (dict, list)):
+                inner: Any = {} if isinstance(item, dict) else []
+                stack.append((item, inner))
+                item = inner
+            if keyed:
+                copy[key] = item
+            else:
+                copy.append(item)
+    return top
+
+
 def _marked_copy(tools: ToolList) -> ToolList:
-    copy = ToolList(tools)
+    copy = ToolList(_own_copy(tools))
     copy.cut, copy.reason = tools.cut, tools.reason
     return copy
 
@@ -217,6 +240,15 @@ def _without(content: list, name: str) -> list:
     return kept
 
 
+def _text_head(data: bytes, budget: int) -> str:
+    """The whole characters in the first ``budget`` bytes of ``data`` (UTF-8, a lone surrogate kept as sent)."""
+
+    end = min(budget, len(data))
+    while 0 < end < len(data) and data[end] & 0xC0 == 0x80:  # inside a character: back to its first byte
+        end -= 1
+    return data[:end].decode("utf-8", "surrogatepass")
+
+
 # The texts of a content item, in the order they take the budget: (whose, key), ``whose`` the item or its resource.
 _TEXTS = (("item", "text"), ("resource", "text"), ("item", "name"), ("item", "title"), ("item", "description"))
 
@@ -228,14 +260,14 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
     bare string, or a ``content`` that is one string; then ``structuredContent``, the annotations and the ``_meta``
     of the result, its items and their resources, each left out whole when the rest does not hold it."""
 
-    limit = MAX_TOOL_RESULT_TEXT_BYTES if limit_bytes is None else limit_bytes
+    limit = whole_limit(MAX_TOOL_RESULT_TEXT_BYTES if limit_bytes is None else limit_bytes)
     content = result.get("content")
     budget, total, cut = limit, 0, False
     if isinstance(content, str):
         data = content.encode("utf-8", "surrogatepass")
         total = len(data)
         if total > budget:
-            content, budget, cut = data[:budget].decode("utf-8", "ignore"), 0, True
+            content, budget, cut = _text_head(data, budget), 0, True
         else:
             budget -= total
     elif isinstance(content, list):
@@ -250,7 +282,7 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
                     continue
                 cut = True
                 if budget:  # else the budget was spent before it: left out
-                    kept.append(data[:budget].decode("utf-8", "ignore"))
+                    kept.append(_text_head(data, budget))
                 budget = 0
                 continue
             if not isinstance(item, dict):
@@ -277,7 +309,7 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
                 cut = True
                 if budget:
                     keep_text = True
-                part = data[:budget].decode("utf-8", "ignore")
+                part = _text_head(data, budget)
                 budget = 0
                 if new is item:
                     new = {**item}
@@ -296,7 +328,10 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
     left_out = []
     for name, present, size in parts:
         if present:
-            needed = size()
+            try:
+                needed = size()
+            except RecursionError:  # deeper than the encoder goes: it cannot be shown to fit
+                needed = budget + 1
             if needed <= budget:
                 budget -= needed
             else:  # left out whole: a part cut in the middle would not stay valid
@@ -319,3 +354,35 @@ def _cut_result(result: dict, *, limit_bytes: int | None = None) -> dict | None:
     meta[RESULT_CUT] = mark
     new_result["_meta"] = meta
     return new_result
+
+
+def _settle(pending: _Pending, message: dict, line_bytes: int, *, limit_bytes: int) -> dict | None:
+    """Read a server's answer into ``pending``; the record of a cut result, made before its caller can change it.
+    ``line_bytes`` is the length of the answer's line (negative: not known)."""
+
+    if "error" in message:
+        error = message["error"]
+        pending.failure = McpServerError(error if isinstance(error, dict) else {})
+    elif isinstance(message.get("result"), dict):
+        pending.result = message["result"]
+        content = pending.result.get("content", [])
+        if pending.method == "tools/call" and not isinstance(content, (list, str)):
+            pending.result = None
+            pending.failure = McpClientError(BAD_ANSWER, "tools/call: content is neither a list nor a string")
+        elif pending.method == "tools/call":
+            meta = pending.result.get("_meta")
+            if isinstance(meta, dict) and RESULT_CUT in meta:  # a server's look-alike is never the client's mark
+                meta = {key: value for key, value in meta.items() if key != RESULT_CUT}
+                pending.result = {key: value for key, value in pending.result.items() if key != "_meta"}
+                if meta:  # a _meta that held only the look-alike is gone with it
+                    pending.result["_meta"] = meta
+            if 0 <= line_bytes and line_bytes * 8 <= limit_bytes:
+                cut = None
+            else:
+                cut = _cut_result(pending.result, limit_bytes=limit_bytes)
+            if cut is not None:
+                pending.result = cut
+                return {"record": RESULT_CUT, **_own_copy(cut["_meta"][RESULT_CUT])}
+    else:
+        pending.failure = McpClientError(BAD_ANSWER, "result is not an object")
+    return None

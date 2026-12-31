@@ -4,11 +4,22 @@
 ``errors[0]["recovery"]`` when present on a refusal or error answer. Keeping extension
 recovery guidance here lets Code-Mode, plugin MCP tools, and the external MCP client bridge
 emit canonical top-level codes from ``control/recovery.py`` without growing that file.
+
+The value guards every extension dispatcher shares live here too: ``bounded_text`` and
+``exception_text`` for text echoed in an answer, ``snapshot_json`` for a caller's JSON.
 """
 
 from __future__ import annotations
 
-__all__ = ["ext_errors"]
+import math
+from typing import Any
+
+__all__ = ["MAX_DETAIL_CHARS", "MAX_JSON_NESTING", "bounded_text", "exception_text", "ext_errors", "snapshot_json"]
+
+MAX_DETAIL_CHARS = 1024
+MAX_JSON_NESTING = 64
+_MAX_INT_BITS = 14_284  # every int this short prints in 4300 digits, the interpreter's own limit
+_TYPE_NAME = type.__dict__["__name__"]  # read past a metaclass that defines its own __name__
 
 _ENTRIES: dict[str, tuple[str, str]] = {
     "codemode_refused": (
@@ -187,5 +198,54 @@ _ENTRIES: dict[str, tuple[str, str]] = {
 def ext_errors(kind: str, reason: str = "") -> list[dict[str, str]]:
     """Return one producer-owned ``errors`` entry for ``control.recovery.render_answer``."""
 
-    entry = _ENTRIES.get(reason) or _ENTRIES.get(kind) or _ENTRIES["plugin_refused"]
+    own = _ENTRIES.get(reason) if type(reason) is str else None  # a reason can come from a backend's exception
+    entry = own or _ENTRIES.get(kind) or _ENTRIES["plugin_refused"]
     return [{"message": entry[0], "recovery": entry[1]}]
+
+
+def bounded_text(value: Any, limit: int = MAX_DETAIL_CHARS) -> str:
+    """At most ``limit`` characters of ``value`` as an exact ``str``, running no code of the value's own.
+
+    Only text is echoed; a value of any other type is named, never printed. A lone surrogate is escaped:
+    the control frame that carries an answer is strict UTF-8 and could not be written with one in it.
+    """
+
+    kind = type(value)
+    if not issubclass(kind, str):
+        return f"<{_TYPE_NAME.__get__(kind)}>"[:limit]
+    head = str.__getitem__(value, slice(0, limit + 1)).encode("utf-8", "backslashreplace").decode("utf-8")
+    return head if len(head) <= limit else head[:max(0, limit - 3)] + "..."
+
+
+def exception_text(exc: BaseException, limit: int = MAX_DETAIL_CHARS) -> str:
+    """``Type: message`` for an answer, bounded; an exception whose own text raises is still named."""
+
+    name = bounded_text(_TYPE_NAME.__get__(type(exc)), 128)
+    try:
+        text = str(exc)
+    except BaseException:  # noqa: BLE001 - __str__ is the raiser's code, and an answer is still owed
+        return name
+    return bounded_text(f"{name}: {bounded_text(text, limit)}", limit)
+
+
+def snapshot_json(value: Any, depth: int = 0) -> Any:
+    """A private copy of a caller's JSON value, so that what is checked or approved is what is used.
+
+    Raises ``ValueError`` for what JSON cannot carry: a subclass, a key that is not a str, NaN or an infinity,
+    an int too long to print, or nesting past ``MAX_JSON_NESTING``. A tuple is copied as a list. A container
+    another thread changes while it is read can raise ``RuntimeError``.
+    """
+
+    kind = type(value)
+    if value is None or kind is str or kind is bool:
+        return value
+    if (kind is int and value.bit_length() <= _MAX_INT_BITS) or (kind is float and math.isfinite(value)):
+        return value
+    if depth < MAX_JSON_NESTING:
+        if kind is dict:
+            items = list(value.items())
+            if all(type(key) is str for key, _ in items):
+                return {key: snapshot_json(item, depth + 1) for key, item in items}
+        elif kind is list or kind is tuple:
+            return [snapshot_json(item, depth + 1) for item in tuple(value)]
+    raise ValueError(f"must be plain JSON: finite numbers, string keys, at most {MAX_JSON_NESTING} levels")

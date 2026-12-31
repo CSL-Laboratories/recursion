@@ -9,28 +9,8 @@ resolver, and non-Python child binaries are outside Python audit hooks.
 """
 from __future__ import annotations
 
-import argparse
-import base64
-import configparser
-import copy
-import csv
-import gzip
-import hashlib
-import importlib.util
-import io
-import json
-import os
-import re
-import shutil
-import stat
-import subprocess
-import sys
-import tarfile
-import tempfile
-import threading
-import tomllib
-import zipfile
-import zlib
+import argparse, base64, configparser, copy, csv, gzip, hashlib, importlib.util, io, json, os, re
+import shutil, stat, subprocess, sys, tarfile, tempfile, threading, tomllib, zipfile, zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
@@ -47,13 +27,14 @@ SCRIPTS = {
     "recursion-control": "recursion_core.control.__main__:main",
 }
 LEGAL = ("LICENSE", "NOTICE")
+MAX_MEMBER, MAX_ARCHIVE = 16 << 20, 128 << 20  # Unpacked bytes. The real archives hold under 8 MiB.
 PRIVATE = re.compile(
-    r"[a-z]:[\\/]Users[\\/]|/(?:Users|home)/[a-z0-9._-]+/|"
+    r"[a-z]:[\\/]+Users[\\/]|/(?:Users|home)/[a-z0-9._-]+/|"
     r"@(?:(?:gmail|yahoo|hotmail|outlook|icloud|protonmail)\.com|proton\.me)\b", re.I,
 )
 SECRET = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|gh[pousr]_|github_pat_|sk-ant-|sk-proj-|"
-    r"glpat-|xox[abp]-|AIza|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"
+    r"glpat-|xox[abeoprs]-|AIza|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"
 )
 BINARY = (".so", ".pyd", ".dll", ".dylib", ".exe", ".bin", ".o", ".a", ".lib", ".class", ".jar", ".wasm")
 COLD = "assert 'socket' not in sys.modules and 'ctypes' not in sys.modules"
@@ -266,9 +247,24 @@ def _acquire(repo, config, tmp, dist_dir, uv, require_uv):
     return _locate(dist, "stdlib-fallback"), None
 
 
+def _bounded(entry):
+    """Refuse a wheel member before it is unpacked if it is too large or needs an optional codec."""
+    _require(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+             f"unsupported wheel compression: {entry.filename}")
+    _require(entry.file_size <= MAX_MEMBER, f"oversized wheel member: {entry.filename}")
+    return entry
+
+
+def _open_sdist(path):
+    with gzip.open(path) as stream:
+        data = stream.read(MAX_ARCHIVE + 1)
+    _require(len(data) <= MAX_ARCHIVE, "oversized sdist")
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:")
+
+
 def _tar_bytes(archive, name):
     member = archive.getmember(name)
-    _require(member.isfile(), f"expected regular file {name}")
+    _require(member.isfile() and member.size <= MAX_MEMBER, f"expected bounded regular file {name}")
     with archive.extractfile(member) as data:
         return data.read()
 
@@ -282,8 +278,8 @@ def metadata_parity(archives, project, repo):
     stem = _stem(project)
     _require(archives.wheel.name == stem + "-py3-none-any.whl" and archives.sdist.name == stem + ".tar.gz",
              "archive names disagree with the pure-Python distribution name or version")
-    with zipfile.ZipFile(archives.wheel) as wheel, tarfile.open(archives.sdist, "r:gz") as source:
-        raw = wheel.read(stem + ".dist-info/METADATA")
+    with zipfile.ZipFile(archives.wheel) as wheel, _open_sdist(archives.sdist) as source:
+        raw = wheel.read(_bounded(wheel.getinfo(stem + ".dist-info/METADATA")))
         _require(raw == _tar_bytes(source, stem + "/PKG-INFO"), "METADATA and PKG-INFO differ")
     head, separator, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
     _require(separator and all(line.strip() for line in head.split(b"\n")), "invalid metadata headers")
@@ -398,7 +394,8 @@ def _check_wheel(wheel, repo, config, info):
     patterns = _patterns(backend, "wheel-exclude")
     prefix = info + "/"
     files, seen = {}, set()
-    for entry in wheel.infolist():
+    _require(sum(entry.file_size for entry in wheel.infolist()) <= MAX_ARCHIVE, "oversized wheel")
+    for entry in map(_bounded, wheel.infolist()):
         # On Windows zipfile converts backslashes to slashes in filename.
         name = entry.orig_filename
         rel = name.removesuffix("/")
@@ -459,7 +456,9 @@ def _check_sdist(source, repo, config, stem):
         allowed_dirs.update(path[:i] for i, char in enumerate(path) if char == "/")
     core_files, root_files, seen = {}, {}, set()
     for member in source:
-        _require((member.isfile() or member.isdir()) and not member.linkname, "unsafe sdist member type")
+        _require((member.isfile() or member.isdir()) and not member.linkname and not member.issparse(),
+                 "unsafe sdist member type")
+        _require(member.size <= MAX_MEMBER, f"oversized sdist member: {member.name}")
         if member.isdir() and member.name == stem:
             _require(stem not in seen, f"duplicate sdist member: {stem}")
             seen.add(stem)
@@ -504,7 +503,7 @@ def _check_sdist(source, repo, config, stem):
 
 def wheel_contents_and_reachability(archives, repo, config, reach_report=None):
     stem = _stem(config["project"])
-    with zipfile.ZipFile(archives.wheel) as wheel, tarfile.open(archives.sdist, "r:gz") as source:
+    with zipfile.ZipFile(archives.wheel) as wheel, _open_sdist(archives.sdist) as source:
         _check_wheel(wheel, repo, config, stem + ".dist-info")
         _check_sdist(source, repo, config, stem)
         modules = {name for name in wheel.namelist() if name.endswith(".py")}
@@ -528,7 +527,7 @@ def _is_loopback_host(host):
 
 
 def _is_loopback_addr(sock, addr):
-    if isinstance(addr, tuple) and addr:
+    if type(addr) is tuple and addr:  # A subclass can show the guard another host.
         return _is_loopback_host(addr[0])
     if sock is not None and isinstance(addr, (str, bytes)):
         af_unix = getattr(sys.modules.get("_socket"), "AF_UNIX", None)
@@ -557,7 +556,7 @@ def _audit(event, args):
         allowed = _is_loopback_host(addr)
     elif event == "socket.getnameinfo":
         addr = args[0] if args else None
-        allowed = isinstance(addr, tuple) and addr and _is_loopback_host(addr[0])
+        allowed = type(addr) is tuple and addr and _is_loopback_host(addr[0])
     else:
         return
     if not allowed:
@@ -578,9 +577,9 @@ class _GuardedSocket(_socket.socket):
     __slots__ = ()
 
     def _before_resolution(self, event, addr):
-        if isinstance(addr, tuple) and addr:
+        if isinstance(addr, tuple) and tuple.__len__(addr):
             try:
-                _socket.inet_pton(self.family, addr[0])
+                _socket.inet_pton(self.family, tuple.__getitem__(addr, 0))
             except (OSError, ValueError, TypeError):
                 sys.audit(event, self, addr)
 
@@ -773,7 +772,7 @@ def main(argv=None):
         return 0 if exc.code == 0 else 2
     try:
         report = run_checks(args.repo, args.dist_dir, args.uv, args.require_uv)
-    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, KeyError, ValueError, TypeError, RecursionError, subprocess.SubprocessError) as exc:
         message = f"{type(exc).__name__}: {exc}"
         if args.as_json:
             print(json.dumps({"ok": False, "error": message}))
@@ -786,6 +785,7 @@ def main(argv=None):
         print(f"Beta packaging {'PASS' if report['ok'] else 'FAIL'} ({report['builder']})")
         for name, result in report["checks"].items():
             detail = result.get("error") or result.get("skipped", "")
+            detail = detail.encode("ascii", "backslashreplace").decode("ascii")
             print(f"  {name}: {'PASS' if result['ok'] else 'FAIL'} {detail}".rstrip())
     return 0 if report["ok"] else 1
 

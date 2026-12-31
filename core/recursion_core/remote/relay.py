@@ -172,7 +172,8 @@ def check_key_label(label: object) -> str | None:
     """The owner's name for the key, from the forced command: letters, digits, ``.``, ``_``, ``-``."""
     if label is None:
         return None
-    if not isinstance(label, str) or not _LABEL.fullmatch(label):
+    # Exactly a str: the label names a file of the key's window, and a subclass could spell another name there.
+    if type(label) is not str or not _LABEL.fullmatch(label):
         raise ValueError("a key label is 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit")
     return label
 
@@ -204,7 +205,7 @@ def _shown_client(ip: str | None) -> str | None:
 
 
 def _positive_number(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= threading.TIMEOUT_MAX:
+    if (type(value) is not int and type(value) is not float) or not 0 < value <= threading.TIMEOUT_MAX:
         raise ValueError(f"{name} must be a positive number within the timeout limit")
     return value
 
@@ -243,6 +244,15 @@ def relay_rights(rights: Iterable[str] | None, device_id: str | None) -> tuple[s
         except PairingRefused as exc:
             raise ValueError(f"rights: {exc}") from None
     return key_rights(DEVICE_SCOPES if rights is None else rights)
+
+
+def _close_quietly(client: Any) -> None:
+    """Close one request's client. What is known of the request is known by then: a close that fails must not
+    turn a reply that was read into "unknown", nor take the place of an interrupt on its way out."""
+    try:
+        client.close()
+    except Exception:  # noqa: BLE001 - the answer stands whatever the close does
+        pass
 
 
 class Relay:
@@ -298,8 +308,7 @@ class Relay:
         # At least one: a key that holds run.stop always has a Stop to send. A key that should not stop holds
         # no run.stop in its rights.
         self.max_stop_frames = _cap(max_stop_frames, "max_stop_frames", 1)
-        if (isinstance(window_s, bool) or not isinstance(window_s, (int, float))
-                or not 0 < window_s <= sys.float_info.max):
+        if (type(window_s) is not int and type(window_s) is not float) or not 0 < window_s <= sys.float_info.max:
             raise ValueError("window_s must be a positive finite number")
         if not callable(clock) or (record is not None and not callable(record)):
             raise ValueError("clock and record must be callable")
@@ -493,7 +502,7 @@ class Relay:
             return relay_error(UNAVAILABLE, delivered="unknown", detail=f"request:{type(exc).__name__}",
                                request=request), "unknown"
         finally:
-            client.close()
+            _close_quietly(client)
         if not isinstance(reply, dict):
             return relay_error(UNAVAILABLE, delivered="unknown", detail="request:invalid_reply",
                                request=request), "unknown"
@@ -510,7 +519,7 @@ class Relay:
                     self._note({"refused": "bad_frame", "cap": "max_frame_bytes", "value": self.max_frame_bytes})
                 self._write_quietly(stdout, relay_error("bad_frame", delivered=False, detail=str(exc)))
                 return EXIT_STREAM
-            except OSError:
+            except (OSError, ValueError):  # ValueError: stdin was closed under the relay
                 return EXIT_STREAM
             if request is None:
                 return EXIT_OK

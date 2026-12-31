@@ -14,7 +14,7 @@ import re
 
 __all__ = ["APPROVAL_DEADLINE_SECONDS", "APPROVER_KINDS", "STATES", "SURFACES", "TimestampRefused",
            "approver_problem", "binding_problem", "effect_problem", "milliseconds", "shape_problem",
-           "summary_of", "summary_problem"]
+           "summary_of", "summary_problem", "timestamp_of"]
 
 APPROVAL_DEADLINE_SECONDS = 300  # Shared by the queue and the plugin gate for plugin effects.
 STATES = ("pending", "approved", "denied", "expired", "consumed", "vetoed")
@@ -33,6 +33,7 @@ _TIMESTAMP = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01
 _KIND = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
 _PLUGIN_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
 _CURRENCY = re.compile(r"[A-Z]{3}")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 RECORD_FIELDS = ("approval_id", "session_id", "run_id", "turn_id", "source", "effect", "digest_form", "digest",
                  "display", "rendered_form", "rendered", "requested_at", "expires_at", "state", "opened_by",
@@ -68,6 +69,12 @@ def milliseconds(timestamp: object) -> int:
     return ((days * 24 + hour) * 60 + minute) * 60000 + second * 1000 + milli
 
 
+def timestamp_of(seconds: float) -> str:
+    """Epoch seconds as a record timestamp (UTC, milliseconds)."""
+    moment = datetime.datetime.fromtimestamp(int(seconds * 1000) / 1000, datetime.timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
+
+
 def _one_of(value, words: tuple) -> bool:
     """One of the published words, as plain text: a value that only compares equal to one is not that word."""
     return type(value) is str and value in words
@@ -79,8 +86,13 @@ def _members(value, names) -> bool:
             and all(type(name) is str and name in names for name in value))
 
 
+def _text(value) -> bool:
+    """Plain text that UTF-8 can write: with half a surrogate pair in it a record could be read and never kept."""
+    return type(value) is str and (value.isascii() or _SURROGATE.search(value) is None)
+
+
 def _no_line_break(value) -> bool:
-    return type(value) is str and "\r" not in value and "\n" not in value
+    return _text(value) and "\r" not in value and "\n" not in value
 
 
 def _id(value, pattern) -> bool:
@@ -185,9 +197,9 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
         if not _one_of(item["trust"], _TRUST):
             return at + ".trust"
         if label:
-            if type(item["label"]) is not str or not 1 <= len(item["label"]) <= 64:
+            if not _text(item["label"]) or not 1 <= len(item["label"]) <= 64:
                 return at + ".label"
-            if type(item["value"]) is not str or len(item["value"]) > 4096:
+            if not _text(item["value"]) or len(item["value"]) > 4096:
                 return at + ".value"
         elif not _no_line_break(item["text"]) or len(item["text"]) > 4096:
             return at + ".text"

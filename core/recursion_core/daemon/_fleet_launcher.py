@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import errno
 import json
 import logging
 import os
@@ -74,7 +75,10 @@ def record_output_limit(run_dir, record):
         try:
             view = memoryview(data)
             while view:
-                view = view[os.write(fd, view):]
+                written = os.write(fd, view)
+                if written <= 0:  # no progress is an error, never an endless loop
+                    raise OSError(errno.EIO, 'short write')
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -143,8 +147,9 @@ def _read_end_json(run_dir):
         os.close(fd)
     if len(raw) > _END_RECORD_MAX_BYTES:
         return None
+    from recursion_core.control._integrity import loads as strict_loads  # of two "exit" the last would win
     try:
-        data = json.loads(raw.decode('utf-8'))
+        data = strict_loads(raw.decode('utf-8'))
     except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
@@ -157,7 +162,7 @@ def read_unit_exit_code(daemon, run_id, run_dir):
         return exit_code_from_end_record(end)
     manager = getattr(daemon, 'manager', None)
     read_end = getattr(manager, 'read_end', None)
-    if not callable(read_end) or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+    if not callable(read_end) or type(run_id) is not str or not RUN_ID.fullmatch(run_id):
         return None
     try:
         end = read_end(f'recursion-run-{run_id}.service')
@@ -272,6 +277,17 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             validate_ephemeral_mcp_config_path(preserved[ENV_MCP_CONFIG], engine=engine)
         except McpInjectionError as exc:
             raise refused_fn(f'child_env:{ENV_MCP_CONFIG}:{exc.detail}') from None
+
+    def check_lineage(folder):
+        """The grant file the command names is this run's own: it lies in the folder of the run's MCP config."""
+        from ._mcp_grants import validate_ephemeral_lineage_path
+
+        try:
+            validate_ephemeral_lineage_path(lineage, expected_dir=folder)
+        except McpInjectionError:
+            raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_lineage_mismatch') from None
+
+    lineage = None
     expected_sock = preserved.get(ENV_CONTROL_SOCKET)
     if ENV_MCP_COMMAND in preserved:
         cmd_args = json.loads(preserved[ENV_MCP_COMMAND])['args']
@@ -279,15 +295,9 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
         if expected_sock is not None and cmd_sock != expected_sock:
             raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_socket_mismatch')
         expected_sock = cmd_sock
-        if len(cmd_args) == 6 and ENV_MCP_CONFIG in preserved:
-            from ._mcp_grants import validate_ephemeral_lineage_path
-
-            try:
-                validate_ephemeral_lineage_path(
-                    cmd_args[5], expected_dir=os.path.dirname(preserved[ENV_MCP_CONFIG]),
-                )
-            except McpInjectionError:
-                raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_lineage_mismatch') from None
+        lineage = cmd_args[5] if len(cmd_args) == 6 else None
+        if lineage is not None and ENV_MCP_CONFIG in preserved:
+            check_lineage(os.path.dirname(preserved[ENV_MCP_CONFIG]))
     expected_ext = preserved.get(ENV_MCP_EXTENSIONS)
     if engine == 'opencode' and ENV_OPENCODE_CONFIG in parent:
         raw_oc = parent.pop(ENV_OPENCODE_CONFIG)
@@ -322,6 +332,10 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             or os.path.basename(preserved[ENV_MCP_CONFIG]) != 'config.toml'
         ):
             raise refused_fn(f'child_env:{ENV_GROK_HOME}:mcp_grok_home_path_mismatch')
+    if lineage is not None and ENV_MCP_CONFIG not in preserved:  # then the engine's own carrier names the folder
+        for name in (ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, ENV_GROK_HOME):
+            if name in preserved:
+                check_lineage(preserved[name] if name == ENV_GROK_HOME else os.path.dirname(preserved[name]))
     return preserved
 
 

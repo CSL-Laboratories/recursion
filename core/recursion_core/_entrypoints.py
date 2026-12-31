@@ -25,7 +25,7 @@ whose telemetry is not turned off (a ``remediation`` key with ``--json``); it wr
 ``observe`` prints one JSON object with or without ``--json``;
 secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
 one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
-answer, 2 a usage error.
+answer, 2 a usage error. In human mode a closed output pipe exits 1 and Ctrl-C exits 130.
 
 ``serve`` checks the build before it imports anything of the daemon's: the daemon needs
 free-threaded CPython 3.14 (``build_not_free_threaded`` otherwise). It then replaces this process
@@ -137,6 +137,11 @@ def _configure_local_serve(parser) -> None:
 
 
 def _local_serve(argv, *, prog: str | None = None) -> int:
+    if not any(word in ("-h", "--help") for word in argv):
+        for name in ("RECURSION_STATE_DIR", "RECURSION_RUNTIME_DIR"):
+            if not _valid_text(os.environ.get(name, "")):
+                print(f"configuration error: unset {name} or set it to a UTF-8 path", file=sys.stderr)
+                return EXIT_REFUSED
     import recursion_core.daemon._win32_qos as _win32_qos  # ast.Import: keeps ImportFrom set unchanged
     _win32_qos.opt_out_win32_ecoqos()
     gc_tuned = _win32_qos.enter_daemon_gc_tuning()
@@ -325,26 +330,99 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message):  # a usage error is an exit status, as in recursion-control
         raise _Usage(message)
 
+    def print_help(self, file=None):
+        # argparse normally swallows OSError here, including an unbuffered broken pipe.
+        text = self.format_help().encode("ascii", "backslashreplace").decode("ascii")
+        (sys.stdout if file is None else file).write(text)
+
+
+def _valid_text(value) -> bool:
+    if type(value) is not str or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")  # POSIX argv and environ can contain surrogate-escaped bytes.
+    except UnicodeError:
+        return False
+    return True
+
 
 def _arguments(args) -> list[str]:
     if isinstance(args, (str, bytes, bytearray)):
         raise ValueError("expected a sequence of arguments")
     try:
         words = list(args)
-    except TypeError:
-        raise ValueError("expected a sequence of arguments") from None
-    if any(type(word) is not str or "\x00" in word for word in words):
-        raise ValueError("arguments must be text without NUL")
+    except (TypeError, ValueError):
+        raise ValueError("pass a sequence of UTF-8 arguments") from None
+    if not all(_valid_text(word) for word in words):
+        raise ValueError("pass UTF-8 arguments without NUL")
     return words
+
+
+def _usage_error(message: str) -> int:
+    safe = "".join(ch if " " <= ch <= "~" else ch.encode("unicode_escape").decode("ascii") for ch in message)
+    print(f"usage error: {safe}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _closed_output(out, exc: OSError) -> bool:
+    if isinstance(exc, BrokenPipeError):
+        return True
+    import errno
+    # Windows can report EINVAL on a pipe write. A config read can raise it too.
+    if exc.errno != errno.EBADF and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
+        return False
+    import stat
+
+    try:
+        mode = os.fstat(out.fileno()).st_mode
+    except OSError as probe:
+        return exc.errno == probe.errno == errno.EBADF
+    except (AttributeError, ValueError):
+        return False
+    return exc.errno == errno.EINVAL and stat.S_ISFIFO(mode)
 
 
 def main(argv=None) -> int:
     try:
         argv = _arguments(sys.argv[1:] if argv is None else argv)
     except ValueError as exc:
-        print(f"usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error(str(exc))
     human = argv[:1] == ["--human"]  # only as the first word, so no command's own value is ever read as it
+    try:
+        # redirect_stdout is process-wide. Direct writers must share the capture lock too.
+        with _HUMAN_LOCK:
+            out = sys.stdout
+            if out is None or getattr(out, "closed", False) is True:
+                return EXIT_REFUSED
+            try:
+                status = _dispatch(argv, human)
+            except OSError as exc:
+                if not _closed_output(out, exc):
+                    raise
+                status = EXIT_REFUSED
+            try:
+                out.flush()
+            except OSError as exc:
+                closed = _closed_output(out, exc)
+                if out is sys.__stdout__:  # Suppress a second failed flush at interpreter shutdown.
+                    import contextlib
+                    with contextlib.suppress(OSError):
+                        out.close()
+                if not closed:
+                    print("output error: check the output destination and available space", file=sys.stderr)
+                return EXIT_REFUSED
+            return status
+    except KeyboardInterrupt:
+        if not human:
+            raise
+        return 130
+    except (ValueError, OSError):
+        print("command failed: check environment settings, config file permissions and UTF-8 encoding",
+              file=sys.stderr)
+        return EXIT_REFUSED
+
+
+def _dispatch(argv: list[str], human: bool) -> int:
     if human:
         argv = argv[1:]
         if argv[:1] in (["serve"], ["tui"], ["local-serve"]):  # each hands the terminal or the process to another program
@@ -359,8 +437,7 @@ def main(argv=None) -> int:
         return EXIT_USAGE
     # argparse can exit on subcommand help before reporting an unknown leading option.
     if argv and argv[0].startswith("-") and argv[0] not in ("-", "-h", "--help", "--"):
-        print(f"usage error: unrecognized option {argv[0]}", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error(f"unrecognized option {argv[0]}")
     if argv[:1] == ["tui"] and len(argv) == 2 and argv[1] in ("-h", "--help", "--version"):
         return _tui(argv[1:])
     if argv[:1] == ["local-doctor"]:
@@ -402,14 +479,11 @@ def main(argv=None) -> int:
     try:
         args = parser.parse_args(argv)
     except _Usage as exc:
-        print(f"usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error(str(exc))
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
     if args.command is None:
-        parser.print_usage(sys.stderr)
-        print("usage error: a command is required", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error(f"a command is required. Run {_prog()} --help for a list of commands")
     if not _linux():  # All cross-OS commands have already returned above.
         return _refuse_platform(human)
     if args.command in handlers:
@@ -432,8 +506,7 @@ def serve(args) -> int:
     try:
         argv = _arguments(args)
     except ValueError as exc:
-        print(f"usage error: {exc}", file=sys.stderr)
-        return EXIT_USAGE
+        return _usage_error(str(exc))
     if not _linux():
         if argv in (["-h"], ["--help"]):
             print(
@@ -472,7 +545,8 @@ def _tui(args) -> int:
 def _print_version() -> int:
     import recursion_core
 
-    print(recursion_core.__version__)
+    version = recursion_core.__version__
+    print(version if version.isascii() and version.isprintable() else recursion_core.UNKNOWN_VERSION)
     return EXIT_OK
 
 

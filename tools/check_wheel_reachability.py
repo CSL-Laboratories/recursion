@@ -143,31 +143,130 @@ def _inspect_init(tree: ast.Module, pkg_mod: str) -> tuple[tuple[str, ...], froz
     return tuple(sorted(exports)), frozenset(bound - self_submods)
 
 
-def _typing_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
-    """Names bound to the typing module, and names bound to its TYPE_CHECKING constant."""
-    modules, names = {"typing"}, {"TYPE_CHECKING"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.update(a.asname for a in node.names if a.name == "typing" and a.asname)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "typing":
-            names.update(a.asname for a in node.names if a.name == "TYPE_CHECKING" and a.asname)
-    return modules, names
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
-def _static_truth(node: ast.AST, modules: set[str], names: set[str]) -> bool | None:
+class _TypingScope:
+    """Only an unambiguous, unconditional binding can rule out a runtime edge."""
+
+    def __init__(self, owner: ast.AST, outer: _TypingScope | None = None) -> None:
+        self.owner = owner
+        # Methods, nested classes and comprehensions do not close over a class namespace.
+        self.outer = outer.outer if outer and isinstance(outer.owner, ast.ClassDef) else outer
+        body = getattr(owner, "body", ())
+        self.body = {body} if isinstance(body, ast.AST) else set(body)
+        self.bindings: dict[str, tuple[str, ast.stmt] | None] = {}
+        if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for arg in ast.iter_child_nodes(owner.args):
+                if isinstance(arg, ast.arg):
+                    self.bindings[arg.arg] = None
+        for param in getattr(owner, "type_params", ()):
+            self.bindings[param.name] = None
+
+    def bind(self, name: str, kind: str | None, stmt: ast.stmt) -> None:
+        if kind and stmt in self.body and name not in self.bindings:
+            self.bindings[name] = (kind, stmt)
+        else:
+            self.bindings[name] = None
+
+    def matches(self, use: ast.Name, kind: str) -> bool:
+        scope = self
+        while scope is not None:
+            if "*" in scope.bindings:
+                return False
+            if use.id in scope.bindings:
+                binding = scope.bindings[use.id]
+                if binding is None:
+                    return False
+                actual, stmt = binding
+                return actual == kind and (stmt.lineno, stmt.col_offset) < (use.lineno, use.col_offset)
+            scope = scope.outer
+        # Keep the conventional bare guards when there is no explicit binding.
+        return use.id == kind
+
+
+def _typing_scopes(tree: ast.AST) -> dict[ast.AST, _TypingScope]:
+    """Collect bindings before evaluating guards, including locals declared later in a block."""
+    guards = {}
+    pending = [(tree, _TypingScope(tree))]
+    while pending:
+        node, scope = pending.pop()
+        if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.BoolOp)):
+            guards[node] = scope
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            if not isinstance(node, ast.Lambda):
+                scope.bindings[node.name] = None
+            inner = _TypingScope(node, scope)
+            # Defaults, decorators and bases are evaluated outside the new body.
+            for child in ast.iter_child_nodes(node):
+                pending.append((child, inner if child in inner.body else scope))
+            continue
+        elif isinstance(node, _COMPREHENSIONS):
+            inner = _TypingScope(node, scope)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.comprehension):
+                    pending.append((child.iter, scope if child is node.generators[0] else inner))
+                    pending.append((child.target, inner))
+                    pending.extend((test, inner) for test in child.ifs)
+                else:
+                    pending.append((child, inner))
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                name = a.asname or a.name.split(".")[0]
+                if isinstance(node, ast.Import):
+                    kind = "typing" if a.name == "typing" else None
+                else:
+                    is_flag = not node.level and node.module == "typing" and a.name == "TYPE_CHECKING"
+                    kind = "TYPE_CHECKING" if is_flag else None
+                scope.bind(name, kind, node)
+            continue
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "TYPE_CHECKING"
+              and isinstance(node.value, ast.Constant) and node.value.value is False):
+            scope.bind("TYPE_CHECKING", "TYPE_CHECKING", node)
+            continue
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            scope.bindings[node.id] = None
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            scope.bindings[node.name] = None
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            scope.bindings[node.rest] = None
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            # A write through these declarations can change a binding in another scope.
+            shadowed = dict.fromkeys(node.names)
+            scope.bindings.update(shadowed)
+            outer = scope.outer
+            while outer is not None:
+                if isinstance(node, ast.Global) and outer.outer is None:
+                    outer.bindings.update(shadowed)
+                elif isinstance(node, ast.Nonlocal) and outer.outer is not None:
+                    outer.bindings.update(shadowed)
+                outer = outer.outer
+        elif isinstance(node, ast.NamedExpr) and isinstance(scope.owner, _COMPREHENSIONS):
+            # A walrus in a comprehension binds in the enclosing non-comprehension scope.
+            outer = scope
+            while outer.outer is not None and isinstance(outer.owner, _COMPREHENSIONS):
+                outer = outer.outer
+            outer.bindings[node.target.id] = None
+        pending.extend((child, scope) for child in ast.iter_child_nodes(node))
+    return guards
+
+
+def _static_truth(node: ast.AST, scope: _TypingScope) -> bool | None:
     """The value a test always has at run time, or None when it can be either."""
     match node:
         case ast.Constant(value=value):
             return bool(value)
-        case ast.Name(id=name) if name in names:
+        case ast.Name() if scope.matches(node, "TYPE_CHECKING"):
             return False
-        case ast.Attribute(value=ast.Name(id=name), attr="TYPE_CHECKING") if name in modules:
+        case ast.Attribute(value=ast.Name() as base, attr="TYPE_CHECKING") if scope.matches(base, "typing"):
             return False
         case ast.UnaryOp(op=ast.Not(), operand=operand):
-            truth = _static_truth(operand, modules, names)
+            truth = _static_truth(operand, scope)
             return None if truth is None else not truth
         case ast.BoolOp(op=op, values=values):
-            found = [_static_truth(value, modules, names) for value in values]
+            found = [_static_truth(value, scope) for value in values]
             stop = isinstance(op, ast.Or)
             return stop if stop in found else None if None in found else not stop
     return None
@@ -183,7 +282,7 @@ def _extract_edges(tree: ast.AST, mod: str, is_pkg: bool, mod_to_path: dict[str,
             if name in mod_to_path:
                 targets.add(mod_to_path[name])
 
-    typing_modules, checking_names = _typing_aliases(tree)
+    scopes = _typing_scopes(tree)
 
     def import_from(node: ast.ImportFrom) -> None:
         base = _expand_from(mod, is_pkg, node.level, node.module)
@@ -228,7 +327,7 @@ def _extract_edges(tree: ast.AST, mod: str, is_pkg: bool, mod_to_path: dict[str,
         elif isinstance(node, ast.Call):
             call(node)
         if isinstance(node, (ast.If, ast.IfExp, ast.While)):
-            truth = _static_truth(node.test, typing_modules, checking_names)
+            truth = _static_truth(node.test, scopes[node])
             pending.append(node.test)
             for branch, dead in ((node.body, truth is False), (node.orelse, truth is True)):
                 if not dead:
@@ -237,7 +336,7 @@ def _extract_edges(tree: ast.AST, mod: str, is_pkg: bool, mod_to_path: dict[str,
             stop = isinstance(node.op, ast.Or)  # the value after which the other operands never run
             for value in node.values:
                 pending.append(value)
-                if _static_truth(value, typing_modules, checking_names) is stop:
+                if _static_truth(value, scopes[node]) is stop:
                     break
         else:
             pending.extend(ast.iter_child_nodes(node))

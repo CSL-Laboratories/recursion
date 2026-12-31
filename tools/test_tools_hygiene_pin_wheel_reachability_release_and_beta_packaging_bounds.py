@@ -305,6 +305,7 @@ class WheelReachabilityTests(GateCase):
             "if '':\n    import pkg.dead\n",
             "import typing as t\nif t.TYPE_CHECKING:\n    import pkg.dead\n",
             "from typing import TYPE_CHECKING as TC\nif TC:\n    import pkg.dead\n",
+            "def f():\n    from typing import TYPE_CHECKING as TC\n    if TC: import pkg.dead\n",
             "from typing import TYPE_CHECKING\nif not TYPE_CHECKING:\n    pass\nelse:\n    import pkg.dead\n",
             "from typing import TYPE_CHECKING\nif TYPE_CHECKING and x:\n    import pkg.dead\n",
             "if not (True or x):\n    import pkg.dead\n",
@@ -318,7 +319,12 @@ class WheelReachabilityTests(GateCase):
                 self.assertEqual(report.unreachable, (self.DEAD,))
 
     def test_imports_that_can_run_still_count(self) -> None:
+        alias = "from typing import TYPE_CHECKING as TC\n"
         for source in (
+            "def helper(): from typing import TYPE_CHECKING as enabled\ndef run(enabled=True):\n    if enabled: import pkg.dead\n",
+            alias + "def f(TC=True):\n    if TC: import pkg.dead\n",
+            alias + "def f():\n    TC = True\n    if TC: import pkg.dead\n",
+            "import typing as t\nasync def f(t):\n    if t.TYPE_CHECKING: import pkg.dead\n",
             "if x or TYPE_CHECKING:\n    import pkg.dead\n",
             "if not TYPE_CHECKING:\n    import pkg.dead\n",
             "if x and not False:\n    import pkg.dead\n",

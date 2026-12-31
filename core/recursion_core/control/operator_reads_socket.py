@@ -93,6 +93,7 @@ _DARWIN_SUN_PATH = 104
 _UMASK_LOCK = threading.Lock()  # the umask is process-wide
 _BACKLOG = 32  # waiting to be accepted, not served: the accept loop answers "busy" over the cap
 _LOCK_SUFFIX = ".lock"
+_fsencode = os.fsencode  # a path as the bytes every call on it is given
 # A refusal is one non-blocking send on the accept thread; past this size it goes without the host profile, so
 # it always fits a fresh socket's buffer and arrives whole.
 _REFUSAL_MAX_BYTES = 16384
@@ -159,12 +160,14 @@ class SocketUnsafe(RuntimeError):
 
 
 def _check_path(path: object) -> None:
-    """ValueError for a path no socket file can have: not a str, a lone surrogate, or a NUL. A socket address ends at a
-    NUL, or, when it comes first, names an abstract socket, which no owner-only directory guards."""
+    """ValueError for a path no socket file can have: not a str, a lone surrogate, a character the file system's own
+    encoding has no bytes for (any past ASCII, in the C locale without UTF-8 mode), or a NUL. A socket address ends at
+    a NUL, or, when it comes first, names an abstract socket, which no owner-only directory guards."""
 
     if not isinstance(path, str) or "\x00" in path:
         raise ValueError("path")
-    path.encode("utf-8", "surrogateescape")
+    path.encode("utf-8", "surrogateescape")  # Windows' own encoding lets a lone surrogate through
+    _fsencode(path)
 
 
 def _getuid() -> int:
@@ -283,6 +286,17 @@ def _release_start_lock(path: str, held: tuple[int, tuple[int, int]]) -> None:
         os.close(fd)
 
 
+def _remove_socket(path: str, identity: tuple[int, int] | None) -> None:
+    """Remove the socket file if it is still the one we bound (never another file at the path)."""
+
+    try:
+        st = os.lstat(path)
+        if (st.st_dev, st.st_ino) == identity:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
 def _clear_stale(path: str) -> None:
     """Remove a socket file nobody listens on. A live listener or a non-socket is left alone."""
 
@@ -357,7 +371,7 @@ class OperatorReadsServer:
         except ValueError:  # before _secure_dir: nothing is made for such a path
             raise SocketUnsafe("the socket path is not one a socket file can have") from None
         if _SO_PEERCRED == _LOCAL:
-            size = len(os.fsencode(path))
+            size = len(_fsencode(path))
             if size >= _DARWIN_SUN_PATH:  # before _secure_dir: nothing is made for a path that cannot bind
                 raise SocketUnsafe(f"the socket path is {size} bytes; a macOS socket address holds 103 usable bytes")
         _secure_dir(os.path.dirname(path), self._uid)
@@ -397,14 +411,13 @@ class OperatorReadsServer:
         except BaseException:
             # Nothing serves: undo this start whole, so the next server finds neither our socket nor our lock.
             self._listener, self._start_lock, self._identity = None, None, None
-            listener.close()
             try:
-                now = os.lstat(path)
-                if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
-                    os.unlink(path)
-            except OSError:
-                pass
-            _release_start_lock(lock_path, held)
+                try:
+                    listener.close()
+                finally:
+                    _remove_socket(path, (st.st_dev, st.st_ino))
+            finally:  # whatever stopped the lines above: a lock kept here would refuse every later server
+                _release_start_lock(lock_path, held)
             raise
         self._thread = thread
         return self
@@ -441,13 +454,10 @@ class OperatorReadsServer:
                     worker.join(timeout=5.0)
         finally:
             try:
-                st = os.lstat(self._path)
-                if (st.st_dev, st.st_ino) == self._identity:
-                    os.unlink(self._path)
-            except OSError:
-                pass
-            if held is not None:  # after the socket is gone, so the next server finds nothing live
-                _release_start_lock(self._path + _LOCK_SUFFIX, held)
+                _remove_socket(self._path, self._identity)
+            finally:  # after the socket is gone, so the next server finds nothing live; and even if that is interrupted
+                if held is not None:
+                    _release_start_lock(self._path + _LOCK_SUFFIX, held)
 
     def __enter__(self) -> OperatorReadsServer:
         return self.start()
@@ -481,20 +491,39 @@ class OperatorReadsServer:
             if not self._slots.acquire(blocking=False):
                 self._reject(conn, BUSY)
                 continue
-            worker = None
+            # Whoever takes ``claim`` first owns the connection and its slot, and lets go of both: the worker as it
+            # starts, or this thread when the start failed. A start interrupted late may have a worker running.
+            worker = claim = None
             try:
-                worker = threading.Thread(target=self._serve, args=(conn,), name="operator-reads-conn", daemon=True)
+                claim = threading.Lock()
+                worker = threading.Thread(target=self._work, args=(conn, claim), name="operator-reads-conn",
+                                          daemon=True)
                 with self._lock:
                     self._conns.add(conn)
                     self._workers = [w for w in self._workers if w.is_alive()] + [worker]
                 worker.start()
-            except Exception:  # noqa: BLE001 - no thread, or no memory for one: this peer waits, the server goes on
-                with self._lock:
-                    self._conns.discard(conn)
-                    # Never started, so never joinable: ``close`` joins every worker left on this list.
-                    self._workers = [w for w in self._workers if w is not worker]
-                self._slots.release()
-                self._reject(conn, BUSY)
+            except BaseException as exc:
+                if claim is None or claim.acquire(blocking=False):
+                    try:
+                        with self._lock:
+                            self._conns.discard(conn)
+                            # It serves nothing, and may never have started: ``close`` joins every worker on this list.
+                            self._workers = [w for w in self._workers if w is not worker]
+                    finally:
+                        self._slots.release()
+                        if isinstance(exc, Exception):
+                            self._reject(conn, BUSY)
+                        else:
+                            conn.close()
+                if not isinstance(exc, Exception):
+                    raise
+                # Else no thread, or no memory for one: this peer waits, the server goes on.
+
+    def _work(self, conn: socket.socket, claim: threading.Lock) -> None:
+        """A worker's whole life: serve ``conn``, unless the accept thread took it back while this thread started."""
+
+        if claim.acquire(blocking=False):
+            self._serve(conn)
 
     def _reject(self, conn: socket.socket, code: str) -> None:
         """Answer a refused connection on the accept thread, without ever waiting on the peer.

@@ -32,13 +32,16 @@ _CONTROL_CHARS = re.compile(
     r"[\x00-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202f"
     r"\u205f-\u206f\u3164\ue000-\uf8ff\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff\U0001bca0-\U0001bca3"
     r"\U0001d173-\U0001d17a\U000e0000-\U0010ffff]")
-_REVISION = re.compile(r"-?[0-9]{1,18}", re.ASCII)  # as 'open' printed it: int() also takes 1_0, +7 and other scripts
+_REVISION = re.compile(r"-?[0-9]+")  # as 'open' printed it, however long: int() also takes 1_0, +7 and other scripts
 
 
 def _revision(value: str) -> int:
     if _REVISION.fullmatch(value) is None:
         raise argparse.ArgumentTypeError("revision must be a positive integer")
-    revision = int(value)
+    try:
+        revision = int(value)
+    except ValueError:  # more digits than Python converts (sys.set_int_max_str_digits), so more than JSON carried here
+        raise argparse.ArgumentTypeError("revision must be a positive integer") from None
     if revision < 1:
         raise argparse.ArgumentTypeError("revision must be positive")
     return revision

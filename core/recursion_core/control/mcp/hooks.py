@@ -277,6 +277,35 @@ def _format_tool_outcome(method: str, result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_LINKS_LOCK = threading.Lock()  # the links on a control are several services': one changes them at a time
+
+
+class _AnswerLink:
+    """One service's wrapper around a control's ``_answer``. ``following`` is what it wraps: the control's own handler,
+    or the link of a service attached before. ``service`` is None once that service let go: the link then only passes
+    on, and keeps nothing of it, wherever something else may still hold the link."""
+
+    __slots__ = ("service", "control", "following")
+
+    def __init__(self, service: MCPOrchestrationService, control: Any, following: Callable[..., Any]) -> None:
+        self.service: MCPOrchestrationService | None = service
+        self.control, self.following = control, following
+
+    def __call__(self, method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
+        service = self.service
+        if service is None or type(method) is not str or method not in SOCKET_METHODS:
+            return self.following(method, params, reserved_bytes, principal)
+        return service._answer_socket(self.control, method, params, principal)
+
+
+def _live_answer(answer: Any) -> Any:
+    """``answer``, past the links of services that let go."""
+
+    while type(answer) is _AnswerLink and answer.service is None:
+        answer = answer.following
+    return answer
+
+
 class MCPOrchestrationService:
     """S13 composition service wiring cross-family orchestration and harness extensions."""
 
@@ -303,9 +332,7 @@ class MCPOrchestrationService:
         self._extensions_config = None if extensions_config is None else os.fspath(extensions_config)
         self._ready = False
         self._cross_tools: dict[str, Any] | None = None
-        self._attached_control: Any = None
-        self._orig_answer: Callable[..., Any] | None = None
-        self._wrapped_answer: Callable[..., Any] | None = None
+        self._link: _AnswerLink | None = None
 
     @property
     def runtime(self) -> ExtensionRuntime:
@@ -368,62 +395,64 @@ class MCPOrchestrationService:
             return self._ready
 
     def _detach_control(self) -> None:
-        with self._lock:
-            control = self._attached_control
-            orig = self._orig_answer
-            wrapped = self._wrapped_answer
-            self._attached_control = None
-            self._orig_answer = None
-            self._wrapped_answer = None
-            self._pending_control = None
-        if control is not None:
-            if orig is not None and getattr(control, "_answer", None) is wrapped:
-                control._answer = orig
+        with _LINKS_LOCK:
+            with self._lock:
+                link, self._link = self._link, None
+                self._pending_control = None
+            if link is None:
+                return
+            link.service, control = None, link.control
+            # Services stop in any order: unlink from wherever this one is, so that no stopped service's link stays.
+            answer = getattr(control, "_answer", None)
+            live = _live_answer(answer)
+            if live is not answer:
+                control._answer = live
+            while type(live) is _AnswerLink:
+                live.following = _live_answer(live.following)
+                live = live.following
             if getattr(control, "_mcp_provider", None) is self:
-                try:
-                    delattr(control, "_mcp_provider")
-                except AttributeError:
-                    pass
+                under = _live_answer(link.following)
+                if type(under) is _AnswerLink:
+                    control._mcp_provider = under.service
+                else:
+                    try:
+                        delattr(control, "_mcp_provider")
+                    except AttributeError:
+                        pass
 
     def _attach_control(self, control: Any) -> None:
-        orig_answer = getattr(control, "_answer", None)
-        if not callable(orig_answer):
+        if not callable(getattr(control, "_answer", None)):
             return
+        self._detach_control()  # one link a service, whatever it was attached to
         with self._lock:
             self._pending_control = control
             rt = self._runtime
             if rt is not None:
                 rt.bind_control(control)
-
-        def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
-            # A wrapper this service has let go of (a stop, with another service's wrapper around it) only passes on.
-            if (type(method) is not str or method not in SOCKET_METHODS
-                    or self._wrapped_answer is not _wrapped_answer):
-                return orig_answer(method, params, reserved_bytes, principal)
-            if principal is not None and not isinstance(principal, control_hooks.Principal):
-                return {"code": "scope_refused", "detail": "relayed"}
-            active_hooks = getattr(control, "_hooks", None) or self._hooks
-            if active_hooks is not None:
-                if not active_hooks.gate.enter():
-                    return {"code": "unavailable", "detail": "daemon_closing"}
-                try:
-                    eff = control_hooks.OWNER if principal is None else principal
-                    refusal = active_hooks.authorize(eff, method, params)
-                    if refusal is not None:
-                        return dict(refusal)
-                    return self.dispatch_socket_method(method, params)
-                finally:
-                    active_hooks.gate.leave()
-            if principal is not None and principal.in_run_unit is not False:  # ``Hooks.authorize``'s default, with none
-                return {"code": "scope_refused", "detail": "peer is inside a run unit"}
-            return self.dispatch_socket_method(method, params)
-
-        with self._lock:
-            self._attached_control = control
-            self._orig_answer = orig_answer
-            self._wrapped_answer = _wrapped_answer
-            control._answer = _wrapped_answer
+        with _LINKS_LOCK, self._lock:
+            self._link = control._answer = _AnswerLink(self, control, control._answer)
             control._mcp_provider = self
+
+    def _answer_socket(self, control: Any, method: str, params: Any, principal: Any) -> Any:
+        """Answer one of ``SOCKET_METHODS`` asked of ``control``, once its caller is authorized."""
+
+        if principal is not None and not isinstance(principal, control_hooks.Principal):
+            return {"code": "scope_refused", "detail": "relayed"}
+        active_hooks = getattr(control, "_hooks", None) or self._hooks
+        if active_hooks is not None:
+            if not active_hooks.gate.enter():
+                return {"code": "unavailable", "detail": "daemon_closing"}
+            try:
+                eff = control_hooks.OWNER if principal is None else principal
+                refusal = active_hooks.authorize(eff, method, params)
+                if refusal is not None:
+                    return dict(refusal)
+                return self.dispatch_socket_method(method, params)
+            finally:
+                active_hooks.gate.leave()
+        if principal is not None and principal.in_run_unit is not False:  # ``Hooks.authorize``'s default, with none
+            return {"code": "scope_refused", "detail": "peer is inside a run unit"}
+        return self.dispatch_socket_method(method, params)
 
     def _load_extensions_configs(self, context: Any) -> None:
         """Load owner-only extension configs ambient -> explicit (explicit wins); fail-closed on invalid files."""

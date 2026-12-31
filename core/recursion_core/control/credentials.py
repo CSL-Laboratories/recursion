@@ -31,7 +31,8 @@ safe to log and cannot be turned into the token.
 THE STORE is one JSON file in an owner-only directory: the directory is ``0700`` and this user's, the
 file a regular file of this user's, ``0600``, opened without following a symlink. It is written whole
 to a new file and renamed into place, so a reader sees the old grants or the new ones. It is not the
-event database: tokens are secrets, and the event log is shown to surfaces.
+event database: tokens are secrets, and the event log is shown to surfaces. Its size has a bound, one rule held at
+every read and before every write (``_check_size``): a store that opens can be revoked in and opens again.
 
 TWO STORES ON ONE FILE (two instances, or a second process) never drop each other's grants. Every write
 takes an exclusive lock on a sibling file, ``.<name>.lock`` (owner-only, like the store), and reads the
@@ -120,6 +121,7 @@ RESERVED = frozenset({("device", PAGE_DEVICE_ID)})
 SCOPE_REFUSED = "scope_refused"
 STORE_VERSION = 1
 MAX_GRANTS, MAX_STORE_BYTES = 1 << 17, 1 << 27   # a grant is under 600 bytes: a full store can still be read
+_READ_CHUNK = 1 << 16   # one read's buffer: a load takes the memory its file needs, not what the bound allows
 
 _LABEL = re.compile(r"[A-Za-z0-9._:-]{1,128}")   # common.v1 $defs/token: a principal's id
 _TOKEN = re.compile(r"(rst1|rct1)_[A-Za-z0-9_-]{43}")
@@ -195,6 +197,15 @@ def _seconds(value: object) -> float | None:
     if type(value) is not int and type(value) is not float:
         return None
     return float(value) if 0 < value <= 1e300 else None
+
+
+def _check_size(size: int, records: Iterable[dict]) -> None:
+    """Refuse a store of ``size`` bytes that holds ``records`` if it is over ``MAX_STORE_BYTES`` with each revocation
+    time counted as the ``null`` it replaced, or over twice that as it is. Revoking changes nothing in the first count,
+    and adds less than the grant's own size to the second, so it never makes a store too large to open again."""
+    times = sum(len(str(r["revoked_at"])) - len("null") for r in records if r["revoked_at"] is not None)
+    if size > 2 * MAX_STORE_BYTES or size - times > MAX_STORE_BYTES:
+        raise CredentialStoreError("the store is too large")
 
 
 def _identity_of(st: os.stat_result) -> tuple:
@@ -345,7 +356,6 @@ class CredentialStore:
 
     def _load(self) -> tuple[list[dict], tuple | None]:
         """The file's grants, checked, and its identity (``_identity``), read from one descriptor."""
-
         try:
             # O_NONBLOCK: a FIFO at the path does not hold this open until a writer comes; the type check refuses it.
             fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
@@ -358,16 +368,17 @@ class CredentialStore:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != self._uid or stat.S_IMODE(st.st_mode) & 0o077:
                 raise CredentialStoreError("the store is not an owner-only file of this user")
-            identity = _identity_of(st)
+            identity, raw = _identity_of(st), bytearray()
             with os.fdopen(fd, "rb") as handle:
                 fd = None
-                raw = handle.read(MAX_STORE_BYTES + 1)   # never more, whatever size the file is
+                while len(raw) <= 2 * MAX_STORE_BYTES and (chunk := handle.read(_READ_CHUNK)):
+                    raw += chunk
         except OSError as exc:
             raise CredentialStoreError(f"the store cannot be read ({type(exc).__name__})") from None
         finally:
             if fd is not None:
                 os.close(fd)
-        if len(raw) > MAX_STORE_BYTES:
+        if len(raw) > 2 * MAX_STORE_BYTES:   # not read to its end, so not parsed; ``_check_size`` has the exact bound
             raise CredentialStoreError("the store is too large")
         try:
             doc = loads(raw.decode("utf-8"))
@@ -379,6 +390,7 @@ class CredentialStore:
         records = doc["credentials"]
         for record in records:
             self._check_record(record)
+        _check_size(len(raw), records)
         if any(len({record[key] for record in records}) != len(records) for key in ("token_id", "token_sha256")):
             raise CredentialStoreError("the store names one grant twice")
         return records, identity
@@ -386,7 +398,6 @@ class CredentialStore:
     def _identity(self) -> tuple | None:
         """What the file at the path is now; None when there is none. A write renames a new file into place, so
         any write changes it, and the file only grows from one change to the next."""
-
         try:
             return _identity_of(os.stat(self._path, follow_symlinks=False))
         except FileNotFoundError:
@@ -398,7 +409,6 @@ class CredentialStore:
         """Memory becomes what the file says, plus this store's revocations not yet written, each with the time
         first recorded here. Returns the pending ones the file already holds as revoked, with the file's time.
         Lock held."""
-
         records, identity = self._load()
         grants = {record["token_id"]: record for record in records}
         durable = {}
@@ -421,13 +431,11 @@ class CredentialStore:
 
     def _refresh(self) -> None:
         """Read the file again if another store has written it since this one last read or wrote it. Lock held."""
-
         if self._identity() != self._seen:
             self._reload()
 
     def _wrote(self) -> None:
         """After this store's write, under the writers' lock: the file at the path is the one it wrote."""
-
         try:
             self._seen = self._identity()
         except CredentialStoreError:
@@ -437,7 +445,6 @@ class CredentialStore:
     def _file_lock(self):
         """The writers' lock: an exclusive ``flock`` on ``.<name>.lock``, for a whole read-modify-write. A writer that
         cannot have it within ``lock_timeout_s`` is refused, and changes nothing."""
-
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(self._lock_path, flags, 0o600)
@@ -477,7 +484,6 @@ class CredentialStore:
     def _sweep_temps(self) -> None:
         """Remove the temporary files a killed writer left (the read of #377 by DeepSeek V4.1 Flash, F13). Called
         under the writers' lock, when no write is under way, so every one is an orphan."""
-
         directory = os.path.dirname(self._path)
         orphan = re.compile(rf"\.{re.escape(os.path.basename(self._path))}\.[0-9a-f]{{16}}\.tmp")
         try:
@@ -518,7 +524,7 @@ class CredentialStore:
         except CredentialRefused as exc:
             raise CredentialStoreError(f"the store holds a grant the rules refuse ({exc.detail})") from None
 
-    def _write(self, grants: Iterable[dict]) -> None:
+    def _write(self, grants: Collection[dict]) -> None:
         """Write every grant to a new file in the same directory, sync it, rename it over the store, sync the
         directory.
 
@@ -532,6 +538,7 @@ class CredentialStore:
         temp = os.path.join(directory, f".{os.path.basename(self._path)}.{secrets.token_hex(8)}.tmp")
         data = json.dumps({"version": STORE_VERSION, "credentials": list(grants)}, sort_keys=True,
                           separators=(",", ":")).encode("ascii")
+        _check_size(len(data), grants)   # a store no one could open again is never written
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(temp, flags, 0o600)
@@ -572,7 +579,6 @@ class CredentialStore:
         """The wall clock in whole seconds. A clock that does not answer a finite number makes the store unusable:
         ``CredentialStoreError``, never an untyped error out of mint, verify or a read (#385's round-6 F5, owed on
         #377 and answered with its round-8 reads)."""
-
         try:
             now = self._wall()
             if type(now) is not int and type(now) is not float:   # True would be the year 1970: nothing expired
@@ -681,7 +687,6 @@ class CredentialStore:
         that stepped back, the store this writes must still load (round 2 of #377). A retry keeps this first time. A
         wall clock that cannot be read does not undo the revocation: it is dated at the grant's issue and kept pending
         like any other (round 9 of #377). Lock held."""
-
         try:
             stamp = self._now()
         except CredentialStoreError:
@@ -692,7 +697,6 @@ class CredentialStore:
     def _settle(self) -> tuple[Credential, ...]:
         """After a write that succeeded fully: every revocation in memory is now durable. Returns the ones that
         were waiting for it, for their notices. Called with the lock held."""
-
         settled = tuple(self._credential(self._grants[t]) for t in sorted(self._unpersisted) if t in self._grants)
         self._unpersisted = frozenset()
         return settled
@@ -704,7 +708,6 @@ class CredentialStore:
 
     def verify(self, token: object, *, peer: Hashable) -> Credential:
         """The live grant ``token`` names, or ``CredentialRefused``. Failed checks count against ``peer``."""
-
         # Failed checks are counted per peer: it must key (round 5, DeepSeek F2: any raise). Both as their text from
         # here on: no __repr__ of a str subclass writes the log, and nothing only claims to be a str.
         peer, token = _peer_key(peer), _text(token)
@@ -759,7 +762,6 @@ class CredentialStore:
         """The scopes of the one grant ``token_id``, NOW: nothing unless it exists, is live (not revoked, not
         expired) and was minted for exactly ``(kind, principal_id)``. What a principal made from a verified
         token holds: another grant of the same identity never widens it."""
-
         token_id, kind, principal_id = _text(token_id), _text(kind), _text(principal_id)   # round 6, DeepSeek 2
         with self._lock:
             self._refresh()
@@ -775,7 +777,6 @@ class CredentialStore:
         host attributes by identity (a plugin); a principal made from a token holds ``grant_scopes`` of its
         own grant instead. Every grant is within its kind's ceiling (checked at mint and when the file is
         read); the authorizer cuts to it again."""
-
         kind, principal_id = _text(kind), _text(principal_id)   # compared as their text (round 6, DeepSeek 2)
         with self._lock:
             self._refresh()
@@ -786,7 +787,6 @@ class CredentialStore:
 
     def grants(self) -> list[Credential]:
         """Every grant, revoked ones included, without digests."""
-
         with self._lock:
             self._refresh()
             return [self._credential(record) for record in self._grants.values()]

@@ -19,17 +19,19 @@ import json
 import os
 import posixpath
 import re
+import stat
 import sys
 import tarfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eval import txtar
+from eval import record, scratch, txtar
 
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 DEFAULT_TIMEOUT_S = 1800.0
 DEFAULT_GRADING_TIMEOUT_S = 600.0
+UNPASSABLE = re.compile(r"[\0\ud800-\udfff]")   # what no process argument can hold
 
 
 class TaskError(ValueError):
@@ -38,9 +40,20 @@ class TaskError(ValueError):
 
 def safe_relpath(name: str) -> str:
     try:
-        return txtar.check_name(name)
+        txtar.check_name(name)
     except txtar.TxtarError as exc:
         raise TaskError(str(exc)) from None
+    # No commit tracks a path like this, and one written into a work tree configures the harness's own git.
+    if any(part.lower() in (".git", "git~1") for part in name.split("/")):
+        raise TaskError(f"bad file name {name!r}: a task holds nothing of git's own folder")
+    return name
+
+
+def _load_json(label: str, text: str):
+    try:
+        return record.loads(text)
+    except ValueError as exc:
+        raise TaskError(f"{label}: not JSON: {exc}") from None
 
 
 @dataclass
@@ -112,9 +125,7 @@ class Task:
         for name, data in self.hidden.items():
             path = work / safe_relpath(name)
             _clear_the_way(work, path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            path.chmod(self.modes.get(name, 0o644))
+            _write_new(path, data, self.modes.get(name, 0o644))
 
     def apply_solution(self, work: Path) -> None:
         """The reference solution, for validation and for the stand-in engine only."""
@@ -122,6 +133,10 @@ class Task:
 
     def command(self) -> list:
         """The hidden-test command with its placeholders filled."""
+        options = [name for name in sorted(self.hidden) if name.startswith("-")]
+        if options and any(part in ("{hidden}", "{hidden_modules}") for part in self.test_command):
+            # "-h.py" is the module "-h": unittest would print its help and exit 0, a pass.
+            raise TaskError(f"task {self.id}: the test command would read {options} as options")
         modules = [n[:-3].replace("/", ".") for n in sorted(self.hidden) if n.endswith(".py")]
         argv: list = []
         for part in self.test_command:
@@ -152,35 +167,44 @@ class Task:
         }
 
 
-def _remove(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.is_dir():
-        import shutil
-        shutil.rmtree(path)
+def _folders_to(work: Path, path: Path) -> list:
+    """``work`` itself, then every folder between it and ``path``, from the top."""
+    parts = path.relative_to(work).parts[:-1]
+    return [work.joinpath(*parts[:count]) for count in range(len(parts) + 1)]
 
 
-def _plain_folders_above(work: Path, path: Path) -> bool:
-    """True when every folder between ``work`` and ``path`` is a real folder (no file, no link)."""
-    here = work
-    for part in path.relative_to(work).parts[:-1]:
-        here = here / part
-        if here.is_symlink() or not here.is_dir():
-            return False
+def _unlocked_folder(here: Path) -> bool | None:
+    """None when nothing stands at ``here``, False when that is no real folder (a file, a link); else True,
+    its owner given back the rights to it (an engine can take them away)."""
+    try:
+        info = os.lstat(here)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or scratch.is_link(info):
+        return False
+    scratch.unlock(here)
     return True
 
 
 def _clear_the_way(work: Path, path: Path) -> None:
     """Remove what stands where ``path`` is to be written: a file or link where one of its folders must be
-    (a file replaced by a folder), and a folder or link at the path itself (a folder replaced by a file).
-    A link is removed, never followed, so nothing is written outside ``work``."""
-    here = work
-    for part in path.relative_to(work).parts[:-1]:
-        here = here / part
-        if here.is_symlink() or (here.exists() and not here.is_dir()):
-            _remove(here)
-    if path.is_symlink() or path.is_dir():
-        _remove(path)
+    (a file replaced by a folder), and whatever is at the path itself. A link is removed, never followed,
+    and a file is replaced, never written into: it may be a hard link to one outside ``work``, or a FIFO,
+    which would hold the writer until something reads it."""
+    for here in _folders_to(work, path):
+        found = _unlocked_folder(here)
+        if not found:
+            if found is False:
+                scratch.remove(here)
+            return
+    scratch.remove(path)
+
+
+def _write_new(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "xb") as handle:
+        handle.write(data)
+    path.chmod(mode)
 
 
 def apply_files(work: Path, files: dict, modes: dict | None = None) -> None:
@@ -190,16 +214,14 @@ def apply_files(work: Path, files: dict, modes: dict | None = None) -> None:
         if data is not None:
             continue
         path = work / safe_relpath(name)
-        if _plain_folders_above(work, path) and (path.exists() or path.is_symlink()):
-            _remove(path)
+        if all(_unlocked_folder(here) for here in _folders_to(work, path)):
+            scratch.remove(path)
     for name, data in files.items():
         if data is None:
             continue
         path = work / safe_relpath(name)
         _clear_the_way(work, path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
-        path.chmod((modes or {}).get(name, 0o644))
+        _write_new(path, data if isinstance(data, bytes) else data.encode("utf-8"), (modes or {}).get(name, 0o644))
 
 
 def _modes(task_id: str, meta: dict) -> dict:
@@ -218,11 +240,13 @@ def _meta(task_id_hint: str, meta: dict) -> dict:
     if not isinstance(meta, dict):
         raise TaskError(f"{task_id_hint}: task.json must be an object")
     task_id = meta.get("id")
-    if not isinstance(task_id, str) or not TASK_ID.match(task_id):
+    if type(task_id) is not str or not TASK_ID.fullmatch(task_id):
         raise TaskError(f"{task_id_hint}: bad task id {task_id!r}")
     command = meta.get("test_command")
     if not isinstance(command, list) or not command or not all(isinstance(p, str) and p for p in command):
         raise TaskError(f"{task_id}: test_command must be a non-empty list of strings")
+    if any(UNPASSABLE.search(part) for part in command):
+        raise TaskError(f"{task_id}: test_command must not contain a NUL byte or a lone surrogate")
     deletes = meta.get("solution_deletes")
     if deletes is not None and (not isinstance(deletes, list) or not all(isinstance(n, str) for n in deletes)):
         raise TaskError(f"{task_id}: solution_deletes must be a list of file names")
@@ -237,15 +261,30 @@ def _meta(task_id_hint: str, meta: dict) -> dict:
     return meta
 
 
+def _standin(task_id: str, plan) -> dict:
+    if not isinstance(plan, dict):
+        raise TaskError(f"{task_id}: standin.json must be an object")
+    outcomes = plan.get("outcomes")
+    # One string would be read as a list of its letters.
+    if outcomes is not None and (not isinstance(outcomes, list) or not all(isinstance(o, str) for o in outcomes)):
+        raise TaskError(f"{task_id}: standin outcomes must be a list of strings")
+    return plan
+
+
 def load_txtar(path: Path) -> Task:
     # The repository stores eval txtar files with LF (.gitattributes). Read every CRLF pair as LF before the
     # parse and the digest, so a working copy that holds CRLF gives the committed file's contents and pin.
     # A lone CR is kept.
+    if os.path.lexists(path):
+        _refuse_special(path)
     data = path.read_bytes().replace(b"\r\n", b"\n")
-    _, files = txtar.parse(data.decode("utf-8"))
+    try:
+        _, files = txtar.parse(data.decode("utf-8"))
+    except (UnicodeDecodeError, txtar.TxtarError) as exc:
+        raise TaskError(f"{path.name}: {exc}") from None
     if "task.json" not in files or "prompt.md" not in files:
         raise TaskError(f"{path.name}: needs task.json and prompt.md sections")
-    meta = _meta(path.name, json.loads(files["task.json"]))
+    meta = _meta(path.name, _load_json(path.name, files["task.json"]))
     start, hidden, solution, wrong = {}, {}, {}, {}
     deletions = meta.get("solution_deletes") or []
     for name, content in files.items():
@@ -256,8 +295,8 @@ def load_txtar(path: Path) -> Task:
         solution[safe_relpath(name)] = None
     if not hidden:
         raise TaskError(f"{meta['id']}: no hidden tests")
-    standin = json.loads(files["standin.json"]) if "standin.json" in files else {}
-    return Task(
+    standin = _standin(meta["id"], _load_json(path.name, files.get("standin.json", "{}")))
+    task = Task(
         id=meta["id"], prompt=files["prompt.md"], test_command=meta["test_command"], hidden=hidden,
         solution=solution, sha256=hashlib.sha256(data).hexdigest(), cluster=meta.get("cluster"),
         created_at=meta.get("created_at"), timeout_s=float(meta.get("timeout_s") or DEFAULT_TIMEOUT_S),
@@ -265,24 +304,38 @@ def load_txtar(path: Path) -> Task:
         start_files=start, standin=standin, wrong=wrong, modes=_modes(meta["id"], meta),
         commit_tree=meta.get("commit_tree"),
     )
+    task.command()   # refused here, not once per attempt
+    return task
+
+
+def _refuse_special(item: Path) -> None:
+    """Refuse a link, and a FIFO or the like: opening a FIFO waits for a writer that never comes."""
+    info = os.lstat(item)
+    if scratch.is_link(info):
+        raise TaskError(f"{item} is a link; a task folder holds plain files and folders only")
+    if not stat.S_ISREG(info.st_mode) and not stat.S_ISDIR(info.st_mode):
+        raise TaskError(f"{item} is a special file; a task folder holds plain files and folders only")
+
+
+def _raise(exc: OSError):
+    """os.walk skips a folder it cannot list, and a task would load without the files in it."""
+    raise exc
 
 
 def _refuse_links(root: Path) -> None:
     """A task folder holds plain files and folders only: a link could make the loader read something the
     folder does not hold (eval/heldout.py refuses the same)."""
-    if root.is_symlink():
-        raise TaskError(f"{root} is a link; a task folder holds plain files and folders only")
+    _refuse_special(root)
     for dirpath, dirs, names in os.walk(root):
         for name in dirs + names:
-            if (Path(dirpath) / name).is_symlink():
-                raise TaskError(f"{Path(dirpath) / name} is a link; a task folder holds plain files and folders only")
+            _refuse_special(Path(dirpath) / name)
 
 
 def _read_tree(root: Path) -> dict:
     out = {}
     if not root.is_dir():
         return out
-    for dirpath, _, names in os.walk(root):
+    for dirpath, _, names in os.walk(root, onerror=_raise):
         for name in names:
             path = Path(dirpath) / name
             out[safe_relpath(path.relative_to(root).as_posix())] = path.read_bytes()
@@ -291,7 +344,7 @@ def _read_tree(root: Path) -> dict:
 
 def dir_digest(root: Path) -> str:
     lines = []
-    for dirpath, dirs, names in os.walk(root):
+    for dirpath, dirs, names in os.walk(root, onerror=_raise):
         dirs.sort()
         for name in sorted(names):
             path = Path(dirpath) / name
@@ -302,20 +355,22 @@ def dir_digest(root: Path) -> str:
 
 def load_dir(path: Path) -> Task:
     _refuse_links(path)
-    meta = _meta(path.name, json.loads((path / "task.json").read_text(encoding="utf-8")))
+    meta = _meta(path.name, _load_json(path.name, (path / "task.json").read_text(encoding="utf-8")))
     hidden = _read_tree(path / "hidden")
     if not hidden:
         raise TaskError(f"{meta['id']}: no hidden tests")
     solution = _read_tree(path / "solution")
     for name in meta.get("solution_deletes") or []:
         solution[safe_relpath(name)] = None
-    return Task(
+    task = Task(
         id=meta["id"], prompt=(path / "prompt.md").read_text(encoding="utf-8"), test_command=meta["test_command"],
         hidden=hidden, solution=solution, sha256=dir_digest(path), cluster=meta.get("cluster"),
         created_at=meta.get("created_at"), timeout_s=float(meta.get("timeout_s") or DEFAULT_TIMEOUT_S),
         grading_timeout_s=float(meta.get("grading_timeout_s") or DEFAULT_GRADING_TIMEOUT_S),
         start_tar=path / "start.tar", modes=_modes(meta["id"], meta), commit_tree=meta.get("commit_tree"),
     )
+    task.command()   # refused here, not once per attempt
+    return task
 
 
 def tar_of_files(files: dict) -> bytes:

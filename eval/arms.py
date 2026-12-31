@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -114,6 +115,9 @@ def run_process(argv: list, *, cwd: Path, env: dict, stdin: bytes | None, timeou
     and the Popen object reaps the engine whenever it does exit.
     Times are monotonic.
     """
+    # NaN never compares as past, so a wait for it never ends; infinity asks for no limit at all.
+    if not (type(timeout_s) is int or type(timeout_s) is float) or not 0 < timeout_s <= threading.TIMEOUT_MAX:
+        raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
     started = time.monotonic()
     try:
         process = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -151,11 +155,16 @@ def run_process(argv: list, *, cwd: Path, env: dict, stdin: bytes | None, timeou
     try:
         for thread in threads:
             thread.start()
-        process.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        try:
+            process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        _kill_session(process.pid)
+    except SessionCleanupError:
+        raise
     except BaseException as exc:
-        # An interruption is what is reported; the session is emptied first, as far as it can be.
+        # An interruption, of the cleanup too, is what is reported; the session is emptied first, as far as
+        # it can be.
         try:
             _kill_session(process.pid)
             process.wait(timeout=CLEANUP_GRACE_S)
@@ -170,7 +179,6 @@ def run_process(argv: list, *, cwd: Path, env: dict, stdin: bytes | None, timeou
                     except OSError as cleanup:
                         exc.add_note(f"pipe cleanup after the interruption: {cleanup}")
         raise
-    _kill_session(process.pid)
     # The session is empty, so its leader, which can leave neither its session nor its process group, has
     # exited: this wait ends at once. It is bounded all the same.
     try:
@@ -262,7 +270,7 @@ def _sets_something(data: bytes) -> bool:
     """False only for a settings file that sets nothing: an empty object, or one holding only "$schema"."""
     try:
         value = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         return True
     return not (isinstance(value, dict) and set(value) <= {"$schema"})
 
@@ -272,22 +280,20 @@ def settings_in_effect(paths) -> list:
     be read (Claude Code may read what this cannot). An absent path is no setting."""
     found = []
     for path in map(Path, paths):
-        if path.is_dir():
-            try:
-                inside = sorted(item for item in path.iterdir() if item.suffix == ".json")
-            except OSError:
-                found.append(str(path))
-                continue
-            found += settings_in_effect(inside)
-            continue
-        if not os.path.lexists(path):
-            continue
         try:
-            data = path.read_bytes()
-        except OSError:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:            # something may be there: a folder above it cannot be searched
             found.append(str(path))
             continue
-        if _sets_something(data):
+        try:
+            mode = os.stat(path).st_mode
+            if stat.S_ISDIR(mode):
+                found += settings_in_effect(sorted(item for item in path.iterdir() if item.suffix == ".json"))
+            elif not stat.S_ISREG(mode) or _sets_something(path.read_bytes()):   # a FIFO is not opened
+                found.append(str(path))
+        except OSError:
             found.append(str(path))
     return found
 
@@ -325,7 +331,7 @@ def parse_stream_json(stdout: bytes, *, cost_basis: str) -> dict:
     for line in stdout.splitlines():
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(message, dict) and message.get("type") == "result":
             result = message
@@ -373,8 +379,11 @@ class Arm:
         if permission_mode is not None and permission_mode not in PERMISSION_MODES:
             raise ArmRefused(f"{self.name} arm: permission mode {permission_mode!r} is not one of "
                              f"{', '.join(PERMISSION_MODES)}")
-        extra_args = list(extra_args)
-        overriding = [a for a in extra_args if isinstance(a, str) and a.split("=", 1)[0] in OVERRIDING_ARGS]
+        # One string is refused, not read as a list of its letters.
+        extra_args = [None] if isinstance(extra_args, (str, bytes)) else list(extra_args)
+        if any(type(a) is not str or "\0" in a for a in extra_args):
+            raise ArmRefused(f"{self.name} arm: extra engine arguments must be a list of strings without a NUL")
+        overriding = [a for a in extra_args if a.split("=", 1)[0] in OVERRIDING_ARGS]
         if overriding:
             raise ArmRefused(f"{self.name} arm: extra engine arguments {overriding} would set what a named setting "
                              "sets (effort, model, permission mode, settings); use the named setting")
@@ -460,8 +469,13 @@ class DirectArm(Arm):
         if self.engine == "claude_code":
             if not self.model:
                 raise ArmRefused("direct arm (claude_code): a model is required, the same one the Recursion arm uses")
-            if shutil.which(self.claude.binary) is None:
+            binary = shutil.which(self.claude.binary)
+            if binary is None:
                 raise ArmRefused(f"direct arm (claude_code): {self.claude.binary!r} is not on PATH")
+            if not Path(binary).root:
+                raise ArmRefused(f"direct arm (claude_code): {self.claude.binary!r} is found at the relative path "
+                                 f"{binary!r}; the engine starts in the task's work tree, so a file of the task "
+                                 "would be run in its place")
             found = settings_in_effect(list(MANAGED_SETTINGS) + self._user_settings(None))
             if found:
                 raise ArmRefused(_settings_refusal(found))

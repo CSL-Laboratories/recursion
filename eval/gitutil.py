@@ -7,6 +7,7 @@ then always give the same commit, and a task's start tree can be checked against
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 FIXED_DATE = "2026-01-01T00:00:00+0000"
 IDENTITY = ("recursion-eval", "eval@invalid")
 GIT_TIMEOUT_S = 300
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _WIN_REPARSE_POINT = 0x400
 
 
@@ -82,12 +84,19 @@ def git_env(extra: dict | None = None) -> dict:
 
 
 def git(args: list, cwd: Path, *, input: bytes | None = None, check: bool = True) -> bytes:
+    if any(not isinstance(arg, str) or "\0" in arg for arg in args):
+        raise GitError("a git argument must be text without a NUL")
     command = ["git", *_hardened_config_args(), *args]
+    # Where cwd holds no repository git can read (an engine can break its .git), git would go on to the
+    # folders above it and work on whatever repository it finds there.
+    env = git_env({"GIT_CEILING_DIRECTORIES": os.path.dirname(os.path.realpath(cwd))})
     try:
         result = subprocess.run(command, cwd=str(cwd), input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=git_env(), check=False, timeout=GIT_TIMEOUT_S)
+                                env=env, check=False, timeout=GIT_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"git {args[0]} timed out after {exc.timeout:g} s") from exc
+    except OSError as exc:
+        raise GitError(f"git {args[0]} could not be started in {cwd}: {exc}") from exc
     if check and result.returncode != 0:
         raise GitError(f"git {' '.join(args[:3])} failed ({result.returncode}): "
                        f"{result.stderr.decode('utf-8', 'replace').strip()[:500]}")
@@ -263,12 +272,16 @@ def _refuse_links_in_dir(root: Path, label: str, *, recursive: bool = False) -> 
                 continue
             if _is_link_or_reparse(st):
                 raise GitError(f"untrusted link in {cur_label}/{entry.name} in worktree")
+            if not stat.S_ISREG(st.st_mode) and not stat.S_ISDIR(st.st_mode):
+                # git opens what it finds here, and opening a FIFO waits for a writer.
+                raise GitError(f"untrusted special file {cur_label}/{entry.name} in worktree")
             if recursive and stat.S_ISDIR(st.st_mode):
                 stack.append((child, f"{cur_label}/{entry.name}"))
 
 
 def _sanitize_worktree_git(work: Path) -> None:
     """Reset worktree-local git metadata before running parent-harness git commands."""
+    _require_real_dir(work, "work")   # through a link, this would reset some other repository
     dotgit = work / ".git"
     _require_real_dir(dotgit, ".git")
     for forbidden in ("commondir", "gitdir"):
@@ -308,7 +321,8 @@ def _sanitize_worktree_git(work: Path) -> None:
     if hooks_st is not None and _is_link_or_reparse(hooks_st):
         raise GitError("untrusted .git/hooks link in worktree")
     _require_safe_regular(dotgit / "index", ".git/index")
-    _require_safe_regular(dotgit / "index.lock", ".git/index.lock")
+    # A git killed with its engine leaves its lock behind, and every later index write would refuse.
+    _unlink_safe_regular(dotgit / "index.lock", ".git/index.lock")
     info_dir = dotgit / "info"
     info_st = _lstat_or_none(info_dir)
     if info_st is not None:
@@ -365,8 +379,8 @@ def diff_from(work: Path, base_commit: str) -> tuple:
     Not forced: a path the task tracks is in the index since :func:`snapshot`, so its changes and deletion
     are staged even when .gitignore matches it, and a new file that .gitignore matches stays out.
     """
-    if (not isinstance(base_commit, str) or not base_commit or base_commit.startswith("-")
-            or any(c.isspace() or c == "\0" for c in base_commit)):
+    if type(base_commit) is not str or not OBJECT_ID.fullmatch(base_commit):
+        # A name (HEAD, a branch) is refused too: the engine can move it to hide what it changed.
         raise GitError(f"invalid base revision {base_commit!r}")
     _sanitize_worktree_git(work)
     git(["rev-parse", "--verify", "--quiet", f"{base_commit}^{{tree}}"], work)

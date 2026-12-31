@@ -17,8 +17,12 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 
 from recursion_core.child_env import ChildRoute, EnvRefused, ValidatedEnv, build_child_env, spawn
+from recursion_core.child_env.policy import _plain_text, _unsafe_dir
+
+from ._argv_binding import _argv_snapshot
 
 __all__ = ["launch_env", "spawn_route_process"]
 
@@ -45,23 +49,33 @@ def _blocked_secret(name: str) -> bool:
     return upper in _TOKEN_NAMES
 
 
-def _snapshot(child_env: object) -> dict[str, str] | None:
-    """A copy of a mapping, or of the (name, value) text pairs ``RouteDecision.child_env`` holds. None for any
-    other value, for no pairs at all, and for one that fails while it is read."""
-
+def _mapping_snapshot(value: object) -> dict | None:
+    """Read a mapping once. Validate each key before hashing or comparing it."""
     try:
-        if isinstance(child_env, Mapping):
-            checked = dict(child_env)
-            return checked if all(isinstance(name, str) for name in checked) else None
-        if not isinstance(child_env, (tuple, list)):
+        if type(value) is not dict and (isinstance(value, dict) or not isinstance(value, Mapping)):
             return None
-        pairs = list(child_env)
-        if not pairs or not all(isinstance(pair, (tuple, list)) and len(pair) == 2
-                                and all(isinstance(part, str) for part in pair) for pair in pairs):
+        result = {}
+        for key, item in value.items():
+            if not _plain_text(key) or key in result:
+                return None
+            result[key] = item
+        return result
+    except Exception:
+        return None  # a lookup failure may itself contain a credential
+
+
+def _snapshot(child_env: object) -> dict | None:
+    if type(child_env) is not tuple and type(child_env) is not list:
+        return _mapping_snapshot(child_env)
+    checked = {}
+    for pair in tuple(child_env):
+        if type(pair) is not tuple and type(pair) is not list:
             return None
-        return dict(pairs)
-    except Exception:  # the caller's own iterator or lookup failed; its error can carry a value
-        return None
+        pair = tuple(pair)
+        if len(pair) != 2 or not _plain_text(pair[0]) or type(pair[1]) is not str or pair[0] in checked:
+            return None
+        checked[pair[0]] = pair[1]
+    return checked or None
 
 
 def launch_env(
@@ -81,13 +95,15 @@ def launch_env(
     checked = _snapshot(child_env)
     if checked is None:
         raise EnvRefused(None, "value_malformed")
-    if not isinstance(credential_env, str) or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+    if type(credential_env) is not str or credential_env not in ("", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
         raise EnvRefused(None, "route_key_malformed")
     credential = credential_env
     if credential:
         value = checked.get(credential)
-        if not isinstance(value, str) or not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        if not _plain_text(value) or not value or not value.isprintable():
             raise EnvRefused(credential, "route_key_malformed")
+    if any(not key or "=" in key or not _plain_text(value) for key, value in checked.items()):
+        raise EnvRefused(None, "value_malformed")
     parent = {
         name: value for name, value in checked.items()
         if name not in ("HOME", credential) and not _blocked_secret(name)
@@ -120,11 +136,43 @@ def spawn_route_process(
     ``Popen``, still not ``os.environ`` and still not the parent mapping.
     """
 
+    args = _launch_args(argv, cwd)
     validated, launched = launch_env(child_env, route_home=route_home, credential_env=credential_env)
-    def launch(resolved_argv, **kwargs):
-        # Only launch_env's checked credential overlay differs from the validated
-        # mapping. Executable resolution and process options always go through spawn.
-        kwargs["env"] = dict(launched)
-        return subprocess.Popen(resolved_argv, **kwargs)
+    return _spawn_validated(args, validated, launched)
 
-    return spawn(argv, validated, cwd=cwd, popen=launch)
+
+def _launch_args(argv, cwd):
+    args = _argv_snapshot(argv)
+    if not args:
+        raise EnvRefused(None, "argv_malformed")
+    if cwd is not None and (not _plain_text(cwd) or not os.path.isdir(cwd) or _unsafe_dir(cwd) is not None):
+        raise EnvRefused(None, "launch_option_denied:cwd")
+    return args, cwd
+
+
+def _spawn_validated(args, validated, launched=None):
+    """Own the child until spawn returns, including a failure after Popen succeeded."""
+    argv, cwd = args
+    child = None
+
+    def launch(resolved_argv, **kwargs):
+        nonlocal child
+        if launched is not None:
+            kwargs["env"] = launched
+        child = subprocess.Popen(resolved_argv, **kwargs)
+        return child
+
+    try:
+        return spawn(argv, validated, cwd=cwd, popen=launch)
+    except BaseException:
+        if child is not None:
+            with suppress(BaseException):
+                child.kill()
+            for name in ("stdin", "stdout", "stderr"):
+                with suppress(BaseException):
+                    pipe = getattr(child, name, None)
+                    if pipe is not None:
+                        pipe.close()
+            with suppress(BaseException):
+                child.wait(timeout=5)
+        raise

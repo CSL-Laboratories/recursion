@@ -20,9 +20,9 @@ without the Unix transport (Windows) that is ``detail: "platform_unsupported"``,
 Import discipline (``IMPORT-BUDGET.json``): this module imports ``sys``, ``os``, ``socket``, ``struct`` and
 ``recursion_core.control_transport.framing``, and nothing else. JSON and the deadline clock are the very
 modules ``framing`` reads frames with, taken from it, so a reply is decoded, and its deadline checked, the way
-the transport does. The socket location, the address checks, the peer check and the transport refusals are
-those of ``client.py``, ``hostos`` and ``control_transport/unix.py``, restated here so the lean path imports
-none of them; ``tests/test_lean_parity.py`` holds each to its original.
+the transport does. The full client and installed daemon share ``socket_directory`` below. The address checks,
+peer check and transport refusals follow ``client.py``, ``hostos`` and ``control_transport/unix.py`` without
+importing them.
 
 ``argv`` is read and dropped: nothing of it is kept at module level. The wire frame carries the method and
 the run id given on the command line and nothing else; the environment is read only for the runtime folder.
@@ -199,24 +199,50 @@ def call(method, params, *, host, timeout_s=DEFAULT_TIMEOUT_S):
     return {"code": UNAVAILABLE, "delivered": True, "detail": detail}
 
 
-# -- where the socket is (client.socket_path, hostos runtime_dir with create=False) -------------------------
+# -- socket selection and read-only directory checks -----------------------------------------------------
 def socket_path(host):
     if not host.posix:
         raise _Unavailable(False, "platform_unsupported")
-    runtime = runtime_dir(host)
-    return joined(joined(runtime, SOCKET_DIR), SOCKET_NAME)
+    return joined(socket_directory(host, for_client=True), SOCKET_NAME)
 
 
-def runtime_dir(host):
-    chosen = host.environ.get("XDG_RUNTIME_DIR")
+def _runtime_parent(host, xdg):
     if host.platform == "darwin":
-        if not chosen:
-            chosen = f"/tmp/recursion-{host.getuid()}"
-        return _check_private_runtime(host, chosen)
+        return xdg or f"/tmp/recursion-{host.getuid()}"
     if host.platform == "win32":
-        # hostos.Win32Hooks raises the daemon's refusal, which SocketAPI() does not catch: cli.run answers it.
         raise _NotLean(host.platform)
-    return chosen or f"/run/user/{host.getuid()}"
+    return xdg or f"/run/user/{host.getuid()}"
+
+
+def runtime_dir(host, path=None):
+    if path is None:
+        path = _runtime_parent(host, (host.environ.get("XDG_RUNTIME_DIR") or "").strip())
+    return _check_private_runtime(host, path) if host.platform == "darwin" else path
+
+
+def socket_directory(host, *, for_client=False, check=runtime_dir):
+    """Resolve the installed bind directory, with socket discovery only for clients.
+
+    XDG names a parent on both systems. Linux otherwise uses /run/user/<uid>.
+    On macOS the LaunchAgent leaves XDG unset. The daemon prepares its private
+    /tmp/recursion-<uid> before binding under it, even if local-serve is
+    running. Clients prefer the installed socket when both exist. A leftover
+    parent alone must not hide local-serve's Application Support socket.
+
+    The check is read-only. The full client supplies hostos' typed refusals.
+    """
+    xdg = (host.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    parent = _runtime_parent(host, xdg)
+    if for_client and host.platform == "darwin" and not xdg:
+        home = (host.environ.get("HOME") or "").strip()
+        if home:
+            local = joined(home, "Library/Application Support/Recursion/runtime")
+            installed = joined(joined(parent, SOCKET_DIR), SOCKET_NAME)
+            if not os.path.exists(parent) or (
+                os.path.exists(joined(local, SOCKET_NAME)) and not os.path.exists(installed)
+            ):
+                return check(host, local)
+    return joined(check(host, parent), SOCKET_DIR)
 
 
 def _check_private_runtime(host, path):

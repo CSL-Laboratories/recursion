@@ -26,18 +26,38 @@ Exit codes: 0 ok/started/stopped, 3 pending (stop not confirmed), 4 run_unknown,
 
 from __future__ import annotations
 
-import argparse
-import json
 import sys
 from collections.abc import Callable
 from typing import TextIO
-
-from recursion_core.tui.protocol import answer_conditions, list_all_runs
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_PENDING, EXIT_UNKNOWN = 0, 1, 2, 3, 4
 # The answer printed for one that is no JSON object, as the socket clients word it: a call was made and answered.
 _INVALID_REPLY = {"code": "control_api_unavailable", "delivered": True, "detail": "daemon:invalid_reply"}
 _EXIT = {"ok": EXIT_OK, "started": EXIT_OK, "stopped": EXIT_OK, "pending": EXIT_PENDING, "run_unknown": EXIT_UNKNOWN}
+
+# Preserve the names previously exposed by the module, including star imports.
+__all__ = [
+    "annotations", "argparse", "json", "sys", "Callable", "TextIO", "answer_conditions", "list_all_runs",
+    "EXIT_OK", "EXIT_ERROR", "EXIT_USAGE", "EXIT_PENDING", "EXIT_UNKNOWN", "shipped_commands", "main", "run",
+]
+
+
+def __dir__():
+    return sorted(set(globals()).union(__all__))
+
+
+def __getattr__(name):
+    if name == "argparse":
+        import argparse as value
+    elif name == "json":
+        import json as value
+    elif name in ("answer_conditions", "list_all_runs"):
+        from recursion_core.tui import protocol
+
+        value = getattr(protocol, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, value)
 
 
 def shipped_commands():
@@ -55,19 +75,6 @@ def shipped_commands():
     return table
 
 
-class _Parser(argparse.ArgumentParser):
-    out: TextIO | None = None  # where help goes; ``_parser`` sets it on the class every subparser is made from
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, allow_abbrev=False, **kwargs)
-
-    def print_help(self, file=None):
-        super().print_help(self.out if file is None else file)
-
-    def error(self, message: str):  # usage errors return a code instead of exiting the process
-        raise _Usage(message)
-
-
 class _Usage(Exception):
     pass
 
@@ -79,6 +86,8 @@ def _shown(value: object) -> str:
 
 def _answer(result, out) -> int:
     """Print one answer as strict JSON and return its exit status."""
+    import json
+
     try:
         text = json.dumps(result, sort_keys=True, allow_nan=False) if isinstance(result, dict) else None
     except (TypeError, ValueError, RecursionError):
@@ -92,12 +101,27 @@ def _answer(result, out) -> int:
 
 def _nonempty(value: str) -> str:
     if not value.strip():
+        import argparse
+
         raise argparse.ArgumentTypeError("must not be empty")
     return value
 
 
-def _parser(commands=None, out: TextIO | None = None) -> argparse.ArgumentParser:
-    p = type("_Parser", (_Parser,), {"out": out})(
+def _parser(commands=None, out: TextIO | None = None):
+    import argparse
+
+    # Subparsers share this invocation's help stream.
+    class _Parser(argparse.ArgumentParser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, allow_abbrev=False, **kwargs)
+
+        def print_help(self, file=None):
+            super().print_help(out if file is None else file)
+
+        def error(self, message: str):
+            raise _Usage(message)
+
+    p = _Parser(
         prog="recursion-control",
         epilog="Lean health probe: recursion-control ping (answers without loading argparse).",
     )
@@ -178,7 +202,7 @@ def _dispatch(out, argv, api, err, commands):
         if args[:1] == ["--version"]:
             if len(args) != 1:
                 raise _Usage("--version takes no other arguments")
-            ns = argparse.Namespace(version=True)
+            ns = None
         elif args and args[0].startswith("-") and args[0] not in ("-h", "--help", "--"):
             raise _Usage(f"unrecognized arguments: {args[0]}")
         else:
@@ -188,7 +212,7 @@ def _dispatch(out, argv, api, err, commands):
         return EXIT_USAGE
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
-    if getattr(ns, "version", False):
+    if ns is None or getattr(ns, "version", False):
         import recursion_core
 
         print(recursion_core.__version__, file=out)
@@ -196,14 +220,15 @@ def _dispatch(out, argv, api, err, commands):
     if commands is not None and ns.command in commands:
         ns.out, ns.err = out, err
         return commands.dispatch(ns, api)
-    if ns.command == "conditions":  # no state between invocations, so read the list, then show its conditions
-        result = list_all_runs(api.call)
+    if ns.command in ("list", "conditions"):
+        cli = sys.modules[__name__]
+        result = cli.list_all_runs(api.call)
+        if ns.command == "list":
+            return _answer(result, out)
         if not isinstance(result, dict) or type(result.get("code")) is not str:  # nothing to read conditions from
             return _answer(None, out)
-        shown = [{"label": label, "text": text} for label, text in answer_conditions(result)]
+        shown = [{"label": label, "text": text} for label, text in cli.answer_conditions(result)]
         return _answer({"code": result.get("code"), "conditions": shown}, out)
-    if ns.command == "list":
-        return _answer(list_all_runs(api.call), out)
     if ns.command in ("status", "stop"):
         method, params = f"run.{ns.command}", {"run_id": ns.run_id}
     else:
@@ -228,6 +253,8 @@ def _run(guarded, argv, api_factory, commands):
                 and all(arg and not arg.startswith("-") for arg in argv[:-1]))):  # after command words, never a value
         help_table = None if commands is None or list(argv[:1]) == ["--version"] else commands()  # families' help
         return _dispatch(guarded, argv, None, sys.stderr, help_table)
+    import json
+
     if api_factory is None:
         print(json.dumps({"code": "control_api_unavailable"}), file=guarded)
         return EXIT_ERROR

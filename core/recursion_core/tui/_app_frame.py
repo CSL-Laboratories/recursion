@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from recursion_core import tui
 from recursion_core.tui import protocol as p
 from recursion_core.tui.keymap import BY_ID, show_sequence
 from recursion_core.tui.sanitize import cell_width, field, fit_indent, fit_row
@@ -268,7 +269,7 @@ class _Frame:
             body = ", ".join(names[:count])
             candidate = f"{label}: {body}" if omitted == 0 else f"{label}: {body} ({omitted} more not named here)"
             cells = (len(candidate) if candidate.isascii() and candidate.isprintable()
-                     else sum(cell_width(c) for c in candidate))
+                     else sum(map(tui.app.cell_width, candidate)))
             if cells > width:
                 break
             line = candidate

@@ -417,9 +417,11 @@ class UiReceiptTests(FolderTest):
     def test_deep_receipt_is_a_tool_error(self):
         env = self.environment(UiE2eFixture(), "ui-gui-stop")
         (env.workdir / RECEIPT_FILE).write_text(DEEP, encoding="ascii")
+        # The decoder may reject the unterminated array before hitting its recursion limit.
+        errors = (Observation(False, "tool_error:ValueError"), Observation(False, "tool_error:JSONDecodeError"))
         for action in (Action("run_check", ("U1.5",)), Action("finalize")):
             with self.subTest(tool=action.tool):
-                self.assertEqual(env.step(action), Observation(False, "tool_error:ValueError"))
+                self.assertIn(env.step(action), errors)
 
 
 class SignatureTests(unittest.TestCase):

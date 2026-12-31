@@ -199,6 +199,7 @@ def _load(path: str, root: str, home: str, read, kind: str):
     """
 
     from recursion_core.setup.deny import is_denied
+    from recursion_core.setup.value_rule import toml_keys_bounded
 
     try:
         if is_denied(path, home):
@@ -227,6 +228,8 @@ def _load(path: str, root: str, home: str, read, kind: str):
     try:
         text = data.decode("utf-8")
         if kind == "toml":
+            if not toml_keys_bounded(text):
+                raise ValueError("a key has too many parts")
             parsed = tomllib.loads(text)
         else:
             text = _strip_comments(text) if kind == "jsonc" else text

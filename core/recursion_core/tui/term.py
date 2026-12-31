@@ -54,7 +54,7 @@ from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, FRAME_HZ_DEFAULT,
 from recursion_core.tui.events import speech_lines
 from recursion_core.tui.keymap import Keymap, default_toml, load
 from recursion_core.tui.keys import ESC_WAIT_S, Key, KeyDecoder
-from recursion_core.tui.sanitize import field
+from recursion_core.tui.sanitize import cell_width, field
 from recursion_core.tui.view import InlinePainter, to_ansi
 
 PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"  # bracketed paste mode (xterm), off again on every exit
@@ -129,6 +129,21 @@ def _encodable(text: str, stream: TextIO, errors: str) -> str:
 
     encoding = getattr(stream, "encoding", None) or "ascii"
     return text.encode(encoding, errors).decode(encoding)
+
+
+def _screen_fallback(text: str, stream: TextIO) -> str:
+    """Replace only unencodable characters, keeping the cells already allocated by layout."""
+
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    replacements = {}
+    for ch in set(text):  # check each distinct character once per paint
+        if ch.isascii():
+            continue
+        try:
+            ch.encode(encoding)
+        except UnicodeEncodeError:
+            replacements[ord(ch)] = "?" * cell_width(ch)
+    return text.translate(replacements)
 
 
 class LogReader:
@@ -513,8 +528,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         try:
             try:
                 stdout.write(text)
-            except UnicodeEncodeError:  # a terminal that is not UTF-8: "?" keeps a row within its width
-                stdout.write(_encodable(text, stdout, "replace"))
+            except UnicodeEncodeError:
+                stdout.write(_screen_fallback(text, stdout))
             stdout.flush()
         except OSError as err:  # on a terminal, EIO is the hangup itself; every other failure is raised
             if err.errno != errno.EIO:

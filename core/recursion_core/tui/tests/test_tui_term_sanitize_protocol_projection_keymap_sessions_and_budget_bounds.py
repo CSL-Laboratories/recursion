@@ -10,6 +10,7 @@ import contextlib
 import errno
 import io
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -363,6 +364,21 @@ class TerminalBounds(unittest.TestCase):
                 self.assertIn(b"run-?", shown)
                 self.assertIn(term.PASTE_OFF.encode(), shown)
                 self.assertTrue(not alt_screen or shown.endswith(b"\x1b[?25h\x1b[?1049l"), shown[-60:])
+
+    def test_screen_encoding_preserves_four_cell_rows(self) -> None:
+        frame = [(sanitize.field(text), None) for text in ("a\u0301bcd", f"a{WIDE}d", f"\u00e9{WIDE}d")]
+        for encoding, last in (("ascii", "???d"), ("cp1252", "\u00e9??d")):
+            with self.subTest(encoding=encoding):
+                raw = io.BytesIO()
+                out = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+                tty = ScreenTty(lambda: True)
+                with mock.patch.object(tty, "size", return_value=os.terminal_size((4, len(frame)))), \
+                        mock.patch.object(TuiApp, "frame", return_value=frame), \
+                        mock.patch.object(term.Loop, "start", term.Loop.tick):  # paint once, synchronously
+                    term.interactive(AnswerAPI(self.runs), out, {}, tty, stderr=io.StringIO())
+                rows = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw.getvalue().decode(encoding)).splitlines()
+                self.assertEqual([sum(map(sanitize.cell_width, row)) for row in rows], [4, 4, 4])
+                self.assertEqual(rows, ["abcd", "a??d", last])
 
     def test_a_relative_config_folder_is_not_read(self) -> None:
         home = os.path.abspath("home")

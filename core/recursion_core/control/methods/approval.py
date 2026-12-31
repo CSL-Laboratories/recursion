@@ -32,11 +32,11 @@ def _approver(ctx):
     try:
         in_run_unit = (principal.get("in_run_unit", False) if isinstance(principal, dict)
                        else getattr(principal, "in_run_unit", True))
-    except Exception:
+        if in_run_unit is not False:
+            return None
+        public = principal.public() if hasattr(principal, "public") else principal
+    except Exception:  # a principal that cannot be read may not answer: refused, not a failed handler
         return None
-    if in_run_unit is not False:
-        return None
-    public = principal.public() if hasattr(principal, "public") else principal
     return None if model.principal_refusal(public) is not None else dict(public)
 
 

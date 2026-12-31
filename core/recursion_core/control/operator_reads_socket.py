@@ -158,6 +158,15 @@ class SocketUnsafe(RuntimeError):
     """The socket directory or file is not owner-only, or the path is taken; nothing is served."""
 
 
+def _check_path(path: object) -> None:
+    """ValueError for a path no socket file can have: not a str, a lone surrogate, or a NUL. A socket address ends at a
+    NUL, or, when it comes first, names an abstract socket, which no owner-only directory guards."""
+
+    if not isinstance(path, str) or "\x00" in path:
+        raise ValueError("path")
+    path.encode("utf-8", "surrogateescape")
+
+
 def _getuid() -> int:
     getuid = getattr(os, "getuid", None)
     if getuid is None:
@@ -343,6 +352,10 @@ class OperatorReadsServer:
             runtime = _runtime_dir()
             _check_runtime_dir(runtime, self._uid)
             path = os.path.join(runtime, SOCKET_DIR, SOCKET_NAME)
+        try:
+            _check_path(path)
+        except ValueError:  # before _secure_dir: nothing is made for such a path
+            raise SocketUnsafe("the socket path is not one a socket file can have") from None
         if _SO_PEERCRED == _LOCAL:
             size = len(os.fsencode(path))
             if size >= _DARWIN_SUN_PATH:  # before _secure_dir: nothing is made for a path that cannot bind
@@ -411,16 +424,18 @@ class OperatorReadsServer:
             return
         here = threading.current_thread()
         try:
-            if self._thread is not None and self._thread is not here:
-                self._thread.join(timeout=5.0)
-            listener.close()
-            with self._lock:
-                conns, workers = list(self._conns), list(self._workers)
-            for conn in conns:
-                try:
-                    conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            try:
+                if self._thread is not None and self._thread is not here:
+                    self._thread.join(timeout=5.0)
+            finally:  # a wait that is interrupted (Ctrl-C) still lets the listener and the connections go
+                listener.close()
+                with self._lock:
+                    conns, workers = list(self._conns), list(self._workers)
+                for conn in conns:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
             for worker in workers:
                 if worker is not here:
                     worker.join(timeout=5.0)
@@ -457,19 +472,23 @@ class OperatorReadsServer:
                 same_user = type(uid) is int and uid == self._uid
             except Exception:  # noqa: BLE001 - a peer we cannot identify is refused
                 same_user = False
+            except BaseException:
+                conn.close()
+                raise
             if not same_user:
                 self._reject(conn, PEER_REFUSED)
                 continue
             if not self._slots.acquire(blocking=False):
                 self._reject(conn, BUSY)
                 continue
-            worker = threading.Thread(target=self._serve, args=(conn,), name="operator-reads-conn", daemon=True)
-            with self._lock:
-                self._conns.add(conn)
-                self._workers = [w for w in self._workers if w.is_alive()] + [worker]
+            worker = None
             try:
+                worker = threading.Thread(target=self._serve, args=(conn,), name="operator-reads-conn", daemon=True)
+                with self._lock:
+                    self._conns.add(conn)
+                    self._workers = [w for w in self._workers if w.is_alive()] + [worker]
                 worker.start()
-            except RuntimeError:
+            except Exception:  # noqa: BLE001 - no thread, or no memory for one: this peer waits, the server goes on
                 with self._lock:
                     self._conns.discard(conn)
                     # Never started, so never joinable: ``close`` joins every worker left on this list.
@@ -484,15 +503,15 @@ class OperatorReadsServer:
         carries no host profile. The frame is written once, non-blocking: a peer that does not read
         cannot stall the accept loop.
         """
-        profile = None if code == PEER_REFUSED else self._reads.profile
-        data = self._encode(refusal(code, profile=profile))
-        if len(data) > _REFUSAL_MAX_BYTES:
-            # One non-blocking send must carry the refusal whole; a host profile too large for that is left out.
-            data = self._encode(refusal(code, profile=None))
         try:
+            profile = None if code == PEER_REFUSED else self._reads.profile
+            data = self._encode(refusal(code, profile=profile))
+            if len(data) > _REFUSAL_MAX_BYTES:
+                # One non-blocking send must carry the refusal whole; a host profile too large for that is left out.
+                data = self._encode(refusal(code, profile=None))
             conn.setblocking(False)
             conn.send(data)
-        except OSError:
+        except Exception:  # noqa: BLE001 - this peer goes unanswered (no memory, say); the accept loop goes on
             pass
         finally:
             conn.close()
@@ -501,8 +520,11 @@ class OperatorReadsServer:
         try:
             reply = self._answer(conn)
             if reply is not None:
+                data = self._encode(reply)
+                if len(data) > MAX_REPLY_BYTES:  # the host profile alone is over the cap: the refusal goes without it
+                    data = self._encode(refusal(REPLY_TOO_LARGE))
                 conn.settimeout(self._deadline)
-                conn.sendall(self._encode(reply))
+                conn.sendall(data)
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
@@ -595,7 +617,11 @@ class OperatorReadsClient:
         if timeout is None:
             return _local(CONTROL_API_UNAVAILABLE, False, "timeout_invalid")
         deadline = time.monotonic() + timeout
-        conn = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        try:
+            _check_path(path)
+            conn = socket.socket(_AF_UNIX, socket.SOCK_STREAM)
+        except (OSError, ValueError) as exc:  # no descriptor left, say: nothing was sent, so never "unknown"
+            return _local(CONTROL_API_UNAVAILABLE, False, f"connect_failed: {type(exc).__name__}")
         try:
             try:
                 conn.settimeout(timeout)

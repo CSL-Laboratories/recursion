@@ -243,9 +243,11 @@ def probe_interpreter(interpreter: str) -> dict:
             cwd="/", capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
         raise InstallRefused("interpreter_unknown", f"{interpreter} could not be run: {type(exc).__name__}") from None
-    try:
-        info = json.loads(done.stdout) if done.returncode == 0 else None
-    except ValueError:
+    from recursion_core.control._integrity import loads
+
+    try:  # strictly: with a repeated key, the last ``free_threaded_build`` would decide
+        info = loads(done.stdout) if done.returncode == 0 else None
+    except (TypeError, ValueError, RecursionError):
         info = None
     if type(info) is not dict:
         raise InstallRefused("interpreter_unknown", f"{interpreter} did not answer the probe (exit {done.returncode})")

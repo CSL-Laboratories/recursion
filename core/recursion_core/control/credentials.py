@@ -68,13 +68,11 @@ live grant whose token was never returned; it counts toward its plugin's identit
 revoked (round 6, DeepSeek 7).
 
 FAILED CHECKS are counted per peer (``FailedAuthLimit``): after ``max_failures`` failed checks within
-``window_s`` seconds the peer is refused, valid token or not, until the window has passed. Every failed
-check is logged with the peer and the reason, never the token. The check that the peer is not refused,
-the token's own check and the count of a failure are one step under the locks, so concurrent checks never
-get more than ``max_failures`` answers about a token. A store whose file can no longer be read
-refuses every token (``store_unavailable``), which is not counted against the peer. All refusals are
-``scope_refused`` with
-a detail (``CredentialRefused``), the method table's existing code.
+``window_s`` seconds the peer is refused, valid token or not, until the window has passed. Every failed check is
+logged with the peer and the reason, never the token. The check that the peer is not refused, the token's own check
+and the count of a failure are one step under the locks, so concurrent checks never get more than ``max_failures``
+answers about a token. A store whose file can no longer be read refuses every token (``store_unavailable``), not
+counted against the peer. All refusals are ``scope_refused`` with a detail (``CredentialRefused``).
 
 POSIX only: on a platform without uids or ``O_NOFOLLOW`` the store refuses to open.
 """
@@ -116,13 +114,12 @@ CEILING: dict[str, frozenset[str]] = {
     "agent": frozenset({"read", "run"}),
 }
 MINTABLE = frozenset({"device", "plugin", "session", "agent"})
-# The page's own door is the device principal with this id (control/hooks.py DEVICE). It holds its scopes by
-# being that door, not by a grant, so no grant may carry its identity: a token verified to (device, page)
-# would otherwise hold the page's scopes, and revoking that token would not take them away.
+# The page's own door (the module text): a token verified to it would hold the page's scopes, revoked or not.
 PAGE_DEVICE_ID = "page"
 RESERVED = frozenset({("device", PAGE_DEVICE_ID)})
 SCOPE_REFUSED = "scope_refused"
 STORE_VERSION = 1
+MAX_GRANTS, MAX_STORE_BYTES = 1 << 17, 1 << 27   # a grant is under 600 bytes: a full store can still be read
 
 _LABEL = re.compile(r"[A-Za-z0-9._:-]{1,128}")   # common.v1 $defs/token: a principal's id
 _TOKEN = re.compile(r"(rst1|rct1)_[A-Za-z0-9_-]{43}")
@@ -166,10 +163,8 @@ def check_grant(kind: object, scopes: object) -> frozenset[str]:
         raise CredentialRefused("kind_unknown")
     if kind not in MINTABLE:
         raise CredentialRefused("kind_not_mintable")
-    # Exactly one of the four built-in containers, so none of a subclass's own __iter__, __len__ or __bool__ is
-    # asked: a subclass is refused (round 8 of #377, DeepSeek 1: one that raised left mint untyped).
-    # The container's type is compared by identity: ``in`` on a tuple of types would ask the type's own metaclass
-    # for equality (round 8 of #377, Codex GPT-6 Astra 2).
+    # Exactly one of the four built-in containers, compared by identity: no method of a subclass is asked, nor its
+    # metaclass's equality, as ``in`` on a tuple of types would (round 8 of #377, DeepSeek 1 and Codex GPT-6 Astra 2).
     if not any(type(scopes) is allowed for allowed in (set, frozenset, list, tuple)) or not scopes:
         raise CredentialRefused("scopes_invalid")
     # Each read as its text (round 7, DeepSeek 1), None for anything else: no element's own hash or __class__ runs.
@@ -188,9 +183,8 @@ def _digest(token: str) -> str:
 
 
 def _text(value: object) -> str | None:
-    """``value`` as a plain ``str``, so no method of a ``str`` subclass runs on it; None for anything else. The
-    round-6 read of #377 by DeepSeek, 2: a token id whose own hash raised left ``revoke`` and ``grant_scopes``
-    with that error, and an ``encode`` that raised left ``verify``."""
+    """``value`` as a plain ``str``, so no method of a ``str`` subclass (a hash or an ``encode`` that raises: round 6 of
+    #377, DeepSeek 2) runs on it; None for anything else."""
 
     return str.__str__(value) if issubclass(type(value), str) else None
 
@@ -297,9 +291,8 @@ class FailedAuthLimit:
 class CredentialStore:
     """Daemon-minted tokens for the control API, kept hashed in one owner-only file. See the module text."""
 
-    # Revocations made in memory whose write has not yet succeeded fully: a later revoke of the same grant
-    # writes again instead of answering success for a revocation the file does not hold. Rebound, never
-    # mutated, so the class value stays empty.
+    # Revocations made in memory whose write has not yet succeeded fully: a later revoke of the same grant writes
+    # again, never answering success for one the file does not hold. Rebound, never mutated: the class value is empty.
     _unpersisted: frozenset = frozenset()
     _lapsed: frozenset = frozenset()   # grants this store has seen expired (``_live``); rebound like the above
 
@@ -354,8 +347,7 @@ class CredentialStore:
         """The file's grants, checked, and its identity (``_identity``), read from one descriptor."""
 
         try:
-            # O_NONBLOCK: a FIFO at the path would otherwise hold this open until a writer came; with it, the
-            # open returns and the type check below refuses it. It changes nothing for a regular file.
+            # O_NONBLOCK: a FIFO at the path does not hold this open until a writer comes; the type check refuses it.
             fd = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
         except FileNotFoundError:
             return [], None
@@ -369,12 +361,14 @@ class CredentialStore:
             identity = _identity_of(st)
             with os.fdopen(fd, "rb") as handle:
                 fd = None
-                raw = handle.read()
+                raw = handle.read(MAX_STORE_BYTES + 1)   # never more, whatever size the file is
         except OSError as exc:
             raise CredentialStoreError(f"the store cannot be read ({type(exc).__name__})") from None
         finally:
             if fd is not None:
                 os.close(fd)
+        if len(raw) > MAX_STORE_BYTES:
+            raise CredentialStoreError("the store is too large")
         try:
             doc = loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError):
@@ -417,9 +411,8 @@ class CredentialStore:
                 continue
             if theirs["revoked_at"] is not None:
                 durable[token_id] = theirs["revoked_at"]
-            # The time first recorded here stays, whatever another store wrote since: not its later time (the
-            # round-3 read of #377 by Astra, 3), and not the earlier of the two, which a clock that stepped back
-            # gets wrong (the round-4 reads by Astra, 2, and Sol, 1).
+            # The time first recorded here stays, whatever another store wrote since: not its later time, nor the
+            # earlier of the two, which a clock that stepped back gets wrong (rounds 3 and 4 of #377).
             theirs["revoked_at"] = mine["revoked_at"]
         self._grants = grants
         self._by_digest = {record["token_sha256"]: token_id for token_id, record in grants.items()}
@@ -442,9 +435,8 @@ class CredentialStore:
 
     @contextlib.contextmanager
     def _file_lock(self):
-        """The writers' lock: an exclusive ``flock`` on ``.<name>.lock``, for a whole read-modify-write (the
-        read of #377 by DeepSeek V4.1 Flash, F4: two stores on one file dropped each other's grants). A writer
-        that cannot have it within ``lock_timeout_s`` is refused, and changes nothing."""
+        """The writers' lock: an exclusive ``flock`` on ``.<name>.lock``, for a whole read-modify-write. A writer that
+        cannot have it within ``lock_timeout_s`` is refused, and changes nothing."""
 
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
@@ -471,16 +463,16 @@ class CredentialStore:
                     raise CredentialStoreError(f"the store's lock cannot be taken ({type(exc).__name__})") from None
             yield
         finally:
-            # The lock is let go explicitly, then its descriptor closed. Neither failing changes the answer: what
-            # the caller did under the lock is done (a mint that is written returns its token), and a close that
-            # fails cannot leave the lock held for the rest of the process (round 7 of #377, DeepSeek 2: the
-            # OSError escaped mint and revoke untyped, and every later writer here was refused).
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            # Let go explicitly, then closed even if that is interrupted: a lock left held would refuse every later
+            # writer here. Neither failing changes the answer: what was done under it is done (round 7 of #377).
             try:
-                os.close(fd)
-            except OSError as exc:
-                log.warning("the store's lock could not be released cleanly (%s)", type(exc).__name__)
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    log.warning("the store's lock could not be released cleanly (%s)", type(exc).__name__)
 
     def _sweep_temps(self) -> None:
         """Remove the temporary files a killed writer left (the read of #377 by DeepSeek V4.1 Flash, F13). Called
@@ -545,11 +537,15 @@ class CredentialStore:
             fd = os.open(temp, flags, 0o600)
             try:
                 with os.fdopen(fd, "wb") as handle:
+                    fd = None
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temp, self._path)
             except BaseException:
+                with contextlib.suppress(OSError):
+                    if fd is not None:   # no file object took it over
+                        os.close(fd)
                 with contextlib.suppress(OSError):
                     os.unlink(temp)
                 raise
@@ -578,7 +574,10 @@ class CredentialStore:
         #377 and answered with its round-8 reads)."""
 
         try:
-            return int(self._wall())
+            now = self._wall()
+            if type(now) is not int and type(now) is not float:   # True would be the year 1970: nothing expired
+                raise TypeError("not a number")
+            return int(now)
         except Exception as exc:  # noqa: BLE001 - a clock that cannot be read is a store that cannot be used
             raise CredentialStoreError(f"the wall clock did not answer a finite number ({type(exc).__name__})") from None
 
@@ -612,6 +611,8 @@ class CredentialStore:
         uncertain = False
         with self._lock, self._file_lock():
             self._reload()   # what another store wrote is kept
+            if len(self._grants) >= MAX_GRANTS:   # only here: a revocation is written however full the store is
+                raise CredentialStoreError("the store holds as many grants as it may")
             if record["token_id"] in self._grants or record["token_sha256"] in self._by_digest:
                 raise CredentialStoreError("a fresh grant collided with a stored one")  # 2^-128: never in practice
             try:
@@ -676,11 +677,10 @@ class CredentialStore:
         return credential
 
     def _revoke_here(self, record: dict) -> None:
-        """Refused from here on, whatever the file write does. Never dated before the grant's issue: after a wall
-        clock that stepped back, the store this writes must still load (the round-2 reads of #377, Astra 1 and
-        Sol 1). A retry keeps this first time. A wall clock that cannot be read does not undo the revocation: it
-        is dated at the grant's issue and kept pending like any other (round 9 of #377: DeepSeek F2, Codex GPT-6
-        Astra 2 and GPT-6.1 Sol 2). Lock held."""
+        """Refused from here on, whatever the file write does. Never dated before the grant's issue: after a wall clock
+        that stepped back, the store this writes must still load (round 2 of #377). A retry keeps this first time. A
+        wall clock that cannot be read does not undo the revocation: it is dated at the grant's issue and kept pending
+        like any other (round 9 of #377). Lock held."""
 
         try:
             stamp = self._now()

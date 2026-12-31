@@ -347,7 +347,9 @@ class MCPOrchestrationService:
         """Record plugin security settings; applied now if the runtime exists, else at construction."""
 
         with self._lock:
-            self._pending_plugin_security = (health, gil_probe, bool(require_free_threaded))
+            # Only an exact False takes the free-threading gate away: None, 0 or "" is not that decision.
+            require_free_threaded = require_free_threaded is not False
+            self._pending_plugin_security = (health, gil_probe, require_free_threaded)
             rt = self._runtime
             if rt is None:
                 return
@@ -357,7 +359,7 @@ class MCPOrchestrationService:
 
                 probe = GilProbe()
             rt.plugins.set_security(
-                health=health, gil_probe=probe, require_free_threaded=bool(require_free_threaded),
+                health=health, gil_probe=probe, require_free_threaded=require_free_threaded,
             )
 
     @property
@@ -394,7 +396,9 @@ class MCPOrchestrationService:
                 rt.bind_control(control)
 
         def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
-            if type(method) is not str or method not in SOCKET_METHODS:
+            # A wrapper this service has let go of (a stop, with another service's wrapper around it) only passes on.
+            if (type(method) is not str or method not in SOCKET_METHODS
+                    or self._wrapped_answer is not _wrapped_answer):
                 return orig_answer(method, params, reserved_bytes, principal)
             if principal is not None and not isinstance(principal, control_hooks.Principal):
                 return {"code": "scope_refused", "detail": "relayed"}
@@ -410,6 +414,8 @@ class MCPOrchestrationService:
                     return self.dispatch_socket_method(method, params)
                 finally:
                     active_hooks.gate.leave()
+            if principal is not None and principal.in_run_unit is not False:  # ``Hooks.authorize``'s default, with none
+                return {"code": "scope_refused", "detail": "peer is inside a run unit"}
             return self.dispatch_socket_method(method, params)
 
         with self._lock:
@@ -530,8 +536,10 @@ class MCPOrchestrationService:
             rt = self._runtime
             self._ready = False
         if rt is not None:
-            rt.bind_host_persistence(None)
-            rt.close()
+            try:
+                rt.bind_host_persistence(None)
+            finally:
+                rt.close()
 
     def dispatch_socket_method(
         self,

@@ -8,6 +8,14 @@ import recursion_core
 from recursion_core import _native
 from . import _native_mesh
 from .canonical import CANONICAL_PROFILE_JCS as RFC, CANONICAL_PROFILE_V0 as V0, MAX_INT, _canonical_py, _decoded_canonical
+from ._native_pure_ops import (
+    _CBOR, _DERIVE_CONTEXT, _DERIVE_MATERIAL, _FRAME, _KEYED_HASH, _MAX_CANONICAL, _MAX_ITEMS, _MAX_OUTPUT,
+    _Budget, _batch_items, _blake3, _blake3_256, _blocks, _bounded_value, _bytes, _canonicalize,
+    _cbor_batch, _cbor_canonicalize, _cbor_header, _cbor_text, _checked, _compress, _compress_batch,
+    _crc, _crc_batch, _decode, _decompress, _decompress_batch, _ed25519, _hash, _hash_batch, _i64,
+    _jcs_batch, _limit, _mldsa, _parse, _parse_strict, _profile, _ring, _snap_buf, _snap_call,
+    _snap_obj, _text, _verify_and_hash,
+)
 from .errors import Refused
 
 EXPECTED_ROOT_VERSION = "0.1.0b1"
@@ -19,7 +27,8 @@ _VER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-?(a|alpha|b|beta|rc)\.?(\d+))?$")
 _PRE = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "rc": "rc"}
 _GIL_REENABLED = _SHADOW_DISABLED = False
 _REAL_GIL, _GIL_LATCH_FN, _MISSING = getattr(sys, "_is_gil_enabled", None), None, object()
-_LAST_SHADOW_DIVERGENCE, _DIAGNOSTICS, _CACHE, _LOCK, _FRAME, _CANON_CODE = None, {}, (None,) * 4, threading.RLock(), 1 << 20, {}
+_LAST_SHADOW_DIVERGENCE, _DIAGNOSTICS, _CACHE, _LOCK, _CANON_CODE = None, {}, (None,) * 4, threading.RLock(), {}
+_CANONICAL_MODULE = sys.modules[_canonical_py.__module__]
 if hasattr(os, "register_at_fork"): os.register_at_fork(after_in_child=_LOCK._at_fork_reinit)
 
 
@@ -226,221 +235,6 @@ def dispatch_report() -> dict:
                     last_shadow_divergence=_LAST_SHADOW_DIVERGENCE and _LAST_SHADOW_DIVERGENCE.copy())
 
 
-def _limit(value):
-    # PyO3 accepts int instances (including bool), not arbitrary __index__.
-    if not isinstance(value, int):
-        raise TypeError("expected an int")
-    return max(-1, min(int.__index__(value), (1 << 63) - 1))
-
-
-def _i64(value):
-    if not -(1 << 63) <= (val := operator.index(value)) < (1 << 63): raise OverflowError("int too big to convert")
-    return val
-
-
-def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
-    with memoryview(value) as buf:
-        if not buf.c_contiguous: raise BufferError("contiguous input required")
-        _require(buf.nbytes <= cap, err); return bytes(buf)
-
-
-def _profile(value):
-    # PyO3 extracts the string contents without invoking subclass equality.
-    _require(isinstance(value, str), "E_JCS_PROFILE")
-    profile = str.__str__(value)
-    _require(profile in (RFC, V0), "E_JCS_PROFILE")
-    return profile
-
-
-_CBOR = object()
-_MAX_CANONICAL = 262144
-_CANONICAL_MODULE = sys.modules[_canonical_py.__module__]
-
-
-class _Budget:
-    """Bound expanded graphs before materializing their encoded output."""
-
-    def __init__(self, cbor):
-        self.code = "E_CBOR_SIZE" if cbor else "E_JCS_SIZE"
-        self.nodes = self.chars = _MAX_CANONICAL
-
-    def charge(self, cost):
-        self.nodes -= cost
-        _require(self.nodes >= 0, self.code)
-
-    def text(self, value):
-        self.charge(len(value) // 256)
-        # Keep validating siblings after output overflow, like the Rust writer.
-        self.chars -= len(value)
-
-
-def _text(value, profile, budget=None, *, key=False):
-    cbor = profile is _CBOR
-    _require(type(value) is str, "E_CBOR_KEY" if cbor else "E_JCS_ID_NOT_STRING")
-    if budget is not None:
-        budget.text(value)
-    if not value.isascii() and re.search(r"[\ud800-\udfff]", value):
-        raise NativeDispatchError(("E_CBOR_KEY" if key else "E_CBOR_SYNTAX") if cbor else "E_JCS_LONE_SURROGATE")
-    _require(profile != V0 or value.isascii(), "E_JCS_NON_ASCII")
-    return value
-
-
-def _checked(value, profile, left, budget=None):
-    cbor = profile is _CBOR
-    _require(left >= 0, "E_CBOR_DEPTH" if cbor else "E_JCS_DEPTH")
-    if budget is not None:
-        budget.charge(1)
-    kind = type(value)
-    if value is None or kind is bool: return value
-    if kind is str: return _text(value, profile, budget)
-    if kind is int:
-        _require(abs(value) <= MAX_INT, "E_CBOR_INT_RANGE" if cbor else "E_JCS_INT_RANGE")
-        return value
-    if kind is float:
-        _require(not cbor, "E_CBOR_FLOAT")
-        _require(profile != V0, "E_JCS_FLOAT")
-        _require(math.isfinite(value), "E_JCS_NONFINITE")
-        return int(value) if value.is_integer() and abs(value) <= MAX_INT else value
-    if kind is list or kind is tuple:
-        items = value[:budget.nodes + 1] if budget is not None and kind is list else value
-        return [_checked(item, profile, left - 1, budget) for item in items]
-    if kind is dict:
-        result = {}
-        key_bytes = 0
-        for k, v in value.copy().items():
-            if budget is not None:
-                budget.charge(1)
-            name = _text(k, profile, budget, key=True)
-            if budget is not None and not cbor and len(name) <= _MAX_CANONICAL:
-                key_bytes += len(name.encode("utf-8"))
-            result[name] = _checked(v, profile, left - 1, budget)
-        if budget is not None and not cbor:
-            n = len(result)
-            budget.charge((n + key_bytes // 16) * n.bit_length() // 4)
-        return result
-    raise NativeDispatchError("E_CBOR_SYNTAX" if cbor else "E_JCS_SYNTAX")
-
-
-def _bounded_value(obj, profile, depth):
-    budget = _Budget(profile is _CBOR)
-    value = _checked(obj, profile, depth, budget)
-    _require(budget.chars >= 0, budget.code)
-    return value
-
-
-def _canonicalize(obj, *, profile=RFC):
-    from recursion_core.approvals.effects import text_of
-    profile = _profile(profile)
-    checked = _bounded_value(obj, profile, 32 if profile == V0 else 64)
-    result = _canonical_py(checked) if profile == V0 else text_of(checked).encode("utf-8")
-    _require(len(result) <= _MAX_CANONICAL, "E_JCS_SIZE")
-    return result
-
-
-def _cbor_header(major, n):
-    if n < 24:
-        return bytes([major | n])
-    width = 1 if n <= 255 else 2 if n <= 65535 else 4 if n <= 0xffffffff else 8
-    return bytes([major | (23 + width.bit_length())]) + n.to_bytes(width, "big")
-
-
-def _cbor_text(text):
-    utf8 = text.encode("utf-8")
-    return _cbor_header(0x60, len(utf8)) + utf8
-
-
-def _cbor_canonicalize(obj):
-    """RFC 8949 deterministic encoding of the wheel's restricted value tree."""
-    out = bytearray()
-
-    def write(value):
-        if value is None: out.append(0xf6)
-        elif type(value) is bool: out.append(0xf5 if value else 0xf4)
-        elif type(value) is int:
-            out.extend(_cbor_header(0, value) if value >= 0 else _cbor_header(0x20, -1 - value))
-        elif type(value) is str: out.extend(_cbor_text(value))
-        elif type(value) is list:
-            out.extend(_cbor_header(0x80, len(value)))
-            for child in value: write(child)
-        else:
-            out.extend(_cbor_header(0xa0, len(value)))
-            for key, child in sorted((_cbor_text(k), v) for k, v in value.items()):
-                out.extend(key)
-                write(child)
-        _require(len(out) <= _MAX_CANONICAL, "E_CBOR_SIZE")
-
-    write(_bounded_value(obj, _CBOR, 64))
-    return bytes(out)
-
-
-def _decode(raw, profile, depth):
-    def pairs(items): _require(len(items) == len(result := dict(items)), "E_JCS_DUP_KEY"); return result
-    def integer(token): _require(len(token) <= 17, "E_JCS_INT_RANGE"); return _checked(int(token), profile, 0)
-    def nonfinite(token): raise NativeDispatchError("E_JCS_NONFINITE")
-    try:
-        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=nonfinite,
-                         parse_int=integer, parse_float=lambda token: _checked(float(token), profile, 0))
-    except RecursionError: raise _OracleDepthError("E_JCS_DEPTH") from None
-    except ValueError: raise NativeDispatchError("E_JCS_SYNTAX") from None
-    return _checked(obj, profile, depth)
-
-
-def _parse_strict(data, **kwargs):
-    # The wheel saturates unbounded Python integers before calling the i64
-    # parser. Match its keyword validation order, including invalid profiles.
-    for key, value in kwargs.items():
-        if key == "profile":
-            kwargs[key] = _profile(value)
-        elif key in ("max_bytes", "max_depth"):
-            kwargs[key] = _limit(value)
-        else:
-            raise TypeError("unexpected keyword argument")
-    return _parse(data, **kwargs)
-
-
-def _parse(data, *, profile=RFC, max_bytes=262144, max_depth=64):
-    profile = _profile(profile)
-    max_bytes, depth = _i64(max_bytes), min(_i64(max_depth), 32 if profile == V0 else 64)
-    _require(max_bytes >= 0, "E_JCS_SIZE"); raw = _bytes(data, max_bytes, "E_JCS_SIZE")
-    _require(not raw.startswith(b"\xef\xbb\xbf"), "E_JCS_BOM")
-    obj = _decode(raw, profile, depth)
-    _require(profile != V0 or _decoded_canonical(obj) == raw, "E_JCS_NONCANONICAL"); return obj
-
-
-def _ed25519(pubkey, msg, sig):
-    from . import signing
-    pubkey, msg, sig = _bytes(pubkey, 32, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 64, "E_SIG_LEN")
-    _require(len(pubkey) == 32 and len(sig) == 64, "E_SIG_LEN"); _require(int.from_bytes(sig[32:], "little") < signing._L, "E_SIG_S_NONCANONICAL")
-    _require(signing._strict_ok(pubkey, sig), "E_SIG_SMALL_ORDER"); return signing._oracle(False)(pubkey, sig, msg)
-
-
-def _mldsa(pubkey, msg, sig, ctx=None):
-    from . import signing
-    context = ctx is not None and _bytes(ctx, 255, "E_SIG_CTX_LEN")
-    key, msg, sig = _bytes(pubkey, 1952, "E_SIG_LEN"), _bytes(msg), _bytes(sig, 3309, "E_SIG_LEN")
-    _require(len(key) == 1952 and len(sig) == 3309, "E_SIG_LEN"); _require(not context, "E_NATIVE_REQUIRED", "ML-DSA context"); return signing._oracle(True)(key, sig, msg)
-
-
-def _crc(data):
-    from recursion_core.plugin_host import shm_ring; return shm_ring.mask_crc32c(shm_ring.crc32c(_bytes(data)))
-
-
-_KEYED_HASH, _DERIVE_CONTEXT, _DERIVE_MATERIAL = 16, 32, 64
-
-
-def _hash(data, *, key=None, derive_context=None, out_len=32):
-    _require(key is None or derive_context is None, "E_HASH_ARGS"); _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
-    _require(key is None or len(key := _bytes(key, 32, "E_HASH_KEY_LEN")) == 32, "E_HASH_KEY_LEN")
-    data = _bytes(data)
-    if derive_context is not None:
-        if not isinstance(derive_context, str):
-            raise TypeError("expected a string")
-        context = str.encode(derive_context, "utf-8")
-        key = _blake3(context, None, _DERIVE_CONTEXT, 32)
-        return _blake3(data, key, _DERIVE_MATERIAL, out_len)
-    return _blake3(data, key, 0 if key is None else _KEYED_HASH, out_len)
-
-
 def accelerated_blake3():
     """Resolve a fast one-shot digest for consumers with a separate CPU budget."""
     digest = impl("blake3_hash")
@@ -451,75 +245,6 @@ def accelerated_blake3():
     except ImportError:
         return None
     return lambda data: blake3(data).digest()
-
-
-def _compress(data, *, max_out):
-    from recursion_core.events.turn_codec import lz4_block_compress
-    _require(0 < (max_out := _limit(max_out)) <= _FRAME, "E_LZ4_BOUND")
-    return _bytes(lz4_block_compress(_bytes(data, _FRAME, "E_LZ4_BOUND")), max_out, "E_LZ4_BOUND")
-
-
-def _decompress(data, *, expected_len, max_out=_FRAME):
-    from recursion_core.events.turn_codec import TurnFrameError, lz4_block_decompress
-    data = _bytes(data, _FRAME, "E_LZ4_BOUND")
-    expected_len, max_out = _limit(expected_len), _limit(max_out)
-    _require(0 <= expected_len <= max_out <= _FRAME, "E_LZ4_BOUND"); _require(expected_len <= len(data) * 255 + 16, "E_LZ4_RATIO")
-    try: return lz4_block_decompress(data, expected_len)
-    except TurnFrameError as exc: raise NativeDispatchError("E_LZ4_LEN" if exc.reason == "lz4_size_mismatch" else "E_LZ4_CORRUPT") from exc
-
-
-def _blake3_256(data):
-    _require(len(data) <= _FRAME + 64, "E_ALLOC_BOUND")
-    return _blake3(data, None, 0, 32)
-
-
-def _blake3(data, key, flags, out_len):
-    """BLAKE3 tree and root XOF for unkeyed, keyed and derive-key modes."""
-    iv = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
-    initial = iv if key is None else list(struct.unpack("<8I", key))
-    mask = 0xffffffff; rot = lambda x, n: (x >> n) | ((x << (32 - n)) & mask)
-    def compress(cv, w, ctr, sz, fl):
-        st = cv + iv[:4] + [ctr, 0, sz, fl]
-        for _ in range(7):
-            for p in range(8):
-                sh, a = divmod(p, 4); b, c, d = (4 * j + (a + sh * j) % 4 for j in (1, 2, 3))
-                for i, r, s in ((2 * p, 16, 12), (2 * p + 1, 8, 7)):
-                    st[a] = (st[a] + st[b] + w[i]) & mask; st[d] = rot(st[d] ^ st[a], r)
-                    st[c] = (st[c] + st[d]) & mask; st[b] = rot(st[b] ^ st[c], s)
-            w = [w[i] for i in (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)]
-        return [st[i] ^ st[i + 8] for i in range(8)] + [st[i + 8] ^ cv[i] for i in range(8)]
-
-    # Retain the last block's input state. Only the root uses the output
-    # block counter in place of the chunk index.
-    def tree(start, count):
-        if count > 1:
-            left = 1 << ((count - 1).bit_length() - 1)
-            a = compress(*tree(start, left))[:8]
-            b = compress(*tree(start + left, count - left))[:8]
-            return initial, a + b, 0, 64, flags | 4
-        chunk, cv = data[start * 1024:(start + 1) * 1024], initial
-        for off in range(0, len(chunk) or 1, 64):
-            block = chunk[off:off + 64]
-            words = struct.unpack("<16I", block.ljust(64, b"\0"))
-            mode = flags | int(off == 0)
-            if off + 64 >= len(chunk):
-                return cv, words, start, len(block), mode | 2
-            cv = compress(cv, words, start, 64, mode)[:8]
-
-    cv, words, _, size, mode = tree(0, max(1, (len(data) + 1023) // 1024))
-    out = bytearray()
-    for counter in range((out_len + 63) // 64):
-        out.extend(struct.pack("<16I", *compress(cv, words, counter, size, mode | 8)))
-    return bytes(out[:out_len])
-
-
-def _verify_and_hash(data, profile=RFC):
-    canon = _canonicalize(_parse(data, profile=profile), profile=profile)
-    return canon, _blake3_256(canon)
-
-
-def _ring(buf, role="consumer", mac_key=None, **kwargs):
-    from recursion_core.plugin_host import shm_ring; return shm_ring.ShmRing.attach(buf, role=role, mac_key=mac_key, **kwargs)
 
 
 def _release(lease):
@@ -560,60 +285,6 @@ def _diverge(module, name, args, kwargs, other, err):
     raise NativeDispatchError(E_NATIVE_SHADOW_DIVERGENCE, name, payload) from err
 
 
-# Match the mesh inventory ceiling and cap retained byte results at 64 MiB.
-_MAX_ITEMS, _MAX_OUTPUT = 65536, 64 * _FRAME
-
-
-def _batch_items(items):
-    _require(type(items) is list or type(items) is tuple, "E_BATCH_BOUND")
-    items = items[:_MAX_ITEMS + 1]
-    _require(len(items) <= _MAX_ITEMS, "E_BATCH_BOUND")
-    return items
-
-
-def _blocks(values):
-    result, left = [], _MAX_OUTPUT
-    for value in values:
-        left -= len(value)
-        _require(left >= 0, "E_BATCH_BOUND")
-        result.append(value)
-    return result
-
-
-def _jcs_batch(items, *, profile=RFC):
-    items = _batch_items(items)
-    profile = _profile(profile)
-    return _blocks(_canonicalize(item, profile=profile) for item in items)
-
-
-def _cbor_batch(items):
-    return _blocks(map(_cbor_canonicalize, _batch_items(items)))
-
-
-def _hash_batch(items, *, key=None, derive_context=None, out_len=32):
-    items = _batch_items(items)
-    if items:
-        _require(key is None or derive_context is None, "E_HASH_ARGS")
-        _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
-        if key is not None:
-            key = _bytes(key, 32, "E_HASH_KEY_LEN")
-    return _blocks(_hash(item, key=key, derive_context=derive_context, out_len=out_len) for item in items)
-
-
-def _crc_batch(items):
-    return list(map(_crc, _batch_items(items)))
-
-
-def _compress_batch(items, *, max_out):
-    return _blocks(_compress(item, max_out=max_out) for item in _batch_items(items))
-
-
-def _decompress_batch(items, *, expected_lengths, max_out=_FRAME):
-    items, lengths = _batch_items(items), _batch_items(expected_lengths)
-    _require(len(items) == len(lengths), "E_BATCH_BOUND")
-    return _blocks(_decompress(item, expected_len=n, max_out=max_out) for item, n in zip(items, lengths))
-
-
 _BATCH = {"canonicalize_jcs_batch": _jcs_batch, "canonicalize_cbor_batch": _cbor_batch,
           "blake3_batch": _hash_batch, "crc32c_masked_batch": _crc_batch,
           "lz4_compress_batch": _compress_batch, "lz4_decompress_batch": _decompress_batch}
@@ -636,79 +307,6 @@ def _same(a, b):
     if type(a) is list or type(a) is tuple:
         return len(a) == len(b) and all(map(_same, a, b))
     return a == b
-
-
-def _snap_buf(v, cap=_FRAME + 64):
-    kind = type(v)
-    if v is None or kind is bytes or kind is str or kind is int or kind is float or kind is bool: return v
-    try:
-        with memoryview(v) as mv: return mv.tobytes() if mv.c_contiguous and mv.nbytes <= cap else v
-    except (TypeError, ValueError, BufferError): return v
-
-
-def _snap_obj(v, d=0, memo=None):
-    # Preserve sharing. Expanding a DAG here would bypass both encoders'
-    # node budgets before either had a chance to reject the input.
-    kind = type(v)
-    if d > 64 or (kind is not dict and kind is not list and kind is not tuple):
-        return v
-    if memo is None:
-        memo = {}
-    oid = id(v)
-    if oid in memo:
-        return memo[oid][1]
-    memo[oid] = (v, v)
-    if kind is dict:
-        result = v.copy()
-        for k, x in result.items():
-            # Invalid keys must reach validation without invoking __hash__ again.
-            if type(k) is not str:
-                break
-            result[k] = _snap_obj(x, d + 1, memo)
-    else:
-        items = [_snap_obj(x, d + 1, memo) for x in v[:_MAX_CANONICAL + 1]]
-        result = items if kind is list else tuple(items)
-    memo[oid] = (v, result)
-    return result
-
-
-def _snap_call(pure, args, kwargs):
-    if pure in _BATCH.values():
-        def freeze(k, v):
-            if k == "key":
-                return _snap_buf(v, 32)
-            if k not in (0, "items", "expected_lengths") or (type(v) is not list and type(v) is not tuple):
-                return v
-            items = v[:_MAX_ITEMS + 1]
-            if k == "expected_lengths" or len(items) > _MAX_ITEMS:
-                return items
-            if pure in (_jcs_batch, _cbor_batch):
-                return _snap_obj(items, d=-1)
-            # Repeated views of the same object need only one private copy.
-            buffers = {}
-            for item in items:
-                if id(item) not in buffers:
-                    buffers[id(item)] = _snap_buf(item)
-            return tuple(buffers[id(item)] for item in items)
-
-        return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
-    if pure is _canonicalize or pure is _cbor_canonicalize:
-        return tuple(_snap_obj(a) for a in args), ({k: (_snap_obj(v) if k == "obj" else v) for k, v in kwargs.items()} if kwargs else kwargs)
-    if pure in _native_mesh.OPS.values():
-        buffers = {
-            "bao_create_outboard": (0, "data"),
-            "bao_encode_range": (0, "payload", 2, "outboard"),
-            "bao_verify_range": (2, "encoded"),
-        }.get(pure.__name__, ())
-
-        def freeze(k, v):
-            return _snap_buf(v, _native_mesh.PROOF_CAP) if k in buffers else _snap_obj(v)
-
-        return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
-    if pure in (_hash, _parse_strict, _verify_and_hash, _ed25519, _mldsa, _crc, _compress, _decompress):
-        cap = mb if (pure is _parse_strict and kwargs and type(mb := kwargs.get("max_bytes")) is int and mb > _FRAME + 64) else _FRAME + 64
-        return tuple(_snap_buf(a, cap) for a in args), ({k: _snap_buf(v, cap) for k, v in kwargs.items()} if kwargs else kwargs)
-    return args, kwargs
 
 
 def _resolve_op(name, pure, module, mode):

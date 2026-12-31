@@ -18,13 +18,17 @@ import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from pathlib import Path
 
 from recursion_core.child_env import ChildRoute, EnvRefused, ValidatedEnv, build_child_env, spawn
+from recursion_core.child_env import launch as child_launch
 from recursion_core.child_env.policy import _plain_text, _unsafe_dir
 
 from ._argv_binding import _argv_snapshot
 
 __all__ = ["launch_env", "spawn_route_process"]
+
+_PATH_TYPE = type(Path())
 
 # Names a poisoned parent must not be able to place on a route child, even if a later edit adds
 # them to the route allowlist. The route credential is handled separately and is not in this set.
@@ -127,7 +131,7 @@ def spawn_route_process(
     *,
     route_home: str,
     credential_env: str = "",
-    cwd: str | None = None,
+    cwd: str | Path | None = None,
 ) -> subprocess.Popen:
     """Start ``argv`` with ``launch_env``. ``Popen`` is looked up at the call, so a test can patch it.
 
@@ -145,7 +149,14 @@ def _launch_args(argv, cwd):
     args = _argv_snapshot(argv)
     if not args:
         raise EnvRefused(None, "argv_malformed")
-    if cwd is not None and (not _plain_text(cwd) or not os.path.isdir(cwd) or _unsafe_dir(cwd) is not None):
+    if cwd is None:
+        return args, None
+    if not child_launch._posix_supported():
+        raise EnvRefused(None, "platform_unsupported")
+    # Only the native concrete Path can supply text through __fspath__.
+    if type(cwd) is _PATH_TYPE:
+        cwd = os.fspath(cwd)
+    if not _plain_text(cwd) or not os.path.isdir(cwd) or _unsafe_dir(cwd) is not None:
         raise EnvRefused(None, "launch_option_denied:cwd")
     return args, cwd
 

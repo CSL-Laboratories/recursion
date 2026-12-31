@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from recursion_core import subscription_routes as routes
 from recursion_core.child_env import EnvRefused
+from recursion_core.child_env import launch as child_launch
 from recursion_core.child_env import policy as env_policy
 from recursion_core.plugin_security import _merkle_batch as batch
 from recursion_core.plugin_security import capability_diff as diff
@@ -117,6 +118,13 @@ class LaunchTests(unittest.TestCase):
         self.spawn = self.enterContext(patch.object(launch, "spawn"))
         self.enterContext(patch.object(own, "spawn", self.spawn, create=True))
         self.child = self.enterContext(patch.object(launch.subprocess, "Popen")).return_value
+        self.posix = self.enterContext(patch.object(child_launch, "_posix_supported", return_value=True))
+        self.launchers = (
+            lambda a, c: launch.spawn_route_process(a, {}, route_home="home", cwd=c),
+            lambda a, c: own.spawn_nous_own_loop(NOUS, {}, a, home="home", cwd=c),
+            lambda a, c: own.spawn_copilot_own_loop(COPILOT, {}, a, home="home", cwd=c,
+                                                     has_copilot_login=lambda: True),
+        )
 
     def test_env_has_unambiguous_names_and_plain_values(self):
         pair = ("LANG", "C")
@@ -141,20 +149,38 @@ class LaunchTests(unittest.TestCase):
         self.build.assert_not_called()
 
     def test_each_spawn_refuses_ambiguous_argv_and_cwd(self):
-        for spawn in (lambda a, c: launch.spawn_route_process(a, {}, route_home="home", cwd=c),
-                      lambda a, c: own.spawn_nous_own_loop(NOUS, {}, a, home="home", cwd=c),
-                      lambda a, c: own.spawn_copilot_own_loop(COPILOT, {}, a, home="home", cwd=c,
-                                                              has_copilot_login=lambda: True)):
+        for spawn in self.launchers:
             for argv in (Sequence(["e"]), Pairs(["e"]), "e", b"e", {"e": "text"}, ["e", Text("x")],
                          ["e", "x\0"], ["e", "\ud800"], [], [""]):
                 with self.subTest(argv=argv):
                     with self.assertRaises(EnvRefused) as caught:
                         spawn(argv, None)
                     self.assertEqual(caught.exception.cause, "argv_malformed")
-            for cwd in ("x\0", Text("home"), "", 1, "."):
-                with self.subTest(cwd=cwd), self.assertRaises(EnvRefused):
+            for cwd in ("x\0", Path("x\0"), Path("\ud800"), Text("home"), "", 1, ".", Mock(spec=os.PathLike)):
+                with self.subTest(cwd=cwd), self.assertRaises(EnvRefused) as caught:
                     spawn(["e"], cwd)
+                self.assertEqual(caught.exception.cause, "launch_option_denied:cwd")
         self.build.assert_not_called()
+
+    def test_posix_path_cwd_is_checked_and_forwarded_as_text(self):
+        cwd = Path.cwd()
+        for spawn in self.launchers:
+            with patch.object(launch, "_unsafe_dir", return_value=None) as check:
+                spawn(["e"], cwd)
+                check.assert_called_once_with(str(cwd))
+                self.assertEqual(self.spawn.call_args.kwargs["cwd"], str(cwd))
+        self.assertEqual(self.spawn.call_count, len(self.launchers))
+
+    def test_unsupported_platform_precedes_cwd_checks(self):
+        self.posix.return_value = False
+        with patch.object(launch, "_unsafe_dir") as check:
+            for spawn in self.launchers:
+                for cwd in (Path.cwd(), str(Path.cwd())):
+                    with self.assertRaises(EnvRefused) as caught:
+                        spawn(["e"], cwd)
+                    self.assertEqual(caught.exception.cause, "platform_unsupported")
+            check.assert_not_called()
+        self.spawn.assert_not_called()
 
     def test_interrupted_launch_reaps_child_and_closes_every_pipe(self):
         def interrupt(argv, env, *, popen, **kw):
@@ -184,12 +210,25 @@ class LaunchTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             decision.child_env["LANG"] = "other"
 
+    def test_default_model_allows_unrelated_options_until_terminator(self):
+        argv = ["engine", "-mode", "batch", "-max-turns", "2", "--", "-m", "other"]
+        own.spawn_nous_own_loop(NOUS, {}, argv, home="home")
+        self.assertEqual(self.spawn.call_args.args[0], tuple(argv))
+
     def test_nous_launch_checks_explicit_model_and_nul(self):
         for route, argv in ((dict(NOUS, base_url=NOUS["base_url"] + "/\0"), ["engine"]),
                             (NOUS, ["engine", "--model=xai/m"]),
+                            (NOUS, ["engine", "--model", "other"]),
+                            (NOUS, ["engine", "-m", "other"]),
+                            (dict(NOUS, model="m"), ["engine"]),
+                            (dict(NOUS, model="m"), ["engine", "--model", "m", "-m", "other"]),
+                            (dict(NOUS, model="m"), ["engine", "-m", "m", "--model", "other"]),
                             (dict(NOUS, model="m"), ["engine", "-m", "m", "-mother"])):
-            with self.subTest(argv=argv), self.assertRaises(own.OwnLoopRouteRefused):
-                own.spawn_nous_own_loop(route, {}, argv, home="home")
+            with self.subTest(argv=argv, route=route):
+                with self.assertRaises(own.OwnLoopRouteRefused) as caught:
+                    own.spawn_nous_own_loop(route, {}, argv, home="home")
+                cause = "proxy_address_malformed" if "\0" in route["base_url"] else "model_malformed"
+                self.assertEqual(caught.exception.cause, cause)
         self.build.assert_not_called()
 
     def test_route_fields_and_adapter_collections_are_plain(self):

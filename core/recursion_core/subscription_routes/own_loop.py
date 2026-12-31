@@ -31,6 +31,7 @@ import ipaddress
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
@@ -389,13 +390,15 @@ def _spawn_checked(args, decision: OwnLoopDecision, home: str) -> subprocess.Pop
     if "\0" in decision.base_url:
         raise OwnLoopRouteRefused(decision.engine, "proxy_address_malformed")
     argv, _ = args
-    for option in argv[1:]:
-        if option == "--":
-            break
-        if option in _MODEL_FLAGS or option.startswith(("--model=", "-m")):
-            if not _argv_binds_model(argv, decision.model):
+    if decision.model:
+        if not _argv_binds_model(argv, decision.model):
+            raise OwnLoopRouteRefused(decision.engine, "model_malformed")
+    else:
+        for option in argv[1:]:
+            if option == "--":
+                break
+            if option in _MODEL_FLAGS or option.startswith("--model="):
                 raise OwnLoopRouteRefused(decision.engine, "model_malformed")
-            break
     parent = {name: value for name, value in decision.child_env.items() if name != "HOME"}
     validated = build_child_env("codex", home=home, auth_mode="subscription", parent=parent)
     return _spawn_validated(args, validated)
@@ -408,7 +411,7 @@ def spawn_copilot_own_loop(
     *,
     home: str,
     has_copilot_login: Callable[[], bool] | None = None,
-    cwd: str | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_copilot_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 
@@ -425,7 +428,7 @@ def spawn_nous_own_loop(
     home: str,
     current_user: str | None = None,
     interactive_users: Iterable[str] | None = None,
-    cwd: str | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_nous_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 

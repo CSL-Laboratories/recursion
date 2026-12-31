@@ -45,7 +45,7 @@ _EXPORTS = {
     module_name: source for source, names in (
         ("recursion_core.child_env.egress_broker", "AuthProvider DEFAULT_POLICY EgressBroker EgressPolicy EgressRefused bearer_auth_provider"),
         (".._mcp_inject", "DirectLoopMcpBridge build_direct_loop_mcp_bridge resolve_direct_loop_mcp"),
-        ("._loop_helpers", "CombinedCancel ToolCallAccumulator TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas "
+        ("._loop_helpers", "CombinedCancel ToolCallAccumulator TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas snapshot_inputs "
                            "combine_cancel compact_history_records openai_messages openai_tools run_tool_cancellable tool_arguments tool_output"),
         (".local_uds", "DEFAULT_LIMITS LocalUdsClient StreamError StreamCancelled StreamHttpError StreamLimitExceeded "
                        "StreamLimits StreamProtocolError StreamTimeout ToolCallDelta resolve_local_profile"),
@@ -92,6 +92,11 @@ def __getattr__(name):
 _rt = sys.modules[__name__]
 
 
+def _own(tools, rules, facts):
+    """Checked deep copies of what a caller configured; the helpers stay unloaded when it configured nothing."""
+    return ((), (), None) if (tools, rules, facts) == ((), (), None) else _rt.snapshot_inputs(tools, rules, facts)
+
+
 class DirectLoopConfig:
     """Immutable configuration for a direct streaming session or adapter."""
     def __init__(
@@ -107,6 +112,7 @@ class DirectLoopConfig:
             raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
         if type(keep_recent_history) is not int or keep_recent_history < 0:
             raise ValueError("keep_recent_history must be a non-negative integer")
+        tools, rules, facts = _own(tools, rules, facts)
         if watermarks is None: watermarks = _rt.DEFAULT_WATERMARKS
         if plan_settings is None: plan_settings = _rt.pcp.DEFAULT_SETTINGS
         if egress_policy is None: egress_policy = _rt.DEFAULT_POLICY
@@ -549,22 +555,16 @@ class DirectLoopSession:
                 calls = tool_deltas.calls()
                 norm_reason = (round_finish_reason or "").strip().lower()
                 if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
-                    safe_reason = "".join(
-                        ch for ch in (round_finish_reason or "").strip() if 32 < ord(ch) < 127
-                    )[:64] or "missing_tool_calls"
+                    safe_reason = "".join(ch for ch in (round_finish_reason or "").strip()
+                                          if 32 < ord(ch) < 127)[:64] or "missing_tool_calls"
                     return _finish(c.ENGINE_ERROR, detail=f"incomplete stream: finish_reason={safe_reason}")
                 if calls:
                     usage_acc.emit_call(events)
-                    wire_calls = [
-                        {"id": item["id"], "type": "function",
-                         "function": {"name": item["name"], "arguments": item["arguments"]}}
-                        for item in calls
-                    ]
+                    wire_calls = [{"id": item["id"], "type": "function", "function": {
+                        "name": item["name"], "arguments": item["arguments"]}} for item in calls]
                     try:
-                        tool_msgs = self._run_tools(
-                            calls, cancel_event, eff_deadline, events,
-                            on_worker=on_worker, on_worker_done=on_worker_done,
-                        )
+                        tool_msgs = self._run_tools(calls, cancel_event, eff_deadline, events,
+                                                    on_worker=on_worker, on_worker_done=on_worker_done)
                     except _rt.StreamCancelled:
                         return _finish(c.ENGINE_EXITED, detail="cancelled")
                     except _rt.StreamTimeout:
@@ -616,8 +616,7 @@ def run_direct_turn(
 def _close_broker_safe(broker: _rt.EgressBroker) -> None:
     close_fn = getattr(broker, "close", None)
     if callable(close_fn):
-        with contextlib.suppress(Exception):
-            close_fn()
+        with contextlib.suppress(Exception): close_fn()
 
 
 class RecursionLoopAdapter(RouteAdapter):
@@ -639,9 +638,8 @@ class RecursionLoopAdapter(RouteAdapter):
         self._endpoint, self._local_engine, self._serving_profile = endpoint, local_engine, serving_profile
         self._egress_policy, self._plan_settings = egress_policy, plan_settings
         self._watermarks, self._stream_limits = watermarks, stream_limits
-        self._tool_executor, self._tools = tool_executor, tuple(dict(t) for t in tools)
-        self._system_prompt, self._rules = system_prompt, tuple(rules)
-        self._facts = dict(facts) if facts is not None else None
+        self._tool_executor, self._system_prompt = tool_executor, system_prompt
+        self._tools, self._rules, self._facts = _own(tools, rules, facts)
         self._max_turns, self._binary = max_turns, binary
         self._mcp_api, self._mcp_socket = mcp_api, mcp_socket
         self._client_lock = threading.Lock()
@@ -668,13 +666,11 @@ class RecursionLoopAdapter(RouteAdapter):
     def close(self) -> None:
         with self._client_lock:
             self._closed = True
-            broker, self._shared_broker = self._shared_broker, None
-            self._shared_client = None
+            broker, self._shared_broker, self._shared_client = self._shared_broker, None, None
         if broker is not None:
             _close_broker_safe(broker)
         close_ln = getattr(self._launcher, "close", None)
-        if callable(close_ln):
-            close_ln()
+        if callable(close_ln): close_ln()
 
     def _auth_provider_for(self, request: Mapping[str, Any]) -> _rt.AuthProvider | None:
         conn = request["route"]["connection"]
@@ -683,7 +679,7 @@ class RecursionLoopAdapter(RouteAdapter):
         from recursion_core.child_env.egress_broker import EgressRefused, bearer_auth_provider
         env_name = conn.get("credential_env", "")
         if env_name not in _ALLOWED_API_KEY_ENVS:
-            raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {env_name} not allowed for {self.engine}")
+            raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {str(env_name):.64} not allowed for {self.engine}")
         conn_id = conn["id"]
 
         def fetch() -> str:
@@ -746,11 +742,11 @@ class RecursionLoopAdapter(RouteAdapter):
                     endpoint=endpoint, local_engine=route.get("local_engine") or self._local_engine,
                     serving_profile=route.get("serving_profile") or self._serving_profile,
                     system_prompt=str(route.get("system_prompt") or self._system_prompt),
-                    tools=tuple(route.get("tools", self._tools)), rules=tuple(route.get("rules", self._rules)),
+                    tools=route.get("tools", self._tools), rules=route.get("rules", self._rules),
                     facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
                     watermarks=self._watermarks, plan_settings=self._plan_settings,
                     egress_policy=self._egress_policy, stream_limits=self._stream_limits,
-                    max_turns=int(route.get("max_turns", self._max_turns)),
+                    max_turns=route.get("max_turns", self._max_turns),
                 )
                 session = DirectLoopSession(
                     endpoint=endpoint, model=model, config=cfg, client=self._get_shared_client(),
@@ -765,7 +761,7 @@ class RecursionLoopAdapter(RouteAdapter):
                 else:
                     on_delta = handle_delta if callable(handle_delta) else caller_delta
                 enter_loop = getattr(handle, "enter_loop", None)
-                if callable(enter_loop): enter_loop(); entered = True
+                if callable(enter_loop): entered = True; enter_loop()
                 res = session.run_turn(
                     request["prompt"], request_id=rid, connection_id=c.connection_key(route),
                     deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
@@ -782,10 +778,14 @@ class RecursionLoopAdapter(RouteAdapter):
             except ValueError as exc:
                 if callable(mark_done): mark_done(1)
                 return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
+            except BaseException:
+                if callable(mark_done): mark_done(1)
+                raise
             finally:
-                if session is not None: session.close()
-                if handle is not None and entered and callable(getattr(handle, "exit_loop", None)): handle.exit_loop()
-                _release_handle()
+                with contextlib.ExitStack() as stack:  # last in, first out; each step runs even when one raises
+                    stack.callback(_release_handle)
+                    if entered and callable(getattr(handle, "exit_loop", None)): stack.callback(handle.exit_loop)
+                    if session is not None: stack.callback(session.close)
 
         return None, _execute, _abort_handle
 

@@ -8,17 +8,17 @@ from __future__ import annotations
 import json
 
 from eval.competition.adapters import FixtureAdapter, Observation
-from eval.competition.task_protocol import Snapshot
+from eval.competition.task_protocol import Snapshot, strict_json
 
 STATE_FILE = "desktop_state.json"
 
 
 def tool_set(env, key: str, value) -> Observation:
-    state = json.loads(env.read_text(STATE_FILE))
+    state = strict_json(env.read_text(STATE_FILE))
     if key not in state:
         return Observation(False, "unknown_setting")
     state[key] = value
-    env.write_text(STATE_FILE, json.dumps(state, sort_keys=True) + "\n")
+    env.write_text(STATE_FILE, json.dumps(state, sort_keys=True, allow_nan=False) + "\n")
     return Observation(True, f"set {key}")
 
 
@@ -47,7 +47,9 @@ class OsWorldFixture(FixtureAdapter):
         if data is None:
             return False
         try:
-            state = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError):
+            state = strict_json(data.decode("utf-8"))
+        except ValueError:
             return False
-        return isinstance(state, dict) and all(state.get(key) == value for key, value in sorted(expected.items()))
+        # 14.0 and True equal ints in Python; a setting of another JSON type is not the expected state.
+        return isinstance(state, dict) and all(
+            type(state.get(key)) is type(value) and state[key] == value for key, value in sorted(expected.items()))

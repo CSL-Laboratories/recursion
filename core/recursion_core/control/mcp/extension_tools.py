@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp._ext_recovery import bounded_text
 from recursion_core.control.mcp.tools import Tool, check_arguments
 
 if TYPE_CHECKING:
@@ -392,9 +393,11 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         return []
     out: list[Tool] = []
+    reserved = _LEGACY_NAMES | _CROSS_NAMES | _CORE_EXTENSION_NAMES | _HOST_EXTENSION_NAMES
     for item in items:
         if isinstance(item, Tool):
-            out.append(item)
+            if type(item.name) is str and item.name not in reserved:
+                out.append(item)
             continue
         if type(item) is not dict and not isinstance(item, Mapping):
             continue
@@ -404,7 +407,7 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
         schema = desc.get("inputSchema")
         if type(name) is not str or not name or (type(schema) is not dict and not isinstance(schema, Mapping)):
             continue
-        if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
+        if name in reserved:
             continue
         try:
             cloned = mcp_table._clone_dict(desc) if type(desc) is dict else mcp_table._clone_json(dict(desc))
@@ -412,7 +415,7 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
             if cloned["inputSchema"].get("type") != "object":
                 continue
             out.append(Tool(name, "ext.plugin.call", cloned))
-        except (mcp_table.SchemaUnsupported, TypeError, ValueError):
+        except (mcp_table.SchemaUnsupported, TypeError, ValueError, RecursionError):
             continue
     return out
 
@@ -526,13 +529,19 @@ def cached_direct_loop_tool_bundle(
     return raw_tools, openai_defs, frozenset(item["name"] for item in openai_defs)
 
 
-_SORTED_ENCODER = json.JSONEncoder(sort_keys=True)
+_SORTED_ENCODER = json.JSONEncoder(sort_keys=True, allow_nan=False)
+_NO_ANSWER = {"code": "control_api_unavailable", "delivered": "unknown"}
 
 
 def _format_outcome(method: str, result: Any) -> dict[str, Any]:
-    body = result if isinstance(result, dict) else {"code": "control_api_unavailable", "delivered": "unknown"}
+    body = result if isinstance(result, dict) else dict(_NO_ANSWER)
+    try:
+        text = _SORTED_ENCODER.encode(body)
+    except (TypeError, ValueError, RecursionError):  # not JSON: whether the call took effect is not known
+        body = dict(_NO_ANSWER)
+        text = _SORTED_ENCODER.encode(body)
     return {
-        "content": [{"type": "text", "text": _SORTED_ENCODER.encode(body)}],
+        "content": [{"type": "text", "text": text}],
         "structuredContent": body,
         "isError": mcp_tools.is_error(method, body),
     }
@@ -563,12 +572,12 @@ def make_dispatcher(
     ) -> dict[str, Any]:
         active_api = api if target_api is None else target_api
         if type(name) is not str:
-            return _format_outcome("unknown", {"code": "method_unknown", "detail": str(name)})
+            return _format_outcome("unknown", {"code": "method_unknown", "detail": bounded_text(name, 128)})
         if name in _LEGACY_NAMES:
             return mcp_tools.call_tool(active_api, name, arguments)
         tool = by_name.get(name)
         if tool is None:
-            return _format_outcome("unknown", {"code": "method_unknown", "detail": name})
+            return _format_outcome("unknown", {"code": "method_unknown", "detail": bounded_text(name, 128)})
 
         payload: Any = (
             {} if arguments is None else dict(arguments) if isinstance(arguments, Mapping) else arguments
@@ -581,7 +590,7 @@ def make_dispatcher(
         ):
             problem = check_arguments(tool.input_schema, payload)
             if problem is not None:
-                return _format_outcome(tool.method, {"code": "request_invalid", "detail": problem})
+                return _format_outcome(tool.method, {"code": "request_invalid", "detail": bounded_text(problem)})
 
         if name in _CROSS_NAMES:
             if not use_api_only and orchestrator is not None:

@@ -16,10 +16,11 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from recursion_core.control.mcp import tools as mcp_table
-from recursion_core.control.mcp._ext_recovery import ext_errors
+from recursion_core.control.mcp._ext_recovery import bounded_text, exception_text, ext_errors, snapshot_json
 from recursion_core.control.mcp.tools import Tool, check_arguments
 from recursion_core.plugin_host import polyglot_abi
 from recursion_core.plugin_security import (
@@ -49,7 +50,7 @@ _ENVELOPE_PROPERTIES: dict[str, dict[str, Any]] = {
 }
 for _env_key, _env_sub in _ENVELOPE_PROPERTIES.items():
     mcp_table._require_supported(_env_sub, f"_envelope.{_env_key}")
-_MAX_PLUGIN_RESULT_BYTES = 256 * 1024
+_MAX_PLUGIN_RESULT_BYTES, _MAX_PLUGIN_SPECS = 256 * 1024, 1024
 _DEFAULT_PLUGIN_SCHEMA: dict[str, Any] = {"type": "object"}
 _REAL_HOST_GRANT = polyglot_abi.HostGrant
 _REAL_DECLARATION = polyglot_abi.Declaration
@@ -155,18 +156,14 @@ class RegisteredPluginTool:
     _advertised_descriptor: dict[str, Any] | None = None
 
 
+def _name_token(raw: str, fallback: str) -> str:
+    if _LOWER_SAFE_RE.fullmatch(raw) and not raw.startswith("_") and not raw.endswith("_"):
+        return raw
+    return _SAFE_TOKEN_RE.sub("_", raw.lower()).strip("_") or fallback
+
+
 def _default_mcp_name(plugin_id: str, tool_name: str) -> str:
-    left = (
-        plugin_id
-        if (_LOWER_SAFE_RE.fullmatch(plugin_id) and not plugin_id.startswith("_") and not plugin_id.endswith("_"))
-        else (_SAFE_TOKEN_RE.sub("_", plugin_id.lower()).strip("_") or "plugin")
-    )
-    right = (
-        tool_name
-        if (_LOWER_SAFE_RE.fullmatch(tool_name) and not tool_name.startswith("_") and not tool_name.endswith("_"))
-        else (_SAFE_TOKEN_RE.sub("_", tool_name.lower()).strip("_") or "tool")
-    )
-    return f"plugin_{left}_{right}"[:64]
+    return f"plugin_{_name_token(plugin_id, 'plugin')}_{_name_token(tool_name, 'tool')}"[:64]
 
 
 def _advertised_input_schema(base_schema: Mapping[str, Any]) -> dict[str, Any]:
@@ -261,6 +258,13 @@ def _active_modules_from_host(plugin_host: Any) -> list[tuple[str, Any]]:
     return sorted(modules.items()) if isinstance(modules, Mapping) else []
 
 
+def _exported_specs(exporter: Callable[[], Any]) -> list[Any]:
+    """A plugin's exported specs, read inside the guard: iterating its own sequence runs plugin code."""
+    specs = exporter()
+    listed = isinstance(specs, Sequence) and not isinstance(specs, (str, bytes))
+    return list(islice(specs, _MAX_PLUGIN_SPECS)) if listed else []
+
+
 class PluginToolRegistry:
     """Admits and dispatches plugin-contributed MCP tools with polyglot_abi & plugin_security gates."""
 
@@ -297,10 +301,8 @@ class PluginToolRegistry:
 
     def _refuse_if_gil_enabled(self, where: str) -> bool:
         with self._lock:
-            req_ft = self._require_free_threaded
-            host = self._plugin_host
-            probe = self._gil_probe
-            health = self._health
+            req_ft, host = self._require_free_threaded, self._plugin_host
+            probe, health = self._gil_probe, self._health
         if req_ft and _gil_enabled(host, probe, default_if_missing=True):
             health.poison(f"gil_enabled_{where}")
             return True
@@ -387,8 +389,7 @@ class PluginToolRegistry:
         tool_title = title if type(title) is str and title else f"{plugin_id}:{tool_name}"
         tool_desc = (description if type(description) is str and description
                      else f"Plugin tool {tool_name} contributed by {plugin_id}.")
-        read_only_flag = bool(read_only)
-        destructive_flag = bool(destructive)
+        read_only_flag, destructive_flag = bool(read_only), bool(destructive)
         adv_desc = {
             "name": chosen_name, "title": tool_title, "description": tool_desc,
             "inputSchema": adv_schema,
@@ -494,10 +495,8 @@ class PluginToolRegistry:
                 continue
             granted_caps = frozenset(f"plugin.{p}" for p in perms)
             try:
-                specs = self._run_host_guarded(exporter)
+                specs = self._run_host_guarded(_exported_specs, exporter)
             except BaseException:  # noqa: BLE001 - misbehaving plugin export never breaks startup
-                continue
-            if not isinstance(specs, Sequence) or isinstance(specs, (str, bytes)):
                 continue
             if self._refuse_if_gil_enabled("on_plugin_register"):
                 continue
@@ -550,8 +549,7 @@ class PluginToolRegistry:
                         if prev is not None and prev[0] is raw_schema:
                             schema_tpl = prev[1]
                         else:
-                            s_copy, a_copy, cached_tpl = _resolve_validated_schema(raw_schema, str(spec["name"]))
-                            pre_schemas = (s_copy, a_copy)
+                            *pre_schemas, cached_tpl = _resolve_validated_schema(raw_schema, str(spec["name"]))
                             if cached_tpl is not None:
                                 validated_schemas[id(raw_schema)] = (raw_schema, cached_tpl)
                     self.register_tool(
@@ -561,13 +559,13 @@ class PluginToolRegistry:
                         connection=spec.get("connection"),
                         requires_approval=bool(spec.get("requires_approval", False)),
                         effect_kind=spec.get("effect_kind"),
-                        read_only=bool(spec.get("read_only", True)),
-                        destructive=bool(spec.get("destructive", False)),
+                        read_only=spec.get("read_only", True) is True,  # "false" is not a promise to only read
+                        destructive=spec.get("destructive", False) is not False,
                         host_managed=True, required_host_permissions=req_perms,
                         _pre_admitted=admission, _pre_req_caps=sorted_needs, _skip_gil_check=True,
                         _schema_tpl=schema_tpl, _pre_schemas=pre_schemas, _commit_batch=batch,
                     )
-                except Exception:  # noqa: BLE001 - ungranted or invalid tool stays excluded
+                except BaseException:  # noqa: BLE001 - ungranted, invalid or exiting tool stays excluded
                     continue
         if batch:
             with self._lock:
@@ -610,7 +608,17 @@ class PluginToolRegistry:
     @staticmethod
     def _deny(reason: str, detail: str = "") -> dict[str, Any]:
         out = {"code": "scope_refused", "reason": reason, "errors": ext_errors("plugin_refused", reason)}
-        return {**out, "detail": detail} if detail else out
+        return {**out, "detail": bounded_text(detail)} if detail else out
+
+    @staticmethod
+    def _plugin_error(entry: RegisteredPluginTool, exc: BaseException) -> dict[str, Any]:
+        return {"code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,
+                "tool_name": entry.tool_name, "detail": exception_text(exc), "errors": ext_errors("plugin_error")}
+
+    def _fatal_exit(self, entry: RegisteredPluginTool, exc: BaseException) -> dict[str, Any]:
+        if isinstance(exc, SystemExit):
+            self._health.poison(f"plugin_fatal_exit:{entry.plugin_id}")
+        return self._deny("plugin_fatal_exit", exception_text(exc))
 
     def _check_live_host_permissions(self, entry: RegisteredPluginTool) -> dict[str, Any] | None:
         if not entry.host_managed:
@@ -635,16 +643,18 @@ class PluginToolRegistry:
     def _check_breaker(
         self, entry: RegisteredPluginTool, params: Mapping[str, Any], effect: Mapping[str, Any] | None,
     ) -> dict[str, Any] | None:
-        # The call and its effect may each name a run: neither name hides the other, and a name that is present
-        # but is not an exact non-empty str is refused, with or without a breaker, never read as absent.
+        # The call and its effect may each name a run and a connection: neither name hides the other, and one that is
+        # present but is not an exact non-empty str is refused, with or without a breaker, never read as absent.
         runs: list[str | None] = []
         conns: list[str | None] = []
         for source in (params, {} if effect is None else effect):
             run_id, conn = source.get("run_id"), source.get("connection")
             if "run_id" in source and (type(run_id) is not str or not run_id):
                 return {"code": "request_invalid", "reason": "run_id_invalid", "detail": "run_id must be a non-empty string"}
+            if "connection" in source and (type(conn) is not str or not conn):
+                return {"code": "request_invalid", "detail": "connection must be a non-empty string"}
             runs.append(run_id)
-            conns.append(conn if type(conn) is str and conn else None)
+            conns.append(conn)
         breaker = self._breaker
         if breaker is None:
             return None
@@ -725,27 +735,29 @@ class PluginToolRegistry:
         if perm_refusal is not None:
             return perm_refusal
 
-        arguments = {} if params.get("arguments") is None else params.get("arguments")
+        arguments, effect = params.get("arguments"), params.get("effect")
+        arguments = {} if arguments is None else arguments
         if type(arguments) is not dict:
             return {"code": "request_invalid", "detail": "arguments must be an object"}
+        if effect is not None and type(effect) is not dict:
+            return {"code": "request_invalid", "detail": "effect must be an object"}
+        try:  # the caller may still hold both: the handler must get exactly what the gate approved
+            arguments, effect = snapshot_json(arguments), snapshot_json(effect)
+        except (ValueError, RuntimeError) as exc:  # a bad run or connection name keeps its own refusal
+            return self._check_breaker(entry, params, effect) or {
+                "code": "request_invalid", "detail": f"arguments and effect {exc}"}
         arg_problem = check_arguments(entry.input_schema, arguments)
         if arg_problem is not None:
-            return {"code": "request_invalid", "detail": arg_problem}
+            return {"code": "request_invalid", "detail": bounded_text(arg_problem)}
 
         requested_caps, cap_err = parse_capabilities(params.get("requested_capabilities"))
         if cap_err is not None or requested_caps is None:
             return {"code": "request_invalid", "detail": cap_err or "invalid requested_capabilities"}
         try:
-            for cap in entry.required_capabilities:
-                entry.admission.check_use(cap)
-            for cap in sorted(requested_caps):
+            for cap in (*entry.required_capabilities, *sorted(requested_caps)):
                 entry.admission.check_use(cap)
         except polyglot_abi.Refused as exc:
             return self._deny(exc.code, exc.detail)
-
-        effect = params.get("effect")
-        if effect is not None and type(effect) is not dict:
-            return {"code": "request_invalid", "detail": "effect must be an object"}
 
         breaker_refusal = self._check_breaker(entry, params, effect)
         if breaker_refusal is not None:
@@ -755,17 +767,11 @@ class PluginToolRegistry:
             return approval_refusal
 
         try:
-            raw_result = self._run_host_guarded(entry.handler, mcp_table._clone_json(arguments))
+            raw_result = self._run_host_guarded(entry.handler, arguments)
         except Exception as exc:  # noqa: BLE001 - plugin errors stay typed
-            return {
-                "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,
-                "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}",
-                "errors": ext_errors("plugin_error"),
-            }
+            return self._plugin_error(entry, exc)
         except BaseException as exc:  # noqa: BLE001 - SystemExit/KeyboardInterrupt contained safely
-            if isinstance(exc, SystemExit):
-                self._health.poison(f"plugin_fatal_exit:{entry.plugin_id}")
-            return self._deny("plugin_fatal_exit", f"{type(exc).__name__}: {exc}")
+            return self._fatal_exit(entry, exc)
 
         try:
             self._health.require_healthy()
@@ -780,11 +786,9 @@ class PluginToolRegistry:
                 return self._deny("result_too_large", f"result exceeds {_MAX_PLUGIN_RESULT_BYTES} bytes")
             result_data = json.loads(encoded_str)
         except Exception as exc:  # noqa: BLE001 - non-JSON plugin output stays typed
-            return {
-                "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,
-                "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}",
-                "errors": ext_errors("plugin_error"),
-            }
+            return self._plugin_error(entry, exc)
+        except BaseException as exc:  # noqa: BLE001 - encoding a result object can run plugin code too
+            return self._fatal_exit(entry, exc)
 
         answer: dict[str, Any] = {
             "code": "ok", "plugin_id": entry.plugin_id, "tool_name": entry.tool_name,

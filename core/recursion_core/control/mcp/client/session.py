@@ -70,7 +70,9 @@ from ._result_cut import (
     _held,
     _ignore,
     _marked_copy,
+    _own_copy,
     _server_text,
+    _settle,
     _wire_size,
     _without,
 )
@@ -86,13 +88,14 @@ from .limits import (
     MAX_TOOL_RESULT_TEXT_BYTES,
     MAX_TOOLS,
     MAX_UNSENT_ANSWER_BYTES,
+    bounded_seconds,
 )
 
 _ACCEPTED = {LATEST_PROTOCOL: (LATEST_PROTOCOL, LEGACY_PROTOCOL), LEGACY_PROTOCOL: (LEGACY_PROTOCOL,)}
 _CLIENT_INFO = {"name": "recursion", "version": "0.0.0"}
 _MAY_BE_NOT_FINITE = re.compile(rb"[0-9][eE][+-]?[0-9]|(?<![0-9])[0-9]{309}")
 _REAL_FINITE = _finite
-_REEXPORTED = (CALL_ABANDONED, SERVER_ERROR, _TEXTS, _held, _wire_size, _without, ToolCall)
+_REEXPORTED = (CALL_ABANDONED, RESULT_CUT, SERVER_ERROR, _TEXTS, _cut_result, _held, _wire_size, _without, ToolCall)
 
 
 # Message, answer byte charge, encoded line, request id (only for outgoing requests).
@@ -158,13 +161,23 @@ class McpClient:
     def open(self, deadline_s: float = INITIALIZE_DEADLINE_S) -> dict:
         """Negotiate the session (see the module text); the server's ``initialize`` result."""
 
+        limit_s = bounded_seconds(deadline_s, INITIALIZE_DEADLINE_S)  # the start limit used, named in its record
         with self._cond:
             if self._started:
                 raise RuntimeError("open is called once")
             self._started = True
-        threading.Thread(target=self._read_loop, name="mcp-client-read", daemon=True).start()
-        threading.Thread(target=self._write_loop, name="mcp-client-write", daemon=True).start()
-        limit_s = min(deadline_s, INITIALIZE_DEADLINE_S)  # the start limit used, named in its record
+        writing = False
+        try:  # the writer first: the ending stops it, while a reader inside a read cannot be stopped
+            threading.Thread(target=self._write_loop, name="mcp-client-write", daemon=True).start()
+            writing = True
+            threading.Thread(target=self._read_loop, name="mcp-client-read", daemon=True).start()
+        except BaseException as exc:
+            self._end(CLIENT_SHUT)
+            if not writing:
+                self._shut_output()
+            if isinstance(exc, RuntimeError):
+                raise McpSessionEnded(CLIENT_SHUT, "no thread for the session") from exc
+            raise
         deadline = time.monotonic() + limit_s
         start_bound = deadline_s >= INITIALIZE_DEADLINE_S  # equal counts as the start bound
         asked = LATEST_PROTOCOL
@@ -183,14 +196,17 @@ class McpClient:
         except McpClientError as exc:  # no answer within the deadline, a result that is not an object
             self._end(exc.code)
             raise McpSessionEnded(self.ending or exc.code, exc.detail) from exc
+        except BaseException:  # an interrupt: open is called once, so nothing could use this session again
+            self._end(CLIENT_SHUT)
+            raise
         version = result.get("protocolVersion")
         if not isinstance(version, str) or version not in _ACCEPTED[asked]:
             self._end(PROTOCOL_UNSUPPORTED)
             raise McpSessionEnded(PROTOCOL_UNSUPPORTED, _server_text(version, max_chars=MAX_SERVER_TEXT_CHARS))
         caps, info = result.get("capabilities"), result.get("serverInfo")
         self.protocol_version = version
-        self.server_capabilities = caps if isinstance(caps, dict) else {}
-        self.server_info = info if isinstance(info, dict) else {}
+        self.server_capabilities = _own_copy(caps) if isinstance(caps, dict) else {}
+        self.server_info = _own_copy(info) if isinstance(info, dict) else {}
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         with self._cond:
             ending = self.ending
@@ -228,10 +244,14 @@ class McpClient:
             started = self._started
             self._started = True  # a later open is refused
         if not started:  # no writer thread: shut the server's input here (nothing was queued)
-            try:
-                self._out.close()
-            except Exception:  # noqa: BLE001 - already shut, or the owner shut it
-                pass
+            self._shut_output()
+        self._dispatch_timeout_records([])  # those a worker that could not be started left behind
+
+    def _shut_output(self) -> None:
+        try:
+            self._out.close()
+        except Exception:  # noqa: BLE001 - a failed stream, already shut, or the owner shut it
+            pass
 
     def _end(self, ending: str) -> None:
         with self._cond:
@@ -293,9 +313,12 @@ class McpClient:
 
         with self._cond:
             self._timeout_records.extend(records)
-            if self._record_thread is None:
+            if self._timeout_records and self._record_thread is None:
                 worker = threading.Thread(target=self._record_loop, name="mcp-client-record", daemon=True)
-                worker.start()
+                try:
+                    worker.start()
+                except RuntimeError:  # no thread: the records wait for the next batch, or for close
+                    return
                 self._record_thread = worker
 
     def _record_loop(self) -> None:
@@ -316,10 +339,11 @@ class McpClient:
         """The last full list ``list_tools`` read, with its ``cut`` and ``reason``."""
 
         with self._cond:
-            return _marked_copy(self._tools)
+            tools = self._tools  # replaced whole, never changed: copied outside the lock
+        return _marked_copy(tools)
 
     def list_tools(self, deadline_s: float = CALL_DEADLINE_S) -> ToolList:
-        limit_s = min(deadline_s, CALL_DEADLINE_S)
+        limit_s = bounded_seconds(deadline_s, CALL_DEADLINE_S)
         deadline = time.monotonic() + limit_s  # one deadline for the whole listing
         tools = ToolList()
         listed = pages = 0
@@ -342,6 +366,8 @@ class McpClient:
             page = result.get("tools")
             if not isinstance(page, list):
                 raise McpClientError(BAD_ANSWER, "tools/list: tools is not a list")
+            if not all(isinstance(tool, dict) for tool in page):
+                raise McpClientError(BAD_ANSWER, "tools/list: a tool is not an object")
             tools.extend(page)
             listed += len(page)
             if len(tools) > MAX_TOOLS:  # listed to the limit; no further page is asked for
@@ -363,9 +389,10 @@ class McpClient:
             seen.add(digest)
         if tools.reason is not None:
             tools.cut = TOOL_LIST_CUT
+        kept = _marked_copy(tools)
         with self._cond:
-            self._tools = _marked_copy(tools)
-        handed = _marked_copy(tools)
+            self._tools = kept
+        handed = tools if self._on_tools is _ignore else _marked_copy(tools)
         if tools.reason in (LIST_CUT_PAGES, LIST_CUT_TIME):
             # Counted, and a cut-off enforced, before on_tools runs (it is the breach's wake): a slow on_tools
             # never holds a cut-off session open.
@@ -381,6 +408,10 @@ class McpClient:
 
     def begin_call(self, name: str, arguments: dict | None = None, *,
                    on_progress: Callable[[dict], Any] | None = None, deadline_s: float = CALL_DEADLINE_S) -> ToolCall:
+        if type(name) is not str:
+            raise TypeError(f"a tool's name is a str, not {type(name).__name__}")
+        if arguments is not None and type(arguments) is not dict:
+            raise TypeError(f"a tool's arguments are a dict, not {type(arguments).__name__}")
         params: dict = {"name": name, "arguments": {} if arguments is None else arguments}
         return self._request("tools/call", params, on_progress, deadline_s)
 
@@ -392,7 +423,7 @@ class McpClient:
     def _request(self, method: str, params: dict, on_progress: Callable[[dict], Any] | None,
                  deadline_s: float, cancel: bool = True) -> ToolCall:
         made = time.monotonic()
-        limit_s, ceiling = min(deadline_s, CALL_DEADLINE_S), made + CALL_CEILING_S
+        limit_s, ceiling = bounded_seconds(deadline_s, CALL_DEADLINE_S), made + CALL_CEILING_S
         pending = _Pending(on_progress, method, min(made + limit_s, ceiling), limit_s, ceiling,
                            at_limit=deadline_s >= CALL_DEADLINE_S, cancel=cancel)
         with self._cond:
@@ -451,13 +482,14 @@ class McpClient:
             if unsent:  # the server never saw it: nothing of it goes out
                 self._outbox.discard(request_id)
         pending.failure = McpClientError(code, f"request {request_id}")
-        if pending.cancel and not unsent:
-            self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
-                        "params": {"requestId": request_id, "reason": code}})
-        if code == CALL_TIMEOUT and (pending.at_limit or ceiling):  # counted, then the caller woken, then the record
-            self._breach(CALL_TIMEOUT, {"request": request_id, **({"reason": CALL_CUT_CEILING} if ceiling else {})},
-                         wake=pending.done.set)
-        else:
+        try:
+            if pending.cancel and not unsent:
+                self._send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                            "params": {"requestId": request_id, "reason": code}})
+            if code == CALL_TIMEOUT and (pending.at_limit or ceiling):  # counted, the caller woken, then the record
+                reason = {"reason": CALL_CUT_CEILING} if ceiling else {}
+                self._breach(CALL_TIMEOUT, {"request": request_id, **reason}, wake=pending.done.set)
+        finally:  # no longer in _pending: nothing else can wake its caller, whatever was raised here
             pending.done.set()
         return True
 
@@ -517,10 +549,7 @@ class McpClient:
             self._end(OUTPUT_FAILED)
             raise
         finally:
-            try:
-                self._out.close()
-            except Exception:  # noqa: BLE001 - a failed or already shut stream
-                pass
+            self._shut_output()
 
     def _next_job(self) -> tuple[list, tuple | None]:
         """Under the lock, waiting for the first of them: the ids of the calls whose deadline has passed, or the
@@ -575,7 +604,10 @@ class McpClient:
         ending = SERVER_GONE
         try:
             while self.ending is None:
-                line = self._in.readline(MAX_MESSAGE_BYTES + 1)
+                try:
+                    line = self._in.readline(MAX_MESSAGE_BYTES + 1)
+                except Exception:  # noqa: BLE001 - a broken pipe, a stream its owner shut: the server is gone
+                    break
                 if not line or self.ending is not None:  # end of input, or a line read after the ending
                     break
                 if len(line) > MAX_MESSAGE_BYTES:
@@ -667,37 +699,18 @@ class McpClient:
             return
         if pending is None:  # a late answer to an abandoned call, or one never asked for: dropped
             return
-        if "error" in message:
-            error = message["error"]
-            pending.failure = McpServerError(error if isinstance(error, dict) else {})
-        elif isinstance(message.get("result"), dict):
-            pending.result = message["result"]
-            content = pending.result.get("content", [])
-            if pending.method == "tools/call" and not isinstance(content, (list, str)):
-                pending.result = None
-                pending.failure = McpClientError(BAD_ANSWER, "tools/call: content is neither a list nor a string")
-            elif pending.method == "tools/call":
-                meta = pending.result.get("_meta")
-                if isinstance(meta, dict) and RESULT_CUT in meta:  # a server's look-alike is never the client's mark
-                    meta = {key: value for key, value in meta.items() if key != RESULT_CUT}
-                    pending.result = {key: value for key, value in pending.result.items() if key != "_meta"}
-                    if meta:  # a _meta that held only the look-alike is gone with it
-                        pending.result["_meta"] = meta
-                if 0 <= line_bytes and line_bytes * 8 <= MAX_TOOL_RESULT_TEXT_BYTES:
-                    cut = None
-                else:
-                    cut = _cut_result(pending.result, limit_bytes=MAX_TOOL_RESULT_TEXT_BYTES)
-                if cut is not None:  # record snapshotted before wake, caller woken before on_record
-                    record = {"record": RESULT_CUT, **cut["_meta"][RESULT_CUT]}
-                    if "left_out" in record:
-                        record["left_out"] = list(record["left_out"])
-                    pending.result = cut
-                    pending.done.set()
-                    self._callback(self._on_record, record)
-                    return
-        else:
-            pending.failure = McpClientError(BAD_ANSWER, "result is not an object")
-        pending.done.set()
+        record = None
+        try:
+            record = _settle(pending, message, line_bytes, limit_bytes=MAX_TOOL_RESULT_TEXT_BYTES)
+        except BaseException as exc:  # an answer the client cannot read never leaves its caller waiting
+            pending.result = None
+            pending.failure = McpClientError(BAD_ANSWER, f"the answer could not be read: {type(exc).__name__}")
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            pending.done.set()
+        if record is not None:  # the caller is woken before on_record
+            self._callback(self._on_record, record)
 
     def _progress(self, params: dict) -> None:
         token = params.get("progressToken")
@@ -742,7 +755,7 @@ class McpClient:
         while True:
             try:
                 self.list_tools()
-            except McpClientError:
+            except BaseException:  # a failed listing, or on_tools exiting: neither may strand the relist slot
                 pass
             with self._cond:
                 if not self._relist_again or self.ending is not None:

@@ -24,10 +24,14 @@ of one comparison carry the same value.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
+import secrets
+from pathlib import Path
 
 SCHEMA_ID = "recursion-eval-run/1"
 
@@ -78,19 +82,20 @@ class _Errors:
 
 
 def _is_int(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is int
 
 
 def _is_number(value) -> bool:
     """A finite int or float; NaN and infinity are not measurements."""
     try:
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        return (type(value) is int or type(value) is float) and math.isfinite(value)
     except OverflowError:
         return False
 
 
 def _object(errors: _Errors, where: str, value, required: tuple, optional: tuple = ()) -> bool:
-    if not isinstance(value, dict):
+    # Exact types here and below: a subclass can show these checks one value and the JSON writer another.
+    if type(value) is not dict:
         errors.add(where, "must be an object")
         return False
     missing = [k for k in required if k not in value]
@@ -105,7 +110,7 @@ def _object(errors: _Errors, where: str, value, required: tuple, optional: tuple
 def _str(errors, where, value, *, nullable=False, choices=None, pattern=None) -> None:
     if value is None and nullable:
         return
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         errors.add(where, "must be a non-empty string" + (" or null" if nullable else ""))
         return
     if choices is not None and value not in choices:
@@ -307,7 +312,7 @@ def validate(record) -> list:
         if not _is_int(plan["seed"]):
             errors.add("record.plan.seed", "must be an integer")
         _str(errors, "record.plan.plan_sha256", plan["plan_sha256"], pattern=SHA256)
-        if not isinstance(plan["tasks"], list) or not plan["tasks"]:
+        if type(plan["tasks"]) is not list or not plan["tasks"]:
             errors.add("record.plan.tasks", "must be a non-empty list")
         else:
             for i, task in enumerate(plan["tasks"]):
@@ -328,7 +333,11 @@ def validate(record) -> list:
             body = {key: plan[key] for key in plan if key != "plan_sha256"}
             body["suite_manifest_sha256"] = record["suite"]["manifest_sha256"]
             body["arm_settings_sha256"] = record["arm"]["settings_sha256"]
-            if sha256_json(body) != plan["plan_sha256"]:
+            try:
+                matches = sha256_json(body) == plan["plan_sha256"]
+            except ValueError:   # a lone surrogate, which JSON text can escape, has no UTF-8 to hash
+                matches = False
+            if not matches:
                 errors.add("record.plan.plan_sha256", "does not match the plan it is stored with")
 
     env = record["environment"]
@@ -338,7 +347,7 @@ def validate(record) -> list:
 
     _labels(errors, record)
     trials = record["trials"]
-    if not isinstance(trials, list):
+    if type(trials) is not list:
         errors.add("record.trials", "must be a list")
         return errors.items
     # Two trials of one task never share an index: the planned indexes must be exactly 1..attempts and the
@@ -458,14 +467,35 @@ def _finite_float(text):
 
 
 def loads(text: str | bytes):
-    """Decode evaluation data without ambiguous fields or non-finite measurements."""
-    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_refuse_constant,
-                      parse_float=_finite_float)
+    """Decode evaluation data without ambiguous fields or non-finite measurements. Whatever is wrong with
+    the text, nesting past what the parser can follow included, is a ValueError."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_refuse_constant,
+                          parse_float=_finite_float)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
 
 
 def dumps(record: dict) -> str:
     """The record's file text: sorted keys, and never NaN or Infinity."""
     return json.dumps(record, indent=1, sort_keys=True, allow_nan=False) + "\n"
+
+
+def write(path, record: dict) -> None:
+    """Store a valid record under ``path`` whole or not at all: an interrupted write leaves no file."""
+    text = dumps(require_valid(record))
+    path = Path(path)
+    part = path.with_name(f".{path.name}.{secrets.token_hex(4)}.part")
+    try:
+        with open(part, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
 
 
 def load(path) -> dict:

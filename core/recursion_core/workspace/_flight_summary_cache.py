@@ -8,7 +8,6 @@ from __future__ import annotations
 import collections
 import hashlib
 import hmac
-import json
 import sys
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -18,7 +17,7 @@ from recursion_core.workspace._flight_schema import (
     _HEX64_RE,
     _VALID_OUTCOMES,
 )
-from recursion_core.workspace._types import BUNDLE_SCHEMA
+from recursion_core.workspace._types import BUNDLE_SCHEMA, clone_json_value, strict_json
 
 __all__ = ["BoundedSummaryCache", "estimate_summary_entry_bytes", "parse_summary_bytes"]
 
@@ -65,7 +64,7 @@ def parse_summary_bytes(
 ) -> dict[str, Any] | None:
     """Validate an envelope's HMAC and extract its summary row without hydrating blobs."""
     try:
-        doc = json.loads(raw.decode("ascii"))
+        doc = strict_json(raw.decode("ascii"))  # the HMAC covers the parsed values, so a repeated key would pass it
         if (
             not isinstance(doc, dict)
             or doc.get("envelope_schema") != FLIGHT_ENVELOPE_SCHEMA
@@ -124,15 +123,16 @@ def estimate_summary_entry_bytes(
         total += sys.getsizeof(part)
     if row is None:
         return total
-    total += sys.getsizeof(row)
-    for value in row.values():
-        total += _DICT_ITEM_OVERHEAD_BYTES
-        if isinstance(value, (list, tuple)):
-            total += sys.getsizeof(value)
-            for item in value:
-                total += sys.getsizeof(item)
-        else:
-            total += sys.getsizeof(value)
+    total += sys.getsizeof(row) + _DICT_ITEM_OVERHEAD_BYTES * len(row)
+    stack = list(row.values())
+    while stack:
+        value = stack.pop()
+        total += sys.getsizeof(value)
+        if isinstance(value, dict):
+            total += _DICT_ITEM_OVERHEAD_BYTES * len(value) + sum(map(sys.getsizeof, value))
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
     return total
 
 
@@ -168,7 +168,7 @@ class BoundedSummaryCache(collections.OrderedDict):
         cached = super().get(bundle_id)
         if cached is not None and cached[0] == sig and cached[1] == hmac_key:
             self.move_to_end(bundle_id)
-            return True, cached[2]
+            return True, clone_json_value(cached[2])
         return False, None
 
     def put_entry(
@@ -182,6 +182,7 @@ class BoundedSummaryCache(collections.OrderedDict):
     ) -> bool:
         cap = self._effective_cap(limit)
         self.pop(bundle_id, None)
+        row = clone_json_value(row)  # the entry is the cache's own: a later change to the caller's row is not cached
         cost = estimate_summary_entry_bytes(bundle_id, sig, row)
         if cost > cap:
             self.trim(cap)

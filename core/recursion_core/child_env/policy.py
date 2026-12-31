@@ -631,29 +631,26 @@ def _posix_supported() -> bool:
     return os.name != "nt" and hasattr(os, "geteuid")
 
 
-def _nt_parts(path: str) -> list[str]:
-    """The names of ``path`` after its drive, split at ``os.path.sep`` and ``os.path.altsep`` by string.
-
-    No ``pathlib`` here: ``os.path`` is the module the host reads paths with (``ntpath`` on Windows), so
-    the split and ``os.path.isabs`` never disagree on what a separator is.
-    """
-
-    rest = os.path.splitdrive(path)[1]
-    if os.path.altsep:
-        rest = rest.replace(os.path.altsep, os.path.sep)
-    return [part for part in rest.split(os.path.sep) if part]
+# Match win32.paths.is_device_name without importing outside the child environment allowlist.
+_NT_DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]|CONIN\$|CONOUT\$")
 
 
 def _nt_home_ok(home: str) -> bool:
-    """Structural route-home check for Windows. Owner bits are not available without ``os.geteuid``."""
-
-    if not _plain_text(home) or not home or not os.path.isabs(home):
+    """Require a non-root home with ordinary Windows names, including on UNC shares."""
+    if not _plain_text(home) or not os.path.isabs(home) or _CONTROL.search(home):
         return False
-    if ".." in _nt_parts(home):
+    drive, rest = os.path.splitdrive(home.replace("\\", "/"))
+    parts = [part for part in rest.split("/") if part not in ("", ".")]
+    if not parts:
         return False
-    entry = _lexical_dir(home)
-    # A final ".." names no entry of its own, and a root is not a route home.
-    return os.path.basename(entry) != ".." and os.path.dirname(entry) != entry
+    if drive and not re.fullmatch(r"(?://\?/)?[a-zA-Z]:", drive):
+        # splitdrive also consumes the server and share, including device prefixes.
+        unc = drive.removeprefix("//").split("/")
+        if len(unc) != 2 or not all(unc):
+            return False
+        parts.extend(unc)
+    return all(not part.endswith((" ", ".")) and not re.search(r'[<>:"|?*]', part)
+               and not _NT_DEVICE.fullmatch(part.partition(".")[0].rstrip(" ").upper()) for part in parts)
 
 
 def _nt_profile_paths(home: str) -> dict[str, str]:
@@ -1490,7 +1487,7 @@ def _lexical_dir(path: str) -> str:
         if os.path.altsep:
             rest = rest.replace(os.path.altsep, os.path.sep)
         root = os.path.sep if rest.startswith(os.path.sep) else ""
-        names = [part for part in _nt_parts(path) if part != "."]
+        names = [part for part in rest.split(os.path.sep) if part not in ("", ".")]
         return (drive + root + os.path.sep.join(names)) or "."
     return str(Path(path))
 

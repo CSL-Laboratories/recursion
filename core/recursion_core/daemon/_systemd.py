@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from recursion_core import daemon
 from . import _override
-from ._cgroup import held_cgroup2_mount, held_leaf_gone, read_held_cgroup
+from ._cgroup import _read_held_file, held_cgroup2_mount, held_leaf_gone, parse_level, read_held_cgroup
 from ._daemon import UnitNotLoaded
 from ._state import require_posix
 
@@ -20,6 +21,15 @@ from ._state import require_posix
 # What ``observe`` reads of a unit, in the order its command line names them.
 _OBSERVED = ('LoadState', 'ActiveState', 'SubState', 'ControlGroup', 'Job', 'InvocationID',
              'ExecMainStartTimestampMonotonic', 'MainPID')
+# One unit's own name. systemctl reads ``*``, ``?`` and ``[`` as a pattern over every loaded unit and a
+# name with ``/`` as a path, so neither is ever passed to it as a unit.
+_ONE_UNIT = re.compile(r'[A-Za-z0-9:_.\\@-]{1,255}')
+
+
+def _one_unit(unit):
+    if type(unit) is not str or _ONE_UNIT.fullmatch(unit) is None:
+        raise ValueError('Invalid unit name')
+    return unit
 
 
 class _RecordedKillWait:
@@ -40,15 +50,25 @@ class SystemdUserManager:
             argv, check=True, text=True, capture_output=True, timeout=15).stdout
 
     def start(self, unit, argv):
+        """Start ``argv`` verbatim as the transient service ``unit``.
+
+        systemd expands ``$NAME`` (split into words) and ``${NAME}`` in the arguments from the user
+        manager's environment, and reads ``$$`` as one ``$``. Each ``$`` is doubled, so the service gets
+        the text it was given on every systemd. The executable is looked up as written, so it has no ``$``.
+        """
         if not argv:
             raise ValueError('Empty launch')
-        self._call(['systemd-run', '--user', '--unit=' + unit, '--service-type=exec',
+        if (not isinstance(argv, (list, tuple)) or not all(type(arg) is str and '\0' not in arg for arg in argv)
+                or not argv[0] or '$' in argv[0]):
+            raise ValueError('Invalid launch')
+        self._call(['systemd-run', '--user', '--unit=' + _one_unit(unit), '--service-type=exec',
                     '--property=KillMode=control-group', '--property=Delegate=yes',
-                    '--property=RemainAfterExit=yes', '--', *argv])
+                    '--property=RemainAfterExit=yes', '--', argv[0],
+                    *(arg.replace('$', '$$') for arg in argv[1:])])
 
     def stop(self, unit):
         try:
-            self._call(['systemctl', '--user', 'stop', '--', unit])
+            self._call(['systemctl', '--user', 'stop', '--', _one_unit(unit)])
         except _override("subprocess", subprocess).CalledProcessError as exc:
             # systemctl exits 5 with "Failed to stop <unit>: Unit <unit> not loaded." for a
             # unit systemd has no record of. Anything else stays a plain stop failure.
@@ -61,14 +81,15 @@ class SystemdUserManager:
 
         Only ENOENT and ESRCH mean the process is gone. A zombie is gone. Any
         other error, including EACCES and EIO, is unknown and must not be treated
-        as death.
+        as death, and neither must a value that is not a positive pid. The process
+        chooses its own name in ``stat``, so its bytes need not be text.
         """
-        try:
+        if type(pid) is str and pid.isascii() and pid.isdecimal() and len(pid) <= 10:
             pid = int(pid)
-        except (TypeError, ValueError):
-            return False
+        if type(pid) is not int or pid <= 0:
+            return None
         try:
-            text = Path(f'/proc/{pid}/stat').read_text()
+            text = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='replace')
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 return False
@@ -83,36 +104,15 @@ class SystemdUserManager:
         """Return (pids, populated) for one cgroup directory, or None if unreadable.
 
         A missing ``cgroup.procs`` is an empty level, not an error. Any other
-        read error is an incomplete look at this level. ``populated`` is True
-        only when this directory's own ``cgroup.events`` says so.
+        read error is an incomplete look at this level, and so is a file that is a
+        link or not a regular file. ``populated`` is True only when this directory's
+        own ``cgroup.events`` says so.
         """
+        read = _override("_read_held_file", _read_held_file)
         try:
-            text = (directory / 'cgroup.procs').read_text()
-        except OSError as exc:
-            if exc.errno not in (errno.ENOENT, errno.ESRCH):
-                return None
-            text = ''
-        pids = []
-        for token in text.split():
-            if not token.isdigit():
-                return None
-            pids.append(int(token))
-        populated = False
-        try:
-            events = (directory / 'cgroup.events').read_text()
-        except OSError as exc:
-            if exc.errno not in (errno.ENOENT, errno.ESRCH):
-                return None
-            events = ''
-        try:
-            fields = dict(line.split() for line in events.splitlines() if line.strip())
-        except ValueError:
+            return parse_level(read(None, directory / 'cgroup.procs'), read(None, directory / 'cgroup.events'))
+        except (OSError, ValueError):
             return None
-        if fields.get('populated') not in (None, '0', '1'):
-            return None
-        if fields.get('populated') == '1':
-            populated = True
-        return pids, populated
 
     def _cgroup_identity(self, directory: Path):
         """Return a stable identity for a real directory, or None if unusable.
@@ -232,9 +232,12 @@ class SystemdUserManager:
         otherwise SIGKILL by pidfd to each pid of ``cgroup.procs`` that /proc still places
         in this cgroup. The subtree is then re-read until it is empty or the wait runs out.
         """
-        if (not isinstance(group, str) or not group.startswith('/') or '..' in Path(group).parts
-                or not daemon.UNIT.fullmatch(unit) or Path(group).name != unit):
+        if type(group) is not str or not group.startswith('/') or '\0' in group or type(unit) is not str:
             return None
+        parts = [part for part in group.split('/') if part not in ('', '.')]
+        if '..' in parts or not daemon.UNIT.fullmatch(unit) or parts[-1:] != [unit]:
+            return None
+        group = '/' + '/'.join(parts)  # as /proc spells it: _kill_member compares the two
         directory = self.cgroup_root / group.lstrip('/')
         live = self._recorded_cgroup_live(directory, group)
         if live is not True:
@@ -464,14 +467,16 @@ class SystemdUserManager:
 
     def _kill_recorded_cgroup(self, directory, group):
         """Return the kill method used, or None if no signal was delivered."""
-        try:
-            fd = os.open(directory / 'cgroup.kill', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:  # O_NONBLOCK: never wait for the reader of a FIFO standing at this name
+            fd = os.open(directory / 'cgroup.kill',
+                         os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, 'O_NONBLOCK', 0))
         except OSError:
             fd = None
         if fd is not None:
             try:
-                os.write(fd, b'1')
-                return 'cgroup.kill'
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.write(fd, b'1')
+                    return 'cgroup.kill'
             except OSError:
                 pass  # fall back to the pids
             finally:
@@ -492,7 +497,8 @@ class SystemdUserManager:
         except OSError:
             return False
         try:
-            lines = Path(f'/proc/{pid}/cgroup').read_text().splitlines()
+            # A run names its own child cgroups, so the line need not be text.
+            lines = Path(f'/proc/{pid}/cgroup').read_text(encoding='utf-8', errors='surrogateescape').split('\n')
             paths = [line.split(':', 2)[-1] for line in lines if line.startswith('0::')]
             if not any(path == group or path.startswith(group + '/') for path in paths):
                 return False  # the number was reused, or the cgroup file is not the kernel's
@@ -527,7 +533,8 @@ class SystemdUserManager:
         is gone (garbage-collected or never launched).
         """
         try:
-            text = self._call(['systemctl', '--user', 'show', '--property=' + ','.join(_OBSERVED), '--', unit])
+            text = self._call(['systemctl', '--user', 'show', '--property=' + ','.join(_OBSERVED), '--',
+                               _one_unit(unit)])
             props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
         except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
             return 'unknown'
@@ -580,7 +587,7 @@ class SystemdUserManager:
         transient unit never turns the others unknown. A stand-in that scripts ``_call``, ``observe`` or
         ``_observed`` (by subclass or on the instance) answers nothing here and is observed per unit, as before.
         """
-        units = list(dict.fromkeys(units))
+        units = [unit for unit in dict.fromkeys(units) if type(unit) is str and _ONE_UNIT.fullmatch(unit)]
         if not units or not self._reads_systemd_itself():
             return {}
         try:
@@ -637,7 +644,7 @@ def refuse_engine_user(environ):
     engine = environ.get('RECURSION_ENGINE_USER', '').strip()
     if engine:
         raise RuntimeError(
-            f'RECURSION_ENGINE_USER={engine} is not supported: the cross-uid path is not '
+            f'RECURSION_ENGINE_USER={engine[:64]!a} is not supported: the cross-uid path is not '
             'implemented (B7, CSL-734 picks its spawn path), and it will require the engine '
             'user to have no user manager (Linger=no, user@<engine uid>.service inactive, '
             'no /run/user/<uid>/systemd/private) during runs; see engine_user.py')

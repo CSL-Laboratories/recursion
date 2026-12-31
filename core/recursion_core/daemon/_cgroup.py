@@ -9,10 +9,15 @@ from recursion_core import daemon
 from . import _override, _with_mount_table
 
 
+# The largest cgroup file read whole: twice every pid Linux can have (4194304), one per line.
+HELD_FILE_MAX_BYTES = 64 * 1024 * 1024
+
+
 def _read_held_file(dir_fd, name):
     """The text of ``name`` in the directory ``dir_fd`` holds, '' when it is not there.
 
-    Opened relative to ``dir_fd`` with ``O_NOFOLLOW``. Anything but a regular file raises.
+    Opened relative to ``dir_fd`` (None: ``name`` is a path) with ``O_NOFOLLOW``. Anything but a
+    regular file raises, and so does one past ``HELD_FILE_MAX_BYTES``. The open never waits on a FIFO.
     """
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
@@ -25,13 +30,45 @@ def _read_held_file(dir_fd, name):
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, 'not a regular file')
         chunks = []
+        total = 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 return b''.join(chunks).decode()
+            total += len(chunk)
+            if total > HELD_FILE_MAX_BYTES:
+                raise OSError(errno.EFBIG, 'cgroup file too large')
             chunks.append(chunk)
     finally:
         os.close(fd)
+
+
+def parse_level(procs, events):
+    """``(pids, populated)`` of one cgroup from its two files' text, or None when either is not the kernel's.
+
+    A pid of 0 is a live process outside this pid namespace. It cannot be probed, so it is doubt, not death.
+    """
+    pids = []
+    for token in procs.split():
+        if not (token.isascii() and token.isdecimal()) or len(token) > 10 or int(token) == 0:
+            return None
+        pids.append(int(token))
+    try:
+        fields = dict(line.split() for line in events.splitlines() if line.strip())
+    except ValueError:
+        return None
+    if fields.get('populated') not in (None, '0', '1'):
+        return None
+    return pids, fields.get('populated') == '1'
+
+
+def _is_held_leaf(parent_fd, name):
+    """True when ``name`` is one entry of a held descriptor.
+
+    None as a descriptor would mean the working directory, and an absolute name ignores the descriptor.
+    """
+    return (type(parent_fd) is int and parent_fd >= 0 and type(name) is str
+            and name not in ('', '.', '..') and '/' not in name and '\0' not in name)
 
 
 def read_held_cgroup(parent_fd, name, identity):
@@ -53,7 +90,7 @@ def read_held_cgroup(parent_fd, name, identity):
     """
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     directory_flag = getattr(os, 'O_DIRECTORY', 0)
-    if not nofollow or not directory_flag:
+    if not nofollow or not directory_flag or not _is_held_leaf(parent_fd, name):
         return None
     flags = os.O_RDONLY | directory_flag | nofollow | getattr(os, 'O_CLOEXEC', 0)
     try:
@@ -84,15 +121,12 @@ def read_held_cgroup(parent_fd, name, identity):
                 if not stat.S_ISDIR(current.st_mode) or ident in seen:
                     return None
                 seen.add(ident)
-                for token in _override("_read_held_file", _read_held_file)(entered, 'cgroup.procs').split():
-                    if not token.isdigit():
-                        return None
-                    pids.append(int(token))
-                events = _override("_read_held_file", _read_held_file)(entered, 'cgroup.events')
-                fields = dict(line.split() for line in events.splitlines() if line.strip())
-                if fields.get('populated') not in (None, '0', '1'):
+                read = _override("_read_held_file", _read_held_file)
+                parsed = parse_level(read(entered, 'cgroup.procs'), read(entered, 'cgroup.events'))
+                if parsed is None:
                     return None
-                populated = populated or fields.get('populated') == '1'
+                pids.extend(parsed[0])
+                populated = populated or parsed[1]
                 frames.append((entered, depth, os.listdir(entered)))
                 entered = None
             if not frames:
@@ -128,6 +162,8 @@ def read_held_cgroup(parent_fd, name, identity):
 
 def held_leaf_gone(parent_fd, name):
     """True only when the held parent descriptor no longer holds ``name``. Any other answer is False."""
+    if not _is_held_leaf(parent_fd, name):
+        return False
     try:
         os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except OSError as exc:

@@ -41,6 +41,8 @@ def unknown() -> dict:
 def measure(value: int | float, quality: str, provenance: str) -> dict:
     if quality not in ("known", "lower_bound") or provenance not in ("observed", "modelled", "inferred"):
         raise ValueError((quality, provenance))
+    if not c.finite_number(value) or value < 0 or (type(value) is int and value > MAX_EXACT):
+        raise ValueError("a measured figure is a finite number from 0 up")
     return {"value": value, "quality": quality, "provenance": provenance}
 
 
@@ -49,6 +51,17 @@ def whole(value: object) -> int | None:
     fraction, a negative or a larger number is not a count that can be kept exact)."""
 
     return value if type(value) is int and 0 <= value <= MAX_EXACT else None
+
+
+def _figure(name: str, figure: object) -> dict:
+    """A copy of ``figure`` when it is what ``unknown`` or ``measure`` gives (a count is whole), else ValueError."""
+
+    out = dict(figure) if isinstance(figure, Mapping) else {}
+    if out != unknown():
+        if set(out) != {"value", "quality", "provenance"} or (name in COUNTS and whole(out["value"]) is None):
+            raise ValueError(f"{name} is not a measured figure")
+        out = measure(**out)
+    return out
 
 
 def payload(connection_id: str, model: str | None, span: str, counts: Mapping[str, dict] | None = None,
@@ -62,8 +75,8 @@ def payload(connection_id: str, model: str | None, span: str, counts: Mapping[st
         raise ValueError(sorted(set(counts) - set(COUNTS)))
     out = {"connection_id": connection_id, "model": model or None, "bucket": None, "span": span}
     for name in COUNTS:
-        out[name] = dict(counts[name]) if name in counts else unknown()
-    out["cost_usd"] = dict(cost_usd) if cost_usd is not None else unknown()
+        out[name] = _figure(name, counts[name]) if name in counts else unknown()
+    out["cost_usd"] = _figure("cost_usd", cost_usd) if cost_usd is not None else unknown()
     return out
 
 
@@ -71,9 +84,12 @@ def event(source: str, spans: Mapping[str, dict], *, not_read: str | None = None
     """The one route event of a report: ``spans`` maps each span to its payload, and each payload's own
     span must be its key."""
 
-    if not spans or any(span not in SPANS or p.get("span") != span for span, p in spans.items()):
+    if not spans or any(span not in SPANS or not isinstance(p, Mapping) or p.get("span") != span
+                        for span, p in spans.items()):
         raise ValueError("each payload sits under its own span")
-    data: dict = {"spans": {span: dict(p) for span, p in spans.items()}}
+    # Each figure is copied too: a caller that changes its payload later does not change the event.
+    data: dict = {"spans": {span: {name: dict(part) if isinstance(part, Mapping) else part for name, part in p.items()}
+                            for span, p in spans.items()}}
     if not_read is not None:
         if not_read not in NOT_READ:
             raise ValueError(not_read)

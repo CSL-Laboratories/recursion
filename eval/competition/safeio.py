@@ -13,6 +13,9 @@ from eval.txtar import TxtarError, check_name
 
 
 def safe_relative(name: str) -> str:
+    # A str subclass could answer the check and the later split differently.
+    if type(name) is not str:
+        raise ValueError("unsafe_path")
     try:
         return check_name(name)
     except TxtarError:
@@ -59,7 +62,8 @@ def _windows_handle(path, directory=False, write=False):
         before = None
     if before is not None and not plain(before):
         raise ValueError("unsafe_path")
-    access = 0 if directory else (0x40000000 if write else 0x80000000)
+    # Windows applies the share mode only to a handle with data access: FILE_LIST_DIRECTORY, never 0.
+    access = 1 if directory else (0x40000000 if write else 0x80000000)
     handle = create(str(path), access, 3, None, 4 if write else 3, 0x02200000, None)
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())

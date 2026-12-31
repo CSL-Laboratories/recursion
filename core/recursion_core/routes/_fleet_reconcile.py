@@ -16,7 +16,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cache
 from heapq import heappop, heappush
-from itertools import count, islice
+from itertools import chain, count, islice
 from typing import NamedTuple
 
 from recursion_core.routes import usage as u
@@ -41,20 +41,27 @@ def _first_present(raw: Mapping, *keys: str) -> object:
     return None
 
 
-def _extract_content_text(content: object) -> list[str]:
+def _checked(items: Iterable, check: Callable[[], None]) -> Iterator:
+    for i, item in enumerate(items, 1):
+        if i % _CHECK_EVERY == 0:
+            check()
+        yield item
+
+
+def _extract_content_text(content: object, check: Callable[[], None] = _no_check) -> list[str]:
     if isinstance(content, str):
         return [content] if content else []
     if isinstance(content, list):
         out: list[str] = []
-        for block in content:
+        for block in _checked(content, check) if len(content) >= _CHECK_EVERY else content:
             if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                 out.append(block["text"])
         return out
     return []
 
 
-def _message_text(message: Mapping) -> str:
-    return "".join(_extract_content_text(message.get("content")))
+def _message_text(message: Mapping, check: Callable[[], None] = _no_check) -> str:
+    return "".join(_extract_content_text(message.get("content"), check))
 
 
 def _tool_calls(message: Mapping) -> tuple[str, ...]:
@@ -541,15 +548,16 @@ def _pair_best(seen: list[_Report], finals: list[_Report], pairs: dict[int, int]
         pairs.update(zip(sorted(reports), sorted(placed[1][link])))
 
 
-def _compact(side: list[_Report], other: list[_Report], alone: int) -> list[_Report]:
+def _compact(side: list[_Report], other: list[_Report], alone: int,
+             check: Callable[[], None] = _no_check) -> list[_Report]:
     """The reports of one side with ``alone`` (which must differ between the sides) for every id, text and list
     of tool calls that the other side does not have. That changes no match, and makes most of the messages that
     can match nothing of their own alike."""
-    ids, texts, tools = ({"", ()}.union(report[k] for report in other) for k in (0, 1, 2))
+    ids, texts, tools = ({"", ()}.union(report[k] for report in _checked(other, check)) for k in (0, 1, 2))
     stranger = (str(alone),)  # no fingerprint of a tool call: those are JSON lists
     same: dict[_Report, _Report] = {}  # one object for all that are alike, which makes them fast to look up
     out = []
-    for message_id, text, calls, frame, figures in side:
+    for message_id, text, calls, frame, figures in _checked(side, check):
         report = _Report(message_id if message_id in ids else alone, text if text in texts else alone,
                          calls if calls in tools else stranger, frame, figures)
         out.append(same.setdefault(report, report))
@@ -578,7 +586,7 @@ def _unrecorded_usage(messages: list, recorded: list[_Report],
             if ev is not None:
                 indexes.append(index)
                 finals.append(_report(ev["data"], entry))
-    recorded, finals = _compact(recorded, finals, -1), _compact(finals, recorded, -2)
+    recorded, finals = _compact(recorded, finals, -1, check), _compact(finals, recorded, -2, check)
     pairs: dict[int, int] = {}  # seen report -> final message
     _pair_reports(recorded, finals, pairs, lambda r, _seen: [(r.message_id,)] if r.message_id else [],
                   in_order=False, check=check)
@@ -660,7 +668,7 @@ class _FinalTexts:
     def __init__(self, texts: list[str], check: Callable[[], None] = _no_check) -> None:
         self.texts, self.check = texts, check
         self.places: dict[str, list[int]] = {}
-        for j, text in enumerate(texts):
+        for j, text in enumerate(_checked(texts, check)):
             self.places.setdefault(text, []).append(j)
         self.lengths: dict[str, list[int]] = {}  # first character -> the lengths of the texts it begins
         for first, length in dict.fromkeys((text[:1], len(text)) for text in self.places):
@@ -745,7 +753,7 @@ def _in_message_order(streamed: list[tuple[str, bool]], finals: list[str],
     """
     texts = _FinalTexts(finals, check)
     at: int | None = 0
-    for piece, complete in streamed:
+    for piece, complete in _checked(streamed, check):
         if complete:
             whole = texts.following(piece, at)
             at = None if whole is None else whole + 1
@@ -774,11 +782,11 @@ def _reconcile_agent_end_text(messages: list, text_parts: list[str], bounds: lis
     place. A payload that does not account for the streamed text leaves that text as it is. ``bounds``
     holds the positions in ``text_parts`` where a streamed piece ends, and whether it is a complete message.
     """
-    finals = [text for entry in messages if isinstance(entry, Mapping) and entry.get("role") == "assistant"
-              if (text := _message_text(entry))]
+    finals = [text for entry in _checked(messages, check) if isinstance(entry, Mapping)
+              and entry.get("role") == "assistant" and (text := _message_text(entry, check))]
     streamed: list[tuple[str, bool]] = []
     start = 0
-    for end, complete in (*bounds, (len(text_parts), False)):
+    for end, complete in chain(_checked(bounds, check), [(len(text_parts), False)]):
         if piece := "".join(text_parts[start:end]):
             streamed.append((piece, complete))
         start = end

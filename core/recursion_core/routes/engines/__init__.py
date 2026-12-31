@@ -56,9 +56,14 @@ ROUTED = tuple(name for name in CATALOGUE if name in MATURITY)   # catalogue ord
 MAX_ARG_BYTES = 128 * 1024 - 1   # one argv element on Linux (MAX_ARG_STRLEN less the NUL)
 
 
+def _name(value: object) -> str | None:
+    # A real string subclass may be unhashable or override equality.
+    return str.__str__(value) if issubclass(type(value), str) else None
+
+
 def maturity(name: object) -> str | None:
     """The R7 tag of a routed engine, or None for any other value."""
-    return MATURITY.get(name) if isinstance(name, str) else None
+    return MATURITY.get(_name(name))
 
 
 class EngineTableError(Exception):
@@ -82,11 +87,14 @@ class EngineTable:
 
     def register(self, name: str, factory: Callable, *, replace: bool = False) -> None:
         """Add the factory of an engine, or replace a seeded one on purpose (``replace=True``, once)."""
+        name = _name(name)
+        if name is None or type(replace) is not bool:
+            raise EngineTableError('expected an engine name and a boolean replace flag')
         with self._lock:
             if self._frozen:
-                raise EngineTableError(f'engine {name!r}: the table is closed; register at composition')
+                raise EngineTableError(f'engine {name[:64]!r}: the table is closed; register at composition')
             if name not in CATALOGUE and name not in FLEET_EXTENSIONS:
-                raise EngineTableError(f'engine {name!r} is not in the catalogue')
+                raise EngineTableError(f'engine {name[:64]!r} is not in the catalogue')
             if not callable(factory):
                 raise EngineTableError(f'engine {name!r}: the factory is not callable')
             if replace:
@@ -107,6 +115,8 @@ class EngineTable:
         return self._names
 
     def factory_for(self, name: str) -> Callable:
+        if type(name) is not str:
+            name = _name(name)
         factory = self._factories[name]
         if factory is _UNLOADED_SEED:
             with self._lock:
@@ -132,4 +142,4 @@ class EngineTable:
 
     def __contains__(self, name) -> bool:
         with self._lock:
-            return name in self._factories
+            return _name(name) in self._factories

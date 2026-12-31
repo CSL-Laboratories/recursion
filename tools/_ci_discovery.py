@@ -23,41 +23,31 @@ def glob_matches(rel_posix: str, pattern: str) -> bool:
     """Match a posix relative path against a Path.glob-style pattern across Python 3.12+."""
     parts = rel_posix.split("/")
     pat_parts = pattern.split("/")
-    seen: set[tuple[int, int]] = set()
-
-    def _match(pi: int, ri: int) -> bool:
-        state = (pi, ri)
-        if state in seen:
-            return False
-        seen.add(state)
-        while pi < len(pat_parts):
-            seg = pat_parts[pi]
-            if seg == "**":
-                while pi + 1 < len(pat_parts) and pat_parts[pi + 1] == "**":
-                    pi += 1
-                if pi + 1 == len(pat_parts):
-                    return True
-                for k in range(ri, len(parts) + 1):
-                    if _match(pi + 1, k):
-                        return True
-                return False
-            if ri >= len(parts) or not fnmatch.fnmatchcase(parts[ri], seg):
-                return False
+    pi = ri = 0
+    # Only the most recent ** needs to expand on a mismatch. Any longer
+    # match of an earlier ** can instead be consumed by this one.
+    resume = None
+    while ri < len(parts):
+        if pi < len(pat_parts) and pat_parts[pi] == "**":
+            pi += 1
+            resume, consumed = pi, ri
+        elif pi < len(pat_parts) and fnmatch.fnmatchcase(parts[ri], pat_parts[pi]):
             pi += 1
             ri += 1
-        return ri == len(parts)
-
-    return _match(0, 0)
+        elif resume is not None:
+            consumed += 1
+            pi, ri = resume, consumed
+        else:
+            return False
+    return all(seg == "**" for seg in pat_parts[pi:])
 
 
 def raise_walk_error(exc: OSError, fallback_path: Path, action: str) -> None:
     where = exc.filename or str(fallback_path)
     detail = f"test inventory cannot {action} {where}: {exc.strerror or exc}"
-    exc_type = (
-        type(exc)
-        if type(exc) in (PermissionError, FileNotFoundError, NotADirectoryError, OSError)
-        else OSError
-    )
+    exc_type = type(exc)
+    if exc_type not in (PermissionError, FileNotFoundError, NotADirectoryError):
+        exc_type = OSError
     raise exc_type(exc.errno, detail, where) from exc
 
 
@@ -73,6 +63,7 @@ def walk_test_entries(
     Any directory read or stat error raises immediately with the affected path so
     unreadable subtrees can never omit tests silently from CI inventory.
     """
+    skip_dir_names = frozenset([skip_dir_names] if isinstance(skip_dir_names, str) else skip_dir_names)
     scan = os.scandir if scandir is None else scandir
     found: list[tuple[str, bool]] = []
     stack: list[tuple[Path, tuple[str, ...]]] = [(base, ())]
@@ -88,6 +79,8 @@ def walk_test_entries(
             name = entry.name
             entry_path = cur_dir / name
             try:
+                if hasattr(entry, "is_junction") and entry.is_junction():
+                    continue
                 is_link = entry.is_symlink()
                 is_real_dir = entry.is_dir(follow_symlinks=False)
             except OSError as exc:
@@ -117,12 +110,16 @@ def glob_suite_tests_from(
     *,
     matcher: Callable[[str, str], bool] = glob_matches,
 ) -> list[str]:
-    globs = tuple(test_globs)
-    return sorted(
-        rel
-        for rel, is_file in entries
-        if is_file and any(matcher(rel, pattern) for pattern in globs)
-    )
+    globs = (test_globs,) if isinstance(test_globs, str) else tuple(test_globs)
+    if any(type(pattern) is not str or not pattern or "\0" in pattern for pattern in globs):
+        raise ValueError("invalid test glob")
+    matched = []
+    for rel, is_file in entries:
+        if type(is_file) is not bool or type(rel) is not str or not rel or "\0" in rel:
+            raise ValueError("invalid test inventory entry")
+        if is_file and any(matcher(rel, pattern) for pattern in globs):
+            matched.append(rel)
+    return sorted(matched)
 
 
 def classify_tests(
@@ -133,10 +130,14 @@ def classify_tests(
     required: set[str],
 ) -> tuple[list[str], list[str], list[str], list[str]]:
     """Return (run, unaccounted, stale_exclude, missing_required)."""
-    run = [path for path in globbed if path not in exclude]
-    unaccounted = sorted(set(discovered) - set(run) - exclude)
-    stale_exclude = sorted(exclude - set(discovered))
-    missing_required = sorted(required - set(run))
+    if any(isinstance(paths, (str, bytes, bytearray)) for paths in (discovered, globbed, exclude, required)):
+        raise ValueError("expected collections of test paths")
+    inventory, exclude, required = set(discovered), set(exclude), set(required)
+    run = [path for path in tuple(globbed) if path not in exclude]
+    selected = set(run)
+    unaccounted = sorted(inventory - selected - exclude)
+    stale_exclude = sorted(exclude - inventory)
+    missing_required = sorted(required - selected)
     return run, unaccounted, stale_exclude, missing_required
 
 

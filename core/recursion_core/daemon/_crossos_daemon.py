@@ -21,6 +21,7 @@ from recursion_core.control.registry import EMPTY
 from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
 from .control_adapter import DaemonControl
+from ._crossos_linux import is_pid
 from ._crossos_registry import CrossOSObservedRow, _read_field, _read_observed
 from ._ephem_sqlite_flusher import _retry_close
 from ._in_process_launcher import IN_PROCESS_CGROUP_PREFIX, in_process_run_id
@@ -40,10 +41,10 @@ def capture_unread_stdout(process) -> bytes | None:
     """Read at most 64 KiB already available on an owned direct child's pipe, then close owned pipes."""
     data: bytes | None = None
     pipe = getattr(process, "stdout", None)
-    if pipe is not None and not pipe.closed and pipe.readable():
-        try:
+    if pipe is not None and not getattr(pipe, "closed", True):
+        try:  # A reader thread can close the pipe at any step; the owned pipes below are closed regardless.
             fd = pipe.fileno()
-            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+            if pipe.readable() and stat.S_ISFIFO(os.fstat(fd).st_mode):
                 if is_native_win32():
                     import ctypes
                     import msvcrt
@@ -57,7 +58,13 @@ def capture_unread_stdout(process) -> bytes | None:
                         data = os.read(fd, min(_RESULT_BYTES, available.value))
                 else:
                     import select
-                    if select.select([fd], [], [], 0)[0]:
+                    if hasattr(select, "poll"):  # ``select`` refuses every descriptor from 1024 up.
+                        poller = select.poll()
+                        poller.register(fd, select.POLLIN)
+                        ready = any(mask & select.POLLIN for _fd, mask in poller.poll(0))
+                    else:
+                        ready = bool(select.select([fd], [], [], 0)[0])
+                    if ready:
                         data = os.read(fd, _RESULT_BYTES)
         except (OSError, ValueError):
             data = None
@@ -74,7 +81,9 @@ def _safe_tail(path: Path, *, tail: bool) -> bytes | None:
         before = path.lstat()
         if not stat.S_ISREG(before.st_mode) or getattr(before, "st_reparse_tag", 0):
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        # O_NONBLOCK: a FIFO put here after the check above would hold this open, and its caller's lock, forever.
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(os.open(path, flags), "rb") as stream:
             info = os.fstat(stream.fileno())
             if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
@@ -95,7 +104,7 @@ def _json_result(raw: bytes | None, *, lines: bool) -> dict[str, Any] | None:
             continue
         try:
             value = json.loads(chunk)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):  # A deeply nested line must not hide the good line before it.
             continue
         if isinstance(value, dict):
             return value
@@ -147,6 +156,7 @@ class CrossOSDaemonRegistry:
         self._pending_persist: set[str] = set()
         self._shutting_down = False
         self._shutdown_rows: dict[str, CrossOSObservedRow] = {}
+        self.settle_stop = None  # Set by the daemon: finishes a stop that outlived its confirm window.
 
     def get(self, run_id: str) -> CrossOSObservedRow:
         if self._registry is None:
@@ -157,6 +167,8 @@ class CrossOSDaemonRegistry:
                 return cached
         if self._reconciler is not None:
             self._reconciler.reconcile_run(run_id)
+        if self.settle_stop is not None:
+            self.settle_stop(run_id)
         return self._get_observed(run_id)
 
     def _get_observed(self, run_id: str) -> CrossOSObservedRow:
@@ -370,9 +382,10 @@ class CrossOSProcessManager:
 
     def _run_id(self, unit: str) -> str:
         if callable(getattr(type(self._registry), "meta_run_ids", None)):
-            for rid in self._registry.meta_run_ids():
-                if rid == unit:
-                    return rid
+            run_ids = list(self._registry.meta_run_ids())
+            if unit in run_ids:  # An exact run ID wins over another run whose cgroup has the same text.
+                return unit
+            for rid in run_ids:
                 if callable(getattr(type(self._registry), "get_meta_fields", None)):
                     group, observed = self._registry.get_meta_fields(rid, ("cgroup", "observed"))
                 else:
@@ -402,7 +415,7 @@ class CrossOSProcessManager:
         return str(group or (entry.cgroup if entry else "")), int(stored_pid or pid or 0)
 
     def pid_alive(self, pid: int) -> bool | None:
-        if type(pid) is not int or pid <= 0:
+        if not is_pid(pid):
             return False
         if os.name == "nt":
             from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
@@ -439,7 +452,8 @@ class CrossOSProcessManager:
             entry = self._kill_tree._runs.get(group)
         if entry is None:
             return None
-        self._kill_tree.poll_natural_exit(group)
+        # Natural-exit polling skips a run that was told to stop.
+        (self._kill_tree.poll_pending_stop if entry.stop_requested else self._kill_tree.poll_natural_exit)(group)
         return True if entry.confirmed_empty else False
 
 
@@ -452,11 +466,13 @@ class CrossOSDaemon:
         self.closed, self.lock = False, threading.RLock()
         self._boot = uuid.uuid4().hex
         self._kill_tree = self._reconciler = None
+        self._unsettled: dict[str, str] = {}
 
     def bind(self, registry, kill_tree, reconciler) -> None:
         self.registry = CrossOSDaemonRegistry(registry, reconciler)
         self.manager = CrossOSProcessManager(registry, kill_tree, reconciler, self.registry)
         self._kill_tree, self._reconciler = kill_tree, reconciler
+        self.registry.settle_stop = self._settle_stop
         kill_tree.set_daemon(self)
 
     def boot_id(self) -> str:
@@ -477,15 +493,36 @@ class CrossOSDaemon:
             kt = self._kill_tree
             if kt is None:
                 raise RuntimeError("daemon_unbound")
-            self.registry.request_stop(run_id)
             group = cgroup or self.registry.get(run_id).unit
-            kt.request_stop(group)
+            owner = in_process_run_id(group) or kt._cgroup_owners.get(group)
+            if owner is not None and owner != run_id:  # Never end another run's tree for this one.
+                raise LookupError(f"untracked_cgroup:{group}")
+            self.registry.request_stop(run_id)
+        # Without the lock: a stop callback may wait for a thread that needs this daemon.
+        kt.request_stop(group)
+        if in_process_run_id(group) is None:
+            self._unsettled[run_id] = group
         if kt.confirm(group, 1.0) == EMPTY:
-            with self.lock:
-                cur_row = self.registry.get(run_id)
-                if cur_row.state != "terminated":
-                    self.registry.state(run_id, "terminated", "stopped")
+            self._unsettled.pop(run_id, None)
+            self._record_stopped(run_id)
         return self.registry.get(run_id)
+
+    def _record_stopped(self, run_id, exit_code=None) -> None:
+        if self.registry.get(run_id).state != "terminated":
+            self.registry.state(run_id, "terminated", "stopped", exit_code=exit_code)
+
+    def _settle_stop(self, run_id) -> None:
+        """Record a stop whose tree ended after ``stop`` gave up waiting. Nothing else polls such a run."""
+        group = self._unsettled.get(run_id)
+        if group is None:
+            return
+        settled, exit_code = self._kill_tree.poll_pending_stop(group)
+        if settled and self._unsettled.pop(run_id, None) is not None:
+            try:
+                self._record_stopped(run_id, exit_code)
+            except BaseException:
+                self._unsettled[run_id] = group
+                raise
 
     def cgroup_clear(self, run_id, cgroup) -> bool | None:
         if in_process_run_id(cgroup) is not None:

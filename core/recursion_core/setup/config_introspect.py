@@ -110,7 +110,7 @@ def valid_timestamp(value: object) -> bool:
     return _TIMESTAMP.fullmatch(value) is not None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Key:
     """One setting: its dotted name, exact type, default, how its values order, and what it does."""
 
@@ -274,7 +274,7 @@ def _preset(name: object) -> str:
     return name
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Policy:
     """An organization's policy: when it was issued, the keys it locks, and the keys it floors."""
 
@@ -318,7 +318,7 @@ def _policy(policy: object) -> Policy:
     return load_policy(policy)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Cell:
     """One key as it stands: the value in force, the layer it came from, what locks or floors it, the values
     given below it (strongest first), what the active preset suggests, and the preset a held value came from."""
@@ -332,7 +332,7 @@ class Cell:
     held_from: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Effective:
     """Every key as it stands under one preset at one revision. Read-only."""
 
@@ -342,6 +342,8 @@ class Effective:
     cells: Mapping
 
     def value(self, key: str) -> object:
+        if type(key) is not str:
+            raise ConfigError("unknown configuration key")
         return self.cells[key].value
 
 
@@ -517,6 +519,12 @@ def _no_constant(_name: str) -> None:
     raise ConfigError("NaN and Infinity are not values")
 
 
+# A flat layer has no bare dots: keys are quoted and no setting takes a float.
+# Skip comments and quoted text before looking for dotted keys. Even a layer
+# below MAX_LAYER_CHARS can otherwise cause quadratic work in tomllib.
+_TOML_TOKEN = re.compile(r"""#[^\n]*+|"(?:[^"\\]|\\.)*+"|'[^']*+'|(\.)""", re.DOTALL)
+
+
 def load_layer_text(text: object, form: object) -> MappingProxyType:
     """One flat layer from JSON or TOML text. TOML keys are quoted dotted names; a table is never flattened."""
     if type(text) is not str or type(form) is not str or form not in ("json", "toml"):
@@ -525,6 +533,8 @@ def load_layer_text(text: object, form: object) -> MappingProxyType:
         raise ConfigError("a layer is at most 32768 characters")
     try:
         if form == "toml":
+            if any(match[1] for match in _TOML_TOKEN.finditer(text)):
+                raise ConfigError("not a readable flat layer")
             data = tomllib.loads(text)
         else:
             data = json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)

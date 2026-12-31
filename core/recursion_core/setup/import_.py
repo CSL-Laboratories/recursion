@@ -18,8 +18,8 @@ paths of named project folders. The model passes the shared value rule
 ``/`` ``-``, 64 characters at most), no other string value in that file, under any key,
 of 4 characters or more, equal to it or contained in it (a Codex profile's copy of the
 model is not counted), and no key shape (a credential prefix, a long part that starts
-with one, or a random run). A key-shaped folder path is not copied, nor is one that holds
-a value stored under a secret's name (``_secret_name``). Environment values,
+with one, or a random run). A folder path is withheld if key-shaped, equal to a secret
+value or containing a secret value of at least four characters. Environment values,
 header values, command arguments, hooks and MCP commands are not copied. A file mode
 without the owner-read bit is left unread, and so is a file the caller does not own or
 that has a group- or world-write bit (the shared gate).
@@ -107,7 +107,7 @@ def command(out, err=None, *, source, dry_run=False, home=None, environ=None) ->
         return 1
     except (KeyboardInterrupt, SystemExit):
         raise
-    except OSError as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         _emit(out, {"code": "filesystem_error", "detail": type(exc).__name__})
         return 1
     _emit(out, proposal)
@@ -191,10 +191,13 @@ def _read_bytes(path: str, home: str, denied_ids: set) -> bytes:
 
 
 def _parse(data: bytes, kind: str):
+    if type(data) is not bytes or len(data) > _MAX_BYTES:
+        return None
     try:
         text = data.decode("utf-8")
         if kind == "json":
-            parsed = json.loads(text, object_pairs_hook=_no_repeats)
+            parsed = json.loads(text, object_pairs_hook=_no_repeats, parse_constant=value_rule.finite_float,
+                                parse_float=value_rule.finite_float)
         elif kind == "toml":
             if not value_rule.toml_keys_bounded(text):
                 return None
@@ -255,6 +258,8 @@ def _collect_secrets(node, secret: bool, found: set) -> None:
             stack.extend((item, secret) for item in node)
         elif secret and type(node) is str and node:
             found.add(node)
+            if len(found) > _SECRET_CAP:
+                return  # One extra entry tells _pick to omit every folder.
 
 
 def _secret_name(key: str) -> bool:
@@ -277,7 +282,7 @@ def _tainted(text: str, secrets: set) -> bool:
     if text in secrets:
         return True
     for secret in secrets:
-        if len(secret) >= 12 and secret in text:
+        if len(secret) >= 4 and secret in text:
             return True
     return False
 
@@ -285,7 +290,7 @@ def _tainted(text: str, secrets: set) -> bool:
 def _folder_path(key: str) -> bool:
     if not key.startswith("/") or len(key) > _PATH_CAP:
         return False
-    return _UNPRINTABLE.search(key) is None
+    return _UNPRINTABLE.search(key) is None and nameable(key)
 
 
 def _is_sealed_claude_json(path: str) -> bool:

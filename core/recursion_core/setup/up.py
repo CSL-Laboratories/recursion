@@ -43,6 +43,19 @@ def _finite_positive_budget(bound_s: object) -> bool:
         return False
 
 
+def _socket_name(path: object) -> bool:
+    from recursion_core.setup.open_guard import nameable
+
+    return nameable(path) and bool(path)
+
+
+def _detail(exc: Exception) -> str:
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except Exception:
+        return type(exc).__name__
+
+
 def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socket_wait=None,
             environ=None) -> int:
     """Print one JSON object and return 0 only when the socket answered.
@@ -75,6 +88,13 @@ def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socke
     if failed:
         _emit(out, {"code": "doctor_failed", "detail": "doctor has a fail", "failed": failed})
         return EXIT_REFUSED
+    try:
+        path = socket_path(environ)
+        if not _socket_name(path):
+            raise ValueError("invalid control socket path")
+    except Exception as exc:
+        _emit(out, {"code": "unconfirmed", "detail": _detail(exc)})
+        return EXIT_REFUSED
     for args in _COMMANDS:
         try:
             result = runner(list(args))
@@ -82,19 +102,20 @@ def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socke
             raise
         except Exception as exc:  # whatever stopped the call, the command did not succeed
             _emit(out, {"code": "systemctl_failed", "command": list(args),
-                        "detail": f"{type(exc).__name__}: {exc}"})
+                        "detail": _detail(exc)})
             return EXIT_REFUSED
         if result is not None and (type(result) is not int or result != 0):  # False == 0 is no exit status
-            _emit(out, {"code": "systemctl_failed", "command": list(args),
-                        "detail": f"systemctl exited {result}"})
+            detail = "systemctl returned an invalid exit status"
+            if type(result) is int and result.bit_length() <= 32:
+                detail = f"systemctl exited {result}"
+            _emit(out, {"code": "systemctl_failed", "command": list(args), "detail": detail})
             return EXIT_REFUSED
     try:
-        path = socket_path(environ)
         answered = socket_wait(path, bound_s) is True
     except (KeyboardInterrupt, SystemExit):
         raise
-    except Exception as exc:  # naming the socket, or the wait itself, did not answer
-        _emit(out, {"code": "unconfirmed", "detail": f"{type(exc).__name__}: {exc}"})
+    except Exception as exc:
+        _emit(out, {"code": "unconfirmed", "detail": _detail(exc)})
         return EXIT_REFUSED
     if not answered:
         _emit(out, {"code": "unconfirmed", "socket": path,
@@ -120,7 +141,9 @@ def blocking_fails(report):
         if type(check) is not dict:
             return None
         name, state = check.get("id"), check.get("state")
-        if type(name) is not str or type(state) is not str or state not in _STATES:
+        if type(name) is not str or not name.strip() or "\0" in name:
+            return None
+        if type(state) is not str or state not in _STATES:
             return None
         if state == "fail" and name != _SOCKET_CHECK:
             failed.append(name)
@@ -130,18 +153,25 @@ def blocking_fails(report):
 def _systemctl_env() -> dict:
     """The environment with PATH holding only absolute entries: an empty or relative one names the current folder."""
     path = os.environ.get("PATH", os.defpath)
-    return {**os.environ, "PATH": os.pathsep.join(e for e in path.split(os.pathsep) if e and os.path.isabs(e))}
+    search = os.pathsep.join(e for e in path.split(os.pathsep) if e and os.path.isabs(e))
+    if not search:  # PATH="" would search the current directory.
+        raise FileNotFoundError("no absolute directory on PATH for systemctl")
+    return {**os.environ, "PATH": search}
 
 
 def run_systemctl(args) -> int:
     """Run ``systemctl`` with one of the two lists ``up`` uses. Any other list is refused."""
 
+    if isinstance(args, (str, bytes)):
+        raise ValueError("up runs only daemon-reload and enable --now")
     argv = tuple(args)
     if any(type(arg) is not str for arg in argv) or argv not in _COMMANDS:
         raise ValueError("up runs only daemon-reload and enable --now")
     done = subprocess.run(["systemctl", *argv], check=False, timeout=60, env=_systemctl_env(),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return int(done.returncode)
+    if type(done.returncode) is not int:
+        raise ValueError("systemctl returned an invalid exit status")
+    return done.returncode
 
 
 def socket_path(environ=None) -> str:
@@ -157,7 +187,7 @@ def wait_for_socket(path: str, bound_s: float) -> bool:
 
     import socket
 
-    if not _finite_positive_budget(bound_s):
+    if not _finite_positive_budget(bound_s) or not _socket_name(path) or not hasattr(socket, "AF_UNIX"):
         return False
     deadline = time.monotonic() + bound_s
     while True:
@@ -177,11 +207,19 @@ def _try_connect(socket_module, path: str, remaining: float) -> bool:
     try:
         sock.settimeout(min(0.2, remaining))
         sock.connect(path)
-        return True
     except OSError:
-        return False
-    finally:
-        sock.close()
+        connected = False
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            # An error releasing the socket must not mask a connection interruption.
+            pass
+        raise
+    else:
+        connected = True
+    sock.close()
+    return connected
 
 
 def _environ(environ):

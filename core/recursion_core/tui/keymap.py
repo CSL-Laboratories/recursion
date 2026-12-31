@@ -54,6 +54,7 @@ LEADER = "ctrl+x"
 CONTEXTS = ("global", "runs", "output", "command", "help")
 VIEWS = {"runs": ("runs", "global"), "output": ("output", "global"), "command": ("command",), "help": ("help",)}
 FILE_VERSION = 1
+MAX_FILE_BINDINGS = 2048  # in one binding file: each is checked against every one before it, and read on every key
 NONE = "none"
 PLUGIN_PREFIX = "plugin."
 # A plugin action is plugin.<plugin_id>.<command> in SPINE's names (schemas/control/v1/api.v1.json at #368's
@@ -256,6 +257,9 @@ class Keymap:
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        if isinstance(self.never_bind, str) or not isinstance(self.leader, str):
+            # "ctrl+q" would be read as c, t, r, l, + and q: the key it names would stay free to bind.
+            raise TypeError("leader is a key name and never_bind a set of key names")
         # However a consumer spelled them (review 3 of #404, DeepSeek F4; review 4, N2 for the leader).
         self.leader = key_name(self.leader) or self.leader
         self.never_bind = frozenset(key_name(k) or k for k in self.never_bind)
@@ -352,7 +356,8 @@ class Keymap:
         for key in seq:
             if key in RESERVED:
                 return f"{key} is kept: it ends the TUI from any mode"
-            if key in self.never_bind:  # "alt+ " is said as Alt+Space (review 4 of #404, DeepSeek N3)
+            # NEVER_BIND holds whatever set was given. "alt+ " is said as Alt+Space (review 4 of #404, DeepSeek N3).
+            if key in NEVER_BIND or key in self.never_bind:
                 return f"{show_sequence((key,)) if ' ' in key else key} is bound nowhere ([safety] never_bind)"
             if context == "global" and key in NEVER_BIND_GLOBAL:
                 return f"{key} is not bound globally"
@@ -524,8 +529,11 @@ def _file_refusal(doc: Mapping, current: str = LEADER) -> str | None:
         return f"leader {said} is kept: it ends the TUI from any mode"
     if leader in DEFAULT_KEYS:  # a context's own binding of it would shadow the leader's sequences there
         return f"leader {said} is a key the default bindings use; choose one they do not"
-    if not isinstance(doc.get("bindings", {}), Mapping):
+    bindings = doc.get("bindings", {})
+    if not isinstance(bindings, Mapping):
         return "bindings must be a table of contexts"
+    if sum(len(table) for table in bindings.values() if isinstance(table, Mapping)) > MAX_FILE_BINDINGS:
+        return f"it holds more than {MAX_FILE_BINDINGS} bindings"
     safety = doc.get("safety", {})
     if not isinstance(safety, Mapping):
         return "[safety] must be a table"

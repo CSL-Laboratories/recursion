@@ -73,9 +73,13 @@ KEYS_FILE = ("recursion", "tui-keys.toml")  # under $XDG_CONFIG_HOME, or ~/.conf
 
 
 def keys_path(environ: Mapping[str, str]) -> str | None:
-    """Where the user's binding file is looked for when ``--keys`` is not given (it may not exist)."""
+    """Where the user's binding file is looked for when ``--keys`` is not given (it may not exist). As for
+    ``settings.toml``, a relative folder is ignored: it would take the bindings from whatever folder this runs in."""
 
-    base = environ.get("XDG_CONFIG_HOME") or (os.path.join(environ["HOME"], ".config") if environ.get("HOME") else "")
+    base = environ.get("XDG_CONFIG_HOME") or ""
+    if not os.path.isabs(base):
+        home = environ.get("HOME") or ""
+        base = os.path.join(home, ".config") if os.path.isabs(home) else ""
     return os.path.join(base, *KEYS_FILE) if base else None
 
 
@@ -120,6 +124,13 @@ def load_keymap(path: str | None, *, explicit: bool) -> Keymap:
         return fallback(f"could not be parsed ({type(err).__name__})")
 
 
+def _encodable(text: str, stream: TextIO, errors: str) -> str:
+    """``text`` with what the encoding of ``stream`` lacks replaced as ``errors`` says: its write just refused it."""
+
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    return text.encode(encoding, errors).decode(encoding)
+
+
 class LogReader:
     """Reads the app's event log from where it last stopped: the linear renderer's lines."""
 
@@ -144,7 +155,10 @@ def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
 
     def flush() -> None:
         for line in reader.new_lines():
-            print(line, file=stdout, flush=True)
+            try:
+                print(line, file=stdout, flush=True)
+            except UnicodeEncodeError:  # nothing of it was written; an engine's text must not end the TUI
+                print(_encodable(line, stdout, "backslashreplace"), file=stdout, flush=True)
 
     def commands() -> Iterable[str]:
         with contextlib.suppress(KeyboardInterrupt):
@@ -283,6 +297,8 @@ class Tty:
             return None
         try:
             return os.read(self.fd, READ_BYTES)
+        except BlockingIOError:  # O_NONBLOCK, left on by another program, and the input gone since: none yet
+            return None
         except OSError as err:
             if err.errno != errno.EIO:  # only a hangup is the end of input; any other failure is raised
                 raise
@@ -495,7 +511,10 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         if not text or gone[0]:
             return
         try:
-            stdout.write(text)
+            try:
+                stdout.write(text)
+            except UnicodeEncodeError:  # a terminal that is not UTF-8: "?" keeps a row within its width
+                stdout.write(_encodable(text, stdout, "replace"))
             stdout.flush()
         except OSError as err:  # on a terminal, EIO is the hangup itself; every other failure is raised
             if err.errno != errno.EIO:

@@ -231,7 +231,7 @@ class Transcript:
         last line shown as it was shown: another line at its position, a line past it with no gap line over
         it, or an answer that ends before it; ``broken`` says which, and nothing else changes but the epoch. A
         gap line over that position is retention, which rule (7) allows: it is shown when it covers more than
-        that position, and the lines after it are shown. The page is copied before the lock is taken, so a
+        that position, and the lines after it are shown. The page is copied whole before the lock is taken, so a
         caller's slow object holds no other caller up (review 6, F2); a line whose own methods raise raises to
         the caller there, before anything is changed (review 7, F7). An ``asked`` that is not a position (a
         bool) shows nothing (review 7, F10)."""
@@ -240,10 +240,11 @@ class Transcript:
             return []
         cursor, lines = answer.get("cursor"), answer.get("lines")
         page = {"cursor": dict(cursor) if isinstance(cursor, Mapping) else cursor, "more": answer.get("more"),
-                "lines": [dict(line.items()) if isinstance(line, Mapping) else line for line in lines]
+                "lines": [copy.deepcopy(dict(line.items())) if isinstance(line, Mapping) else line for line in lines]
                 if isinstance(lines, list) else lines}
         with self._lock:
-            return self._apply(page, asked)
+            new = self._apply(page, asked)
+        return copy.deepcopy(new)  # the caller's own: a change to a line shown must not change ``last_line``
 
     def _apply(self, answer: dict, asked: int | None) -> list[dict] | None:
         cursor = answer.get("cursor")

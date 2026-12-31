@@ -50,6 +50,19 @@ def _take_resident(argv: list[str]) -> tuple[list[str], bool]:
     return rest, resident
 
 
+def _close_each(close, clients) -> None:
+    """``close`` every client, also when one of them raises (a second Ctrl-C while quitting); then raise the first."""
+    raised: BaseException | None = None
+    for client in clients:
+        try:
+            close(client)
+        except BaseException as exc:  # noqa: BLE001 - raised below, once every connection was closed
+            if raised is None:
+                raised = exc
+    if raised is not None:
+        raise raised
+
+
 class _ResidentTuiAPI:
     """Two independent resident connections so ``run.stop`` never queues behind an ordinary call,
     and ``close()`` aborts cleanly without waiting behind a stalled in-flight request."""
@@ -75,8 +88,7 @@ class _ResidentTuiAPI:
         return client.call(method, params)
 
     def close(self) -> None:
-        for client in (self._ordinary, self._stop):
-            self._close_one(client)
+        _close_each(self._close_one, (self._ordinary, self._stop))
 
 
 def main(argv: list[str] | None = None, **streams) -> int:
@@ -109,8 +121,7 @@ def main(argv: list[str] | None = None, **streams) -> int:
     try:
         return term.main(argv, _make_resident, **streams)
     finally:
-        for client in opened:
-            client.close()
+        _close_each(_ResidentTuiAPI.close, opened)
 
 
 if __name__ == "__main__":

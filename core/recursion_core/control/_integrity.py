@@ -42,7 +42,11 @@ def _float(text):
 
 
 def loads(text):
-    """One JSON text, strictly: a repeated key, a non-finite number or a lone surrogate raises ValueError."""
+    """One JSON text, strictly: a repeated key, a non-finite number or a lone surrogate raises ValueError.
+
+    ``text`` is exactly a ``str``: a subclass answers ``isascii`` and ``in`` for itself, and could hide a surrogate."""
+    if type(text) is not str:
+        raise TypeError("a JSON text must be a str")
     value = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant, parse_float=_float)
     if (not text.isascii() or "\\u" in text) and _SURROGATE.search(text):
         json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError here

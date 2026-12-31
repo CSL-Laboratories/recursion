@@ -18,10 +18,11 @@ Python standard library only; pure 7-bit ASCII, zero external network calls.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
-import json
-import math
 import os
+import stat
 import struct
 import threading
 import time
@@ -32,6 +33,7 @@ from recursion_core.workspace._types import (
     DEFAULT_MAX_SSD_BYTES_PER_DAY,
     MAX_ALLOWED_DWPD,
     canonical_json,
+    strict_json,
 )
 
 __all__ = [
@@ -49,6 +51,37 @@ _WAL_MAGIC_LE = 0x377F0682
 _WAL_MAGIC_BE = 0x377F0683
 _WAL_FORMAT_VERSION = 3007000
 _WAL_RESUME_MAX_BYTES = 16 * 1024 * 1024
+_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
+_MAX_COUNT = 2 ** 63 - 1
+_MAX_PAGE_NO = 0xFFFFFFFE
+_MAX_DAY_ORDINAL = 2932896  # 9999-12-31
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _open_nonblock(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
+def _open_regular(path: str | Path):
+    """Open a regular file for reading, else raise ``OSError``: a plain open of a FIFO waits for a writer."""
+    fh = open(path, "rb", opener=_open_nonblock)
+    try:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_COUNT
+
+
+def _is_page_key(key: object) -> bool:
+    """True for the one decimal spelling of an SQLite page number, so no two keys name one page."""
+    return (type(key) is str and 1 <= len(key) <= 10 and key.isascii() and key.isdigit()
+            and key[0] != "0" and int(key) <= _MAX_PAGE_NO)
 
 
 class WalState(NamedTuple):
@@ -127,13 +160,12 @@ def validate_dwpd_budget(
 ) -> int:
     """Validate recorder RAM/SSD parameters and enforce a strict ``< 0.01`` DWPD daily ceiling."""
     if not (type(max_ram_bytes) is int and max_ram_bytes >= 512
-            and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
+            and _is_count(ssd_capacity_bytes) and ssd_capacity_bytes > 0):
         raise ValueError("max_ram_bytes >= 512 and ssd_capacity_bytes > 0 required")
-    if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
-            or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
+    if type(max_dwpd) is not float or not 0.0 < max_dwpd < MAX_ALLOWED_DWPD:  # compared, never converted
         raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
     if max_ssd_bytes_per_day is None:
-        derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
+        derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * max_dwpd))
         if derived <= 0 or derived * 100 >= ssd_capacity_bytes:
             raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates < 0.01 DWPD cap")
         return derived
@@ -144,7 +176,9 @@ def validate_dwpd_budget(
 
 
 def utc_date_for_day(day_ordinal: int) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(int(day_ordinal) * 86400))
+    if type(day_ordinal) is not int or not 0 <= day_ordinal <= _MAX_DAY_ORDINAL:
+        raise ValueError("day_ordinal must be an int day count since 1970-01-01")
+    return time.strftime("%Y-%m-%d", time.gmtime(day_ordinal * 86400))
 
 
 def dwpd_sidecar_path(turnlog_path: str | Path) -> Path:
@@ -193,7 +227,8 @@ def wal_checksum(data: bytes | memoryview, s0: int, s1: int, *, big_endian: bool
 def _read_shm_backfill(turnlog_path: str | Path, wal_salt_bytes: bytes, max_frames: int) -> int:
     shm_path = f"{os.path.abspath(os.fspath(turnlog_path))}-shm"
     try:
-        shm = Path(shm_path).read_bytes()
+        with _open_regular(shm_path) as fh:
+            shm = fh.read(100)
     except OSError:
         return 0
     if len(shm) < 100 or shm[0:48] != shm[48:96]:
@@ -239,7 +274,8 @@ def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[in
     """
     wal_path = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
     try:
-        raw = Path(wal_path).read_bytes()
+        with _open_regular(wal_path) as fh:
+            raw = fh.read()
     except OSError:
         raw = b""
     if len(raw) < 32:
@@ -401,7 +437,7 @@ def combined_physical_writes(
 
 def _read_db_page_hash(db_path: str, pgno: int, page_size: int) -> str:
     try:
-        with open(db_path, "rb") as fh:
+        with _open_regular(db_path) as fh:
             fh.seek((pgno - 1) * page_size)
             chunk = fh.read(page_size)
     except OSError:
@@ -421,7 +457,7 @@ def _read_wal_frame_page_hash(wal_path: str, frame_idx: int, page_size: int) -> 
     if frame_idx < 1 or page_size <= 0:
         return ""
     try:
-        with open(wal_path, "rb") as fh:
+        with _open_regular(wal_path) as fh:
             fh.seek(32 + (frame_idx - 1) * (24 + page_size) + 24)
             chunk = fh.read(page_size)
     except OSError:
@@ -451,51 +487,62 @@ def save_dwpd_ledger(
     pending_page_hashes: dict[str, str] | None = None, pending_db_mtime_ns: int | None = None,
     pending_same_content_pgnos: list[int] | tuple[int, ...] | None = None,
 ) -> int:
-    """Atomically persist daily SSD spend, reservation metadata, and WAL/file/page baselines."""
+    """Atomically persist daily SSD spend, reservation metadata, and WAL/file/page baselines.
+
+    A ledger that ``load_dwpd_ledger`` would refuse is a ``ValueError`` here, before anything is written.
+    """
+    counts = [bytes_written, pending_bytes]
+    counts += [v for v in (last_observed_physical_bytes, pending_db_mtime_ns) if v is not None]
+    counts += [(last_observed_files or {}).get(k, 0) for k in ("db", "wal", "shm")]
+    if any(type(v) is not int for v in counts) or type(pending_kind) is not str:
+        raise ValueError("dwpd ledger amounts must be int and pending_kind a str")
     sidecar = dwpd_sidecar_path(turnlog_path)
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
     doc: dict = {
         "schema": DWPD_LEDGER_SCHEMA, "date_utc": utc_date_for_day(day_ordinal),
-        "day_ordinal": int(day_ordinal), "bytes_written": max(0, int(bytes_written)),
-        "pending_bytes": max(0, int(pending_bytes)), "pending_kind": str(pending_kind),
+        "day_ordinal": day_ordinal, "bytes_written": max(0, bytes_written),
+        "pending_bytes": max(0, pending_bytes), "pending_kind": pending_kind,
     }
     if last_observed_files is not None:
-        files_map = {k: max(0, int(last_observed_files.get(k, 0))) for k in ("db", "wal", "shm")}
+        files_map = {k: max(0, last_observed_files.get(k, 0)) for k in ("db", "wal", "shm")}
         doc["last_observed_files"] = files_map
-        obs_total = sum(files_map.values()) if last_observed_physical_bytes is None else max(0, int(last_observed_physical_bytes))
+        obs_total = sum(files_map.values()) if last_observed_physical_bytes is None else max(0, last_observed_physical_bytes)
     else:
-        obs_total = max(0, int(last_observed_physical_bytes or 0))
+        obs_total = max(0, last_observed_physical_bytes or 0)
     doc["last_observed_physical_bytes"] = obs_total
     if last_observed_wal is not None:
         doc["last_observed_wal"] = last_observed_wal.to_dict() if isinstance(last_observed_wal, WalState) else dict(last_observed_wal)
     if pending_page_hashes:
         doc["pending_page_hashes"] = {str(k): str(v) for k, v in sorted(pending_page_hashes.items())}
-        doc["pending_db_mtime_ns"] = db_file_mtime_ns(turnlog_path) if pending_db_mtime_ns is None else max(0, int(pending_db_mtime_ns))
+        doc["pending_db_mtime_ns"] = max(
+            0, db_file_mtime_ns(turnlog_path) if pending_db_mtime_ns is None else pending_db_mtime_ns)
         doc["pending_same_content_pgnos"] = (
             _compute_same_content_pgnos(turnlog_path, pending_page_hashes, last_observed_wal)
-            if pending_same_content_pgnos is None else sorted({int(p) for p in pending_same_content_pgnos})
+            if pending_same_content_pgnos is None else sorted(set(pending_same_content_pgnos))
         )
     elif pending_db_mtime_ns is not None:
-        doc["pending_db_mtime_ns"] = max(0, int(pending_db_mtime_ns))
+        doc["pending_db_mtime_ns"] = max(0, pending_db_mtime_ns)
+    _validate_ledger(doc)
     payload = canonical_json(doc).encode("ascii") + b"\n"
+    if len(payload) > _MAX_SIDECAR_BYTES:
+        raise ValueError("dwpd ledger too large")
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = sidecar.parent / f".{sidecar.name}.{os.urandom(6).hex()}.tmp"
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
              | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0))
     fd = os.open(str(tmp_name), flags, 0o600)
     try:
-        view = memoryview(payload)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
         try:
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_name), str(sidecar))
+    except BaseException:  # a refused replace too: every later save would leave one more file
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
-    os.close(fd)
-    os.replace(str(tmp_name), str(sidecar))
     return len(payload)
 
 
@@ -505,7 +552,7 @@ def _validate_wal_dict(wal_dict) -> None:
     for key in ("salt1", "salt2", "page_size", "committed_frames", "valid_frames",
                 "mx_page", "backfilled_frames", "unbackfilled_unique_bytes"):
         val = wal_dict.get(key, 0)
-        if type(val) is not int or val < 0:
+        if not _is_count(val):
             raise ValueError(f"dwpd ledger wal field invalid: {key}")
     raw_ck = wal_dict.get("last_valid_cksum")
     if raw_ck is not None and (
@@ -527,46 +574,74 @@ def _validate_wal_dict(wal_dict) -> None:
         raise ValueError("dwpd ledger tail_frame_hashes invalid")
 
 
-def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes, reconciling actual WAL/SHM/DB/mid-checkpoint progress without double-charging."""
-    sidecar = dwpd_sidecar_path(turnlog_path)
-    if not sidecar.is_file():
-        return 0
+def sidecar_present(sidecar: Path) -> bool:
+    """False when there is no ledger. Raise when there is one but it is no plain file of a bounded size.
+
+    Only a missing file means "nothing spent yet": a link, a FIFO or a folder there must not reset the day's spend.
+    """
     try:
-        data = json.loads(sidecar.read_bytes().decode("ascii"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        info = os.lstat(sidecar)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("dwpd ledger is not a regular file")
+    if info.st_size > _MAX_SIDECAR_BYTES:
+        raise ValueError("dwpd ledger too large")
+    return True
+
+
+def _read_ledger(sidecar: Path) -> dict | None:
+    """Return the checked ledger, None when there is none, or raise ``ValueError``."""
+    try:
+        if not sidecar_present(sidecar):
+            return None
+        with _open_regular(sidecar) as fh:
+            raw = fh.read(_MAX_SIDECAR_BYTES + 1)
+        data = strict_json(raw.decode("ascii"))
+    except (OSError, ValueError) as exc:
         raise ValueError(f"dwpd ledger unreadable: {type(exc).__name__}") from exc
+    _validate_ledger(data)
+    return data
+
+
+def _validate_ledger(data) -> None:
     if (not isinstance(data, dict) or data.get("schema") != DWPD_LEDGER_SCHEMA
-            or type(data.get("day_ordinal")) is not int
-            or type(data.get("bytes_written")) is not int or data["bytes_written"] < 0):
+            or not _is_count(data.get("day_ordinal")) or not _is_count(data.get("bytes_written"))):
         raise ValueError("dwpd ledger schema invalid")
-    pending = data.get("pending_bytes", 0)
-    pending_kind = str(data.get("pending_kind", ""))
-    last_phys = data.get("last_observed_physical_bytes", 0)
-    last_files = data.get("last_observed_files")
-    last_wal = data.get("last_observed_wal")
+    last_files, last_wal = data.get("last_observed_files"), data.get("last_observed_wal")
     pending_hashes, pending_mtime = data.get("pending_page_hashes"), data.get("pending_db_mtime_ns")
     pending_same = data.get("pending_same_content_pgnos")
-    if type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0:
+    if (not _is_count(data.get("pending_bytes", 0)) or not _is_count(data.get("last_observed_physical_bytes", 0))
+            or type(data.get("pending_kind", "")) is not str):
         raise ValueError("dwpd ledger recovery fields invalid")
-    if pending_mtime is not None and (type(pending_mtime) is not int or pending_mtime < 0):
+    if pending_mtime is not None and not _is_count(pending_mtime):
         raise ValueError("dwpd ledger pending_db_mtime_ns invalid")
     if pending_same is not None and (not isinstance(pending_same, list) or any(type(p) is not int or p < 1 for p in pending_same)):
         raise ValueError("dwpd ledger pending_same_content_pgnos invalid")
     if last_files is not None and (
         not isinstance(last_files, dict)
-        or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))
+        or any(not _is_count(last_files.get(k, 0)) for k in ("db", "wal", "shm"))
     ):
         raise ValueError("dwpd ledger file map invalid")
     if last_wal is not None:
         _validate_wal_dict(last_wal)
     if pending_hashes is not None and (
         not isinstance(pending_hashes, dict)
-        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in pending_hashes.items())
+        or any(not _is_page_key(k) or type(v) is not str for k, v in pending_hashes.items())
     ):
         raise ValueError("dwpd ledger pending_page_hashes invalid")
-    if data["day_ordinal"] != int(day_ordinal):
+
+
+def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
+    """Load daily SSD bytes, reconciling actual WAL/SHM/DB/mid-checkpoint progress without double-charging."""
+    data = _read_ledger(dwpd_sidecar_path(turnlog_path))
+    if data is None or data["day_ordinal"] != int(day_ordinal):
         return 0
+    pending, pending_kind = data.get("pending_bytes", 0), data.get("pending_kind", "")
+    last_phys, last_files = data.get("last_observed_physical_bytes", 0), data.get("last_observed_files")
+    last_wal, pending_same = data.get("last_observed_wal"), data.get("pending_same_content_pgnos")
+    pending_hashes, pending_mtime = data.get("pending_page_hashes"), data.get("pending_db_mtime_ns")
 
     cur_files = physical_turnlog_sizes(turnlog_path)
     cur_phys = sum(cur_files.values())
@@ -652,16 +727,12 @@ def load_dwpd_state(turnlog_path: str | Path, day_ordinal: int) -> tuple[int, Wa
     """Load daily SSD bytes AND reconciled ``WalState`` (preserving ``mid_ckpt_charged``)."""
     spent = load_dwpd_ledger(turnlog_path, day_ordinal)
     cur_wal = read_wal_state(turnlog_path)
-    sidecar = dwpd_sidecar_path(turnlog_path)
-    if sidecar.is_file():
-        try:
-            data = json.loads(sidecar.read_bytes().decode("ascii"))
-            lw = data.get("last_observed_wal")
-            if (isinstance(lw, dict) and data.get("day_ordinal") == int(day_ordinal)
-                    and cur_wal.page_size > 0 and cur_wal.page_size == int(lw.get("page_size", 0))
-                    and cur_wal.salt1 == int(lw.get("salt1", 0)) and cur_wal.salt2 == int(lw.get("salt2", 0))):
-                charged = tuple(sorted((int(p[0]), int(p[1])) for p in lw.get("mid_ckpt_charged", ())))
-                cur_wal = cur_wal._replace(mid_ckpt_charged=charged)
-        except (OSError, UnicodeDecodeError, ValueError):
-            pass
+    with contextlib.suppress(ValueError):
+        data = _read_ledger(dwpd_sidecar_path(turnlog_path)) or {}
+        lw = data.get("last_observed_wal")
+        if (lw is not None and data["day_ordinal"] == int(day_ordinal)
+                and cur_wal.page_size > 0 and cur_wal.page_size == lw.get("page_size", 0)
+                and cur_wal.salt1 == lw.get("salt1", 0) and cur_wal.salt2 == lw.get("salt2", 0)):
+            charged = tuple(sorted((p[0], p[1]) for p in lw.get("mid_ckpt_charged", ())))
+            cur_wal = cur_wal._replace(mid_ckpt_charged=charged)
     return spent, cur_wal

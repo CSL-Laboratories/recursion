@@ -31,6 +31,7 @@ ENABLE = ("--user", "enable", "--now", UNIT_NAME)
 _COMMANDS = (RELOAD, ENABLE)
 # ``daemon.socket`` is fail while nothing is listening. ``up`` is what makes it listen.
 _SOCKET_CHECK = "daemon.socket"
+_STATES = ("ok", "warn", "fail", "unknown")  # doctor._STATES; doctor is imported only when it is run
 
 
 def _finite_positive_budget(bound_s: object) -> bool:
@@ -79,17 +80,17 @@ def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socke
             result = runner(list(args))
         except (KeyboardInterrupt, SystemExit):
             raise
-        except (OSError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # whatever stopped the call, the command did not succeed
             _emit(out, {"code": "systemctl_failed", "command": list(args),
                         "detail": f"{type(exc).__name__}: {exc}"})
             return EXIT_REFUSED
-        if result not in (None, 0):
+        if result is not None and (type(result) is not int or result != 0):  # False == 0 is no exit status
             _emit(out, {"code": "systemctl_failed", "command": list(args),
                         "detail": f"systemctl exited {result}"})
             return EXIT_REFUSED
     try:
         path = socket_path(environ)
-        answered = bool(socket_wait(path, bound_s))
+        answered = socket_wait(path, bound_s) is True
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:  # naming the socket, or the wait itself, did not answer
@@ -104,7 +105,10 @@ def command(*, out=None, runner=None, report=None, bound_s=SOCKET_BOUND_S, socke
 
 
 def blocking_fails(report):
-    """Check ids in state ``fail``, other than ``daemon.socket``. None when ``report`` has no check list."""
+    """Check ids in state ``fail``, other than ``daemon.socket``. None when ``report`` has no list of whole checks.
+
+    A check with no name, or in a state the doctor does not give, is not read as one that did not fail.
+    """
 
     if type(report) is not dict:
         return None
@@ -115,8 +119,11 @@ def blocking_fails(report):
     for check in checks:
         if type(check) is not dict:
             return None
-        if check.get("state") == "fail" and check.get("id") != _SOCKET_CHECK:
-            failed.append(check.get("id"))
+        name, state = check.get("id"), check.get("state")
+        if type(name) is not str or type(state) is not str or state not in _STATES:
+            return None
+        if state == "fail" and name != _SOCKET_CHECK:
+            failed.append(name)
     return failed
 
 
@@ -130,7 +137,7 @@ def run_systemctl(args) -> int:
     """Run ``systemctl`` with one of the two lists ``up`` uses. Any other list is refused."""
 
     argv = tuple(args)
-    if argv not in _COMMANDS:
+    if any(type(arg) is not str for arg in argv) or argv not in _COMMANDS:
         raise ValueError("up runs only daemon-reload and enable --now")
     done = subprocess.run(["systemctl", *argv], check=False, timeout=60, env=_systemctl_env(),
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

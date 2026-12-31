@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from ..tui.sanitize import sanitize
 from .surface_ir import (ARCHETYPES, DOC_VERSION, SCOPE, ActionBinding, AdmissionError, SurfaceAuthority,
-                         admit_document, document_digest)
+                         admit_document, displayable, document_digest)
 
 __all__ = ["S0_APPROVAL", "PROSE", "THEME", "WidgetBridge"]
 
@@ -34,6 +34,8 @@ THEME = {"background": "#ffffff", "text": "#1a1a1a", "large_text": "#595959", "u
          "large_pt": 18, "large_bold": False}
 TARGET = {"width": 44, "height": 44}
 MAX_PROSE_CHARS = 512
+MAX_KIT_CHARS = 16384  # what a whole widget may take on the worker's wire
+MAX_ID_CHARS = 64
 MAX_COUNT_DIGITS = 18
 
 # Kit kind to S1 archetype, or to a route that emits no S1 document.
@@ -48,9 +50,20 @@ if not {route for route in _ROUTE.values() if route not in (S0_APPROVAL, PROSE)}
     raise RuntimeError("a kit kind maps outside the live S1 archetypes")
 
 
-def _text(value, limit=MAX_PROSE_CHARS) -> str:
+def _text(value: str, limit=MAX_PROSE_CHARS) -> str:
     """Terminal-bound text: sanitized, then cut."""
-    return sanitize(value if type(value) is str else str(value))[:limit]
+    return sanitize(value)[:limit]
+
+
+def _is_text(value) -> bool:
+    """Exact text of a bounded length. Nothing else is turned into text: that can raise or run for long."""
+    return type(value) is str and len(value) <= MAX_KIT_CHARS
+
+
+def _is_identity(value) -> bool:
+    """An id an approval can show whole. One that was cut or cleaned would name some other run or human."""
+    return (type(value) is str and 0 < len(value) <= MAX_ID_CHARS and value.strip() == value
+            and all(displayable(ch) for ch in value))
 
 
 def _count(value: int) -> str:
@@ -62,10 +75,16 @@ def _base(kit, archetype):
     return {"type": archetype, "id": kit["id"], "title": kit["title"], "live": kit.get("live", "off")}
 
 
+def _cells(value) -> list:
+    if type(value) is not list and type(value) is not tuple:
+        raise TypeError("cells are a list")  # text or an object would come apart into cells of its own
+    return list(value)
+
+
 def _table(kit, bindings):
     columns = [{"id": c["id"], "label": c["label"], "kind": c["kind"], "action_id": "sort_" + c["id"],
                 "target": dict(TARGET)} for c in kit["columns"]]
-    rows = [{"id": r["id"], "cells": list(r["cells"]), "provenance": r["provenance"]} for r in kit["rows"]]
+    rows = [{"id": r["id"], "cells": _cells(r["cells"]), "provenance": r["provenance"]} for r in kit["rows"]]
     return {**_base(kit, "ComparisonTable"), "columns": columns, "rows": rows,
             "sort_key": kit.get("sort_key", columns[0]["id"]), "direction": kit.get("direction", "asc")}
 
@@ -143,8 +162,10 @@ class WidgetBridge:
         """S0 is the host's: hand it a request, admit and emit nothing."""
         allowed = {"kind", "id", "title", "summary", "actions", "live", "added_lines",
                    "removed_lines", "reversibility", "controls"}
-        if set(kit) - allowed or any(type(kit[k]) is not str for k in
+        if set(kit) - allowed or any(not _is_text(kit[k]) for k in
                 ("id", "title", "summary", "live", "reversibility") if k in kit):
+            return _reply("INVALID", "WIDGET_SHAPE")
+        if not _is_identity(run_id) or not _is_identity(human):
             return _reply("INVALID", "WIDGET_SHAPE")
         actions = kit.get("actions", [])
         if type(actions) is not list or any(type(a) is not dict or
@@ -164,7 +185,7 @@ class WidgetBridge:
         except (KeyError, TypeError, ValueError, AdmissionError):
             return _reply("INVALID", "WIDGET_SHAPE")
         actions = [a["action_id"] for a in actions]
-        request = {"run_id": _text(run_id, 64), "human": _text(human, 64),
+        request = {"run_id": run_id, "human": human,
                    "title": _text(kit.get("title", ""), 128), "summary": _text(kit.get("summary", "")),
                    "action_ids": [_text(a, 40) for a in actions if type(a) is str]}
         return _reply("S0_APPROVAL_REQUESTED", "HOST_OWNED", owner="host", request=request)
@@ -174,6 +195,8 @@ class WidgetBridge:
         done, total = kit.get("done"), kit.get("total")
         if type(done) is not int or type(total) is not int or not 0 <= done <= total:
             return _reply("INVALID", "WIDGET_SHAPE")
-        unit = kit.get("unit", "steps")
-        prose = f"{_text(kit.get('title', 'Progress'), 128)}: {_count(done)} of {_count(total)} {_text(unit, 32)}"
+        title, unit = kit.get("title", "Progress"), kit.get("unit", "steps")
+        if not _is_text(title) or not _is_text(unit):
+            return _reply("INVALID", "WIDGET_SHAPE")
+        prose = f"{_text(title, 128)}: {_count(done)} of {_count(total)} {_text(unit, 32)}"
         return _reply("DEGRADED_TO_PROSE", "PROGRESS_KIND", prose=prose)

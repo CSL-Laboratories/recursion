@@ -62,6 +62,9 @@ def lazy_dataclass(*, frozen=False, slots=False):
         for key in cls.__annotations__:
             value = vars(cls).get(key, _MISSING)
             opts = (value if isinstance(value, _Field) else lazy_field(default=value)).options
+            if "default" in opts and type(opts["default"]).__hash__ is None:  # one object, shared by every record
+                raise ValueError(f"mutable default {type(opts['default'])} for field {key} is not allowed: "
+                                 "use default_factory")
             fields[key] = opts
             if isinstance(value, _Field):
                 if "default" in opts:
@@ -69,7 +72,8 @@ def lazy_dataclass(*, frozen=False, slots=False):
                 else:
                     delattr(cls, key)
         if slots:
-            ns = dict(vars(cls), __slots__=tuple(fields), __annotations__=cls.__annotations__)
+            ns = dict(vars(cls), __slots__=tuple(fields), __annotations__=cls.__annotations__,
+                      __qualname__=cls.__qualname__)  # pickle finds a nested class by its qualified name
             for key in (*fields, "__dict__", "__weakref__"):
                 ns.pop(key, None)
             cls = type(cls)(cls.__name__, cls.__bases__, ns)
@@ -125,8 +129,14 @@ def lazy_dataclass(*, frozen=False, slots=False):
             for k, value in zip(fields, state):
                 object.__setattr__(self, k, value)
 
-        cls.__init__, cls.__repr__, cls.__eq__ = init, show, equal
-        cls.__hash__ = (lambda self: hash(tuple(getattr(self, k) for k in hashed))) if frozen else None
+        # A method the class writes itself is kept, as dataclasses keeps it: a repr may hide a secret field.
+        # A None hash beside an __eq__ is Python's own mark, not the class's.
+        own = dict(vars(cls))
+        for name, made in (("__init__", init), ("__repr__", show), ("__eq__", equal)):
+            if name not in own:
+                setattr(cls, name, made)
+        if "__hash__" not in own or (own["__hash__"] is None and "__eq__" in own):
+            cls.__hash__ = (lambda self: hash(tuple(getattr(self, k) for k in hashed))) if frozen else None
         if frozen:
             cls.__setattr__ = cls.__delattr__ = deny
             if slots:

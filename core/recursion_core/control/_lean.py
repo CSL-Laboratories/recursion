@@ -20,9 +20,8 @@ without the Unix transport (Windows) that is ``detail: "platform_unsupported"``,
 Import discipline (``IMPORT-BUDGET.json``): this module imports ``sys``, ``os``, ``socket``, ``struct`` and
 ``recursion_core.control_transport.framing``, and nothing else. JSON and the deadline clock are the very
 modules ``framing`` reads frames with, taken from it, so a reply is decoded, and its deadline checked, the way
-the transport does. The socket location, the address checks, the peer check and the transport refusals are
-those of ``client.py``, ``hostos`` and ``control_transport/unix.py``, restated here so the lean path imports
-none of them; ``tests/test_lean_parity.py`` holds each to its original.
+the transport does. The socket location follows ``local-serve``. The address checks, peer check and transport
+refusals follow ``client.py``, ``hostos`` and ``control_transport/unix.py`` without importing them.
 
 ``argv`` is read and dropped: nothing of it is kept at module level. The wire frame carries the method and
 the run id given on the command line and nothing else; the environment is read only for the runtime folder.
@@ -199,16 +198,25 @@ def call(method, params, *, host, timeout_s=DEFAULT_TIMEOUT_S):
     return {"code": UNAVAILABLE, "delivered": True, "detail": detail}
 
 
-# -- where the socket is (client.socket_path, hostos runtime_dir with create=False) -------------------------
+# -- where the socket is (local-serve, with read-only directory checks) -----------------------------------
 def socket_path(host):
     if not host.posix:
         raise _Unavailable(False, "platform_unsupported")
+    if host.platform == "darwin" and not _xdg_runtime_dir(host):
+        # Application Support contains the final runtime directory, not an XDG parent.
+        home = (host.environ.get("HOME") or "").strip() or os.path.expanduser("~")
+        directory = joined(home, "Library/Application Support/Recursion/runtime")
+        return joined(_check_private_runtime(host, directory), SOCKET_NAME)
     runtime = runtime_dir(host)
     return joined(joined(runtime, SOCKET_DIR), SOCKET_NAME)
 
 
+def _xdg_runtime_dir(host):
+    return (host.environ.get("XDG_RUNTIME_DIR") or "").strip()
+
+
 def runtime_dir(host):
-    chosen = host.environ.get("XDG_RUNTIME_DIR")
+    chosen = _xdg_runtime_dir(host)
     if host.platform == "darwin":
         if not chosen:
             chosen = f"/tmp/recursion-{host.getuid()}"

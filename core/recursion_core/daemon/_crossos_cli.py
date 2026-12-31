@@ -128,12 +128,8 @@ def default_local_dirs(environ: Mapping[str, str] | None = None) -> tuple[str, s
     xdg_state = (env.get("XDG_STATE_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
     xdg_rt = (env.get("XDG_RUNTIME_DIR") or "").strip()
     sdir = state_env or os.path.join(xdg_state, "recursion")
-    if runtime_env or xdg_rt:
-        return sdir, runtime_env or os.path.join(xdg_rt, "recursion")
-    import tempfile
-
-    uid = os.geteuid() if hasattr(os, "geteuid") else 0
-    return sdir, os.path.join(tempfile.gettempdir(), f"recursion-runtime-{uid}")
+    # Match the control client's LinuxHooks fallback even outside a login shell.
+    return sdir, runtime_env or posixpath.join(xdg_rt or f"/run/user/{os.getuid()}", "recursion")
 
 
 def format_doctor_text(report: Mapping[str, Any], *, prefix: str = "") -> str:

@@ -1,9 +1,8 @@
 """Shared JSONL/stdio CLI drivers and adapters for the multi-CLI engine fleet.
 
-Every adapter speaks the ``recursion.route/v0`` contract through an injected ``launcher``
-callable; nothing here spawns processes directly, reads credential files, or mutates
-``os.environ``. Model output text is treated strictly as untrusted payload and is never
-scanned for rate-limit, quota, or authentication keywords.
+Every adapter speaks the ``recursion.route/v0`` contract through an injected ``launcher`` callable; nothing here
+spawns processes directly, reads credential files, or mutates ``os.environ``. Model output text is treated strictly as
+untrusted payload and is never scanned for rate-limit, quota, or authentication keywords.
 """
 
 from __future__ import annotations
@@ -12,9 +11,11 @@ import json
 import math
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
+from heapq import heappop, heappush, heapreplace
+from itertools import chain, repeat
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
@@ -65,16 +66,12 @@ def validate_model(model: object) -> str:
 
 def _count_measure(value: object) -> dict:
     number = u.whole(value)
-    if number is None:
-        return u.unknown()
-    return u.measure(number, "known" if number > 0 else "lower_bound", "observed")
+    return u.unknown() if number is None else u.measure(number, "known" if number > 0 else "lower_bound", "observed")
 
 
 def _cost_measure(value: object) -> dict:
     number = value if type(value) is float and math.isfinite(value) and value >= 0 else u.whole(value)
-    if number is None:
-        return u.unknown()
-    return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
+    return u.unknown() if number is None else u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
 
 
 def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: str | None,
@@ -94,18 +91,15 @@ def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: s
     }
     if len(known) == 2 and sum(known) <= u.MAX_EXACT:
         counts["output_tokens"] = _count_measure(sum(known))
-    cost = raw.get("cost_usd")
-    if cost is None:
+    if (cost := raw.get("cost_usd")) is None:
         cost = raw["cost"].get("total") if isinstance(raw.get("cost"), Mapping) else raw.get("cost")
     payload = u.payload(connection_id, model, span, counts, _cost_measure(cost))
-    if all(payload[name] == u.unknown() for name in (*u.COUNTS, "cost_usd")):
-        return None
-    return u.event(f"{engine}.usage", {span: payload})
+    empty = all(payload[name] == u.unknown() for name in (*u.COUNTS, "cost_usd"))
+    return None if empty else u.event(f"{engine}.usage", {span: payload})
 
 
 def _read_raw_line(process, deadline_at: float, clock: Callable[[], float]) -> str | None:
-    remaining = deadline_at - clock()
-    if remaining <= 0:
+    if (remaining := deadline_at - clock()) <= 0:
         raise Deadline()
     try:
         return process.read_line(remaining)
@@ -119,8 +113,7 @@ def _check_deadline(deadline_at: float, clock: Callable[[], float]) -> None:
 
 
 def _read_json_object(process, deadline_at: float, clock: Callable[[], float]) -> dict | None:
-    line = _read_raw_line(process, deadline_at, clock)
-    if line is None:
+    if (line := _read_raw_line(process, deadline_at, clock)) is None:
         return None
     try:
         obj = json.loads(line)
@@ -156,12 +149,8 @@ def _finite_number(value: object) -> bool:
     return (t is int or t is float) and -sys.float_info.max <= value <= sys.float_info.max
 
 
-def _reset_from(src: Mapping, msg: Mapping, clock: Callable[[], float],
-                wall: Callable[[], float]) -> float | None:
-    """The first usable vendor reset on the breaker clock: an epoch, else a retry-after wait.
-
-    A null, malformed or already past hint is skipped, so it never hides a usable one.
-    """
+def _reset_from(src: Mapping, msg: Mapping, clock: Callable[[], float], wall: Callable[[], float]) -> float | None:
+    """The first usable vendor reset on the breaker clock: an epoch, else a wait. An unusable hint is skipped."""
     holders = _holders(src, msg)
     for holder in holders:
         for key in ("resets_at", "resetsAt"):
@@ -180,19 +169,15 @@ def _reset_from(src: Mapping, msg: Mapping, clock: Callable[[], float],
 
 
 class _BareLimit(dict):
-    """A limit signal that states neither its bucket nor a reset, so it can only repeat another signal.
-
-    On its own it is an ordinary connection limit, the default bucket.
-    """
+    """A limit without its bucket or a reset: it can only repeat another one. Alone, it is one of the connection."""
 
 
 def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
     """Combine the limit signals of one turn; a reset counts only for the bucket it was given for.
 
-    A bare signal adds nothing to another one. One bucket stays refused until its last known window
-    resets. The signal reported is the connection-wide one, else the newest model's; every other bucket
-    is kept under ``other_limits``, which ``limits.record_outcome`` books beside it. That list is flat: no
-    signal in it has a list of its own.
+    A bare signal adds nothing to another one. One bucket stays refused until its last known window resets. The signal
+    reported is the connection-wide one, else the newest model's; every other bucket is kept under ``other_limits``,
+    which ``limits.record_outcome`` books beside it. That list is flat: no signal in it has a list of its own.
     """
     if new is None or old is None:
         return old if new is None else new
@@ -201,10 +186,9 @@ def _merge_limit(new: dict | None, old: dict | None) -> dict | None:
     buckets: dict[str | None, dict] = {}  # by model, newest last; None is the connection
     for stated in (*old.get("other_limits", ()), old, *new.get("other_limits", ()), new):
         signal = {name: value for name, value in stated.items() if name != "other_limits"}
-        known = buckets.pop(signal["model"], None)
-        if known is not None and known["reset_at"] is not None:
-            if signal["reset_at"] is None or signal["reset_at"] < known["reset_at"]:
-                signal = known
+        known, reset_at = buckets.pop(signal["model"], signal), signal["reset_at"]
+        if known["reset_at"] is not None and (reset_at is None or reset_at < known["reset_at"]):
+            signal = known
         buckets[signal["model"]] = signal
     lead = buckets.pop(None) if None in buckets else buckets.popitem()[1]
     others = list(buckets.values())[-(_MAX_TURN_LIMITS - 1):]
@@ -254,10 +238,9 @@ def _surer_error(new: Mapping, old: Mapping | None) -> Mapping:
 
 
 def _classify_error_frame(rid: str, msg: Mapping, limit: dict | None, events: list[dict], model: str) -> dict:
-    """The result of a turn that ended in the error ``msg``.
+    """The result of a turn that ended in the error ``msg``. ``limit`` already holds any limit that this states.
 
-    ``limit`` already holds any limit that ``msg`` states. A retry hint counts from when its frame was read,
-    so reading it again here would move the reset.
+    A retry hint counts from when its frame was read, so reading it again here would move the reset.
     """
     err_tag, _status, message, _src = _error_fields(msg)
     if limit is not None:
@@ -363,13 +346,15 @@ class _ErrorLog:
         self.unbound: Counter[tuple] = Counter()  # those stated while no message was open, until a message repeats it
         self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
         self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
-        self._named: dict[tuple, list[str]] = {}  # the messages of ``_ids`` once more, to look them up by position
         self._listed: set[tuple] = set()  # the errors that only the last frame stated so far, by key and message
         # Who repeats which message in the last frame. One that was streamed without an id is (key, number) here.
         self._taker: dict[object, tuple] = {}  # by message, the keys of its taker; none if its id is listed
         # By key, at least how many takers must move on before it gets a message; inf if none can. It only rises.
         self._rank: defaultdict[tuple | None, float] = defaultdict(int, {None: -1})
-        self._at: defaultdict[tuple | None, int] = defaultdict(int)  # by key, the first place that can give its rank
+        self._new: dict[tuple, Iterator] = {}  # by key, its messages that were not looked at yet
+        self._held: dict[tuple, list] = {}  # by key and taker, the others; and how many of ``_lost`` are gone from them
+        self._lost: defaultdict[tuple | None, list] = defaultdict(list)  # by taker, the messages that it gave away
+        self._wait: defaultdict[tuple, list[tuple]] = defaultdict(list)  # by key, a heap of these by rank
         self._steps = 0  # of the work on the last frame
         self._errors: dict[tuple, Mapping] = {}  # an error of each taker
 
@@ -417,7 +402,6 @@ class _ErrorLog:
             repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
             change = -1 if repeated else 0
             ids[message_id] = None
-            self._named.setdefault(key, []).append(message_id)
         else:
             repeated = key in scope
             change = 0 if repeated else 1
@@ -434,6 +418,7 @@ class _ErrorLog:
         """
         ousted = self._taker.get(message_id)
         if message_id:
+            self._lost[ousted].append(message_id)
             self._taker[message_id] = ()
         if ousted and not self._repeat(ousted, check):
             yield self._errors[ousted]
@@ -455,62 +440,98 @@ class _ErrorLog:
         if self._steps % _CHECK_EVERY == 0:
             check()
 
-    def _look(self, key: tuple, start: int, check: Callable[[], None]) -> Iterator[tuple[float, int, object]]:
-        """The messages that stated ``key``: the rank that each would give it, which only rises; its place; and it."""
-        ids, plain = self._named.get(key, ()), key[1] if key[0] == "unnamed" else key
-        for at in range(start, len(ids) + self._unnamed[plain]):
-            self.step(check)
-            one = ids[at] if at < len(ids) else (plain, at - len(ids))
-            yield 1 + min(map(self._rank.__getitem__, self._taker.get(one, _FREE)), default=math.inf), at, one
+    def _file(self, key: tuple, one: object) -> None:
+        """Put a message that stated ``key`` to the others that have its taker, unless no way leads on from there."""
+        taker = self._taker.get(one, _FREE)
+        need = 1 + min(map(self._rank.__getitem__, taker), default=math.inf)
+        if need < math.inf:
+            if (key, taker) not in self._held:
+                self._held[key, taker] = group = [len(self._lost[taker]), OrderedDict()]
+                heappush(self._wait[key], (need, self._steps, taker, group))  # one for each step, so no two are equal
+            self._held[key, taker][1][one] = None
 
-    def _settle(self, taker: tuple, limit: float, check: Callable[[], None]) -> bool:
-        """Find the exact rank of each key that ``taker`` can lead to, unless that takes more than ``limit`` steps."""
-        queue, back, limit = [key for key in taker if self._rank[key] < math.inf], {}, limit + self._steps
-        ranks, ready = {None: -1, **dict.fromkeys(queue, math.inf)}, [None]
-        for key in queue:  # it grows on the way
-            for _rank, _at, one in self._look(key, 0, check):
-                if self._steps > limit:
-                    return False
-                for other in self._taker.get(one, _FREE):
-                    back.setdefault(other, []).append(key)
-                    if other not in ranks and self._rank[other] < math.inf:
-                        ranks[other] = math.inf
-                        queue.append(other)
-        for key in ready:  # it grows too, the nearest to a free message first
-            for other in back.get(key, ()):
+    def _refile(self, key: tuple, taker: tuple, check: Callable[[], None]) -> None:
+        """File the messages again that ``taker`` gave away since the last look, for each ``key`` when it needs them."""
+        group, lost = self._held[key, taker], self._lost[taker]
+        (seen, ones), group[0] = group, len(lost)
+        for one in lost[seen:] if len(lost) - seen < len(ones) else [*ones]:
+            self.step(check)
+            if one in ones and self._taker.get(one, _FREE) != taker:
+                del ones[one]
+                self._file(key, one)
+
+    def _nearest(self, key: tuple, check: Callable[[], None]) -> object:
+        """A message that gives ``key`` its rank. If there is none, returns None, and the rank rises to the next one.
+
+        The messages of a taker wait together, and are not looked at before ``key`` has the rank that they give it.
+        """
+        if key not in self._new:
+            plain = key[1] if key[0] == "unnamed" else key
+            self._new[key] = chain(self._ids.get(key, ()), zip(repeat(plain), range(self._unnamed[plain])))
+        for one in self._new[key]:  # it goes on where it stopped
+            self.step(check)
+            self._file(key, one)
+            if one not in self._taker:
+                return one
+        rank, wait = self._rank, self._wait[key]
+        while wait and wait[0][0] <= rank[key]:
+            _need, _order, taker, group = wait[0]
+            if group[0] < len(self._lost[taker]):
+                self._refile(key, taker, check)
+            self.step(check)
+            need = 1 + min(map(rank.__getitem__, taker)) + (taker == (key,))  # its own are of no use until it lost them
+            if group[1] and rank[key] < need < math.inf:
+                heapreplace(wait, (need, self._steps, taker, group))
+            elif group[1] and need < math.inf:
+                return next(iter(group[1]))
+            else:
+                del self._held[key, heappop(wait)[2]]
+        rank[key] = wait[0][0] if wait else math.inf
+        return None
+
+    def _survey(self, taker: tuple, limit: int, check: Callable[[], None]) -> tuple | None:
+        """Look for the way of ``_repeat`` through all keys, the nearest first, but for no more than ``limit`` steps."""
+        ways, limit = {key: (0, taker, None) for key in taker}, limit + self._steps
+        for key in (queue := [*ways]):  # it grows on the way
+            (far, each, way), wait = ways[key], self._wait[key]
+            if self._rank[key] == 0 and (one := self._nearest(key, check)) is not None:
+                self._rank.update({key: max(self._rank[key], far - ways[key][0]) for key in ways})
+                return one, each, way
+            if self._steps + len(wait) > limit:
+                return None
+            for *_, held, _group in [*wait]:
+                self._refile(key, held, check)
+            for *_, held, group in wait:
                 self.step(check)
-                if ranks[other] == math.inf:
-                    ranks[other] = ranks[key] + 1
-                    ready.append(other)
-        self._rank.update(ranks)
-        self._at.update(dict.fromkeys(ranks, 0))
-        return True
+                for other in held:
+                    if other not in ways and self._rank[other] < math.inf and group[1]:
+                        ways[other] = far + 1, held, (next(iter(group[1])), each, way)
+                        queue.append(other)
+        self._rank.update(dict.fromkeys(ways, math.inf))
+        return None
 
     def _repeat(self, taker: tuple, check: Callable[[], None]) -> bool:
         """Give ``taker`` a message that stated one of its keys, if need be one whose taker can take another.
 
-        Each step goes to a lower rank, so the way is a shortest one. A key without such a step rises. If that takes
-        long, all ranks are settled at once, unless that takes even longer.
+        Each step goes to a lower rank, so the way is a shortest one. Keys that lead only to each other would raise
+        their ranks in turn without end: when one rises again, a survey may take as long as the search did so far.
         """
-        way, each, begun, limit = [], taker, self._steps, _CHECK_EVERY
+        way, each, rose, begun, limit = None, taker, set(), self._steps, 0
         while each != _FREE:
             key = min(each, key=self._rank.__getitem__)
             if self._rank[key] == math.inf:
                 return False
-            for rank, self._at[key], one in self._look(key, self._at[key], check):
-                if rank == self._rank[key]:
-                    way.append((one, each))
-                    each = self._taker.get(one, _FREE)
-                    break
-            else:
-                self._rank[key], self._at[key], _one = min(self._look(key, 0, check), default=(math.inf, 0, None))
-                each = way.pop()[1] if way else taker
-                if self._steps - begun > limit:
-                    limit *= 2
-                    if self._settle(taker, limit, check):
-                        way, each, limit = [], taker, math.inf
-        for one, each in way:
-            self.step(check)
+            if (one := self._nearest(key, check)) is not None:
+                way, each = (one, each, way), self._taker.get(one, _FREE)
+                continue
+            _one, each, way = way or (None, taker, None)
+            if key in rose and (spent := self._steps - begun) > limit:
+                limit, found = 2 * spent, self._survey(taker, spent, check)
+                way, each = (found, _FREE) if found else (way, each)
+            rose.add(key)
+        while way:
+            one, each, way = way
+            self._lost[self._taker.get(one, _FREE)].append(one)
             self._taker[one] = each
         return True
 
@@ -520,8 +541,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     """Drive one JSONL request/response turn for a CLI engine over stdin/stdout."""
     rid, route = request["request_id"], request["route"]
     model, conn_id = route["model"], c.connection_key(route)
-    envelope = {"type": "user", "request_id": rid, "model": model, "prompt": request["prompt"]}
-    process.send(json.dumps(envelope))
+    process.send(json.dumps({"type": "user", "request_id": rid, "model": model, "prompt": request["prompt"]}))
     usage_seen = msg_delta_seen = turn_msg_seen = False
     errors = _ErrorLog(deadline_at)
     text_parts: list[str] = []
@@ -530,7 +550,6 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     limit: dict | None = None
     last_error: Mapping | None = None
     open_id: str | None = None  # the id of the open message, "" if it has none so far; None when none is open
-
     check = partial(_check_deadline, deadline_at, clock)
 
     def note_unread() -> None:
@@ -558,8 +577,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
         if _is_assistant(message):
             if collect_text:
                 text_parts.extend(_extract_content_text(message.get("content")))
-            ev = note_usage(message.get("usage"), "turn") if record_usage else None
-            if ev is not None:
+            if record_usage and (ev := note_usage(message.get("usage"), "turn")) is not None:
                 recorded.append(_report(ev["data"], message))
 
     def note_error(err: Mapping | None) -> None:
@@ -569,8 +587,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             limit = _merge_limit(_typed_limit_from_msg(engine, err, f"{engine}.error", clock, wall_clock), limit)
 
     def note_streamed(message: object, scope: Counter[tuple]) -> None:
-        failed = _pi_error(message)
-        if failed is not None and not errors.repeats(failed, _message_id(message), scope):
+        if (failed := _pi_error(message)) is not None and not errors.repeats(failed, _message_id(message), scope):
             note_error(failed)
 
     def note_frame(frame: Mapping, message: object = None) -> None:
@@ -600,9 +617,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 note_unread()
                 return c.result(rid, c.ENGINE_EXITED, events=events, detail="stdout ended before result")
             kind = msg.get("type")
-            if kind in ("text", "delta"):
-                if isinstance(msg.get("text"), str):
-                    text_parts.append(msg["text"])
+            if kind in ("text", "delta") and isinstance(msg.get("text"), str):
+                text_parts.append(msg["text"])
             elif kind == "message" and msg.get("role") == "assistant":
                 chunks = _extract_content_text(msg.get("content"))
                 joined = "".join(chunks)
@@ -613,18 +629,15 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "item.completed":
                 item = msg.get("item")
                 if isinstance(item, Mapping) and item.get("type") in ("agent_message", "agentMessage", "message"):
-                    if isinstance(item.get("text"), str):
-                        text_parts.append(item["text"])
-                    else:
-                        text_parts.extend(_extract_content_text(item.get("content")))
+                    whole = isinstance(item.get("text"), str)
+                    text_parts.extend([item["text"]] if whole else _extract_content_text(item.get("content")))
             elif kind == "message_start":
                 bounds.append((len(text_parts), False))
                 msg_delta_seen = False
                 errors.message.clear()
                 open_id = _opened_id(msg.get("message"))
             elif kind == "message_update":
-                ev = msg.get("assistantMessageEvent")
-                ev = ev if isinstance(ev, Mapping) else {}
+                ev = msg["assistantMessageEvent"] if isinstance(msg.get("assistantMessageEvent"), Mapping) else {}
                 named = _first_id(ev.get("error"), ev.get("message"), msg.get("message"))
                 if named and open_id and named != open_id:
                     errors.message.clear()  # another message is open now, although no frame started it
@@ -637,8 +650,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "message_end":
                 consume(msg.get("message"), collect_text=not msg_delta_seen)
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
-                msg_delta_seen = False
-                turn_msg_seen = True
+                msg_delta_seen, turn_msg_seen = False, True
                 note_streamed(msg.get("message"), errors.message)
                 errors.message.clear()
                 open_id = None
@@ -650,8 +662,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     count.clear()
                 open_id = None
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
-                msg_delta_seen = False
-                turn_msg_seen = False
+                msg_delta_seen = turn_msg_seen = False
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 try:
@@ -678,8 +689,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 return finish()
             elif kind == "usage":
                 raw = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg
-                ev = note_usage(raw, "turn")
-                if ev is not None:
+                if (ev := note_usage(raw, "turn")) is not None:
                     recorded.append(_report(ev["data"], {"usage": raw}, frame=True))
             elif kind in ("rate_limit", "limit"):
                 said = {name: scalar(msg.get(name)) for name in ("status", "scope")}
@@ -688,8 +698,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind == "error":
                 note_frame(msg)
             elif kind == "result":
-                note_usage(msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats"),
-                           "session_total")
+                note_usage(msg["usage"] if isinstance(msg.get("usage"), Mapping) else msg.get("stats"), "session_total")
                 note_unread()
                 status = msg.get("status")
                 is_err = (msg.get("is_error") is True or status == "error"
@@ -718,21 +727,15 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
     process.send(request["prompt"])
     process.close_stdin()
     seen_valid = False
-    while True:
-        line = _read_raw_line(process, deadline_at, clock)
-        if line is None:
-            break
+    while (line := _read_raw_line(process, deadline_at, clock)) is not None:
         raw_line = line if line.endswith("\n") else line + "\n"
         anomalies_before = len(parser.anomalies)
         drafts = parser.feed(raw_line)
-        if raw_line.strip() and len(parser.anomalies) == anomalies_before:
-            seen_valid = True
+        seen_valid = seen_valid or bool(raw_line.strip() and len(parser.anomalies) == anomalies_before)
         for draft in drafts:
             if draft["type"] == "usage":
-                events.append(c.event("usage", "opencode.step_finish", {
-                    name: dict(draft["payload"][name])
-                    for name in (*u.COUNTS, "cost_usd")
-                }))
+                counts = {name: dict(draft["payload"][name]) for name in (*u.COUNTS, "cost_usd")}
+                events.append(c.event("usage", "opencode.step_finish", counts))
     if not seen_valid and parser.anomalies:
         raise _Protocol("opencode stdout is not valid JSON events")
     probe = getattr(process, "exit_code", None)
@@ -754,12 +757,10 @@ class _DirectCliAdapter(RouteAdapter):
         self._binary = validate_binary(binary, self.default_binary)
 
     def argv(self, request: dict) -> list[str]:
-        model = validate_model(request["route"]["model"])
-        return [self._binary, *self.argv_prefix, "--model", model]
+        return [self._binary, *self.argv_prefix, "--model", validate_model(request["route"]["model"])]
 
     def env(self, request: dict) -> dict[str, str]:
-        conn = request["route"]["connection"]
-        kind = conn["kind"]
+        kind = request["route"]["connection"]["kind"]
         if kind not in ("subscription", "api_key"):
             raise c.RouteError(c.LAUNCH_REFUSED, f"connection kind {kind} not supported for {self.engine}")
         profile = profile_for(self.engine)

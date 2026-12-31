@@ -49,6 +49,24 @@ def end(*messages: dict) -> dict:
     return {"type": "agent_end", "messages": list(messages)}
 
 
+def ladder(size: int, steps: int, top: str = "dead") -> tuple[list[tuple], list]:
+    """The errors of each message, and those listed: each of the last ones must move on one more taker than the last.
+
+    Each of these starts from error 0, which most messages stated too. They are all taken, by a ``top`` that is
+    "dead": no way leads on from it; "far": one does, but it is longer than all others; "foot": error 0 itself.
+    """
+    first = 0 if top == "foot" else -1
+    count = size - steps * (steps + 3) // 2
+    buckets, listed = [(0, first)] * count, [first] * count
+    for i in range(1, steps + 1):
+        buckets += [(i - 1, i)] * (steps - i + 1) + [(i,)]
+        listed += [i] * (steps - i + 1)
+    if top == "far":
+        buckets += [(-i, -i - 1) for i in range(1, steps + 6)] + [(-steps - 6,)]
+        listed += range(-2, -steps - 7, -1)
+    return [tuple(dict.fromkeys(stated)) for stated in buckets], listed + [0] * steps
+
+
 class Lines:
     """Counts the lines that the driver runs: what it costs, on any computer."""
 
@@ -471,6 +489,21 @@ class LastFrameDeadlineTest(unittest.TestCase):
         limit = message(**LIMIT, retry_after_s=90, scope="connection")
         self.assertLess(self.drive_last([*frames, end(*listed, limit)], 0.3), 0.3)
 
+    def test_a_limit_behind_ever_longer_ways_to_a_free_message_is_reached_in_time(self) -> None:
+        def failed(error: int, message_id: str = "") -> dict:
+            return message(message_id, code="engine_error", errorMessage=str(error))
+
+        limit = message(**LIMIT, retry_after_s=90, scope="connection")
+        for top in ("dead", "far", "foot"):
+            buckets, listed = ladder(4000, 40, top)
+            frames = []
+            for i, stated in enumerate(buckets):
+                copies = [failed(error, f"m{i}") for error in stated]
+                frames += [update(copy, copy) for copy in copies[:-1]]
+                frames.append({"type": "message_end", "message": copies[-1]})
+            with self.subTest(top):
+                self.assertLess(self.drive_last([*frames, end(*map(failed, listed), limit)], 0.3), 0.3)
+
     def test_a_message_that_stated_many_errors_is_repeated_in_time(self) -> None:
         def failed(number: int, message_id: str = "") -> dict:
             return message(message_id, code="engine_error", errorMessage=str(number))
@@ -542,9 +575,13 @@ class LinearTest(unittest.TestCase):
 
     @staticmethod
     def pair(buckets: list[tuple], listed: list) -> tuple[int, list[bool]]:
-        """Pair a last frame without ids. Returns the lines that takes, and which of the errors listed are new."""
+        """Pair a last frame without ids. Returns the lines that takes, and which of the errors listed are new.
+
+        Bucket 0 is the connection, so that not all errors can be put in an order, as in a real turn.
+        """
         def failed(bucket: object) -> dict:
-            return {"type": "error", **LIMIT, "retry_after_s": 90, "scope": "model", "model": f"b{bucket}"}
+            scope = {"scope": "connection"} if bucket == 0 else {"scope": "model", "model": f"b{bucket}"}
+            return {"type": "error", **LIMIT, "retry_after_s": 90, **scope}
 
         log = fd._ErrorLog(500.0)
         for i, stated in enumerate(buckets):
@@ -564,6 +601,14 @@ class LinearTest(unittest.TestCase):
         small, double, large = (self.pair(*self.fan(size))[0] for size in (200, 400, 800))
         self.assertLess(large, 4.2 * small)
         self.assertLess(large, 2.1 * double)
+
+    def test_a_bucket_that_many_messages_share_is_not_searched_anew_for_each_longer_way(self) -> None:
+        for top in ("dead", "far", "foot"):
+            with self.subTest(top):
+                (small, new), (large, more) = (self.pair(*ladder(*size, top)) for size in ((4000, 40), (8000, 56)))
+                self.assertFalse(any(new + more))
+                self.assertLess(large, 2.1 * small)
+                self.assertLess(large, 200 * 8000)  # at most so many lines for each message, however long the ways
 
     def test_messages_that_overlap_are_paired_in_linear_work(self) -> None:
         def shapes(size: int) -> dict[str, tuple[list[tuple], list, int]]:
@@ -603,6 +648,15 @@ class LinearTest(unittest.TestCase):
                     ran.append(lines)
                 self.assertLess(ran[1], 4.5 * ran[0])
 
+    def test_a_message_that_was_given_away_is_found_where_it_is_now(self) -> None:
+        # By the last one listed, a message has moved on whose first taker must move on more often than its new one.
+        buckets = [(1, 2), (2,), (0, 1), (0, "p"), (1, 2), ("q", "p"), (2, 3), ("q", "r"), (0,), (1, "s")]
+        listed = ["p", 1, 2, 1, 0, 2, "q", 1, 0, 1]
+        self.assertEqual(self.pair(buckets, listed)[1], [False] * 10)
+        self.assertEqual(self.pair(buckets, [*listed, 1])[1], [False] * 10 + [True])
+        # Two takers can be equally near, one of them found just now. Errors have no order that could settle it.
+        self.assertEqual(self.pair([(0, 1), (2, 1), (2, 3)], [2, 1, 0, 1])[1], [False] * 3 + [True])
+
     def test_as_many_messages_are_repeated_as_a_plain_search_finds(self) -> None:
         def repeats(buckets: list[tuple], listed: list) -> int:
             """The most messages that ``listed`` can repeat: each looks through all of them until nothing moves."""
@@ -620,7 +674,7 @@ class LinearTest(unittest.TestCase):
             return sum(take(who, set()) for who in range(len(listed)))
 
         pick = random.Random(17)
-        for every in (1, 2, 64):  # how soon a long search stops to settle the ranks
+        for every in (1, 2, 64):  # how often the deadline is looked at, which changes nothing
             for _ in range(150):
                 buckets = [tuple(pick.sample(range(5), pick.randint(1, 3))) for _ in range(pick.randint(1, 8))]
                 listed = [pick.randrange(5) for _ in range(pick.randint(1, 10))]

@@ -82,6 +82,7 @@ HUMAN_REQUIRED = "HUMAN_REQUIRED"
 INTROSPECTION = "agent.introspection"
 PROPOSALS = "agent.proposals"
 YOLO = "agent.yolo_auto_apply"
+MAX_LAYER_CHARS = 32 * 1024  # a layer that names every key is under 3 KiB; tomllib's work grows faster than its text
 NEVER_AUTO_DOMAINS = ("agent",)  # an agent never loosens or tightens its own leash on its own
 
 # RFC 3339 date-time: upper-case T and Z, ASCII digits only, years 0001 to 9999, no hour 24, no leap second.
@@ -520,6 +521,8 @@ def load_layer_text(text: object, form: object) -> MappingProxyType:
     """One flat layer from JSON or TOML text. TOML keys are quoted dotted names; a table is never flattened."""
     if type(text) is not str or type(form) is not str or form not in ("json", "toml"):
         raise ConfigError("a layer is JSON or TOML text")
+    if len(text) > MAX_LAYER_CHARS:
+        raise ConfigError("a layer is at most 32768 characters")
     try:
         if form == "toml":
             data = tomllib.loads(text)
@@ -546,61 +549,64 @@ def _accepted(accept: object) -> frozenset:
 
 class ConfigSession:
     """One live session: a preset, a policy, a person's own values and session flags. Every change takes the
-    session's lock and publishes a new read-only ``Effective`` with the next revision."""
+    session's lock and publishes a new read-only ``Effective`` with the next revision.
+
+    The layers and the ``Effective`` made from them are one tuple, stored in one step after it is computed: a change
+    interrupted before that leaves neither, so no later change can publish a value that was never accepted."""
 
     def __init__(self, preset: str = "personal", *, policy: object = None, user: object = None,
                  session: object = None) -> None:
         self._lock = threading.Lock()
         self._policy = _policy(policy)
-        self._user = dict(_layer(user))
-        self._session = dict(_layer(session))
-        self._held: dict = {}
-        self._preset = _preset(preset)
-        self._state = self._compute(0)
+        layers = {"user": _layer(user), "session": _layer(session), "held": MappingProxyType({}),
+                  "preset": _preset(preset)}
+        self._now = (layers, _compute(policy=self._policy, revision=0, **layers))
 
-    def _compute(self, revision: int) -> Effective:
-        return _compute(self._preset, self._policy, MappingProxyType(dict(self._user)),
-                        MappingProxyType(dict(self._session)), MappingProxyType(dict(self._held)), revision)
+    def _advance(self, **changed: object) -> Effective:
+        """Publish the layers with ``changed`` ones put in place of theirs, at the next revision. Lock held."""
+        layers = {**self._now[0], **changed}
+        state = _compute(policy=self._policy, revision=self._now[1].revision + 1, **layers)
+        self._now = (layers, state)
+        return state
 
-    def _advance(self) -> Effective:
-        self._state = self._compute(self._state.revision + 1)
-        return self._state
-
-    def _layer_named(self, layer: object) -> dict:
+    @staticmethod
+    def _layer_name(layer: object) -> str:
         if type(layer) is str and layer == USER:
-            return self._user
+            return "user"
         if type(layer) is str and layer == SESSION:
-            return self._session
+            return "session"
         raise ConfigError("a person sets user_override or session_flag")
 
     def snapshot(self) -> Effective:
         with self._lock:
-            return self._state
+            return self._now[1]
 
     def set(self, key: str, value: object, *, layer: str = USER) -> Effective:
         """A person's own value or a session flag for one key, under any preset, looser or stricter."""
         check(key, value)
+        name = self._layer_name(layer)
         with self._lock:
-            self._layer_named(layer)[key] = value
-            return self._advance()
+            return self._advance(**{name: MappingProxyType({**self._now[0][name], key: value})})
 
     def unset(self, key: str, *, layer: str = USER) -> Effective:
         if type(key) is not str or key not in KEYS:
             raise ConfigError("unknown configuration key")
+        name = self._layer_name(layer)
         with self._lock:
-            self._layer_named(layer).pop(key, None)
-            return self._advance()
+            kept = {own: value for own, value in self._now[0][name].items() if own != key}
+            return self._advance(**{name: MappingProxyType(kept)})
 
     def _beneath_person(self, preset: str, held: Mapping) -> Effective:
         """The keys as they stand under ``preset`` and ``held`` with no person's own value and no session flag."""
         empty = MappingProxyType({})
-        return _compute(preset, self._policy, empty, empty, MappingProxyType(dict(held)), self._state.revision)
+        return _compute(preset, self._policy, empty, empty, held, self._now[1].revision)
 
     def _loosened(self, target: str) -> dict:
         # Compared beneath a person's own values and session flags: a value standing over a key now must not hide
         # that the switch loosens what lies under it, or taking that value away later would loosen the key unseen.
-        now, then = self._beneath_person(self._preset, self._held), self._beneath_person(target, {})
-        return {key: (now.value(key), then.value(key), now.cells[key].held_from or self._preset) for key in KEYS
+        preset, held = self._now[0]["preset"], self._now[0]["held"]
+        now, then = self._beneath_person(preset, held), self._beneath_person(target, {})
+        return {key: (now.value(key), then.value(key), now.cells[key].held_from or preset) for key in KEYS
                 if now.cells[key].locked_by is None and is_looser(key, now.value(key), then.value(key))}
 
     def looser_on_switch(self, target: str) -> tuple:
@@ -625,8 +631,7 @@ class ConfigSession:
             for key, (value, _after, origin) in loosened.items():
                 if key not in accepted:
                     held[key] = (value, origin)
-            self._preset, self._held = target, held
-            return self._advance()
+            return self._advance(preset=target, held=MappingProxyType(held))
 
     def apply(self, changes: object, *, base_revision: int, yolo: object = False,
               human_approved: object = False) -> Effective:
@@ -637,7 +642,7 @@ class ConfigSession:
         True``."""
         asked = _changes(changes)
         with self._lock:
-            current = self._state
+            current = self._now[1]
             if type(base_revision) is not int or base_revision != current.revision:
                 raise PermissionError("STALE_REVISION")
             if current.value(PROPOSALS) is not True:
@@ -647,5 +652,4 @@ class ConfigSession:
                 raise PermissionError(FORBIDDEN_LOCKED)
             if verdict == HUMAN_REQUIRED and human_approved is not True:
                 raise PermissionError(HUMAN_REQUIRED)
-            self._session.update(asked)
-            return self._advance()
+            return self._advance(session=MappingProxyType({**self._now[0]["session"], **asked}))

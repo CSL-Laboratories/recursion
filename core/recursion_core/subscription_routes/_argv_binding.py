@@ -30,10 +30,13 @@ def _argv0_is_pinned(argv: list[str], pinned: tuple[str, ...]) -> bool:
 
 
 def _argv_binds_model(argv: list[str], model: str) -> bool:
-    """True when argv before ``--`` binds ``model`` and no model flag before ``--`` names another one."""
+    """True when the arguments before ``--`` bind ``model`` and no model flag before ``--`` names another one.
 
-    stop = argv.index("--") if "--" in argv else len(argv)
-    prefix = argv[:stop]
+    ``argv[0]`` is the program's name, not an argument the engine reads, so it never binds a model.
+    """
+
+    args = argv[1:]
+    prefix = args[:args.index("--")] if "--" in args else args
     bound_by_flag = False
     index = 0
     while index < len(prefix):

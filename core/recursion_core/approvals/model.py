@@ -95,6 +95,9 @@ def command_id_refusal(params: object):
     """``request_invalid``/``command_id`` unless ``params`` carries a command id in common.v1's grammar;
     ``None`` when it does. The registrant derives the receipt's tenant through this, so a malformed id is
     refused before any receipt is looked up or kept."""
+    refused = _names_refusal(params)
+    if refused is not None:
+        return refused
     value = params.get("command_id") if type(params) is dict else None
     if type(value) is not str or not _COMMAND_ID.fullmatch(value):
         return {"code": "request_invalid", "detail": "command_id"}
@@ -246,7 +249,11 @@ def change(record: dict, effect: object = None, expires_at: object = None) -> di
     if effect is not None:
         if type(effect) is not dict:
             raise ApprovalRefused("effect")
-        new = effects.normalised(copy.deepcopy(effect)) if source == "engine_tool" else copy.deepcopy(effect)
+        try:
+            new = copy.deepcopy(effect)
+            new = effects.normalised(new) if source == "engine_tool" else new
+        except Exception:  # noqa: BLE001 - as ``effects.bind``: what cannot be copied is not an effect
+            raise ApprovalRefused("effect") from None
         if effect_problem(source, new) is not None:
             raise ApprovalRefused("effect")
         if any(new.get(member) != candidate["effect"].get(member) for member in TARGET_MEMBERS[source]):
@@ -307,6 +314,8 @@ def new_request(*, approval_id: str, source: str, effect: dict, session_id, run_
     """A pending record for a newly bound effect, checked whole before it exists."""
     from recursion_core.approvals import effects
 
+    if type(display) is not list and type(display) is not tuple or any(type(item) is not dict for item in display):
+        raise ApprovalRefused("display")
     try:
         bound = effects.bind(source, effect)
     except effects.EffectRefused as refused:

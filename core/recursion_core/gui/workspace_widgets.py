@@ -85,7 +85,7 @@ def _clean_node(
     budget[0] -= 1
     text = node.get("textContent")
     raw_attrs = node.get("attrs")
-    if raw_attrs:
+    if raw_attrs and type(raw_attrs) is dict:
         attrs = {}
         for key, value in raw_attrs.items():
             tv = type(value)
@@ -96,12 +96,12 @@ def _clean_node(
     else:
         attrs = {}
     raw_aria = node.get("aria")
-    if raw_aria:
+    if raw_aria and type(raw_aria) is dict:
         aria = {k: v for k, v in raw_aria.items() if k in _aria_ok and type(v) is str}
     else:
         aria = {}
     raw_kids = node.get("children")
-    if raw_kids:
+    if raw_kids and type(raw_kids) is list:
         kids = []
         nd = depth + 1
         for k in raw_kids:
@@ -348,6 +348,10 @@ class WorkspaceWidgets:
             raise ValueError("budget_ops must be an integer >= 2")
         if type(max_stopped) is not int or max_stopped < 1:
             raise ValueError("max_stopped must be a positive integer")
+        if type(period_ns) is not int or period_ns < 1:
+            raise ValueError("period_ns must be a positive integer")
+        if not callable(clock):
+            raise ValueError("clock must be callable")
         self._max_sessions = max_sessions
         self._max_stopped = max_stopped
         self._period_ns = period_ns
@@ -658,10 +662,11 @@ class WorkspaceWidgets:
                 }
             if self._revalidate_fence(fence_table, fence_key) is not None:
                 return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
-            entry.scheduler.take_full_repaint()
+            answer = _build_answer(admitted, nodes, plain, body, patch, entry.scheduler, scheduled=True)
+            entry.scheduler.take_full_repaint()  # The next diff starts from this plan only once it has an answer.
             entry.prev_plan = plan
             entry.prev_keyed = keyed
-            return _build_answer(admitted, nodes, plain, body, patch, entry.scheduler, scheduled=True)
+            return answer
 
     def compile(self, doc, viewport=None, *, target="canvas2d", session_id=None, scroll_y=0,
                 resume: bool = False) -> dict:
@@ -740,6 +745,7 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
             "frame_budget": _frame_budget_dict(
                 body if fail_reason == "FRAME_BUDGET_EXHAUSTED" else None, sched, scheduled=False),
         }
+    answer = _build_answer(admitted, nodes, plain, body, patch, sched, scheduled=True)
     with sched._lock:
         if sched.active != start_epoch:
             sched.refused += 1
@@ -748,7 +754,7 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
                 "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
             }
         sched._force_full = False
-    return _build_answer(admitted, nodes, plain, body, patch, sched, scheduled=True)
+    return answer
 
 
 def extract_documents(text) -> tuple[str, list]:

@@ -62,7 +62,7 @@ def require_free_threaded(is_gil_enabled: Callable[[], bool] | None = None) -> N
     """
 
     check = is_gil_enabled if is_gil_enabled is not None else getattr(sys, "_is_gil_enabled", None)
-    if check is None:
+    if not callable(check):
         raise GilBuildRefused("interpreter has no sys._is_gil_enabled: not a free-threaded build")
     if check() is not False:  # only an exact False says the GIL is off
         raise GilBuildRefused("the GIL is enabled: start the core on python3.14t with -X gil=0")
@@ -173,26 +173,39 @@ def child_env(
         cred_value = _check_env_value(cred_name, credential[1])
         cred_pair = (cred_name, cred_value)
 
+    try:
+        env = _inherited(parent_env, valid_extra, valid_never, cred_pair)
+    except InvalidEnvError:
+        raise
+    except Exception:
+        # A live mapping can lose a key between selection and lookup.
+        raise InvalidEnvError("invalid parent_env") from None
+    if cred_pair is not None:
+        env[cred_pair[0]] = cred_pair[1]
+    return env
+
+
+def _inherited(parent_env: Mapping[str, str], valid_extra: tuple[str, ...], valid_never: tuple[str, ...],
+               cred_pair: tuple[str, str] | None) -> dict[str, str]:
     if sys.platform == "win32":
         allowed = {name.translate(_ASCII_LOWER) for name in BASE_ENV + NT_BASE_ENV + valid_extra}
         allowed.difference_update(name.translate(_ASCII_LOWER) for name in valid_never)
         if cred_pair is not None:
             allowed.discard(cred_pair[0].translate(_ASCII_LOWER))
-        env: dict[str, str] = {}
-        # Keep one spelling per Windows name, independent of the parent's iteration order.
-        for name in sorted(k for k in parent_env if type(k) is str):
+        # Keep only the first spelling in lexical order for each allowed name.
+        chosen: dict[str, str] = {}
+        for name in parent_env:
+            if type(name) is not str:
+                continue
             folded = name.translate(_ASCII_LOWER)
-            if folded in allowed:
-                _check_env_name(name)
-                env[name] = _check_env_value(name, parent_env[name])
-                allowed.remove(folded)
+            if folded in allowed and (folded not in chosen or name < chosen[folded]):
+                chosen[folded] = name
+        env = {name: _check_env_value(name, parent_env[name]) for name in sorted(chosen.values())}
     else:
         blocked = frozenset(valid_never)
         cred_name_only = cred_pair[0] if cred_pair is not None else None
         env = {}
         for name in BASE_ENV + valid_extra:
-            if name in parent_env and name not in blocked and name != cred_name_only and name not in env:
+            if name not in blocked and name != cred_name_only and name not in env and name in parent_env:
                 env[name] = _check_env_value(name, parent_env[name])
-    if cred_pair is not None:
-        env[cred_pair[0]] = cred_pair[1]
     return env

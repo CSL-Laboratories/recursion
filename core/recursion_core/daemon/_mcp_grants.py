@@ -118,7 +118,17 @@ def _norm_compare_path(raw: str) -> str:
     else:
         segs = [p for p in body.split("/") if p and p != "."]
         norm = "/" + "/".join(segs)
-    return norm.casefold() if (os.name == "nt" or sys.platform == "win32") else norm
+    return norm
+
+
+def _same_path(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if os.name != "nt" and sys.platform != "win32":
+        return False
+    # Not casefold: it makes one folder of ``ss`` and U+00DF, which are two on NTFS.
+    from ._local_endpoint_win32 import _same_name
+    return _same_name(left, right)
 
 
 def validate_ephemeral_lineage_path(path: object, *, expected_dir: str | None = None) -> str:
@@ -149,7 +159,7 @@ def validate_ephemeral_lineage_path(path: object, *, expected_dir: str | None = 
         if checked_dir.startswith("\\\\.\\pipe\\"):
             raise McpInjectionError("mcp_lineage_untrusted_path")
         parent_norm = _norm_compare_path(checked).rsplit("/", 1)[0]
-        if parent_norm != _norm_compare_path(checked_dir):
+        if not _same_path(parent_norm, _norm_compare_path(checked_dir)):
             raise McpInjectionError("mcp_lineage_untrusted_path")
     return checked
 

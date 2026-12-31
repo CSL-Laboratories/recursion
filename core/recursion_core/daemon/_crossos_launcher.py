@@ -16,6 +16,7 @@ from pathlib import Path
 
 from recursion_core.child_env import EnvRefused, profile_for
 from recursion_core.child_env.launch import _resolve_executable
+from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control_transport.errors import TransportRefused
 from recursion_core.hostos.persistence import PersistenceRefused, is_native_win32
 from ._local_endpoint import win32_open_verified_dir
@@ -29,6 +30,7 @@ from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SEND_TIMEOUT_S, _current
 _EOF = object()
 _NO_LINE = object()
 _STDIN_CHUNK = 16384
+log = lazy_logger(__name__)
 
 
 def private_directory(path: Path) -> Path:
@@ -50,6 +52,23 @@ def private_directory(path: Path) -> Path:
     if hasattr(os, "geteuid") and (info.st_uid != os.geteuid() or (info.st_mode & 0o077)):
         raise PersistenceRefused("scope_refused", "permissions_refused", str(path))
     return path
+
+
+def _cmd_argv_unsafe(argv) -> bool:
+    """True when cmd.exe, which runs every ``.bat`` and ``.cmd`` file, would read more than arguments in ``argv``.
+
+    ``list2cmdline`` writes a quote as a backslash and a quote, but cmd.exe ends its quoting at every quote.
+    It also expands ``%`` inside quotes.
+    """
+    if not argv[0].rstrip(" .").lower().endswith((".bat", ".cmd")):
+        return False
+    quoted = False
+    for char in subprocess.list2cmdline(argv):
+        if char == '"':
+            quoted = not quoted
+        elif char in "%\r\n" or (char in "&|<>^" and not quoted):
+            return True
+    return False
 
 
 def _output_file(path: Path):
@@ -92,7 +111,11 @@ class CrossOSEngineProcess:
         self._limit = None
         self.fenced = []
         self._reader = threading.Thread(target=self._read, name=f"crossos-stdout-{run_id}", daemon=True)
-        self._reader.start()
+        try:
+            self._reader.start()
+        except BaseException:  # The caller never gets this object, so nothing else can close the copy.
+            self.close_stdin()
+            raise
 
     def _put(self, line):
         while not self._closed.is_set():
@@ -361,7 +384,10 @@ class CrossOSEngineProcess:
 
     def fence(self, reason):
         self.fenced.append(str(reason))
-        self._daemon.stop(self.run_id, cgroup=self.cgroup)
+        try:
+            self._daemon.stop(self.run_id, cgroup=self.cgroup)
+        except Exception:  # noqa: BLE001 - the caller reports why it fenced, not that the engine had already ended
+            log.exception("fence (%s) of %s did not finish", reason, self.run_id)
 
     def close(self):
         self._closed.set()
@@ -401,7 +427,9 @@ class CrossOSProcessLauncher:
         elif os.path.dirname(name):
             raise refused("argv0_relative")
         else:
-            found = shutil.which(name, path=env.get("PATH", os.defpath))
+            # Given a bare name, ``which`` looks in the daemon's current folder before PATH on Windows.
+            folders = (folder for folder in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(folder))
+            found = next(filter(None, (shutil.which(os.path.join(folder, name)) for folder in folders)), None)
         if not found:
             raise refused("argv0_not_found")
         info = os.lstat(found)
@@ -424,16 +452,22 @@ class CrossOSProcessLauncher:
         try:
             child_env = self._environment(env)
             exe = self._executable(argv[0], child_env)
+            if os.name == "nt" and _cmd_argv_unsafe([exe, *argv[1:]]):
+                raise refused("argv_malformed")
             folder = private_directory(self._state / "runs" / ctx.run_id)
-            stdout_file, stderr_file = _output_file(folder / "stdout.jsonl"), _output_file(folder / "stderr.log")
+            stdout_file = _output_file(folder / "stdout.jsonl")
+            stderr_file = _output_file(folder / "stderr.log")
             if ctx.cancelled or self._daemon.closed:
                 raise refused("start_abandoned")
             iso = spawn_isolated_process([exe, *argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=stderr_file, cwd=ctx.working_directory, env=child_env)
-            proc, job, pgid = iso.claim()
-            entry = TrackedRun(run_id=ctx.run_id, cgroup=group, process=proc, job_handle=job,
-                               pgid=pgid, create_time=iso.create_time, job_name=iso.job_name,
-                               capture_stdout=False, on_exit=lambda p=proc.pid: self._starter.release_pid(p))
+            proc = iso.process
+            # Built before the claim: a claimed tree with no entry would have no owner left to end it.
+            tracked = TrackedRun(run_id=ctx.run_id, cgroup=group, process=proc, pgid=iso.pgid,
+                                 create_time=iso.create_time, job_name=iso.job_name,
+                                 capture_stdout=False, on_exit=lambda p=proc.pid: self._starter.release_pid(p))
+            _proc, tracked.job_handle, pgid = iso.claim()
+            entry = tracked
             self._kill_tree.register(entry)
             registered = True
             self._starter.track_active_pid(proc.pid)
@@ -455,7 +489,9 @@ class CrossOSProcessLauncher:
                     with contextlib.suppress(Exception):
                         self._kill_tree.confirm(group, 1.0)
                     self._kill_tree.unregister(group, run_id=ctx.run_id)
-                close_win32_job(entry.job_handle)
+                with entry.io_lock:  # A poll that still holds this entry must not use or close the handle again.
+                    job, entry.job_handle = entry.job_handle, None
+                close_win32_job(job)
                 self._starter.release_pid(entry.process.pid if entry.process is not None else iso.process.pid)
             elif iso is not None:
                 iso.terminate_and_close()

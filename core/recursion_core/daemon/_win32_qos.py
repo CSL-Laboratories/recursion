@@ -297,6 +297,12 @@ def leave_daemon_gil_tuning() -> None:
             _GIL_MODIFIED = False
 
 
+class _TuningToken(tuple):
+    """``(gc_tuned, gil_tuned)`` of one entry, released once: a second release would end another runtime's tuning."""
+
+    released = False
+
+
 def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
     """Acquire daemon GC and GIL runtime settings as one lifetime token."""
     gc_tuned = enter_daemon_gc_tuning()
@@ -306,14 +312,23 @@ def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
         if gc_tuned:
             leave_daemon_gc_tuning()
         raise
-    return (gc_tuned, gil_tuned)
+    return _TuningToken((gc_tuned, gil_tuned))
 
 
 def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -> None:
     """Release only the runtime tuning references acquired by ``token``."""
     if isinstance(token, tuple):
-        gc_tuned, gil_tuned = bool(token[0]), bool(token[1])
-    elif token is False or (isinstance(token, int) and not token):
+        if len(token) != 2 or not all(type(held) is bool for held in token):
+            raise TypeError("a runtime tuning token is (gc_tuned, gil_tuned)")
+        if type(token) is _TuningToken:
+            with _GC_LOCK:
+                released, token.released = token.released, True
+            if released:
+                return
+        gc_tuned, gil_tuned = token
+    elif token is not None and not isinstance(token, int):  # not a token: it names no reference to release
+        raise TypeError(f"not a runtime tuning token: {type(token).__name__}")
+    elif token is not None and not token:
         return
     else:
         # Legacy callers may own only GC tuning if the GIL changed between entries.

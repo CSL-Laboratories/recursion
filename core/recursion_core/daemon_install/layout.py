@@ -226,8 +226,11 @@ def _refuse_without_geteuid() -> None:
 
 
 def _check_path_text(path: str, kind: str) -> None:
-    if type(path) is not str or "\0" in path:
-        raise InstallRefused(kind, "a path must be text without a NUL byte")
+    detail = "a path must be text without a NUL byte"
+    if type(path) is not str:
+        raise InstallRefused(kind, detail)
+    if "\x00" in path:
+        raise InstallRefused(kind, detail)
     if not path.isascii():
         try:
             path.encode("utf-8")

@@ -6,6 +6,8 @@
 // {"op": "control", "method", "params"}. A builder refuses input the method's schema refuses, so nothing is
 // sent that the daemon must refuse for its shape; it adds no field of its own.
 
+import { legibleLine } from "./model.js";
+
 export const SURFACE = "desktop";
 
 // The methods the desktop's actions use: the only ones its proxy is to pass. Each has a row in SPINE's draft
@@ -35,8 +37,7 @@ const APPROVAL_STATES = new Set(["pending", "approved", "denied", "expired", "co
 
 export class ActionError extends Error {}
 
-// A rendered line the approval region draws: views.js draws a mapping and nothing else.
-function drawnLine(value) {
+function isMapping(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -175,10 +176,11 @@ export function makeActions(mint = commandIdMinter()) {
       surface: SURFACE,
     }),
     // Answers only the record approval.open gave: its digest and revision. A summary from approval.list has
-    // neither the lines that were shown nor the digest, and is refused.
+    // neither the lines that were shown nor the digest, and is refused. So is a record with no line a person
+    // could read: the approval region draws no answer buttons for it (legibleLine, for both).
     "approval.answer": ({ approval, answer }) => {
       need(approval !== null && typeof approval === "object", "an answer needs the opened request");
-      need(Array.isArray(approval.rendered) && approval.rendered.some(drawnLine),
+      need(Array.isArray(approval.rendered) && approval.rendered.some(legibleLine),
         "an answer needs the request as it was shown");
       need(answer === "approve" || answer === "deny", "the answer is approve or deny");
       return request("approval.answer", {
@@ -203,7 +205,7 @@ export const SUPERVISORY_ACTION_NAMES = Object.freeze(["story.open", "story.pin"
 const HUMAN_PRINCIPAL = /^human:[a-z0-9][a-z0-9._-]{0,63}$/;
 
 function plainObject(value) {
-  if (!drawnLine(value)) return false;
+  if (!isMapping(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }

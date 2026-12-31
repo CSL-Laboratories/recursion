@@ -4,6 +4,7 @@ Self-contained: standard library only, no network, every random choice seeded. T
 JavaScript, so their behaviour is read by running them in Node.js when it is installed. Without it
 nothing is skipped: each of those tests still checks the guard in the served source, which is the
 weaker check of the two, and the desktop's own suites (``desktop/tests/js``) run the same modules.
+The desktop's ``actions.js`` is not served, so it is read from the checkout and run beside them.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Mapping
 from html.parser import HTMLParser
@@ -33,6 +35,16 @@ from recursion_core.tui.sanitize import field, sanitize
 NEEDS_KEYS, ONLY_READS, BAD_TITLE = REFUSALS[0], REFUSALS[1], REFUSALS[3]
 PANEL = {"id": "p", "title": "Panel", "reads": [READS[0]]}
 ESC = "\x1b"
+DESKTOP_JS = Path(__file__).resolve().parents[4] / "desktop" / "ui" / "js"
+# Unicode's Default_Ignorable_Code_Point ranges, and the characters that are blank without being in them.
+IGNORABLE = ((0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+             (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F),
+             (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+             (0xE0000, 0xE0FFF))
+# What the sanitizer leaves as it is although nothing is drawn: the auditor's three, and the rest of their kind.
+UNSEEN = ("\u2800", "\u17b4", "\u17b5", "\u180b", "\u180c", "\u180d", "\u180f", "\u0301", "\U00013441",
+          "\U00013442", "\U0001d159", "\u2800 \u17b4\u3000\u180b", "\u180f" * 256)
+SEEN = ("\u2801", "\u1780\u17b4", "\u1820\u180b", "e\u0301", "\u0967", "\u20ac", "?", "\U0001f4c8", "\u2800x")
 
 
 def document(title: str = "Live metrics", value: int = 42) -> dict:
@@ -208,6 +220,22 @@ class PanelRegistryTests(unittest.TestCase):
             with self.subTest(title=ascii(title)):
                 self.refused({**PANEL, "title": title}, BAD_TITLE)
 
+    def test_a_title_with_no_character_to_see_is_refused(self) -> None:
+        for title in UNSEEN:
+            with self.subTest(title=ascii(title)[:40]):
+                self.assertEqual(sanitize(title), title)  # so only the check for something to see refuses it
+                self.refused({**PANEL, "title": title}, BAD_TITLE)
+                with self.assertRaises(ValueError):
+                    Application(ControlClient(lambda *_: (200, b"{}")), lambda _: True, {"local"},
+                                {"http://local"}, panels=[{**PANEL, "title": title}])
+        for low, high in IGNORABLE:
+            for point in range(low, high + 1):
+                with self.assertRaises(ValueError, msg=hex(point)):
+                    panel_registry([{**PANEL, "title": chr(point)}])
+        for title in SEEN:
+            with self.subTest(title=ascii(title)):
+                self.assertEqual(panel_registry([{**PANEL, "title": title}])["p"]["title"], title)
+
     def test_a_title_has_a_length_bound(self) -> None:
         self.assertEqual(panel_registry([{**PANEL, "title": "t" * 256}])["p"]["title"], "t" * 256)
         for size in (257, 1 << 20):
@@ -270,7 +298,95 @@ class CountedLoop(list):
         return super().__iter__()
 
 
+class FakeText:
+    """Says its class is ``str``; it is not one."""
+
+    __class__ = str
+
+
+class NoClass:
+    """Raises when it is asked what it is."""
+
+    @property
+    def __class__(self):
+        raise RuntimeError("asked")
+
+
+class ArmedKey:
+    """Collides with its own kind, and raises when compared once armed."""
+
+    armed = False
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        if ArmedKey.armed:
+            raise RuntimeError("compared")
+        return self is other
+
+
+def peak_of(fn, *args):
+    """What ``fn`` answers, and the most memory it held at once."""
+    tracemalloc.start()
+    try:
+        answer = fn(*args)
+        return answer, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
 class VenueFilterTests(unittest.TestCase):
+    def test_what_is_withheld_is_not_held_until_the_answer_is_done(self) -> None:
+        count = 20000
+        rows = [{"venue": "kalshi", "symbol": "OTHER", "qty": 1} for _ in range(count)]
+        kinds = {"rows": {"result": {"rows": rows}}, "errors": {"errors": rows},
+                 "scalars": {"result": {"rows": [1] * count}}, "sets": {"venue": "paper", "rows": [set()] * count}}
+        for kind, response in kinds.items():
+            with self.subTest(kind=kind):
+                (kept, withheld), peak = peak_of(filter_venue_rows, response, "paper")
+                self.assertTrue(withheld)
+                self.assertNotIn("OTHER", repr(kept))
+                # One snapshot of the list is 8 bytes a row. A copy kept of each row is about 200.
+                self.assertLess(peak, 12 * count)
+
+    def test_a_key_that_only_says_it_is_text_is_withheld(self) -> None:
+        self.assertEqual(filter_venue_rows({"venue": "paper", FakeText(): 1}, "paper"), ({"venue": "paper"}, True))
+        self.assertEqual(filter_venue_rows({"venue": "paper", NoClass(): 1}, "paper"), ({"venue": "paper"}, True))
+        inside = {"venue": "paper", "row": LyingMapping({FakeText(): 1, "qty": 2}), "errors": [{FakeText(): 1}]}
+        self.assertEqual(filter_venue_rows(inside, "paper"),
+                         ({"venue": "paper", "row": {"qty": 2}, "errors": [{}]}, True))
+        self.assertEqual(filter_venue_rows({"errors": {FakeText(): 1}}, "paper"), ({"errors": {}}, True))
+
+    def test_a_dict_whose_copy_raises_is_withheld(self) -> None:
+        # A dict with most of its entries deleted is copied entry by entry, which compares keys that collide.
+        sparse = {**dict.fromkeys(range(100, 200)), ArmedKey(): 1, ArmedKey(): 2}
+        for number in range(100, 200):
+            del sparse[number]
+        ArmedKey.armed = True
+        try:
+            with self.assertRaises(RuntimeError):
+                sparse.copy()
+            self.assertEqual(filter_venue_rows({"venue": "paper", "row": sparse, "qty": 1}, "paper"),
+                             ({"venue": "paper", "qty": 1}, True))
+            self.assertEqual(filter_venue_rows(sparse, "paper"), ({}, True))
+        finally:
+            ArmedKey.armed = False
+
+    def test_a_value_that_raises_when_asked_what_it_is_is_withheld(self) -> None:
+        self.assertEqual(filter_venue_rows({"venue": "paper", "row": NoClass(), "qty": 1}, "paper"),
+                         ({"venue": "paper", "qty": 1}, True))
+        self.assertEqual(filter_venue_rows(NoClass(), "paper"), ({}, True))
+
+    def test_an_interrupt_from_a_key_is_never_taken_for_a_bad_key(self) -> None:
+        class Interrupted(LyingMapping):
+            def items(self):
+                yield "qty", 1
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            filter_venue_rows({"venue": "paper", "row": Interrupted({})}, "paper")
+
     def test_a_label_that_only_claims_to_be_owned_is_withheld(self) -> None:
         row = {"venue": SpoofLabel("kalshi"), "symbol": "OTHER"}
         for response in ({"result": {"rows": [row]}}, {"errors": [row]}, {"provenance": row}, row):
@@ -369,6 +485,7 @@ DRIVER = r"""
 import fs from "node:fs";
 import { renderApproval } from "./views.js";
 import { listAllRuns } from "./model.js";
+import { ActionError, makeActions } from "./actions.js";
 import { field, sanitize } from "./sanitize.js";
 
 class Elem {
@@ -383,11 +500,21 @@ class Elem {
 const doc = { createElement: (tag) => new Elem(tag) };
 const buttons = (node) => node.children.reduce((n, c) => n + buttons(c), node.tag === "button" ? 1 : 0);
 const cases = JSON.parse(fs.readFileSync(new URL("./cases.json", import.meta.url), "utf8"));
+const actions = makeActions(() => "desktop-0.1");
+function answered(rendered) {
+  const approval = { approval_id: "apr-1", digest: "0".repeat(64), revision: 1, rendered };
+  try {
+    return actions["approval.answer"]({ approval, answer: "approve" }).method;
+  } catch (error) {
+    if (error instanceof ActionError) return error.message;
+    throw error;
+  }
+}
 const out = { sanitize: cases.texts.map(sanitize), field: cases.texts.map(field), approvals: [], walks: [] };
 for (const rendered of cases.approvals) {
   const region = new Elem("aside");
   const count = renderApproval(doc, region, { rendered }, {});
-  out.approvals.push([count, buttons(region), region.textContent]);
+  out.approvals.push([count, buttons(region), region.textContent, answered(rendered)]);
 }
 for (const { params, pages } of cases.walks) {
   let at = 0;
@@ -398,9 +525,13 @@ process.stdout.write(JSON.stringify(out));
 
 BLANK = ([{"trust": "trusted", "text": ""}], [{"trust": "trusted", "text": " \t "}], [{"text": "\u3000\u00a0"}],
          [{"text": "\u2800"}], [{}], [{"trust": "trusted"}], [{"text": None}], [{"text": {}}], [{"text": 7}],
-         [{"text": ""}, {"text": "  "}], [], [None, 1, []])
-READABLE = ([{"trust": "trusted", "text": "Run a command"}], [{"text": ""}, {"text": "rm -rf build"}],
+         [{"text": ""}, {"text": "  "}], [], [None, 1, []], *([{"text": text}] for text in UNSEEN),
+         [{"text": text} for text in UNSEEN])
+READABLE = (*([{"text": text}] for text in SEEN), [{"text": "\u180b"}, {"text": "\u202e"}],
+            *([{"text": mark}] for mark in ("\u00ad", "\u2060", "\u3164", "\ufe0f", "\n", ESC + "[2J")),
+            [{"trust": "trusted", "text": "Run a command"}], [{"text": ""}, {"text": "rm -rf build"}],
             [{"text": "\u200b"}], [{"text": "\u5220\u9664"}])
+UNSHOWN = "an answer needs the request as it was shown"
 
 
 def _run(run_id: str) -> dict:
@@ -444,6 +575,7 @@ class WorkspaceViewTests(unittest.TestCase):
             folder = Path(name)
             files = {"package.json": '{"type":"module"}\n', "sanitize.js": SANITIZE_JS, "model.js": MODEL_JS,
                      "views.js": VIEWS_JS, "driver.js": DRIVER,
+                     "actions.js": (DESKTOP_JS / "actions.js").read_text(encoding="ascii"),
                      "cases.json": json.dumps({"texts": cls.texts, "approvals": [*BLANK, *READABLE],
                                                "walks": [{"params": p, "pages": pages} for p, pages in WALKS]})}
             for file, text in files.items():
@@ -468,16 +600,19 @@ class WorkspaceViewTests(unittest.TestCase):
         drawn = [] if self.seen is None else self.seen["approvals"]
         if self.seen is not None:
             self.assertEqual(len(drawn), len(BLANK) + len(READABLE))
-        for rendered, (count, buttons, text) in zip(BLANK, drawn):
-            with self.subTest(blank=ascii(rendered)):
-                self.assertEqual((count, buttons), (0, 0))
+        for rendered, (count, buttons, text, answered) in zip(BLANK, drawn):
+            with self.subTest(blank=ascii(rendered)[:60]):
+                self.assertEqual((count, buttons, answered), (0, 0, UNSHOWN))
                 self.assertIn("No approval request is open.", text)
-        for rendered, (count, buttons, text) in zip(READABLE, drawn[len(BLANK):]):
+        for rendered, (count, buttons, text, answered) in zip(READABLE, drawn[len(BLANK):]):
             with self.subTest(readable=ascii(rendered)):
-                self.assertEqual((count, buttons), (len(rendered), 2))
+                self.assertEqual((count, buttons, answered), (len(rendered), 2, "approval.answer"))
                 self.assertNotIn("No approval request is open.", text)
         self.assertIn("if (!legible) {", VIEWS_JS)
-        self.assertIn('if (typeof line.text === "string" && LEGIBLE.test(shown)) legible = true;', VIEWS_JS)
+        self.assertIn("legible = legible || legibleLine(line);", VIEWS_JS)
+        self.assertIn('typeof line.text === "string" && LEGIBLE.test(field(line.text));', MODEL_JS)
+        self.assertIn("[\\p{L}\\p{N}\\p{P}\\p{S}]/u;", MODEL_JS)
+        self.assertIn("approval.rendered.some(legibleLine)", (DESKTOP_JS / "actions.js").read_text(encoding="ascii"))
         self.assertNotIn("if (!list.children.length) {", VIEWS_JS)
 
     def test_a_run_walk_must_move_past_the_callers_own_cursor(self) -> None:

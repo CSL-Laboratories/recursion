@@ -305,6 +305,17 @@ function runsOf(answer) {
   return isMapping(answer.run) ? [answer.run] : [];
 }
 
+// Text with a character that is drawn: a letter, number, punctuation mark or symbol. White space is not one,
+// nor a combining mark (alone it has nothing to sit on, and several are never drawn), nor a default-ignorable
+// character, nor the blank braille pattern, the full and half blank hieroglyphs and the null notehead.
+const LEGIBLE = /(?![\p{Default_Ignorable_Code_Point}\u2800\u{13441}\u{13442}\u{1d159}])[\p{L}\p{N}\p{P}\p{S}]/u;
+
+// A rendered line of an approval request that a person can read as it is drawn (a marker the sanitizer writes
+// counts). views.js offers an answer, and actions.js builds one, only for a request that has such a line.
+export function legibleLine(line) {
+  return isMapping(line) && typeof line.text === "string" && LEGIBLE.test(field(line.text));
+}
+
 // A Stop was asked for this run and not confirmed.
 export function stopUnconfirmed(run) {
   if (run.state === "stopped") return false;

@@ -21,12 +21,14 @@ venue, venue_use and every read are ``str`` exactly, ``reads`` is a ``list`` or 
 exactly, and ``withhold_venue_data`` is ``bool`` exactly. A subclass is refused, because the
 page later compares, hashes and sends these values, and so is a key that is not ``str`` exactly.
 ``reads`` is copied once and the copy is what is checked and kept. The page draws a title in its
-own headings and links, so a title over ``_MAX_TITLE`` characters, or one holding a line break,
-a control, a bidi control or any other character ``tui.sanitize`` marks, gets the title refusal.
+own headings and links, so a title over ``_MAX_TITLE`` characters, one holding a line break, a
+control, a bidi control or any other character ``tui.sanitize`` marks, or one with no character a
+person can see (``_shows``), gets the title refusal.
 """
 from collections.abc import Mapping
 import re
 from types import MappingProxyType
+from unicodedata import category
 
 from ..tui.sanitize import sanitize
 from .client import READS
@@ -51,11 +53,23 @@ REFUSALS = (
  _BAD_WITHHOLD) = REFUSALS
 _MAX_TITLE = 256
 _VENUE_ID = re.compile(r"[a-z0-9_]{1,48}")
+# Letters and symbols by category that are drawn as nothing: the blank braille pattern, the full and half
+# blank hieroglyphs and the null notehead. The same four as LEGIBLE in the workspace's model.js.
+_BLANK = frozenset("\u2800\U00013441\U00013442\U0001d159")
+
+
+def _shows(ch):
+    """True for a letter, number, punctuation mark or symbol that is drawn.
+
+    A space is not one. Nor is a combining mark: alone it has nothing to sit on, and several (U+17B4,
+    U+180B, U+180F) are never drawn at all.
+    """
+    return ch not in _BLANK and category(ch)[0] in "LNPS"
 
 
 def _plain_title(title):
     """True for exact text with something to read that the page can draw as it stands."""
-    return (type(title) is str and len(title) <= _MAX_TITLE and bool(title.strip())
+    return (type(title) is str and len(title) <= _MAX_TITLE and any(map(_shows, title))
             and "\n" not in title and sanitize(title) == title)
 
 
@@ -144,36 +158,54 @@ def _json_scalar(value):
     return kind is str or kind is int or value is None or kind is float or kind is bool
 
 
-def _read_once(value, withheld):
-    """One reading of a container: a dict with each text key as plain text, a list, or ``_DROP``.
+def _text_keyed(items, withheld):
+    """A dict of the entries whose key is text, each key as plain text; ``_DROP`` when one comes twice.
 
-    What is checked is what is kept, so a mapping whose ``in``, ``[]`` and ``items`` disagree cannot
-    show a row past its label. One that raises, or gives one key twice, is withheld whole.
+    A key is text by its type, not by the ``__class__`` it shows. Any other entry is withheld.
     """
-    if type(value) is dict:
-        out = value.copy()
-        for key in out:
-            if type(key) is not str:
-                break
-        else:
-            return out  # decoded JSON: every key is exact text already
-    try:
-        if not isinstance(value, Mapping):
-            return list(value)
-        items = [(key, item) for key, item in value.items()]
-    except Exception:  # noqa: BLE001 - whatever reading it raises, it is withheld
-        withheld.append(value)
-        return _DROP
     out = {}
     for key, item in items:
-        if not isinstance(key, str):
-            withheld.append(item)
+        if not issubclass(type(key), str):
+            withheld[0] = True
             continue
         name = str.__str__(key)
         if name in out:
-            withheld.append(value)
+            withheld[0] = True
             return _DROP
         out[name] = item
+    return out
+
+
+def _read_once(value, owned, withheld):
+    """One reading of a container: a dict with each text key as plain text, a list, or ``_DROP``.
+
+    What is checked is what is kept, so a mapping whose ``in``, ``[]`` and ``items`` disagree cannot
+    show a row past its label. One that raises at any step of the reading (what it says it is, its
+    copy, its items, its keys), or gives one key twice, is withheld whole. So is a value that is not
+    a container, and a dict labelled with a venue not in ``owned``: its one copy goes at once.
+    """
+    try:
+        if type(value) is dict:
+            out = value.copy()
+            for key in out:
+                if type(key) is not str:  # never so in decoded JSON
+                    out = _text_keyed(out.items(), withheld)
+                    break
+        elif isinstance(value, Mapping):
+            out = _text_keyed(value.items(), withheld)
+        elif isinstance(value, (list, tuple)):
+            return list(value)
+        else:
+            out = _DROP
+    except Exception:  # noqa: BLE001 - whatever reading it raises, it is withheld
+        out = _DROP
+    if out is _DROP:
+        withheld[0] = True
+    elif "venue" in out:
+        label = out["venue"]
+        if type(label) is not str or label not in owned:
+            withheld[0] = True
+            return _DROP
     return out
 
 
@@ -213,13 +245,12 @@ def filter_venue_rows(value, venue):
     ``venue`` is the panel's declared venue id, as ``panel_registry`` checked it; any other
     value owns nothing, so every labelled row is withheld.
     """
-    if not isinstance(value, Mapping):
-        return {}, True
-    withheld = []
-    entries = _read_once(value, withheld)
-    if entries is _DROP:
-        return {}, True
+    # One flag, set when anything is withheld: what is withheld is let go at once, never collected.
+    withheld = [False]
     owned = _owned_labels(venue)
+    entries = _read_once(value, owned, withheld)
+    if type(entries) is not dict:  # not a mapping, one that cannot be read, or another venue's
+        return {}, True
     path = {id(value)}
     passed = {}
     if "venue" not in entries:
@@ -231,7 +262,7 @@ def filter_venue_rows(value, venue):
                 if shown is not _DROP:
                     passed[key] = shown
     kept = _filtered_entries(entries, owned, False, withheld, path, 0)
-    return {**({} if kept is _DROP else kept), **passed}, bool(withheld)
+    return {**({} if kept is _DROP else kept), **passed}, withheld[0]
 
 
 def _venue_only(value, owned, scoped, withheld, path, depth):
@@ -239,15 +270,15 @@ def _venue_only(value, owned, scoped, withheld, path, depth):
 
     ``path`` holds the ids of the containers being read, so one that holds itself is not read again.
     """
-    if scoped and _json_scalar(value):
-        return value
-    if not isinstance(value, (dict, list, tuple, Mapping)):
-        withheld.append(value)
+    if _json_scalar(value):
+        if scoped:
+            return value
+        withheld[0] = True
         return _DROP
     if depth > _MAX_DEPTH or id(value) in path:
-        withheld.append(value)
+        withheld[0] = True
         return _DROP
-    entries = _read_once(value, withheld)
+    entries = _read_once(value, owned, withheld)
     if entries is _DROP:
         return _DROP
     path.add(id(value))
@@ -258,12 +289,7 @@ def _venue_only(value, owned, scoped, withheld, path, depth):
 
 def _filtered_entries(entries, owned, scoped, withheld, path, depth):
     if type(entries) is dict:
-        if "venue" in entries:
-            label = entries["venue"]
-            if type(label) is not str or label not in owned:
-                withheld.append(entries)
-                return _DROP
-            scoped = True
+        scoped = scoped or "venue" in entries  # _read_once kept it, so its label is an owned one
         out = {}
         for key, item in entries.items():
             # What sits under a paper_* / stock_* key is the book's own, like a labelled row.

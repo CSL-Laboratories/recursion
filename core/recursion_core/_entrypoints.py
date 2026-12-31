@@ -149,6 +149,10 @@ def _local_serve(argv, *, prog: str | None = None) -> int:
 
 
 def _handle_local_serve(args) -> int:
+    port = getattr(args, "gui_port", 0)
+    if type(port) is not int or not 0 <= port <= 65535:
+        print("usage error: --gui-port must be between 0 and 65535", file=sys.stderr)
+        return EXIT_USAGE
     argv = []
     if getattr(args, "routes_config", None):
         argv.extend(["--routes", args.routes_config])
@@ -160,8 +164,8 @@ def _handle_local_serve(args) -> int:
         argv.extend(["--transport", args.transport])
     if getattr(args, "with_gui", False):
         argv.append("--with-gui")
-    if getattr(args, "gui_port", 0):
-        argv.extend(["--gui-port", str(args.gui_port)])
+    if port:
+        argv.extend(["--gui-port", str(port)])
     if getattr(args, "once", False):
         argv.append("--once")
     return _local_serve(argv)
@@ -220,7 +224,7 @@ def _handle_observe(args) -> int:
     import recursion_core.setup.observe as observe
 
     # One object either way. The flag is on the row so --help and --json agree.
-    if args.json not in (True, False):
+    if type(args.json) is not bool:
         print("usage error: --json", file=sys.stderr)
         return EXIT_USAGE
     return observe.command(sys.stdout, sys.stderr)
@@ -322,8 +326,24 @@ class _Parser(argparse.ArgumentParser):
         raise _Usage(message)
 
 
+def _arguments(args) -> list[str]:
+    if isinstance(args, (str, bytes, bytearray)):
+        raise ValueError("expected a sequence of arguments")
+    try:
+        words = list(args)
+    except TypeError:
+        raise ValueError("expected a sequence of arguments") from None
+    if any(type(word) is not str or "\x00" in word for word in words):
+        raise ValueError("arguments must be text without NUL")
+    return words
+
+
 def main(argv=None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        argv = _arguments(sys.argv[1:] if argv is None else argv)
+    except ValueError as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     human = argv[:1] == ["--human"]  # only as the first word, so no command's own value is ever read as it
     if human:
         argv = argv[1:]
@@ -372,7 +392,7 @@ def main(argv=None) -> int:
                         add_help=False)
     handlers = {}
     for name, help_text, configure, handle in SUBCOMMANDS:
-        sub = commands.add_parser(name, help=help_text)
+        sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
         configure(sub)
         handlers[name] = handle
     if not _linux():
@@ -409,8 +429,12 @@ def main(argv=None) -> int:
 def serve(args) -> int:
     """Run the daemon in this process's place, with the GIL off. Returns only on a refusal."""
 
+    try:
+        argv = _arguments(args)
+    except ValueError as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     if not _linux():
-        argv = list(args)
         if argv in (["-h"], ["--help"]):
             print(
                 f"usage: {_prog()} serve [options]\n\n"
@@ -429,12 +453,13 @@ def serve(args) -> int:
                        f"the daemon needs free-threaded CPython 3.14 (python3.14t); this is "
                        f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]}"
                        f"{' free-threaded' if sysconfig.get_config_var('Py_GIL_DISABLED') else ' with the GIL'}")
-    if not sys.executable or not os.path.isabs(sys.executable):
+    executable = sys.executable
+    if type(executable) is not str or "\x00" in executable or not os.path.isabs(executable):
         return _refuse("interpreter_unknown", "this interpreter does not know its own path")
     try:
-        os.execv(sys.executable, daemon_argv(sys.executable, args))
-    except OSError as exc:  # execv returns only by raising
-        return _refuse("interpreter_unknown", f"{sys.executable} could not be started: {type(exc).__name__}: {exc}")
+        os.execv(executable, daemon_argv(executable, argv))
+    except (OSError, ValueError) as exc:  # execv returns only by raising
+        return _refuse("interpreter_unknown", f"{executable} could not be started: {type(exc).__name__}: {exc}")
     return EXIT_REFUSED  # not reached: execv either replaces the process or raises
 
 
@@ -452,7 +477,9 @@ def _print_version() -> int:
 
 
 def daemon_argv(interpreter: str, args) -> list[str]:
-    return [interpreter, "-X", "gil=0", "-m", DAEMON_MODULE, *args]
+    if type(interpreter) is not str or not interpreter or "\x00" in interpreter:
+        raise ValueError("invalid interpreter path")
+    return [interpreter, "-X", "gil=0", "-m", DAEMON_MODULE, *_arguments(args)]
 
 
 def _linux() -> bool:
@@ -491,22 +518,35 @@ def _refuse_human(code: str, detail: str) -> int:
     return EXIT_REFUSED
 
 
+def _capture_lock():
+    import _thread
+    return _thread.RLock()
+
+
+_HUMAN_LOCK = _capture_lock()
+
+
 def _as_human(handle, args) -> int:
     """Run ``handle`` with stdout held, then print what it printed, for a person. The exit status is the
     handler's own. Without a leading --human this is never called, so every JSON byte stays as it is."""
+    import contextlib
     import io
     import recursion_core.control.recovery as recovery
 
-    real, held = sys.stdout, io.StringIO()
-    sys.stdout = held
-    try:
-        if hasattr(args, "out"):
-            args.out = held
-        status = handle(args)
-    finally:
-        sys.stdout = real
-    real.write(recovery.render_output(held.getvalue(), color=recovery.color_wanted(real, os.environ)))
-    return status
+    with _HUMAN_LOCK, io.StringIO() as held:
+        real = sys.stdout
+        missing = object()
+        original = getattr(args, "out", missing)
+        with contextlib.redirect_stdout(held):
+            try:
+                if original is not missing:
+                    args.out = held
+                status = handle(args)
+            finally:
+                if original is not missing:
+                    args.out = original
+        real.write(recovery.render_output(held.getvalue(), color=recovery.color_wanted(real, os.environ)))
+        return status
 
 
 if __name__ == "__main__":

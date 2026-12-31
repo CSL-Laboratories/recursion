@@ -447,6 +447,25 @@ assert.equal(view.content.textContent, "done");
 assert.equal(app.S.polls.has("r1"), false);
 """)
 
+    def test_next_poll_restores_unchanged_answer_after_tool_render_failure(self):
+        self.node(r"""
+const view = app.assistantMsg("e");
+const good = {code: "ok", run_id: "r1", live: false, state: "ended", text: "same answer", tools: [], widgets: [], usage: {}};
+let cachedAtFailure;
+const badTool = {get id() { cachedAtFailure = view.lastText; throw new Error("tool render failed"); }};
+const answers = [{...good, live: true, state: "running", tools: [badTool]}, good];
+globalThis.fetch = async () => ({ok: true, status: 200, json: async () => answers.shift()});
+const scheduled = new Promise((resolve) => { globalThis.setTimeout = resolve; });
+app.track("r1", view, 0, false);
+const nextPoll = await scheduled;
+assert.equal(cachedAtFailure, good.text);
+assert.equal(view.content.textContent, "This run could not be drawn.");
+await nextPoll();
+assert.equal(view.content.textContent, good.text);
+assert.equal(app.S.polls.has("r1"), false);
+""")
+        self.assertIn("slot.view.lastText = undefined;", self.function("drawRun", APP_JS))
+
     def test_a_family_name_cannot_add_classes(self):
         self.assertNotRegex(APP_JS, r'fam-"\s*\+\s*m\.family')
         self.assertIn('{ class: "subagent " + familyClass(m.family),', APP_JS)

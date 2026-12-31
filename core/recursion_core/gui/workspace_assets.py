@@ -299,6 +299,7 @@ function drawRun(slot, st) {
     paint(slot.view, st);
   } catch (_) {
     slot.view.content.replaceChildren();
+    slot.view.lastText = undefined;
     note(slot.view.content, "This run could not be drawn.", "err");
   }
 }

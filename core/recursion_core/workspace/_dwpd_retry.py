@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import os
 import threading
+import weakref
 from pathlib import Path
 
 from recursion_core.events import turnlog as _tl
+from recursion_core.workspace import _dwpd
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace._types import strict_json
 
 _SIDECAR_LOCKS_GUARD = threading.Lock()
-_SIDECAR_LOCKS: dict[str, threading.Lock] = {}
+# Weak: a lock lives while someone holds it, waits for it or keeps it. A dict would keep one for every path ever used.
+_SIDECAR_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 
 
 def sidecar_lock(target: str | Path) -> threading.Lock:
@@ -37,7 +40,7 @@ def flush_pending_clean_ledger(
     target, day_ord, spent, files, wal = pending
     sidecar = persist.dwpd_sidecar_path(target)
     with sidecar_lock(target):
-        if not sidecar.is_file():
+        if not _dwpd.sidecar_present(sidecar):
             persist.save_dwpd_ledger(
                 target, day_ord, spent, pending_bytes=0,
                 last_observed_files=files, last_observed_wal=wal,
@@ -54,7 +57,7 @@ def flush_pending_clean_ledger(
         try:
             for _ in range(2):
                 raw = sidecar.read_bytes()
-                cur = json.loads(raw.decode("ascii"))
+                cur = strict_json(raw.decode("ascii"))
                 if not isinstance(cur, dict):
                     raise ValueError("dwpd ledger schema invalid")
                 bw = cur.get("bytes_written")

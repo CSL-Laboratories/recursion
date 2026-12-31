@@ -346,15 +346,11 @@ def check_route(
     if credential not in spec.providers[provider].credential_env:
         raise SubscriptionRouteRefused(engine, "credential_env_not_allowed", credential)
 
-    env = dict(child_env)
-    present = sorted(name for name in CLAUDE_SUBSCRIPTION_ENV if name in env)
-    if present:
-        raise SubscriptionRouteRefused(engine, "claude_subscription_env", ",".join(present))
-    stores = sorted(name for name in CLAUDE_STORE_ENV if name in env)
-    if stores:
-        raise SubscriptionRouteRefused(engine, "claude_store_env", ",".join(stores))
+    env = _checked_env(engine, child_env, parent_env, credential)
     if not env.get(credential):
         raise SubscriptionRouteRefused(engine, "credential_missing", credential)
+    if not isinstance(env[credential], str):
+        raise SubscriptionRouteRefused(engine, "credential_malformed", credential)
     if env[credential].strip().lower().startswith(_OAUTH_PREFIXES):
         raise SubscriptionRouteRefused(engine, "claude_oauth_token_in_api_key_env", credential)
     others = sorted(
@@ -374,6 +370,23 @@ def check_route(
     flags = tuple(f"parent_env_has:{name}" for name in CLAUDE_SUBSCRIPTION_ENV if name in (parent_env or {}))
     return _finish(engine, provider, credential, flags, "api_key", "", engine_config, stored_model, env, wrapper,
                    checked)
+
+
+def _checked_env(engine: str, child_env: object, parent_env: object, credential: str = "") -> dict[str, str]:
+    """A copy of the child env: text names and values only (``credential``'s value is left to the caller),
+    and no Claude login or store name. No refusal here shows a value."""
+
+    if parent_env is not None and not isinstance(parent_env, Mapping):
+        raise SubscriptionRouteRefused(engine, "parent_env_malformed")
+    env = dict(child_env) if isinstance(child_env, Mapping) else None
+    if env is None or not all(isinstance(name, str) and (name == credential or isinstance(value, str))
+                              for name, value in env.items()):
+        raise SubscriptionRouteRefused(engine, "child_env_malformed")
+    for cause, names in (("claude_subscription_env", CLAUDE_SUBSCRIPTION_ENV), ("claude_store_env", CLAUDE_STORE_ENV)):
+        present = sorted(name for name in names if name in env)
+        if present:
+            raise SubscriptionRouteRefused(engine, cause, ",".join(present))
+    return env
 
 
 def _norm(label: str) -> str:
@@ -465,13 +478,7 @@ def _check_subscription(
     if model_provider != label:
         raise SubscriptionRouteRefused(engine, "model_provider_mismatch", model_provider)
 
-    env = dict(child_env)
-    present = sorted(name for name in CLAUDE_SUBSCRIPTION_ENV if name in env)
-    if present:
-        raise SubscriptionRouteRefused(engine, "claude_subscription_env", ",".join(present))
-    stores = sorted(name for name in CLAUDE_STORE_ENV if name in env)
-    if stores:
-        raise SubscriptionRouteRefused(engine, "claude_store_env", ",".join(stores))
+    env = _checked_env(engine, child_env, parent_env)
     keys = sorted(name for name in env if any(name in p.credential_env for p in spec.providers.values()))
     if keys:  # a key in the env could outrank the sign-in; one route is one method
         raise SubscriptionRouteRefused(engine, "credential_env_on_subscription", ",".join(keys))
@@ -490,7 +497,7 @@ def _check_subscription(
     # login, or a Claude provider plugin, was not inspected (open for the owner). A .hermes that holds only
     # Recursion's own adopt switch has nothing uninspected in it and gets no flag.
     flags += tuple(f"own_login_store_not_inspected:{entry}" for entry in own
-                   if os.path.lexists(os.path.join(route_home, entry))
+                   if _store_mode(engine, os.path.join(route_home, entry), entry) is not None
                    and not (engine == "hermes" and entry == ".hermes" and _hermes_dir_is_only_ours(engine, route_home)))
     return _finish(engine, label, "", flags, "subscription", allowed[label], engine_config, model, env, wrapper,
                    checked)
@@ -568,7 +575,7 @@ def _check_home(
     operator = {os.path.realpath(path) for path in _operator_homes(parent_env, operator_home)}
     # A home of "/" must not use the prefix "/": that matches every absolute path, so a
     # container whose passwd home is missing (HOME=/) could launch no route.
-    if any(_operator_contains(real, home) for home in operator):
+    if any(real == home or home != "/" and _within(real, home) for home in operator):
         raise SubscriptionRouteRefused(engine, "route_home_is_operator_home")
     try:
         st = os.lstat(route_home)
@@ -577,7 +584,7 @@ def _check_home(
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
         raise SubscriptionRouteRefused(engine, "route_home_not_private")
     for entry in CLAUDE_STORE_ENTRIES:
-        if os.path.lexists(os.path.join(route_home, entry)):  # presence only; never opened or read
+        if _store_mode(engine, os.path.join(route_home, entry), entry) is not None:  # presence only; never opened
             raise SubscriptionRouteRefused(engine, "claude_store_in_route_home", entry)
     # Check the store's parent components even when the leaf is absent.
     # Otherwise .config -> an operator directory can expose unrelated stores.
@@ -585,7 +592,7 @@ def _check_home(
         path = route_home
         for part in entry.split("/")[:-1]:
             path = os.path.join(path, part)
-            if os.path.islink(path):
+            if stat.S_ISLNK(_store_mode(engine, path, entry) or 0):
                 raise SubscriptionRouteRefused(engine, "own_store_is_link", os.path.relpath(path, route_home))
     for entry in ENGINE_STORE_ENTRIES:
         if entry in own:
@@ -595,31 +602,45 @@ def _check_home(
             continue  # the adopt switch an earlier launch in this home wrote, and nothing else
         if engine == "hermes" and entry == ".hermes" and _hermes_dir_is_empty(route_home):
             continue  # an empty real .hermes counts as absent on an API-key Hermes route only
-        if os.path.lexists(os.path.join(route_home, entry)):  # presence only; never opened or read
+        if _store_mode(engine, os.path.join(route_home, entry), entry) is not None:  # presence only, as above
             raise SubscriptionRouteRefused(engine, "engine_store_in_route_home", entry)
 
 
 _STORE_WALK_CAP = 10_000
 
 
+def _store_mode(engine: str, path: str, entry: str) -> int | None:
+    """The ``lstat`` mode, None when nothing is there. Any other error refuses: it could hide a store or a link."""
+
+    try:
+        return os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise SubscriptionRouteRefused(engine, "own_store_unreadable", entry) from None
+
+
 def _check_own_store(engine: str, route_home: str, real_home: str, entry: str) -> None:
     """The engine's own store must live inside the route home: no link on the way to it, and no link
-    inside it that resolves outside the route home (it could reach the operator's store). lstat only."""
+    inside it that resolves outside the route home (it could reach the operator's store), and no part
+    that cannot be listed or read (it could hide such a link). lstat only."""
 
-    path, parts = route_home, entry.split("/")
-    for part in parts:
+    def unreadable(_error: OSError) -> None:  # os.walk skips a directory it cannot list unless this raises
+        raise SubscriptionRouteRefused(engine, "own_store_unreadable", entry) from None
+
+    path, mode = route_home, None
+    for part in entry.split("/"):
         path = os.path.join(path, part)
-        if not os.path.lexists(path):
+        mode = _store_mode(engine, path, entry)
+        if mode is None:
             return  # absent: nothing to check
-        if os.path.islink(path):
+        if stat.S_ISLNK(mode):
             raise SubscriptionRouteRefused(engine, "own_store_is_link", entry)
-    if not os.path.isdir(path):
+    if not stat.S_ISDIR(mode):
         return
     # os.walk does not enter a directory symlink. A link that stays inside the route home can
     # point at another directory whose own link leaves the home; that second link has to be checked.
-    pending = [path]
-    seen_dirs: set[str] = set()
-    seen = 0
+    pending, seen_dirs, seen = [path], set(), 0
     while pending:
         current = pending.pop()
         real_current = os.path.realpath(current)
@@ -628,25 +649,19 @@ def _check_own_store(engine: str, route_home: str, real_home: str, entry: str) -
         if not _within(real_current, real_home):
             raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
         seen_dirs.add(real_current)
-        for top, dirs, files in os.walk(current, followlinks=False):
+        for top, dirs, files in os.walk(current, onerror=unreadable, followlinks=False):
             seen += len(dirs) + len(files)
             if seen > _STORE_WALK_CAP:
                 raise SubscriptionRouteRefused(engine, "own_store_too_large", entry)
-            linked_dirs: list[str] = []
-            for name in list(dirs):
+            for name in (*dirs, *files):
                 item = os.path.join(top, name)
-                if os.path.islink(item):
-                    dirs.remove(name)
-                    linked_dirs.append(item)
-            for name in files:
-                item = os.path.join(top, name)
-                if os.path.islink(item) and not _within(os.path.realpath(item), real_home):
-                    raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
-            for item in linked_dirs:
-                target = os.path.realpath(item)
+                if not stat.S_ISLNK(_store_mode(engine, item, entry) or 0):
+                    continue
+                # A pass leaves a part it cannot read unresolved: the second resolves it, or _store_mode refuses it.
+                target = os.path.realpath(os.path.realpath(item))
                 if not _within(target, real_home):
                     raise SubscriptionRouteRefused(engine, "own_store_links_outside_route_home", entry)
-                if os.path.isdir(target):
+                if stat.S_ISDIR(_store_mode(engine, target, entry) or 0):
                     pending.append(target)
 
 
@@ -658,15 +673,6 @@ def _operator_homes(parent_env: Mapping[str, str] | None, operator_home: str | N
         except KeyError:
             pass
     return [path for path in homes if isinstance(path, str) and os.path.isabs(path)]
-
-
-def _operator_contains(real: str, home: str) -> bool:
-    """True when ``real`` is ``home`` or a child of it. ``home`` of ``/`` matches only ``/``."""
-
-    if home == "/":
-        return real == "/"
-    base = home.rstrip("/")
-    return real == base or real.startswith(base + "/")
 
 
 def _within(real: str, root: str) -> bool:
@@ -995,13 +1001,7 @@ def _checked_baseline(
 ) -> tuple[tuple[str, str], ...]:
     """Safe child env only: no Claude subscription name and no credential. Then the home rules."""
 
-    env = dict(child_env)
-    present = sorted(name for name in CLAUDE_SUBSCRIPTION_ENV if name in env)
-    if present:
-        raise SubscriptionRouteRefused(engine, "claude_subscription_env", ",".join(present))
-    stores = sorted(name for name in CLAUDE_STORE_ENV if name in env)
-    if stores:
-        raise SubscriptionRouteRefused(engine, "claude_store_env", ",".join(stores))
+    env = _checked_env(engine, child_env, parent_env)
     extra = sorted(name for name in env if name not in SAFE_ENV)
     if extra:
         raise SubscriptionRouteRefused(engine, "child_env_not_allowed", ",".join(extra))

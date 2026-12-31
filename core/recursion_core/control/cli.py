@@ -35,6 +35,8 @@ from typing import TextIO
 from recursion_core.tui.protocol import answer_conditions, list_all_runs
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_PENDING, EXIT_UNKNOWN = 0, 1, 2, 3, 4
+# The answer printed for one that is no JSON object, as the socket clients word it: a call was made and answered.
+_INVALID_REPLY = {"code": "control_api_unavailable", "delivered": True, "detail": "daemon:invalid_reply"}
 _EXIT = {"ok": EXIT_OK, "started": EXIT_OK, "stopped": EXIT_OK, "pending": EXIT_PENDING, "run_unknown": EXIT_UNKNOWN}
 
 
@@ -54,8 +56,13 @@ def shipped_commands():
 
 
 class _Parser(argparse.ArgumentParser):
+    out: TextIO | None = None  # where help goes; ``_parser`` sets it on the class every subparser is made from
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def print_help(self, file=None):
+        super().print_help(self.out if file is None else file)
 
     def error(self, message: str):  # usage errors return a code instead of exiting the process
         raise _Usage(message)
@@ -65,14 +72,32 @@ class _Usage(Exception):
     pass
 
 
+def _shown(value: object) -> str:
+    """``value`` as one line of printable ASCII: an argument repeated in an error cannot drive the terminal."""
+    return "".join(ch if " " <= ch <= "~" else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
+
+
+def _answer(result, out) -> int:
+    """Print one answer as strict JSON and return its exit status."""
+    try:
+        text = json.dumps(result, sort_keys=True, allow_nan=False) if isinstance(result, dict) else None
+    except (TypeError, ValueError, RecursionError):
+        text = None
+    if text is None:
+        result, text = _INVALID_REPLY, json.dumps(_INVALID_REPLY, sort_keys=True)
+    print(text, file=out)
+    code = result.get("code")
+    return _EXIT.get(code, EXIT_ERROR) if type(code) is str else EXIT_ERROR
+
+
 def _nonempty(value: str) -> str:
     if not value.strip():
         raise argparse.ArgumentTypeError("must not be empty")
     return value
 
 
-def _parser(commands=None) -> argparse.ArgumentParser:
-    p = _Parser(
+def _parser(commands=None, out: TextIO | None = None) -> argparse.ArgumentParser:
+    p = type("_Parser", (_Parser,), {"out": out})(
         prog="recursion-control",
         epilog="Lean health probe: recursion-control ping (answers without loading argparse).",
     )
@@ -157,9 +182,9 @@ def _dispatch(out, argv, api, err, commands):
         elif args and args[0].startswith("-") and args[0] not in ("-h", "--help", "--"):
             raise _Usage(f"unrecognized arguments: {args[0]}")
         else:
-            ns = _parser(commands).parse_args(args)
+            ns = _parser(commands, out).parse_args(args)
     except _Usage as exc:
-        print(f"usage error: {exc}", file=err)
+        print(f"usage error: {_shown(exc)}", file=err)
         return EXIT_USAGE
     except SystemExit as exc:  # --help
         return exc.code if isinstance(exc.code, int) else EXIT_USAGE
@@ -173,13 +198,12 @@ def _dispatch(out, argv, api, err, commands):
         return commands.dispatch(ns, api)
     if ns.command == "conditions":  # no state between invocations, so read the list, then show its conditions
         result = list_all_runs(api.call)
+        if not isinstance(result, dict) or type(result.get("code")) is not str:  # nothing to read conditions from
+            return _answer(None, out)
         shown = [{"label": label, "text": text} for label, text in answer_conditions(result)]
-        print(json.dumps({"code": result.get("code"), "conditions": shown}, sort_keys=True), file=out)
-        return _EXIT.get(result.get("code"), EXIT_ERROR)
+        return _answer({"code": result.get("code"), "conditions": shown}, out)
     if ns.command == "list":
-        result = list_all_runs(api.call)
-        print(json.dumps(result, sort_keys=True), file=out)
-        return _EXIT.get(result.get("code"), EXIT_ERROR)
+        return _answer(list_all_runs(api.call), out)
     if ns.command in ("status", "stop"):
         method, params = f"run.{ns.command}", {"run_id": ns.run_id}
     else:
@@ -187,9 +211,7 @@ def _dispatch(out, argv, api, err, commands):
         params = {"tenant": ns.tenant, "engine": ns.engine, "prompt": ns.prompt}
         if ns.client_key is not None:
             params["client_key"] = ns.client_key
-    result = api.call(method, params)
-    print(json.dumps(result, sort_keys=True), file=out)
-    return _EXIT.get(result.get("code"), EXIT_ERROR)
+    return _answer(api.call(method, params), out)
 
 
 def run(argv: list[str], api_factory: Callable[[], object] | None,

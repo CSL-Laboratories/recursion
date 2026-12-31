@@ -422,8 +422,12 @@ class Win32LpacBackendBase:
         if len(reply) > 65536 or not reply.endswith(b"\n"):
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED")
         try:
-            return json.loads(reply.decode("utf-8"), parse_constant=_finite_float, parse_float=_finite_float,
-                              object_pairs_hook=_unique_object)
+            reply = reply.decode("utf-8")
+            # Only replies containing an opening brace can have duplicate object keys.
+            if "{" in reply:
+                return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float,
+                                  object_pairs_hook=_unique_object)
+            return json.loads(reply, parse_constant=_finite_float, parse_float=_finite_float)
         except (ValueError, RecursionError) as exc:
             raise LpacRefused("E_LPAC_SLOT_QUARANTINED", "malformed worker reply") from exc
 

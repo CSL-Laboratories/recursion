@@ -30,6 +30,9 @@ import re
 from dataclasses import dataclass
 
 from recursion_core.vfs import names
+from recursion_core.vfs._ops_pattern import (
+    _ALL, _CHAR_ESCAPES, _CLASS_ESCAPES, _DIGIT, _NEWLINE, _Parser, _QUANT, _SPACE, _WORD, _bits, _fold, _simplify,
+)
 from recursion_core.vfs.overlay import Branch, StaleGeneration, View, VfsError
 
 SEARCH_MAX_PATTERN = 128
@@ -109,7 +112,7 @@ def stat(target, path) -> Stat:
     blob = view.lookup(path)
     if blob is not None:
         return Stat(path, "file", blob.size, blob.sha256)
-    if view.kind(path) == "dir":
+    if path == names.ROOT or view.has_files_under(path):
         return Stat(path, "dir", 0, None)
     raise VfsError("not_found", "%s is not in this view" % path)
 
@@ -136,8 +139,7 @@ def _class_bits(text: str, i: int):
             high = text[j + 2]
             if ord(high) < ord(low):
                 raise VfsError("bad_pattern", "a class range runs backwards")
-            for code in range(ord(low), ord(high) + 1):
-                bits |= 1 << code
+            bits |= (1 << (ord(high) + 1)) - (1 << ord(low))
             j += 3
         else:
             bits |= 1 << ord(low)
@@ -182,6 +184,8 @@ def _component_matches(tokens, text: str) -> bool:
             t += 1
             s += 1
         elif t < len(tokens) and tokens[t] == _STAR:
+            if t + 1 == len(tokens):
+                return True
             star, mark = t, s
             t += 1
         elif star >= 0:
@@ -196,24 +200,38 @@ def _component_matches(tokens, text: str) -> bool:
 
 
 def _glob_matches(parts, comps) -> bool:
-    # reach[j]: the first i components of the pattern can match the first j components of the name.
-    reach = [False] * (len(comps) + 1)
-    reach[0] = True
-    for part in parts:
-        nxt = [False] * (len(comps) + 1)
-        if part == "**":
-            seen = False
-            for j in range(len(comps) + 1):
-                seen = seen or reach[j]
-                nxt[j] = seen
-        else:
-            for j in range(len(comps)):
-                if reach[j] and _component_matches(part, comps[j]):
-                    nxt[j + 1] = True
-        reach = nxt
-        if not any(reach):
+    # Outside the first and last **, each component has exactly one possible position.
+    start = 0
+    end = len(comps)
+    stop = len(parts)
+    while start < stop and parts[start] != "**":
+        if start == end or not _component_matches(parts[start], comps[start]):
             return False
-    return reach[len(comps)]
+        start += 1
+    if start == stop:
+        return start == end
+    while parts[stop - 1] != "**":
+        if start == end or not _component_matches(parts[stop - 1], comps[end - 1]):
+            return False
+        stop -= 1
+        end -= 1
+    if stop == start + 1:
+        return True
+
+    # The first ** can reach any position. The last ** can consume any remainder.
+    reach = [True] * (end - start + 1)
+    for i in range(start + 1, stop - 1):
+        part = parts[i]
+        if part == "**":
+            for j in range(1, len(reach)):
+                reach[j] = reach[j] or reach[j - 1]
+        else:
+            for j in range(len(reach) - 1, 0, -1):
+                reach[j] = reach[j - 1] and _component_matches(part, comps[start + j - 1])
+            reach[0] = False
+            if not any(reach):
+                return False
+    return True
 
 
 def glob(target, pattern) -> tuple:
@@ -221,7 +239,7 @@ def glob(target, pattern) -> tuple:
     view = _view(target)
     if type(pattern) is not str or not 1 <= len(pattern) <= GLOB_MAX_PATTERN:
         raise VfsError("bad_pattern", "a glob is a str of 1 to %d characters" % GLOB_MAX_PATTERN)
-    if not pattern.startswith("/") or "\\" in pattern or any(not " " <= ch <= "~" for ch in pattern):
+    if not pattern.startswith("/") or "\\" in pattern or not pattern.isascii() or not pattern.isprintable():
         raise VfsError("bad_pattern", "a glob is an absolute printable ASCII path with no backslash")
     raw = pattern[1:].split("/")
     if any(part == "" or part in (".", "..") for part in raw):
@@ -238,188 +256,7 @@ def glob(target, pattern) -> tuple:
 
 # -- search: a linear-time matcher ------------------------------------------------------------------------------
 
-_ALL = (1 << 256) - 1
-_NEWLINE = 1 << 10
-
-
-def _bits(chars) -> int:
-    out = 0
-    for ch in chars:
-        out |= 1 << ord(ch)
-    return out
-
-
-_DIGIT = _bits("0123456789")
-_WORD = _bits("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-_SPACE = _bits(" \t\n\r\f\v")
-_CLASS_ESCAPES = {"d": _DIGIT, "D": _ALL & ~_DIGIT, "w": _WORD, "W": _ALL & ~_WORD, "s": _SPACE,
-                  "S": _ALL & ~_SPACE}
-_CHAR_ESCAPES = {"t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v"}
-_QUANT = re.compile(r"\{([0-9]{1,3})(?:(,)([0-9]{0,3}))?\}")
-
-
-def _fold(bits: int) -> int:
-    for code in range(ord("a"), ord("z") + 1):
-        upper = code - 32
-        if (bits >> code) & 1 or (bits >> upper) & 1:
-            bits |= (1 << code) | (1 << upper)
-    return bits
-
-
-class _Parser:
-    """Recursive descent over the pattern; the result is a small tree of tuples."""
-
-    def __init__(self, pattern: str, ignore_case: bool) -> None:
-        self.text = pattern
-        self.i = 0
-        self.ignore_case = ignore_case
-        self.depth = 0
-
-    def refuse(self, why: str):
-        raise VfsError("bad_pattern", "%s at offset %d" % (why, self.i))
-
-    def peek(self):
-        return self.text[self.i] if self.i < len(self.text) else ""
-
-    def parse(self):
-        node = self.alternation()
-        if self.i != len(self.text):
-            self.refuse("unbalanced ')'")
-        return node
-
-    def alternation(self):
-        branches = [self.sequence()]
-        while self.peek() == "|":
-            self.i += 1
-            branches.append(self.sequence())
-        return ("alt", tuple(branches)) if len(branches) > 1 else branches[0]
-
-    def sequence(self):
-        items = []
-        while self.peek() not in ("", "|", ")"):
-            items.append(self.repeat())
-        return ("cat", tuple(items))
-
-    def repeat(self):
-        node = self.atom()
-        while True:
-            ch = self.peek()
-            if ch in ("*", "+", "?"):
-                self.i += 1
-                low, high = {"*": (0, None), "+": (1, None), "?": (0, 1)}[ch]
-            elif ch == "{" and _QUANT.match(self.text, self.i):
-                found = _QUANT.match(self.text, self.i)
-                self.i = found.end()
-                low = int(found.group(1))
-                high = low if found.group(2) is None else (int(found.group(3)) if found.group(3) else None)
-                if low > SEARCH_MAX_REPEAT or (high is not None and (high > SEARCH_MAX_REPEAT or high < low)):
-                    self.refuse("a counted repeat is at most %d and never runs backwards" % SEARCH_MAX_REPEAT)
-            else:
-                return node
-            if self.peek() in ("?", "+"):
-                self.refuse("lazy and possessive quantifiers are not supported")
-            if node[0] in ("bol", "eol"):
-                self.refuse("an anchor is not repeated")
-            node = ("rep", node, low, high)
-
-    def atom(self):
-        ch = self.peek()
-        if ch == "":
-            self.refuse("the pattern ends early")
-        self.i += 1
-        if ch == "(":
-            if self.text.startswith("?:", self.i):
-                self.i += 2
-            elif self.peek() == "?":
-                self.refuse("look-around, named groups and inline flags are not supported")
-            self.depth += 1
-            if self.depth > 64:
-                self.refuse("groups nest at most 64 deep")
-            node = self.alternation()
-            self.depth -= 1
-            if self.peek() != ")":
-                self.refuse("a group is not closed")
-            self.i += 1
-            return node
-        if ch in ("*", "+", "?"):
-            self.refuse("nothing to repeat")
-        if ch == ".":
-            return ("set", _ALL & ~_NEWLINE)
-        if ch == "^":
-            return ("bol",)
-        if ch == "$":
-            return ("eol",)
-        if ch == "[":
-            return ("set", self.char_class())
-        if ch == "\\":
-            return ("set", self.escape(in_class=False))
-        return ("set", self.literal(ch))
-
-    def literal(self, ch: str) -> int:
-        bits = 1 << ord(ch)
-        return _fold(bits) if self.ignore_case else bits
-
-    def escape(self, in_class: bool) -> int:
-        ch = self.peek()
-        if ch == "":
-            self.refuse("a trailing backslash")
-        self.i += 1
-        if ch in _CLASS_ESCAPES:
-            return _CLASS_ESCAPES[ch]
-        if ch in _CHAR_ESCAPES:
-            return 1 << ord(_CHAR_ESCAPES[ch])
-        if ch.isalnum():
-            self.refuse("back references and other letter escapes are not supported")
-        return self.literal(ch)
-
-    def char_class(self) -> int:
-        negate = self.peek() == "^"
-        if negate:
-            self.i += 1
-        bits = 0
-        first = True
-        while True:
-            ch = self.peek()
-            if ch == "":
-                self.refuse("a class is not closed")
-            if ch == "]" and not first:
-                self.i += 1
-                break
-            first = False
-            self.i += 1
-            if ch == "\\":
-                low_bits = self.escape(in_class=True)
-                bits |= low_bits
-                continue
-            if self.peek() == "-" and self.i + 1 < len(self.text) and self.text[self.i + 1] != "]":
-                high = self.text[self.i + 1]
-                if high == "\\" or ord(high) < ord(ch):
-                    self.refuse("a class range runs backwards or ends in an escape")
-                self.i += 2
-                for code in range(ord(ch), ord(high) + 1):
-                    bits |= self.literal(chr(code))
-                continue
-            bits |= self.literal(ch)
-        return _ALL & ~bits if negate else bits
-
-
 _CHAR, _SPLIT, _BOL, _EOL, _MATCH = range(5)
-
-
-def _simplify(node):
-    tag = node[0]
-    empty = ("cat", ())
-    if tag in ("cat", "alt"):
-        children = tuple(_simplify(child) for child in node[1])
-        if tag == "cat":
-            children = tuple(child for child in children if child != empty)
-        if not children or all(child == empty for child in children):
-            return empty
-        return children[0] if len(children) == 1 else (tag, children)
-    if tag == "rep":
-        inner = _simplify(node[1])
-        return empty if inner == empty or node[3] == 0 else (tag, inner, node[2], node[3])
-    return node
 
 
 class _Matcher:
@@ -545,7 +382,7 @@ class _Matcher:
             # The cache is full: start it again. Each rebuilt step is still bounded by the NFA's size.
             self._reset_dfa()
             return self._state(self._close(nxt | (1 << self.start), False, False))
-        target = self._state(self._close(nxt | (1 << self.start), False, False))
+        target = self._state(self._close(nxt | (1 << self.start), False, False)) if nxt else self.start_mid
         self.rows[state][byte] = target
         return target
 
@@ -593,7 +430,7 @@ def compile_pattern(pattern, *, ignore_case=False) -> _Matcher:
     """Check and compile a search pattern, or refuse it (``bad_pattern``, ``pattern_too_complex``)."""
     if type(pattern) is not str or not 1 <= len(pattern) <= SEARCH_MAX_PATTERN:
         raise VfsError("bad_pattern", "a pattern is a str of 1 to %d characters" % SEARCH_MAX_PATTERN)
-    if any(not " " <= ch <= "~" for ch in pattern):
+    if not pattern.isascii() or not pattern.isprintable():
         raise VfsError("bad_pattern", "a pattern is printable ASCII")
     if type(ignore_case) is not bool:
         raise VfsError("bad_pattern", "ignore_case is a bool")
@@ -626,9 +463,7 @@ def search(target, pattern, *, prefix=names.ROOT, ignore_case=False, max_bytes=S
     if len(chosen) > max_files:
         raise VfsError("file_budget", "the completed selection exceeds max_files")
     found = []
-    scanned = 0
     for name, blob in chosen:
-        scanned += blob.size
         lines = blob.data.split(b"\n")
         if blob.data.endswith(b"\n"):
             lines.pop()
@@ -636,7 +471,7 @@ def search(target, pattern, *, prefix=names.ROOT, ignore_case=False, max_bytes=S
             if matcher.line_matches(line):
                 shown = line[:SEARCH_LINE_SHOWN].decode("ascii", "backslashreplace")
                 found.append(Match(name, number, shown))
-    return SearchResult(tuple(found), len(chosen), scanned)
+    return SearchResult(tuple(found), len(chosen), total)
 
 
 # -- apply_patch ---------------------------------------------------------------------------------------------
@@ -764,8 +599,9 @@ def _apply_hunks(name: str, data: bytes, hunks) -> bytes:
         out.extend(hunk.new)
         upto = start + hunk.old_count
     out.extend(lines[upto:])
-    if any(not out[i].endswith(b"\n") for i in range(len(out) - 1)):
-        raise VfsError("bad_patch", "%s: only the final line may lack a newline" % name)
+    for i in range(len(out) - 1):
+        if not out[i].endswith(b"\n"):
+            raise VfsError("bad_patch", "%s: only the final line may lack a newline" % name)
     return b"".join(out)
 
 

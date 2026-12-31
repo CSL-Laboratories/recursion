@@ -171,29 +171,46 @@ class PairingTest(unittest.TestCase):
 
 
 class BoundsTest(unittest.TestCase):
+    def work(self, limit: int, operation, *args) -> tuple[object, int]:
+        """Count lines executed in the reconciler, including loops that never check the deadline."""
+        ran, before = 0, sys.gettrace()
+
+        def trace(frame, event, _arg):
+            nonlocal ran
+            if frame.f_code.co_filename != fr.__file__:
+                return None
+            ran += event == "line"
+            if ran >= limit:
+                self.fail(f"{operation.__name__} reached {limit} lines of work")
+            return trace
+
+        sys.settrace(trace)
+        try:
+            result = operation(*args)
+        finally:
+            sys.settrace(before)
+        self.assertGreater(ran, 0)
+        return result, ran
+
     def test_messages_that_rule_each_other_out_are_paired_in_linear_time(self) -> None:
-        size = 2000
-        for name in ("call", "message_id"):
+        def measure(name: str, size: int) -> tuple[int, int]:
             streamed, messages = ([*(said(30) for _ in range(size)),
                                    *(said(30, **{name: f"{side}{i}"}) for i in range(size))] for side in "ab")
             seen = [report(message) for message in streamed]
-            took = []
-            for _ in range(5):  # the best of five: another process may take the processor
-                started = time.perf_counter()
-                left = fr._unrecorded_usage(messages, seen, read)
-                took.append(time.perf_counter() - started)
-                self.assertEqual(left, set())
-            self.assertLess(min(took), 0.25, name)  # reading every message is most of it
+            left, total = self.work(800 * size, fr._unrecorded_usage, messages, seen, read)
+            self.assertEqual(left, set())
             finals = [report(message) for message in messages]
             seen, finals = fr._compact(seen, finals, -1), fr._compact(finals, seen, -2)
-            alone = []
-            for _ in range(5):
-                pairs = {i: i for i in range(size)}  # every plain report has a message that a named one needs
-                started = time.perf_counter()
-                fr._pair_best(seen, finals, pairs, set(), fr._no_check)
-                alone.append(time.perf_counter() - started)
-                self.assertEqual((len(pairs), len(set(pairs.values()))), (2 * size, 2 * size))
-            self.assertLess(min(alone), 0.05, name)
+            pairs = {i: i for i in range(size)}  # every plain report has a message that a named one needs
+            _, pairing = self.work(100 * size, fr._pair_best, seen, finals, pairs, set(), fr._no_check)
+            self.assertEqual((len(pairs), len(set(pairs.values()))), (2 * size, 2 * size))
+            return total, pairing
+
+        for name in ("call", "message_id"):
+            with self.subTest(name=name):
+                small, large = (measure(name, size) for size in (500, 2000))
+                self.assertLess(large[0], 4.4 * small[0], "total")
+                self.assertLess(large[1], 4.4 * small[1], "pairing")
 
     def test_chains_of_partial_figures_take_linear_work(self) -> None:
         """Each report gives one figure and each message two, so one pair can move all the others of its chain."""
@@ -210,32 +227,18 @@ class BoundsTest(unittest.TestCase):
             return fr._compact(seen, finals, -1), fr._compact(finals, seen, -2)
 
         def lines(seen: list[fr._Report], finals: list[fr._Report]) -> int:
-            """How many lines the pairing runs: what it costs, on any computer."""
-            ran, before = [0], sys.gettrace()
-
-            def trace(frame, event: str, _arg):
-                if frame.f_code.co_filename != fr.__file__:
-                    return None
-                ran[0] += event == "line"
-                return trace
-
             pairs: dict[int, int] = {}
             fr._pair_by_figures(seen, finals, pairs, fr._message_keys, fr._no_check)
-            sys.settrace(trace)
-            try:
-                fr._pair_best(seen, finals, pairs, set(), fr._no_check)
-            finally:
-                sys.settrace(before)
+            _, ran = self.work(650 * len(seen), fr._pair_best, seen, finals, pairs, set(), fr._no_check)
             self.assertEqual((len(pairs), len(set(pairs.values()))), (len(seen), len(seen)))
             self.assertTrue(all(a is None or a == b for i, j in pairs.items()
                                 for a, b in zip(seen[i].figures, finals[j].figures)))
-            return ran[0]
+            return ran
 
         for own_text in (False, True):
             for length in (50, 100):
                 with self.subTest(own_text=own_text, length=length):
                     small, large = (lines(*chains(size, length, own_text)) for size in (500, 2000))
-                    self.assertLess(large, 650 * 2000)  # about 500 lines for each message
                     self.assertLess(large, 4.4 * small)
 
     def drive(self, messages: list[dict], cost_s: float, deadline_s: float = 0.25) -> tuple[dict, float]:

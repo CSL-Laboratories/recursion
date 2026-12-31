@@ -1,9 +1,6 @@
-"""Shared JSONL/stdio CLI drivers and adapters for the multi-CLI engine fleet.
-
-Every adapter speaks the ``recursion.route/v0`` contract through an injected ``launcher`` callable; nothing here
-spawns processes directly, reads credential files, or mutates ``os.environ``. Model output text is treated strictly as
-untrusted payload and is never scanned for rate-limit, quota, or authentication keywords.
-"""
+"""Shared JSONL/stdio CLI drivers for ``recursion.route/v0`` adapters with an injected ``launcher``.
+Nothing here spawns processes directly, reads credential files, or mutates ``os.environ``.
+Model output is untrusted and never scanned for rate-limit, quota, or authentication keywords."""
 
 from __future__ import annotations
 
@@ -77,25 +74,28 @@ def _cost_measure(value: object) -> dict:
 def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: str | None,
                           *, span: str = "turn") -> dict | None:
     """Convert a typed usage/stats object from a JSONL frame into a canonical ``routes.usage`` event."""
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         return None
-    output_val = u.whole(_first_present(raw, "output_tokens", "output"))
-    reasoning_val = u.whole(_first_present(raw, "reasoning_tokens", "thoughts", "reasoning"))
-    known = [value for value in (output_val, reasoning_val) if value is not None]
-    counts = {
-        "input_tokens": _count_measure(_first_present(raw, "input_tokens", "input")),
-        "output_tokens": u.measure(max(known), "lower_bound", "observed") if known else u.unknown(),
-        "reasoning_tokens": _count_measure(reasoning_val),
-        "cache_read_tokens": _count_measure(_first_present(raw, "cache_read_tokens", "cacheRead", "cached")),
-        "cache_write_tokens": _count_measure(_first_present(raw, "cache_write_tokens", "cacheWrite")),
-    }
-    if len(known) == 2 and sum(known) <= u.MAX_EXACT:
-        counts["output_tokens"] = _count_measure(sum(known))
+    output = u.whole(_first_present(raw, "output_tokens", "output"))
+    reasoning = u.whole(_first_present(raw, "reasoning_tokens", "thoughts", "reasoning"))
+    inputs = u.whole(_first_present(raw, "input_tokens", "input"))
+    read = u.whole(_first_present(raw, "cache_read_tokens", "cacheRead", "cached"))
+    written = u.whole(_first_present(raw, "cache_write_tokens", "cacheWrite"))
+    # Output includes reasoning. A missing addend or an inexact sum gives only a lower bound.
+    exact = False
+    if output is None:
+        output = reasoning
+    elif reasoning is not None:
+        total = output + reasoning
+        exact = total <= u.MAX_EXACT
+        output = total if exact else max(output, reasoning)
     if (cost := raw.get("cost_usd")) is None:
-        cost = raw["cost"].get("total") if isinstance(raw.get("cost"), Mapping) else raw.get("cost")
-    payload = u.payload(connection_id, model, span, counts, _cost_measure(cost))
-    empty = all(payload[name] == u.unknown() for name in (*u.COUNTS, "cost_usd"))
-    return None if empty else u.event(f"{engine}.usage", {span: payload})
+        cost = raw.get("cost")
+        if cost is not None and isinstance(cost, Mapping):
+            cost = cost.get("total")
+    if type(cost) is not float or not math.isfinite(cost) or cost < 0:
+        cost = u.whole(cost)
+    return u._fleet_event(engine, connection_id, model, span, inputs, output, exact, reasoning, read, written, cost)
 
 
 def _read_raw_line(process, deadline_at: float, clock: Callable[[], float]) -> str | None:

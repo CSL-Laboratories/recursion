@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 from typing import Protocol
 
+from eval import record
 from eval.competition.safeio import confined, plain, regular_file
 
 SUITES = ("terminal_bench", "swe_bench", "osworld", "ui_e2e")
@@ -27,8 +28,18 @@ GRADER_KINDS = ("file_state", "patch_text", "desktop_state", "ui_receipt")
 VERDICT_FILE = "verdict.json"  # agent-writable: an audit claim, never a grade
 SNAPSHOT_MAX_FILES = 256
 SNAPSHOT_MAX_BYTES = 1 << 20
+JSON_INT_MAX = (1 << 53) - 1
+TIME_MS_MAX = 7 * 24 * 60 * 60 * 1000  # a week: every platform's thread wait accepts it
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _IDENT = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+
+
+def strict_json(text: str):
+    """Agent-written JSON; ValueError for a repeated field, a non-finite number or excessive nesting."""
+    try:
+        return record.loads(text)
+    except RecursionError:
+        raise ValueError("json_depth") from None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,7 +57,7 @@ class TaskSpec:
 
     def __post_init__(self):
         for name in ("id", "suite", "version", "recipe_digest", "instruction", "grader_kind"):
-            if not isinstance(getattr(self, name), str):
+            if type(getattr(self, name)) is not str:
                 raise TypeError(f"TaskSpec.{name} must be a str")
         if not _IDENT.fullmatch(self.id):
             raise ValueError(f"TaskSpec.id is not a plain identifier: {self.id!r}")
@@ -56,10 +67,10 @@ class TaskSpec:
             raise ValueError(f"TaskSpec.grader_kind is not a known kind: {self.grader_kind!r}")
         if not _HEX64.fullmatch(self.recipe_digest):
             raise ValueError("TaskSpec.recipe_digest must be 64 lowercase hex characters")
-        for name in ("time_ms", "turns"):
+        for name, high in (("time_ms", TIME_MS_MAX), ("turns", JSON_INT_MAX)):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"TaskSpec.{name} must be a positive int")
+            if type(value) is not int or not 1 <= value <= high:
+                raise ValueError(f"TaskSpec.{name} must be an int in 1..{high}")
 
     def to_json(self) -> dict:
         return dataclasses.asdict(self)
@@ -71,7 +82,7 @@ class TaskSpec:
 
 def recipe_digest(recipe: dict) -> str:
     """SHA-256 of a recipe's canonical JSON (sorted keys, no spaces, ASCII)."""
-    data = json.dumps(recipe, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    data = json.dumps(recipe, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
@@ -84,8 +95,13 @@ class Action:
     cost: int = 0
 
     def __post_init__(self):
-        if type(self.cost) is not int or self.cost < 0:
-            raise ValueError("action cost must be a non-negative int")
+        if type(self.cost) is not int or not 0 <= self.cost <= JSON_INT_MAX:
+            raise ValueError("action cost must be a non-negative int of at most 53 bits")
+        if type(self.args) is list:
+            object.__setattr__(self, "args", tuple(self.args))
+        # A bare string would be unpacked into one argument per character.
+        if type(self.tool) is not str or type(self.args) is not tuple:
+            raise TypeError("an action is a str tool and a tuple of arguments")
 
     @classmethod
     def finish(cls, cost: int = 0) -> "Action":
@@ -101,12 +117,26 @@ class Observation:
     ok: bool
     text: str
 
+    def __post_init__(self):
+        if type(self.ok) is not bool or type(self.text) is not str:
+            raise TypeError("an observation is a bool and a str")
+
 
 @dataclasses.dataclass(frozen=True)
 class Snapshot:
     """A parent-owned, immutable copy of the work folder after the last turn: sorted (path, bytes) pairs."""
 
     files: tuple
+
+    def __post_init__(self):
+        files = tuple(self.files) if type(self.files) is list else self.files
+        if type(files) is not tuple or not all(
+                type(item) is tuple and len(item) == 2 and type(item[0]) is str and type(item[1]) is bytes
+                for item in files):
+            raise TypeError("snapshot files must be (str, bytes) pairs")
+        if len({path for path, _data in files}) != len(files):
+            raise ValueError("snapshot paths must be unique")
+        object.__setattr__(self, "files", files)
 
     @classmethod
     def capture(cls, workdir: Path) -> "Snapshot":
@@ -145,8 +175,8 @@ class Snapshot:
         if data is None:
             return None
         try:
-            claim = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError):
+            claim = strict_json(data.decode("utf-8"))
+        except ValueError:
             return None
         value = claim.get("passed") if isinstance(claim, dict) else None
         return value if isinstance(value, bool) else None

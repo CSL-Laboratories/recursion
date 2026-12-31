@@ -56,7 +56,7 @@ from pathlib import Path
 from .install import (InstallRefused, NothingChanged, disable_plugin, enable_plugin, list_plugins,
                       quarantine_accept, quarantine_drop, quarantine_list, remove_plugin, rollback_generation,
                       unpin_plugin)
-from .registry_source import install_from_registry, list_not_wired, printable, shown_lines
+from .registry_source import install_from_registry, list_not_wired, shown_lines, shown_usage
 
 __all__ = ["main"]
 
@@ -181,6 +181,8 @@ def _require_named_folders(args: argparse.Namespace) -> None:
         given = getattr(args, name, None)
         if given == "":
             raise _Usage(f"--{name} is empty; name a folder, or leave it out for the default one")
+        if given is not None and "\0" in given:  # only a caller of main can give one; the system takes no such path
+            raise _Usage(f"--{name} holds a NUL, so it names no folder")
         base = os.environ.get(variable)
         # The daemon refuses a relative one, or reads it from its own working folder: not this one's.
         if given is None and hasattr(args, name) and base and not os.path.isabs(base):
@@ -239,7 +241,7 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
         return 0
     except _Usage as exc:
         err.write(f"usage: {COMMAND} plugin install|list|remove|enable|disable|rollback|unpin|quarantine|registry "
-                  f"({printable(exc)})\n")
+                  f"({shown_usage(str(exc))})\n")
         return 2
     said = []
 

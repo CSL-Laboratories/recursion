@@ -45,6 +45,7 @@ def __dir__():
     return sorted(set(globals()) | _HOST_EXPORTS)
 
 _MAX_SIGNATURE_BYTES = 4096
+_MAX_PACKAGE_BYTES = 256 * 1024 * 1024  # one package's files, all held in memory until it is loaded
 _INSTALL_CACHE_LOCK = threading.Lock()
 _INSTALL_CACHE: dict[tuple[bytes, str], dict[str, Any]] = {}
 _INSTALL_CACHE_MAX = 8
@@ -57,6 +58,13 @@ def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) 
         return Path(xdg) / "recursion"
     home = env.get("HOME")
     return (Path(home) if isinstance(home, str) and home else Path.home()) / ".config" / "recursion"
+
+def _path_tuple(paths, name):
+    # One str is a sequence of its characters: "/srv" would name "/" and folders of the working directory.
+    found = () if isinstance(paths, (str, bytes)) else tuple(paths or ())
+    if (paths and not found) or not all(os.fspath(p) for p in found):
+        raise TypeError(f"{name} must be a sequence of non-empty paths")
+    return found
 
 def _gil_probe_cls() -> Any:
     probe_cls = GilProbe
@@ -83,6 +91,7 @@ def compose_crossos_hooks(
     """Compose all installed ``control/hooks.py`` registrants plus ``recursion_loop`` and cross-OS EventStore."""
     from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
 
+    workspace_roots = _path_tuple(workspace_roots, "workspace_roots")
     opt_out_win32_ecoqos()
     hooks = control_hooks.Hooks()
     for name, load in control_hooks._LOADERS:
@@ -153,7 +162,7 @@ class _LazyEmptyLinuxPluginHost:
     def status(self, plugin_id):
         if self._host is not None:
             return self._host.status(plugin_id)
-        if not isinstance(plugin_id, str) or not plugin_id:
+        if type(plugin_id) is not str or not plugin_id:
             return {"code": "request_invalid", "detail": "plugin_id"}
         return {"code": "plugin_unknown", "detail": plugin_id}
 
@@ -180,7 +189,9 @@ def build_crossos_plugin_host(
 ) -> PluginHost | _LazyEmptyLinuxPluginHost | CrossOSPluginLoaderHost | None:
     """Attach optional ring resources only after the signed host has been built."""
     from . import _runtime_wave3b
-    options = dict(plugin_options or {})
+    options, plugin_dirs = dict(plugin_options or {}), _path_tuple(plugin_dirs, "plugin_dirs")
+    if "plugin_dirs" in options:
+        options["plugin_dirs"] = _path_tuple(options["plugin_dirs"], "plugin_dirs")
     ring_options = options.pop("ring_options", None)
     host = _build_crossos_plugin_host(state_dir, config_dir=config_dir, environ=environ,
                                       plugin_dirs=plugin_dirs, plugin_options=options)
@@ -270,6 +281,12 @@ def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any
     provider.configure_plugin_security(health=health, gil_probe=probe, require_free_threaded=True)
     return provider
 
+def _each_key_once(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate key")
+    return found
+
 def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
     """Parse and strictly validate ``install.json`` with full ``daemon.plugins.read_install`` parity."""
     from recursion_core.daemon.plugins import (
@@ -288,7 +305,7 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
                 "reserved": cached["reserved"], "authority_anchor": cached["authority_anchor"],
                 "registry_labels": dict(cached["registry_labels"])}
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_each_key_once)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise SecurityRefused("plugin_install_config_invalid", "not JSON") from None
     if not isinstance(data, dict) or set(data) - _INSTALL_KEYS:
@@ -411,6 +428,7 @@ def _win32_verify_and_read_package_files(
     files_bytes: dict[str, bytes] = {}
     dir_entries: dict[str, list[tuple[str, bool]]] = {}
     open_subdirs: dict[tuple[str, ...], object] = {}
+    room = _MAX_PACKAGE_BYTES
     try:
         for rel_path, _digest in parsed_manifest.files:
             parts = rel_path.split("/")
@@ -433,6 +451,9 @@ def _win32_verify_and_read_package_files(
                 label=f"{dir_name}/{rel_path}", vol_serial=vol_serial,
             )
             assert data is not None
+            room -= len(data)
+            if room < 0:
+                raise SecurityRefused("plugin_file_too_large", f"{dir_name}: package exceeds {_MAX_PACKAGE_BYTES} bytes")
             files_bytes[rel_path] = data
             if rel_path == ARTIFACT:
                 artifact_bytes = data
@@ -576,8 +597,13 @@ def _load_plugins_win32(
                     first_exc = exc
             finally:
                 for idx in range(n_tail):
-                    if accepted[idx]:
-                        dones[idx].acquire()
+                    # An interrupt while waiting is kept for later: root_h stays open until every worker is done.
+                    while accepted[idx] and results[idx] is None and errors[idx] is None:
+                        try:
+                            dones[idx].acquire()
+                            break
+                        except BaseException as exc:
+                            first_exc = exc if first_exc is None else first_exc
             for idx in range(n_tail):
                 if errors[idx] is not None:
                     if first_exc is None:

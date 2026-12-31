@@ -9,6 +9,8 @@ so a route whose connection is not ``subscription`` is refused ``launch_refused`
 
 from __future__ import annotations
 
+import ntpath
+import posixpath
 from collections.abc import Callable
 
 from recursion_core.routes import contract as c
@@ -26,6 +28,18 @@ from recursion_core.subscription_routes import (
 
 WRAPPER_ENGINES = ("cursor", "antigravity")
 Driver = Callable[..., dict]
+
+
+def check_operator_home(value: object) -> None:
+    """``TypeError`` unless ``value`` is None or an absolute path.
+
+    The route guard drops an operator home it cannot compare (a ``Path``, bytes, a relative path) and then has no
+    operator home to keep a route out of, so a bad one is refused before an adapter exists.
+    """
+    if value is None:
+        return
+    if type(value) is not str or "\0" in value or not (posixpath.isabs(value) or ntpath.isabs(value)):
+        raise TypeError("operator_home must be an absolute path string or None")
 
 
 class WrapperRouteAdapter(RouteAdapter):
@@ -57,6 +71,7 @@ class WrapperRouteAdapter(RouteAdapter):
                 raise TypeError("antigravity pin must be (version, binary_path, launcher_path, AntigravityPin)")
         if pre_launch is not None and not callable(pre_launch):
             raise TypeError("pre_launch must be a 0-arg callable or None")
+        check_operator_home(operator_home)
         super().__init__(*args, **kwargs)
         self.engine = engine
         self._argv = argv
@@ -139,6 +154,9 @@ class WrapperRouteAdapter(RouteAdapter):
             except OSError as err:
                 process.fence("io_error")
                 return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
-            except BaseException:
-                process.fence("unexpected_error")
+            except BaseException as err:
+                try:
+                    process.fence("unexpected_error")
+                except Exception as failed:  # a failed fence must not replace an interrupt with an ordinary error
+                    err.add_note(f"fence failed: {type(failed).__name__}")
                 raise

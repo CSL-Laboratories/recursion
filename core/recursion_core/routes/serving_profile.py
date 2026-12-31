@@ -215,6 +215,10 @@ def _is_fast_canonical(value: object, depth: int = 0) -> bool:
 def canonical(value: object) -> bytes:
     if _is_fast_canonical(value):
         return _FAST_CANONICAL(value).encode("utf-8")
+    return _slow_canonical(value)
+
+
+def _slow_canonical(value: object) -> bytes:
     # Local import: loading this module does not load the control package (as routes/engines/opencode.py).
     from recursion_core.control.methods import canonical_text
     return canonical_text(value).encode("utf-8")
@@ -249,10 +253,16 @@ def _volatile_key(value: object, depth: int = 0) -> str | None:
 
 
 def _stable(tier: int, value: object) -> bytes:
-    key = _volatile_key(value)
+    key, text = _volatile_key(value), b""
+    if key is None:
+        if _is_fast_canonical(value):
+            return _FAST_CANONICAL(value).encode("utf-8") + b"\n"
+        # A str, dict or list subclass can show the walk above one thing and the encoder another: read what was written.
+        text = _slow_canonical(value)
+        key = _volatile_key(json.loads(text))
     if key is not None:
         raise PrefixJitter(f"tier {tier} holds {key!r}, which belongs in the tail")
-    return canonical(value) + b"\n"
+    return text + b"\n"
 
 
 def ordered_results(results: Iterable[tuple[int, object]]) -> list:
@@ -271,15 +281,20 @@ def ordered_results(results: Iterable[tuple[int, object]]) -> list:
 def compile_head(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules: Sequence[str]) -> tuple[bytes, bytes]:
     """Validate and compile tiers 0 and 1 identically to ``compile_prompt``."""
 
+    if type(system) is not str:
+        raise ValueError("the system block is text")
+    if isinstance(rules, (str, bytes)):  # iterated, one rule would become a list of its characters
+        raise ValueError("rules are a list of texts")
+    rules = list(rules)  # read once: what is checked is what is written
     snapped: list[dict] = []
     for tool in tools:
         if not isinstance(tool, Mapping):
             raise ValueError("a tool or history record must be a mapping")
         snapped.append(dict(tool))
     names = [tool.get("name") for tool in snapped]
-    if not all(isinstance(name, str) for name in names) or len(set(names)) != len(names):
+    if not all(type(name) is str for name in names) or len(set(names)) != len(names):
         raise ValueError("every tool needs its own name")
-    if not all(isinstance(rule, str) for rule in rules):
+    if not all(type(rule) is str for rule in rules):
         raise ValueError("a rule is text")
     tier0 = _stable(0, {"system": system, "tools": sorted(snapped, key=lambda tool: tool["name"])})
     tier1 = _stable(1, {"facts": dict(facts), "rules": list(rules)})

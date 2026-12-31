@@ -29,6 +29,21 @@ _RUNS_TABLE = (
     'created REAL NOT NULL, updated REAL NOT NULL)')
 _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
                   '(run_id TEXT PRIMARY KEY, record TEXT NOT NULL)')
+_STATES = daemon.TERMINAL | {'starting', 'running', 'stopping', 'unknown'}
+
+
+def _run_id_ok(run_id):
+    """An exact str of the run id form. SQLite compares a bound 1 or True with TEXT as '1', so any
+    other type could name a run it is not."""
+    return type(run_id) is str and daemon.RUN_ID.fullmatch(run_id) is not None
+
+
+def _load_record(text):
+    """A stored control record. One nested past the parser's depth is unreadable: ValueError, like bad JSON."""
+    try:
+        return _override("json", json).loads(text)
+    except RecursionError:
+        raise ValueError('control record is nested too deeply') from None
 
 
 class Registry:
@@ -394,6 +409,12 @@ class Registry:
             if self._wal_mode:
                 self._reopen_wal()
             else:
+                # sqlite creates a database that is not there: a registry that is gone is refused,
+                # never replaced by an empty one.
+                try:
+                    self._check_file(self.path.lstat())
+                except FileNotFoundError as exc:
+                    raise RegistryIntegrityError('registry is not open') from exc
                 self._reopen()
                 self._seal_files()
         except BaseException as exc:
@@ -509,15 +530,19 @@ class Registry:
                 self._require_dir_durable()
                 self._open_reader()
             except BaseException:
-                if dest is not None:
-                    dest.close()
-                if not published:
-                    self._discard(tmp)
+                try:
+                    if dest is not None:
+                        dest.close()
+                finally:
+                    if not published:
+                        self._discard(tmp)
                 raise
 
     def add(self, run_id, boot_id):
-        if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
+        if not _run_id_ok(run_id):
             raise ValueError('Invalid run id')
+        if boot_id is not None and type(boot_id) is not str:
+            raise ValueError('Invalid boot id')
         now = _override("time", time).time()
         with self.lock:
             with self._write() as db:
@@ -534,6 +559,8 @@ class Registry:
         return [Run(a, b, bool(c), d, e, f) for a, b, c, d, e, f in rows]
 
     def get(self, run_id):
+        if type(run_id) is not str:
+            raise KeyError(run_id)
         with self.lock:
             self._ensure_open()
             row = self.db.execute('SELECT run_id, unit, stop, state, boot_id, detail '
@@ -545,6 +572,8 @@ class Registry:
 
     def request_stop(self, run_id):
         """Durable Stop intent. Terminal runs keep their state; the intent is still recorded."""
+        if type(run_id) is not str:
+            raise KeyError(run_id)
         with self._write() as db:
             cursor = db.execute(
                 "UPDATE runs SET stop=1, updated=?, state=CASE WHEN state IN "
@@ -559,6 +588,8 @@ class Registry:
         B14: a run with a recorded Stop is never written as running, even by a caller
         holding a Run read before the Stop committed; a live unit becomes stopping.
         """
+        if type(run_id) is not str or type(value) is not str or value not in _STATES or type(detail) is not str:
+            raise ValueError('Invalid run state')
         with self._write() as db:
             db.execute("UPDATE runs SET state=CASE WHEN stop=1 AND ?='running' "
                        "THEN 'stopping' ELSE ? END, detail=?, updated=? WHERE run_id=? "
@@ -575,9 +606,9 @@ class Registry:
         return self._control_table_ready
 
     def control_put(self, run_id, document):
-        if not isinstance(run_id, str) or not daemon.RUN_ID.fullmatch(run_id):
+        if not _run_id_ok(run_id):
             raise ValueError('Invalid run id')
-        if not isinstance(document, str):
+        if type(document) is not str:
             raise ValueError('control record must be a JSON string')
         with self.lock:
             with self._write() as db:
@@ -601,6 +632,8 @@ class Registry:
 
         A record that cannot be read as one raises ValueError: that is not "no cgroup".
         """
+        if type(run_id) is not str:
+            raise ValueError('Invalid run id')
         with self.lock:
             self._ensure_open()
             if not self._has_control_table():
@@ -608,7 +641,7 @@ class Registry:
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             return False, None
-        record = _override("json", json).loads(row[0])
+        record = _load_record(row[0])
         group = record.get('cgroup') if isinstance(record, dict) else False
         if group is None or group == '':
             return True, None
@@ -628,6 +661,8 @@ class Registry:
 
         A value that is not a JSON object raises ValueError. That is not "no record".
         """
+        if type(run_id) is not str:
+            raise ValueError('Invalid run id')
         with self.lock:
             self._ensure_open()
             if not self._has_control_table():
@@ -635,7 +670,7 @@ class Registry:
             row = self.db.execute('SELECT record FROM control_runs WHERE run_id=?', (run_id,)).fetchone()
         if row is None:
             return None
-        record = _override("json", json).loads(row[0])
+        record = _load_record(row[0])
         if not isinstance(record, dict):
             raise ValueError('control record is not an object')
         return record

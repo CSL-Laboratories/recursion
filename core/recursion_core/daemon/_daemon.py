@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
@@ -81,6 +82,11 @@ class Daemon:
             raise RuntimeError('Daemon closed')
 
     def start(self, run_id, argv):
+        # Before the registry row: a launch that can never run must not leave a run nothing can end.
+        if not isinstance(argv, (list, tuple)) or not argv or not all(
+                type(arg) is str and '\0' not in arg for arg in argv):
+            raise ValueError('argv must be a non-empty list of strings')
+        argv = list(argv)  # the caller's list may change while this waits for the lock
         with self.lock:
             self._open()
             boot = self.boot_id()
@@ -205,7 +211,7 @@ class Daemon:
                     stopped = True
                 except UnitNotLoaded:
                     not_loaded = True
-                except (OSError, _override("subprocess", subprocess).SubprocessError):
+                except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
                     self._stop_send_failed(run.run_id)
                     raise
                 self._stop_resend.pop(run.run_id, None)
@@ -249,7 +255,7 @@ class Daemon:
                     detail = detail or unread
             state = {'running': 'stopping' if run.stop_requested else 'running',
                      'empty': 'terminated'}.get(observation, 'unknown')
-        except (OSError, _override("subprocess", subprocess).SubprocessError) as exc:
+        except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError) as exc:
             state, detail = 'unknown', detail or f'{type(exc).__name__}: {exc}'
         # 'empty' from a scripted observe(), or a unit name that is already gone,
         # is not termination while a listener is still attested alive.
@@ -316,6 +322,9 @@ class Daemon:
             _override("_fsync_dir", _fsync_dir)(run_dir)  # the rename is durable only once the run's folder is
         except (OSError, TypeError, ValueError) as exc:
             _override("log", log).error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
+        finally:  # a run ends once, so nothing would come back for a partial record
+            with suppress(OSError):
+                os.unlink(tmp)
 
     def _recorded_cgroup_clear(self, run, cgroup=None):
         """``(clear, why)``. ``clear`` is True when every cgroup known for ``run`` is absent or
@@ -337,6 +346,8 @@ class Daemon:
         Either way the row is not a Stop receipt: the kill tree answers only after
         ``cgroup_clear`` walked the path the receipt names.
         """
+        if cgroup is not None and type(cgroup) is not str:
+            return None, daemon.CGROUP_UNREAD
         try:
             identity = self.registry.control_identity(run.run_id)
             if _is_unconfigured_mock_identity(self.registry, identity):
@@ -354,8 +365,8 @@ class Daemon:
         return self._walk_cgroups(run, paths), daemon.CGROUP_UNREAD
 
     def _walk_cgroups(self, run, paths):
-        """The manager's walk over each of ``paths``: False if any holds a live process, else
-        None if any could not be told, else True."""
+        """The manager's walk over each of ``paths``: False if any holds a live process, else True
+        if the walk said True of every one, else None."""
         check = getattr(self.manager, 'recorded_cgroup_clear', None)
         if not callable(check):
             return None
@@ -366,9 +377,9 @@ class Daemon:
             except Exception:
                 _override("log", log).exception('walk of the recorded cgroup of %s failed', run.run_id)
                 outcomes.append(None)
-        if False in outcomes:
+        if any(outcome is False for outcome in outcomes):
             return False
-        return None if None in outcomes else True
+        return True if all(outcome is True for outcome in outcomes) else None
 
     def _termination_attested(self, unit):
         attest = getattr(self.manager, 'processes_gone', None)
@@ -412,14 +423,15 @@ class Daemon:
             live = {r.unit for r in runs if r.state not in daemon.TERMINAL}
             try:
                 owned = self.manager.owned_units()
-            except (OSError, _override("subprocess", subprocess).SubprocessError):
+            except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
+                # ValueError: the listing carries each unit's description, which need not decode here.
                 _override("log", log).exception('listing run units failed; orphans not swept this pass')
                 owned = set()
             for unit in sorted(owned - live):
                 if daemon.UNIT.fullmatch(unit):
                     try:
                         self.manager.stop(unit)
-                    except (OSError, _override("subprocess", subprocess).SubprocessError):
+                    except (OSError, ValueError, _override("subprocess", subprocess).SubprocessError):
                         _override("log", log).exception('stopping orphan %s failed', unit)
             return runs
 

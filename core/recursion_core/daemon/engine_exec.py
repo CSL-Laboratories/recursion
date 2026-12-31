@@ -14,22 +14,35 @@ running the engine.
 """
 import json
 import os
+import stat
 import sys
 
 MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's write never blocks
 
 
+def _each_name_once(pairs):
+    env = dict(pairs)
+    if len(env) != len(pairs):
+        raise ValueError('environment name given twice')
+    return env
+
+
 def read_env(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError('environment source')  # only the FIFO the daemon made for this run
         header = b''
         while not header.endswith(b'\n'):
             byte = os.read(fd, 1)
             if not byte or len(header) > 8:
                 raise ValueError('environment header')
             header += byte
+        if not header[:-1].isdigit():  # int() also takes signs, spaces and underscores
+            raise ValueError('environment header')
         size = int(header)
-        if not 0 <= size <= MAX_ENV_BYTES:
+        if size > MAX_ENV_BYTES:
             raise ValueError('environment size')
         body = b''
         while len(body) < size:
@@ -39,7 +52,7 @@ def read_env(path):
             body += chunk
     finally:
         os.close(fd)
-    env = json.loads(body)
+    env = json.loads(body.decode('utf-8'), object_pairs_hook=_each_name_once)
     if not isinstance(env, dict) or not all(
             isinstance(k, str) and isinstance(v, str) and k and '=' not in k and '\0' not in k + v
             for k, v in env.items()):
@@ -55,8 +68,10 @@ def main(argv):
         os.execve(argv[3], argv[3:], env)
     except BaseException as exc:  # noqa: BLE001 - nothing may fall through to a half-built launch
         # The class only: an exception message could quote a value.
-        sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
-        os._exit(127)
+        try:
+            sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
+        finally:  # a stderr that cannot be written (a full disk) must not turn into a traceback and exit 1
+            os._exit(127)
 
 
 if __name__ == '__main__':

@@ -29,11 +29,19 @@ The Codex ``[profiles.*]`` tables may repeat the top-level model; such a copy is
 counted as another value (``model_others``).
 
 A withheld value is replaced by the plain word ``withheld``; no part of it is kept.
+
+A value outside ASCII is also read as it looks: compatibility letters folded (NFKC), invisible characters taken
+out, compared without case. So no zero-width character or full-width letter hides a credential prefix. A value that
+is not an exact ``str`` is withheld: a subclass can answer the checks with another text than it prints.
+
+``toml_keys_bounded`` is asked before a settings file is given to ``tomllib``, whose work grows with the square of
+the parts in one dotted key and which has no limit of its own on the older supported interpreters.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 WITHHELD = "withheld"
 UNKNOWN = "unknown"
@@ -63,10 +71,46 @@ _TOKEN = re.compile(r"[A-Za-z0-9_.+/=-]{20,}")
 _RUN = re.compile(r"[A-Za-z0-9]{10,}")
 _CLASS_RUN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _WORD_MEAN = 4
+_PLAIN_CAP = 4096  # characters outside ASCII are folded up to this length; a longer value is withheld unread
+# Shown as nothing, but not in the category Cf: grapheme joiner, Hangul fillers, Khmer and Mongolian marks, selectors.
+_BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+MAX_KEY_PARTS = 64
+# Strings and comments, each read once from its first mark to its end or, when it has none, as far as it could go.
+_TOML_TEXT = re.compile(
+    r'"""(?:[^"\\]|\\.|"(?!""))*+(?:"{3,5})?'
+    r"|'''(?:[^']|'(?!''))*+(?:'{3,5})?"
+    r'|"(?:[^"\\\n]|\\[^\n])*+"?'
+    r"|'[^'\n]*+'?"
+    r"|#[^\n]*+", re.DOTALL)
+_TOML_LONG_KEY = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]++[ \t]*+\.[ \t]*+){%d}" % MAX_KEY_PARTS)
+
+
+def toml_keys_bounded(text: str) -> bool:
+    """True when no dotted key or table name in ``text`` has more than ``MAX_KEY_PARTS`` parts. One pass."""
+
+    bare = _TOML_TEXT.sub(lambda found: "" if found.group()[0] == "#" else "s", text)
+    return _TOML_LONG_KEY.search(bare) is None
+
+
+def _as_it_looks(value: str) -> str:
+    folded = unicodedata.normalize("NFKC", value)
+    return "".join(char for char in _BLANK.sub("", folded) if unicodedata.category(char) != "Cf")
 
 
 def credential_shaped(value: str) -> bool:
-    folded = value.lower()
+    """True when ``value`` looks like a key, as written or as it looks, or is not an exact ``str``."""
+
+    if type(value) is not str:
+        return True
+    if _shaped(value):
+        return True
+    if value.isascii():
+        return False
+    return len(value) > _PLAIN_CAP or _shaped(_as_it_looks(value))
+
+
+def _shaped(value: str) -> bool:
+    folded = value.casefold()
     if folded.startswith(CREDENTIAL_PREFIXES) or _AWS_KEY_ID.search(value):
         return True
     for part in _PARTS.split(folded):
@@ -87,11 +131,16 @@ def random_shaped(value: str) -> bool:
 
 
 def model_allowed(value: str, others) -> bool:
-    """True when ``value`` is an allowed model name (distinct from ``WITHHELD``)."""
+    """True when ``value`` is an allowed model name (distinct from ``WITHHELD``).
 
-    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value):
+    ``others`` is a collection of strings. One string is not: read as its letters, it would hide what it holds.
+    """
+
+    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value) or isinstance(others, (str, bytes)):
         return False
     for other in others:
+        if type(other) is not str:
+            return False
         if len(other) >= _MIN_SHARED and other in value:
             return False
     return True
@@ -104,9 +153,9 @@ def model_value(value: str, others) -> str:
 
 
 def mode_value(value: str, words) -> str:
-    """An approval or sandbox mode from ``words``, else ``unknown``."""
+    """An approval or sandbox mode from ``words``, a collection of whole words, else ``unknown``."""
 
-    if credential_shaped(value) or value not in words:
+    if credential_shaped(value) or isinstance(words, (str, bytes)) or value not in words:
         return UNKNOWN
     return value
 

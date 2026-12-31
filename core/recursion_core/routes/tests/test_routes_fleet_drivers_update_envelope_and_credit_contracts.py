@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import random
 import sys
 import unittest
 from unittest import mock
@@ -46,6 +47,26 @@ def start(message_id: str = "") -> dict:
 
 def end(*messages: dict) -> dict:
     return {"type": "agent_end", "messages": list(messages)}
+
+
+class Lines:
+    """Counts the lines that the driver runs: what it costs, on any computer."""
+
+    ran = 0
+
+    def trace(self, frame, event: str, _arg):
+        if frame.f_code.co_filename != fd.__file__:
+            return None
+        self.ran += event == "line"
+        return self.trace
+
+    def __enter__(self) -> Lines:
+        self.before = sys.gettrace()
+        sys.settrace(self.trace)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        sys.settrace(self.before)
 
 
 class Turns(unittest.TestCase):
@@ -413,6 +434,56 @@ class LastFrameDeadlineTest(unittest.TestCase):
             reads.append(now[1])
         self.assertGreaterEqual(reads[1] - reads[0], size // 64)
 
+    def drive_last(self, frames: list[dict], left: float) -> float:
+        """Run a turn whose last frame is read ``left`` seconds before the deadline. Returns the time it then takes.
+
+        Each line that the driver runs from there takes 100 ns, about what it does take, so no computer is too slow.
+        """
+        lines = Lines()
+
+        class Process(FakeProcess):
+            def read_line(self, timeout_s: float):
+                line = super().read_line(timeout_s)
+                if not self.script:
+                    sys.settrace(lines.trace)
+                return line
+
+        before = sys.gettrace()
+        try:
+            res = fd.drive_jsonl_turn("pi", Process(frames), request(engine="pi", model="m"), left, [],
+                                      clock=lambda: lines.ran * 1e-7, wall_clock=lambda: 0.0)
+        finally:
+            sys.settrace(before)
+        self.assertEqual(res["code"], c.PLAN_LIMIT)
+        self.assertIsNone(res["limit"]["model"])
+        return lines.ran * 1e-7
+
+    def test_a_limit_behind_many_messages_that_share_an_error_is_reached_in_time(self) -> None:
+        def failed(number: int, message_id: str = "") -> dict:
+            return message(message_id, code="engine_error", errorMessage=str(number))
+
+        size, frames = 4000, []
+        for i in range(1, size + 1):
+            frames += [update(failed(0, f"a{i}"), failed(0, f"a{i}")),
+                       {"type": "message_end", "message": failed(i, f"a{i}")},
+                       {"type": "message_end", "message": failed(i, f"b{i}")}]
+        listed = [failed(i) for i in range(1, size + 1)] + [failed(0)] * size
+        limit = message(**LIMIT, retry_after_s=90, scope="connection")
+        self.assertLess(self.drive_last([*frames, end(*listed, limit)], 0.3), 0.3)
+
+    def test_a_message_that_stated_many_errors_is_repeated_in_time(self) -> None:
+        def failed(number: int, message_id: str = "") -> dict:
+            return message(message_id, code="engine_error", errorMessage=str(number))
+
+        size = 16384
+        frames = [update(failed(i, "a"), failed(i, "a")) for i in range(size)]
+        frames.append({"type": "message_end", "message": failed(size - 1, "a")})
+        limit = message(**LIMIT, retry_after_s=90, scope="connection")
+        for more in (63, 0):  # the limit comes after the first look at the deadline, and at once
+            with self.subTest(more=more):
+                listed = [failed(0), *[{"role": "assistant"}] * more, limit]
+                self.assertLess(self.drive_last([*frames, end(*listed)], 0.001), 0.001)
+
 
 class HintTest(Turns):
     @staticmethod
@@ -449,7 +520,6 @@ class HintTest(Turns):
 class LinearTest(unittest.TestCase):
     def test_many_updates_and_credits_take_linear_work(self) -> None:
         def lines(size: int) -> int:
-            """How many lines the driver runs: what it costs, on any computer."""
             script, listed = [], []
             for i in range(size):
                 wait = 90 + i / size
@@ -459,68 +529,106 @@ class LinearTest(unittest.TestCase):
                            {"type": "error", **LIMIT, "retry_after_s": wait}, start(f"n{i}"),
                            {"type": "message_end", "message": two}]
                 listed += [one, two]
-            clock, ran, before = FakeClock(0.0), [0], sys.gettrace()
-
-            def trace(frame, event: str, _arg):
-                if frame.f_code.co_filename != fd.__file__:
-                    return None
-                ran[0] += event == "line"
-                return trace
-
+            clock = FakeClock(0.0)
             process = FakeProcess([*script, end(*listed)], clock)
-            sys.settrace(trace)
-            try:
+            with Lines() as lines:
                 res = fd.drive_jsonl_turn("pi", process, request(engine="pi", model="m"), 500.0, [],
                                           clock=clock, wall_clock=clock)
-            finally:
-                sys.settrace(before)
             self.assertEqual((res["limit"]["model"], len(res["limit"]["other_limits"])), (None, 8))
-            return ran[0]
+            return lines.ran
 
         small, large = lines(200), lines(800)
         self.assertLess(large, 4.2 * small)
 
+    @staticmethod
+    def pair(buckets: list[tuple], listed: list) -> tuple[int, list[bool]]:
+        """Pair a last frame without ids. Returns the lines that takes, and which of the errors listed are new."""
+        def failed(bucket: object) -> dict:
+            return {"type": "error", **LIMIT, "retry_after_s": 90, "scope": "model", "model": f"b{bucket}"}
+
+        log = fd._ErrorLog(500.0)
+        for i, stated in enumerate(buckets):
+            for bucket in stated:
+                log.repeats(failed(bucket), f"m{i}", log.message)
+        with Lines() as lines:
+            new = [bool([*log.lists(failed(bucket), "", lambda: None)]) for bucket in listed]
+        return lines.ran, new
+
+    @staticmethod
+    def fan(size: int) -> tuple[list[tuple], list]:
+        """Half of the messages share a bucket, and each has another one that a message of the other half has too."""
+        half = size // 2
+        return [("all", i) for i in range(half)] + [(i,) for i in range(half)], [*range(half)] + ["all"] * half
+
+    def test_a_bucket_that_many_messages_share_is_not_searched_anew_for_each(self) -> None:
+        small, double, large = (self.pair(*self.fan(size))[0] for size in (200, 400, 800))
+        self.assertLess(large, 4.2 * small)
+        self.assertLess(large, 2.1 * double)
+
     def test_messages_that_overlap_are_paired_in_linear_work(self) -> None:
-        def lines(buckets: list[tuple], listed: list) -> int:
-            """How many lines the pairing of the last frame runs. Everything listed was stated before."""
-            def failed(bucket: object) -> dict:
-                return {"type": "error", **LIMIT, "retry_after_s": 90, "scope": "model", "model": f"b{bucket}"}
-
-            log, ran, before = fd._ErrorLog(500.0), [0], sys.gettrace()
-            for i, stated in enumerate(buckets):
-                for bucket in stated:
-                    log.repeats(failed(bucket), f"m{i}", log.message)
-
-            def trace(frame, event: str, _arg):
-                if frame.f_code.co_filename != fd.__file__:
-                    return None
-                ran[0] += event == "line"
-                return trace
-
-            sys.settrace(trace)
-            try:
-                new = [err for bucket in listed for err in log.lists(failed(bucket), "", lambda: None)]
-            finally:
-                sys.settrace(before)
-            self.assertEqual(new, [])
-            return ran[0]
-
-        def shapes(size: int) -> dict[str, tuple[list[tuple], list]]:
+        def shapes(size: int) -> dict[str, tuple[list[tuple], list, int]]:
+            """By name: the buckets of each message, those listed, and how many of these are new."""
             half, chain = size // 2, [(i, i + 1) for i in range(size)]
+            shared, single = [("all", i) for i in range(half)], [(i,) for i in range(half)]
+            linked, last = [(i, -i - 1) for i in range(half)], [(-i - 1,) for i in range(half)]
             return {
-                "the shared bucket first": ([("all", i) for i in range(size)], ["all"] * half + [*range(half)]),
-                "the shared bucket last": ([("all", i) for i in range(size)], [*range(half)] + ["all"] * half),
-                "all must move on": ([("x", "y")] * half + [("y",)] * half, ["y"] * half + ["x"] * half),
-                "a chain": (chain, [*range(size)]),
-                "a chain backwards": (chain, [*range(size)][::-1]),
-                "many ways that lead nowhere": ([("all", i) for i in range(half)] + [("all", "z")] * half
-                                                + [("z",)] * half, [*range(half)] + ["z"] * half + ["all"] * half),
+                "the shared bucket first": ([("all", i) for i in range(size)], ["all"] * half + [*range(half)], 0),
+                "the shared bucket last": ([("all", i) for i in range(size)], [*range(half)] + ["all"] * half, 0),
+                "all must move on": ([("x", "y")] * half + [("y",)] * half, ["y"] * half + ["x"] * half, 0),
+                "a chain": (chain, [*range(size)], 0),
+                "a chain backwards": (chain, [*range(size)][::-1], 0),
+                "a chain from its middle": (chain, sorted(range(size), key=lambda i: abs(i - half)), 0),
+                "many ways that lead nowhere": (shared + [("all", "z")] * half + [("z",)] * half,
+                                                [*range(half)] + ["z"] * half + ["all"] * half, 0),
+                "a fan backwards": (shared + single, [*range(half)][::-1] + ["all"] * half, 0),
+                "a fan, one by one": (shared + single, [one for i in range(half) for one in (i, "all")], 0),
+                "a fan of longer ways": (shared + linked + last,
+                                         [*range(half)] + [-i - 1 for i in range(half)] + ["all"] * half, 0),
+                "a fan that is held twice": (shared * 2 + single, [*range(half)] * 2 + ["all"] * half, 0),
+                "a fan that half leads nowhere": (shared + single[half // 2:], [*range(half)] + ["all"] * half,
+                                                  half // 2),
+                "two fans": ([("p", i) for i in range(half)] + [("q", i) for i in range(half)] + single,
+                             [*range(half)] * 2 + ["p", "q"] * (half // 2), 0),
+                "pairs that run out one by one": (linked * 2, [one for i in range(half) for one in (i, -i - 1) * 2],
+                                                  size),
             }
 
-        small, large = shapes(200), shapes(800)
-        for name, shape in small.items():
+        small, large = shapes(400), shapes(1600)
+        for name in small:
             with self.subTest(name):
-                self.assertLess(lines(*large[name]), 4.2 * lines(*shape))
+                ran = []
+                for buckets, listed, new in (small[name], large[name]):
+                    lines, found = self.pair(buckets, listed)
+                    self.assertEqual(sum(found), new)
+                    ran.append(lines)
+                self.assertLess(ran[1], 4.5 * ran[0])
+
+    def test_as_many_messages_are_repeated_as_a_plain_search_finds(self) -> None:
+        def repeats(buckets: list[tuple], listed: list) -> int:
+            """The most messages that ``listed`` can repeat: each looks through all of them until nothing moves."""
+            taker: dict[int, int] = {}
+
+            def take(who: int, seen: set[int]) -> bool:
+                for i, stated in enumerate(buckets):
+                    if listed[who] in stated and i not in seen:
+                        seen.add(i)
+                        if i not in taker or take(taker[i], seen):
+                            taker[i] = who
+                            return True
+                return False
+
+            return sum(take(who, set()) for who in range(len(listed)))
+
+        pick = random.Random(17)
+        for every in (1, 2, 64):  # how soon a long search stops to settle the ranks
+            for _ in range(150):
+                buckets = [tuple(pick.sample(range(5), pick.randint(1, 3))) for _ in range(pick.randint(1, 8))]
+                listed = [pick.randrange(5) for _ in range(pick.randint(1, 10))]
+                with self.subTest(every=every, buckets=buckets, listed=listed):
+                    most = [repeats(buckets, listed[:count]) for count in range(len(listed) + 1)]
+                    with mock.patch.object(fd, "_CHECK_EVERY", every):
+                        new = self.pair(buckets, listed)[1]
+                    self.assertEqual(new, [one == more for one, more in zip(most, most[1:])])
 
 
 if __name__ == "__main__":

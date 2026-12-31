@@ -12,10 +12,9 @@ import json
 import math
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
-from itertools import chain
 
 from recursion_core.child_env import profile_for
 from recursion_core.routes import contract as c
@@ -33,6 +32,7 @@ _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
 _MAX_MODEL_LEN = 256
 _HOLDERS = object()  # the key, which no JSON has, of what holds the hints of an error read from several copies
 _CHECK_EVERY = 64  # messages of one frame between two looks at the deadline
+_FREE = (None,)  # the taker of a message that has none
 _MAX_TURN_LIMITS = 32  # buckets one turn can fence, so a vendor cannot grow the breaker without end
 
 _LIMIT_ERROR_TAGS = frozenset({"rate_limit", "rate_limit_exceeded", "plan_limit", "usage_limit_exceeded"})
@@ -84,26 +84,20 @@ def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: s
         return None
     output_val = u.whole(_first_present(raw, "output_tokens", "output"))
     reasoning_val = u.whole(_first_present(raw, "reasoning_tokens", "thoughts", "reasoning"))
+    known = [value for value in (output_val, reasoning_val) if value is not None]
     counts = {
         "input_tokens": _count_measure(_first_present(raw, "input_tokens", "input")),
+        "output_tokens": u.measure(max(known), "lower_bound", "observed") if known else u.unknown(),
         "reasoning_tokens": _count_measure(reasoning_val),
         "cache_read_tokens": _count_measure(_first_present(raw, "cache_read_tokens", "cacheRead", "cached")),
         "cache_write_tokens": _count_measure(_first_present(raw, "cache_write_tokens", "cacheWrite")),
     }
-    if output_val is not None and reasoning_val is not None and output_val + reasoning_val <= u.MAX_EXACT:
-        total_out = output_val + reasoning_val
-        counts["output_tokens"] = u.measure(total_out, "known" if total_out > 0 else "lower_bound", "observed")
-    elif output_val is not None or reasoning_val is not None:
-        chosen = max(v for v in (output_val, reasoning_val) if v is not None)
-        counts["output_tokens"] = u.measure(chosen, "lower_bound", "observed")
-    else:
-        counts["output_tokens"] = u.unknown()
-    raw_cost = raw.get("cost_usd")
-    if raw_cost is None:
-        alt_cost = raw.get("cost")
-        raw_cost = alt_cost.get("total") if isinstance(alt_cost, Mapping) else alt_cost
-    cost = _cost_measure(raw_cost)
-    payload = u.payload(connection_id, model, span, counts, cost)
+    if len(known) == 2 and sum(known) <= u.MAX_EXACT:
+        counts["output_tokens"] = _count_measure(sum(known))
+    cost = raw.get("cost_usd")
+    if cost is None:
+        cost = raw["cost"].get("total") if isinstance(raw.get("cost"), Mapping) else raw.get("cost")
+    payload = u.payload(connection_id, model, span, counts, _cost_measure(cost))
     if all(payload[name] == u.unknown() for name in (*u.COUNTS, "cost_usd")):
         return None
     return u.event(f"{engine}.usage", {span: payload})
@@ -234,10 +228,8 @@ def _limit_bucket(src: Mapping, msg: Mapping) -> tuple[str | None, bool]:
 def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
                           clock: Callable[[], float], wall: Callable[[], float]) -> dict | None:
     _tag, status, _text, src = _error_fields(msg)
-    if msg.get("type") in ("rate_limit", "limit"):
-        if status not in (None, "rejected", 429):
-            return None
-    elif not _is_limit_error(msg):
+    flat = msg.get("type") in ("rate_limit", "limit")
+    if not (status in (None, "rejected", 429) if flat else _is_limit_error(msg)):
         return None
     reset_at = _reset_from(src, msg, clock, wall)
     bucket_model, bucket_stated = _limit_bucket(src, msg)
@@ -253,8 +245,7 @@ def _is_auth_error(msg: Mapping) -> bool:
 
 
 def _has_error_tag(msg: Mapping) -> bool:
-    err_tag, _status, _text, _src = _error_fields(msg)
-    return err_tag in _LIMIT_ERROR_TAGS or err_tag in _AUTH_ERROR_TAGS or err_tag in _SAFE_ERROR_TAGS
+    return _error_fields(msg)[0] in _LIMIT_ERROR_TAGS | _AUTH_ERROR_TAGS | _SAFE_ERROR_TAGS
 
 
 def _surer_error(new: Mapping, old: Mapping | None) -> Mapping:
@@ -282,9 +273,7 @@ def _classify_error_frame(rid: str, msg: Mapping, limit: dict | None, events: li
 
 def _pi_error(message: object) -> dict | None:
     """The error that an assistant message ended with, as an error frame."""
-    if not isinstance(message, Mapping) or message.get("role") != "assistant":
-        return None
-    if message.get("stopReason") not in ("error", "aborted"):
+    if not _is_assistant(message) or message.get("stopReason") not in ("error", "aborted"):
         return None
     names = ("error", "code", "status", "retry_after_s", "resets_at", "resetsAt", "scope", "model")
     return {"type": "error", "message": message.get("errorMessage"), **{name: message.get(name) for name in names}}
@@ -374,13 +363,14 @@ class _ErrorLog:
         self.unbound: Counter[tuple] = Counter()  # those stated while no message was open, until a message repeats it
         self.message: Counter[tuple] = Counter()  # those without an id, among the errors of the open message
         self.turn: Counter[tuple] = Counter()  # and of the open turn; an error with a count of 0 was stated too
-        self._said: dict[object, list[tuple]] = {}  # the keys of the errors that each message with an id stated
+        self._named: dict[tuple, list[str]] = {}  # the messages of ``_ids`` once more, to look them up by position
         self._listed: set[tuple] = set()  # the errors that only the last frame stated so far, by key and message
         # Who repeats which message in the last frame. One that was streamed without an id is (key, number) here.
-        self._spare: dict[tuple, Iterator] = {}  # by key, the messages that may be free
-        self._taker: dict[object, tuple | None] = {}  # by message, the keys of its taker; None if its id is listed
-        self._taken: dict[tuple, dict[tuple, list]] = {}  # by key and taker, the messages; some have a new one now
-        self._stuck: set[tuple] = set()  # the takers for whom no message can become free any more
+        self._taker: dict[object, tuple] = {}  # by message, the keys of its taker; none if its id is listed
+        # By key, at least how many takers must move on before it gets a message; inf if none can. It only rises.
+        self._rank: defaultdict[tuple | None, float] = defaultdict(int, {None: -1})
+        self._at: defaultdict[tuple | None, int] = defaultdict(int)  # by key, the first place that can give its rank
+        self._steps = 0  # of the work on the last frame
         self._errors: dict[tuple, Mapping] = {}  # an error of each taker
 
     def _keys(self, err: Mapping, message_id: str) -> tuple[tuple, ...]:
@@ -427,7 +417,7 @@ class _ErrorLog:
             repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
             change = -1 if repeated else 0
             ids[message_id] = None
-            self._said.setdefault(message_id, []).append(key)
+            self._named.setdefault(key, []).append(message_id)
         else:
             repeated = key in scope
             change = 0 if repeated else 1
@@ -444,8 +434,8 @@ class _ErrorLog:
         """
         ousted = self._taker.get(message_id)
         if message_id:
-            self._taker[message_id] = None
-        if ousted is not None and not self._repeat(ousted, check):
+            self._taker[message_id] = ()
+        if ousted and not self._repeat(ousted, check):
             yield self._errors[ousted]
         if err is None:
             return
@@ -459,59 +449,80 @@ class _ErrorLog:
         if not self._repeat(keys, check):
             yield err
 
-    def _free(self, key: tuple) -> Iterator:
-        """The messages that stated ``key`` and have no taker. One that is given must be taken: it comes only once."""
-        if key not in self._spare:
-            plain = key[1] if key[0] == "unnamed" else key
-            unnamed = ((plain, number) for number in range(self._unnamed[plain]))
-            self._spare[key] = chain(self._ids.get(key, ()), unnamed)
-        return (one for one in self._spare[key] if one not in self._taker)
+    def step(self, check: Callable[[], None]) -> None:
+        """Count a step of the work on the last frame, and look at the deadline now and then."""
+        self._steps += 1
+        if self._steps % _CHECK_EVERY == 0:
+            check()
+
+    def _look(self, key: tuple, start: int, check: Callable[[], None]) -> Iterator[tuple[float, int, object]]:
+        """The messages that stated ``key``: the rank that each would give it, which only rises; its place; and it."""
+        ids, plain = self._named.get(key, ()), key[1] if key[0] == "unnamed" else key
+        for at in range(start, len(ids) + self._unnamed[plain]):
+            self.step(check)
+            one = ids[at] if at < len(ids) else (plain, at - len(ids))
+            yield 1 + min(map(self._rank.__getitem__, self._taker.get(one, _FREE)), default=math.inf), at, one
+
+    def _settle(self, taker: tuple, limit: float, check: Callable[[], None]) -> bool:
+        """Find the exact rank of each key that ``taker`` can lead to, unless that takes more than ``limit`` steps."""
+        queue, back, limit = [key for key in taker if self._rank[key] < math.inf], {}, limit + self._steps
+        ranks, ready = {None: -1, **dict.fromkeys(queue, math.inf)}, [None]
+        for key in queue:  # it grows on the way
+            for _rank, _at, one in self._look(key, 0, check):
+                if self._steps > limit:
+                    return False
+                for other in self._taker.get(one, _FREE):
+                    back.setdefault(other, []).append(key)
+                    if other not in ranks and self._rank[other] < math.inf:
+                        ranks[other] = math.inf
+                        queue.append(other)
+        for key in ready:  # it grows too, the nearest to a free message first
+            for other in back.get(key, ()):
+                self.step(check)
+                if ranks[other] == math.inf:
+                    ranks[other] = ranks[key] + 1
+                    ready.append(other)
+        self._rank.update(ranks)
+        self._at.update(dict.fromkeys(ranks, 0))
+        return True
 
     def _repeat(self, taker: tuple, check: Callable[[], None]) -> bool:
-        """Give ``taker`` a message that stated one of its keys, if need be one whose taker can take another."""
-        ways: dict[tuple, tuple | None] = {taker: None}  # for whom each taker would give up which message
-        queue = [] if taker in self._stuck else [taker]
-        for count, each in enumerate(queue, 1):  # it grows on the way, the nearest first
-            if count % _CHECK_EVERY == 0:
-                check()
-            one = next(chain.from_iterable(map(self._free, each)), None)
-            while one is not None:
-                self._taker[one] = each
-                for key in self._said.get(one) or (one[0], ("unnamed", one[0])):
-                    self._taken.setdefault(key, {}).setdefault(each, []).append(one)
-                if ways[each] is None:
-                    return True
-                each, one = ways[each]
-            stuck = True
-            for taken in filter(None, map(self._taken.get, each)):
-                for other, ones in list(taken.items()):
-                    while ones and self._taker[ones[-1]] != other:
-                        ones.pop()
-                    if not ones or other in self._stuck:
-                        del taken[other]
-                    elif other != each:
-                        stuck = False
-                        if other not in ways:
-                            ways[other] = each, ones[-1]
-                            queue.append(other)
-            if stuck:
-                self._stuck.add(each)
-        self._stuck.update(ways)
-        return False
+        """Give ``taker`` a message that stated one of its keys, if need be one whose taker can take another.
+
+        Each step goes to a lower rank, so the way is a shortest one. A key without such a step rises. If that takes
+        long, all ranks are settled at once, unless that takes even longer.
+        """
+        way, each, begun, limit = [], taker, self._steps, _CHECK_EVERY
+        while each != _FREE:
+            key = min(each, key=self._rank.__getitem__)
+            if self._rank[key] == math.inf:
+                return False
+            for rank, self._at[key], one in self._look(key, self._at[key], check):
+                if rank == self._rank[key]:
+                    way.append((one, each))
+                    each = self._taker.get(one, _FREE)
+                    break
+            else:
+                self._rank[key], self._at[key], _one = min(self._look(key, 0, check), default=(math.inf, 0, None))
+                each = way.pop()[1] if way else taker
+                if self._steps - begun > limit:
+                    limit *= 2
+                    if self._settle(taker, limit, check):
+                        way, each, limit = [], taker, math.inf
+        for one, each in way:
+            self.step(check)
+            self._taker[one] = each
+        return True
 
 
 def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, events: list[dict],
                      *, clock: Callable[[], float], wall_clock: Callable[[], float]) -> dict:
     """Drive one JSONL request/response turn for a CLI engine over stdin/stdout."""
-    rid = request["request_id"]
-    route = request["route"]
-    model = route["model"]
-    conn_id = c.connection_key(route)
+    rid, route = request["request_id"], request["route"]
+    model, conn_id = route["model"], c.connection_key(route)
     envelope = {"type": "user", "request_id": rid, "model": model, "prompt": request["prompt"]}
     process.send(json.dumps(envelope))
-    usage_seen = False
-    msg_delta_seen = False
-    turn_msg_seen = False
+    usage_seen = msg_delta_seen = turn_msg_seen = False
     errors = _ErrorLog(deadline_at)
     text_parts: list[str] = []
     bounds: list[tuple[int, bool]] = []  # where in text_parts a streamed piece ends; whether it is a whole message
@@ -590,18 +601,15 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 return c.result(rid, c.ENGINE_EXITED, events=events, detail="stdout ended before result")
             kind = msg.get("type")
             if kind in ("text", "delta"):
-                chunk = msg.get("text")
-                if isinstance(chunk, str):
-                    text_parts.append(chunk)
-            elif kind == "message":
-                if msg.get("role") == "assistant":
-                    chunks = _extract_content_text(msg.get("content"))
-                    if msg.get("delta") is True:
-                        text_parts.extend(chunks)
-                    else:
-                        joined = "".join(chunks)
-                        if joined and "".join(text_parts) != joined:
-                            text_parts.append(joined)
+                if isinstance(msg.get("text"), str):
+                    text_parts.append(msg["text"])
+            elif kind == "message" and msg.get("role") == "assistant":
+                chunks = _extract_content_text(msg.get("content"))
+                joined = "".join(chunks)
+                if msg.get("delta") is True:
+                    text_parts.extend(chunks)
+                elif joined and "".join(text_parts) != joined:
+                    text_parts.append(joined)
             elif kind == "item.completed":
                 item = msg.get("item")
                 if isinstance(item, Mapping) and item.get("type") in ("agent_message", "agentMessage", "message"):
@@ -616,17 +624,16 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 open_id = _opened_id(msg.get("message"))
             elif kind == "message_update":
                 ev = msg.get("assistantMessageEvent")
-                held = (ev.get("error"), ev.get("message")) if isinstance(ev, Mapping) else ()
-                named = _first_id(*held, msg.get("message"))
+                ev = ev if isinstance(ev, Mapping) else {}
+                named = _first_id(ev.get("error"), ev.get("message"), msg.get("message"))
                 if named and open_id and named != open_id:
                     errors.message.clear()  # another message is open now, although no frame started it
                 open_id = named or open_id or _opened_id(msg.get("message"))
-                if isinstance(ev, Mapping):
-                    if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
-                        text_parts.append(ev["delta"])
-                        msg_delta_seen = True
-                    elif ev.get("type") == "error":
-                        note_frame(ev, msg.get("message"))
+                if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
+                    text_parts.append(ev["delta"])
+                    msg_delta_seen = True
+                elif ev.get("type") == "error":
+                    note_frame(ev, msg.get("message"))
             elif kind == "message_end":
                 consume(msg.get("message"), collect_text=not msg_delta_seen)
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
@@ -645,14 +652,12 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 bounds.append(_message_bound(msg.get("message"), text_parts, bounds))
                 msg_delta_seen = False
                 turn_msg_seen = False
-                continue
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 try:
                     if isinstance(messages, list):
-                        for index, entry in enumerate(messages):  # first: the slower work below may not finish
-                            if index % _CHECK_EVERY == _CHECK_EVERY - 1:
-                                check()
+                        for entry in messages:  # first: the slower work below may not finish
+                            errors.step(check)
                             if _is_assistant(entry):
                                 for err in errors.lists(_pi_error(entry), _message_id(entry), check):
                                     note_error(err)
@@ -679,8 +684,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
             elif kind in ("rate_limit", "limit"):
                 said = {name: scalar(msg.get(name)) for name in ("status", "scope")}
                 events.append(c.event("limit", f"{engine}.{kind}", said))
-                found = _typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock)
-                limit = _merge_limit(found, limit)
+                limit = _merge_limit(_typed_limit_from_msg(engine, msg, f"{engine}.{kind}", clock, wall_clock), limit)
             elif kind == "error":
                 note_frame(msg)
             elif kind == "result":
@@ -705,10 +709,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
 def drive_opencode(process, request: dict, deadline_at: float, events: list[dict],
                    *, clock: Callable[[], float], wall_clock: Callable[[], float]) -> dict:
     """Drive one ``opencode run --format json`` turn via ``routes.engines.opencode.Parser``."""
-    rid = request["request_id"]
-    route = request["route"]
-    model = route["model"]
-    conn_id = c.connection_key(route)
+    rid, route = request["request_id"], request["route"]
+    model, conn_id = route["model"], c.connection_key(route)
     try:
         parser = oc.Parser(connection_id=conn_id, model=model, wall=wall_clock, clock=clock)
     except ValueError as exc:
@@ -729,8 +731,7 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
             if draft["type"] == "usage":
                 events.append(c.event("usage", "opencode.step_finish", {
                     name: dict(draft["payload"][name])
-                    for name in ("input_tokens", "output_tokens", "reasoning_tokens",
-                                 "cache_read_tokens", "cache_write_tokens", "cost_usd")
+                    for name in (*u.COUNTS, "cost_usd")
                 }))
     if not seen_valid and parser.anomalies:
         raise _Protocol("opencode stdout is not valid JSON events")

@@ -167,12 +167,9 @@ def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | N
         return RenameCapableTempFile(handle=h)
     except BaseException:
         try:
-            try:
-                mark_handle_delete_on_close(h)
-            finally:
-                wapi._release(h)
-        except BaseException:
-            pass  # Preserve the original failure after attempting both cleanup steps.
+            mark_handle_delete_on_close(h)
+        finally:
+            wapi._release(h)
         raise
 
 

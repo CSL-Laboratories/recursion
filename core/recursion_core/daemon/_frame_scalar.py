@@ -89,6 +89,8 @@ def _rewrite_frame_scalar(value, surrogate):
     def frame_text(text):
         if type(text) is str:
             return surrogate.sub('\ufffd', text)
+        # Propagate subclass __iter__ errors, but never trust its output or exhaust an unbounded iterator.
+        iter(text)
         stored = str.__str__(text)
         if _SURROGATE.search(stored):
             return _SURROGATE.sub('\ufffd', stored)

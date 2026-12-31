@@ -379,11 +379,15 @@ class WindowsTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertFalse(call(3))
 
-    def test_original_interruption_survives_temp_cleanup_errors(self):
-        with (mock.patch.object(publish, "RenameCapableTempFile", side_effect=SystemExit),
-              mock.patch.object(publish, "mark_handle_delete_on_close", side_effect=OSError),
-              self.assertRaises(SystemExit)):
+    def test_temp_cleanup_error_keeps_wrapper_interruption_as_context(self):
+        interrupted = SystemExit()
+        failed = OSError()
+        with (mock.patch.object(publish, "RenameCapableTempFile", side_effect=interrupted),
+              mock.patch.object(publish, "mark_handle_delete_on_close", side_effect=failed),
+              self.assertRaises(OSError) as caught):
             publish.create_rename_capable_slot_tmp(5)
+        self.assertIs(caught.exception, failed)
+        self.assertIs(caught.exception.__context__, interrupted)
         self.api._release.assert_called_once_with(32)
 
     def test_failed_final_parent_release_does_not_leak_child(self):

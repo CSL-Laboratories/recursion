@@ -300,9 +300,11 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     try:
         db.execute("PRAGMA synchronous=FULL")  # SQLite's usual default, stated so a build with another one still syncs
         row = db.execute("SELECT v FROM meta WHERE k='magic'").fetchone()
-    except sqlite3.Error:
+    except BaseException as exc:  # an interrupt too: no caller holds this connection yet
         db.close()
-        raise Refused(f"{prefix}_invalid", "not a readable store") from None
+        if isinstance(exc, sqlite3.Error):
+            raise Refused(f"{prefix}_invalid", "not a readable store") from None
+        raise
     if row is None or row[0] != magic:
         db.close()
         raise Refused(f"{prefix}_invalid", "another store's magic")
@@ -330,6 +332,19 @@ def create_revocation_store(path) -> None:
     _create(path, REVOCATION_MAGIC, factory)
 
 
+def _remove_temporaries(tmp: str) -> OSError | None:
+    """Remove ``tmp`` and its side files, trying every one. Returns the first failure, or ``None``."""
+    failed = None
+    for leftover in (tmp, *(tmp + suffix for suffix in _SIDE_FILES)):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failed = failed or exc
+    return failed
+
+
 def _create(path, magic: str, factory) -> None:
     """Build the store under a temporary name in its folder, check it, then link it to ``path``.
 
@@ -346,7 +361,8 @@ def _create(path, magic: str, factory) -> None:
     place (and, for a failed removal, the temporary name still linked to it; for a failed fsync, its
     folder entry not known to be on disk). The store is not removed: a later ``open_store`` checks it
     as any store, and a later create refuses ``P_exists``. A failed removal before the link can
-    leave a temporary file too, and a process killed part-way can leave its ``.<name>.<hex>.tmp``,
+    leave a temporary file too (every one is tried, and the error that ended the create is the one
+    raised, never the removal's), and a process killed part-way can leave its ``.<name>.<hex>.tmp``,
     which nothing opens as a store and no later create needs. The new store has the factory's mode,
     0600: a umask can only take bits away, and one that takes the owner's own makes the factory fail.
     """
@@ -377,12 +393,12 @@ def _create(path, magic: str, factory) -> None:
             raise Refused(f"{prefix}_exists", os.path.basename(path)) from None
         except OSError as exc:
             raise Refused(f"{prefix}_invalid", f"cannot link the new store: {type(exc).__name__}") from None
-    finally:
-        for leftover in (tmp, *(tmp + suffix for suffix in _SIDE_FILES)):
-            try:
-                os.unlink(leftover)
-            except FileNotFoundError:
-                pass
+    except BaseException:
+        _remove_temporaries(tmp)
+        raise
+    failed = _remove_temporaries(tmp)
+    if failed is not None:
+        raise failed
     if os.name == "nt" and not hasattr(os, "O_DIRECTORY"):
         return  # Native Windows cannot open a directory for fsync with os.open.
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)

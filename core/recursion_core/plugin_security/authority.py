@@ -127,7 +127,7 @@ def create_ledger(path: str, anchor_public_key: str) -> None:
             db.execute("INSERT INTO meta VALUES ('magic', ?), ('anchor', ?)",
                        (_LEDGER_MAGIC, key_id(anchor_public_key)))
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):  # the error that ended the create is the one raised
             os.unlink(path)
         raise
 
@@ -153,18 +153,22 @@ class Authority:
             if refusal.code in ("ledger_missing", "ledger_invalid"):
                 raise Refused(refusal.code) from None  # the codes and empty detail this class always raised
             raise
-        except sqlite3.Error:
+        except BaseException as error:  # an interrupt too: no caller holds this connection yet
             if self._db is not None:
                 self._db.close()
-            raise Refused("ledger_invalid") from None
+            if isinstance(error, sqlite3.Error):
+                raise Refused("ledger_invalid") from None
+            raise
         if meta.get("magic") != _LEDGER_MAGIC or meta.get("anchor") != self._anchor_id:
             self._db.close()
             raise Refused("ledger_anchor_mismatch")
         try:
             self._db.execute(_CHARGES_INDEX)  # ledgers created before the index gain it here
-        except sqlite3.Error:
+        except BaseException as error:
             self._db.close()
-            raise Refused("ledger_invalid") from None
+            if isinstance(error, sqlite3.Error):
+                raise Refused("ledger_invalid") from None
+            raise
         self._lock = threading.Lock()
         # Positive Ed25519 verdicts for this instance's fixed anchor, keyed by the exact
         # (signature hex, canonical bytes) pair; LRU, bounded, own lock (free-threaded safe).
@@ -311,8 +315,9 @@ class Authority:
             raise Refused("idempotency_key_invalid")
         failure: BaseException | None = None
         with self._lock, contextlib.ExitStack() as guarded:
-            self._db.execute("BEGIN IMMEDIATE")
             try:
+                # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
+                self._db.execute("BEGIN IMMEDIATE")
                 if commit_guard is not None:
                     guarded.enter_context(commit_guard)
                 row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",

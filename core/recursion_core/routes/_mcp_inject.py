@@ -90,6 +90,8 @@ _ENGINE_INJECTION_MODES = MappingProxyType({
 _SAFE_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _SAFE_ENGINE_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _EPHEMERAL_DIR_NAME = re.compile(r"^recursion-mcp-[0-9a-f]{24}$")
+_SERVER_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SERVER_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _SECRET_KEY_RE = re.compile(
     r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL|COOKIE|"
     r"BEARER|PRIVATE|SIGNING|CERT|SESSION|PAT|APIKEY|OAUTH)(?:$|_)",
@@ -124,6 +126,9 @@ class McpLaunchRequest:
     extra_env: Mapping[str, str] = field(default_factory=dict)
     caller_grant: str | None = field(default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extra_env", MappingProxyType(dict(self.extra_env)))
+
 
 @dataclass(frozen=True, slots=True)
 class McpServerSpec:
@@ -135,6 +140,20 @@ class McpServerSpec:
     env: Mapping[str, str]
     socket_path: str
     lineage_file: str | None = None
+
+    def __post_init__(self) -> None:
+        """Hold its own exact copies: the carriers write these fields into argv, JSON and TOML as they are."""
+        args = _argv_list(self.args)
+        if (any(type(text) is not str for text in (self.name, self.command, *args))
+                or not _SERVER_NAME.fullmatch(self.name)):
+            raise McpInjectionError("mcp_command_invalid")
+        env = dict(self.env)
+        for key, value in env.items():
+            if type(key) is not str or not _SERVER_ENV_KEY.fullmatch(key):
+                raise McpInjectionError("mcp_env_key_invalid")
+            _validate_env_value(value, label="mcp_env_value_invalid")
+        object.__setattr__(self, "args", tuple(args))
+        object.__setattr__(self, "env", MappingProxyType(env))
 
     def to_claude_config(self) -> dict[str, Any]:
         return {"mcpServers": {self.name: {"command": self.command, "args": list(self.args), "env": dict(self.env)}}}
@@ -480,15 +499,21 @@ def _toml_str_list(values: Sequence[str]) -> str:
     return "[" + ",".join(toml_string(v) for v in values) + "]"
 
 
+def _argv_list(argv: object) -> list[str]:
+    if not isinstance(argv, (list, tuple)):  # one string would become one argument per letter
+        raise McpInjectionError("mcp_command_invalid")
+    return list(argv)
+
+
 def apply_claude_mcp_argv(argv: Sequence[str], config_path: str) -> list[str]:
     """Append ``--mcp-config <config_path>`` to a Claude Code argv without mutating ``argv``."""
     checked = validate_guarded_mcp_env(ENV_MCP_CONFIG, config_path)
-    return [*argv, "--mcp-config", checked]
+    return [*_argv_list(argv), "--mcp-config", checked]
 
 
 def apply_codex_mcp_argv(argv: Sequence[str], spec: McpServerSpec) -> list[str]:
     """Insert ``-c mcp_servers.recursion.*`` TOML overrides before the final ``app-server`` token."""
-    out = list(argv)
+    out = _argv_list(argv)
     overrides = [
         "-c", f"mcp_servers.{spec.name}.command={_toml_str(spec.command)}",
         "-c", f"mcp_servers.{spec.name}.args={_toml_str_list(spec.args)}",
@@ -534,12 +559,12 @@ class EphemeralMcpConfig:
 
     def apply_argv(self, argv: Sequence[str]) -> list[str]:
         if not self.active or self.spec is None or self.config_path is None:
-            return list(argv)
+            return _argv_list(argv)
         if self.engine == "claude_code":
             return apply_claude_mcp_argv(argv, self.config_path)
         if self.engine == "codex":
             return apply_codex_mcp_argv(argv, self.spec)
-        return list(argv)
+        return _argv_list(argv)
 
     def child_env_additions(self) -> dict[str, str]:
         if not self.active or self.spec is None or self.config_path is None:
@@ -615,7 +640,10 @@ def prepare_engine_mcp(
     elif engine in _GROK_ENGINES:
         _mcp_fs.check_grok_home_absent(parent_env)
     filename = "config.toml" if engine in _GROK_ENGINES else f"{engine}-mcp.json"
-    base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
+    try:
+        base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
+    except OSError:  # the host has no temporary folder this user can write to
+        raise McpInjectionError("mcp_config_dir_missing") from None
     spec_box: list[McpServerSpec] = []
 
     def _render(lineage_path: str | None) -> bytes:
@@ -635,7 +663,12 @@ def prepare_engine_mcp(
         )
     else:
         run_dir, config_path = _mcp_fs.write_ephemeral_config(base_dir, filename, _render(None))
-    return EphemeralMcpConfig(engine=engine, active=True, spec=spec_box[-1], run_dir=run_dir, config_path=config_path)
+    try:
+        return EphemeralMcpConfig(
+            engine=engine, active=True, spec=spec_box[-1], run_dir=run_dir, config_path=config_path)
+    except BaseException:  # no object holds the files yet, so nothing else would remove them
+        _mcp_fs.cleanup_ephemeral_paths(run_dir, config_path)
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -680,17 +713,21 @@ def build_direct_loop_mcp_bridge(
             getattr(sys.modules.get("recursion_core.daemon._local_transport"), "CheckedLocalControlAPI", None),
         ) if isinstance(t, type))
         is_socket = bool(sock_types) and isinstance(api, sock_types)
-    if not callable(getattr(api, "call", None)):
-        raise McpInjectionError("mcp_api_invalid")
-
-    raw_tools, openai_defs, tool_names = extension_tools.cached_direct_loop_tool_bundle(
-        api, is_socket=is_socket, extensions_enabled=extensions_enabled, environ=environ,
-    )
-    dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
-    fallback_cancel = False
-    if fallback_executor is not None:
-        from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
-        fallback_cancel = accepts_cancel_event(fallback_executor)
+    try:
+        if not callable(getattr(api, "call", None)):
+            raise McpInjectionError("mcp_api_invalid")
+        raw_tools, openai_defs, tool_names = extension_tools.cached_direct_loop_tool_bundle(
+            api, is_socket=is_socket, extensions_enabled=extensions_enabled, environ=environ,
+        )
+        dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
+        fallback_cancel = False
+        if fallback_executor is not None:
+            from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
+            fallback_cancel = accepts_cancel_event(fallback_executor)
+    except BaseException:
+        if owned_api and isinstance(api, CheckedLocalControlAPI):  # opened here, and no bridge will close it
+            api.close()
+        raise
 
     def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
         if name in tool_names:

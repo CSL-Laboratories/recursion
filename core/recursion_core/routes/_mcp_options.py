@@ -1,6 +1,7 @@
 """Socket validation and direct-loop MCP admission without importing bridge dependencies."""
 
 import json
+import math
 import re
 import sys
 
@@ -42,13 +43,22 @@ def _unique_object(pairs: list) -> dict:
     return out
 
 
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):  # NaN and Infinity are not JSON, and 1e999 reads as an infinity
+        raise ValueError("not a finite number")
+    return number
+
+
 def loads_unique(text: str) -> object:
-    """``json.loads`` that answers ``ValueError`` for a repeated key and for nesting past the recursion limit.
+    """``json.loads`` that answers ``ValueError`` for a repeated key, a number that is not finite and nesting past
+    the recursion limit.
 
     Readers disagree on which of two equal keys counts, so a document that repeats one has no single meaning.
     """
     try:
-        return json.loads(text, object_pairs_hook=_unique_object)
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_finite_float,
+                          parse_float=_finite_float)
     except RecursionError:
         raise ValueError("nested too deeply") from None
 

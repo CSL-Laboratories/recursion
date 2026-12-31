@@ -24,7 +24,7 @@ nothing; the routes that call a provider pass them in. ``billed_reuse`` reads th
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from datetime import datetime, timedelta
 import hashlib
 import hmac
@@ -283,7 +283,8 @@ def compile_head(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules
 
     if type(system) is not str:
         raise ValueError("the system block is text")
-    if isinstance(rules, (str, bytes)):  # iterated, one rule would become a list of its characters
+    # Iterated, one rule would become a list of its characters, a mapping its keys, and a set an order of its own.
+    if isinstance(rules, (str, bytes, Mapping, Set)):
         raise ValueError("rules are a list of texts")
     rules = list(rules)  # read once: what is checked is what is written
     snapped: list[dict] = []
@@ -296,6 +297,8 @@ def compile_head(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules
         raise ValueError("every tool needs its own name")
     if not all(type(rule) is str for rule in rules):
         raise ValueError("a rule is text")
+    if not isinstance(facts, Mapping):  # dict(["ab"]) is {"a": "b"}
+        raise ValueError("the facts are a mapping")
     tier0 = _stable(0, {"system": system, "tools": sorted(snapped, key=lambda tool: tool["name"])})
     tier1 = _stable(1, {"facts": dict(facts), "rules": list(rules)})
     return tier0, tier1
@@ -326,6 +329,8 @@ def compile_prompt_with_head(
         raise ValueError("tier0 and tier1 must be bytes")
     if type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch):
         raise ValueError("epoch is three whole numbers")
+    if not isinstance(tail, Mapping):
+        raise ValueError("the tail is a mapping")
     tier2 = b"".join(_stable_record(record) for record in history) if history else b""
     tier3 = canonical(dict(tail)) + b"\n"
     return Prompt((tier0, tier1, tier2, tier3), epoch)
@@ -444,6 +449,9 @@ def validated_partner_profile(
 def billed_reuse(profile: Profile, counts: Mapping[str, Mapping]) -> float | None:
     """Cached input over all input, from counts a route reported (``usage.payload`` counts). None unless every
     count read is an observed, known whole number: a lower bound or a modelled figure is not a billed one."""
+
+    if not isinstance(counts, Mapping):
+        return None
 
     def read(name: str) -> int | None:
         figure = counts.get(name)

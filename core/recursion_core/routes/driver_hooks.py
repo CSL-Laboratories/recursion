@@ -83,6 +83,15 @@ def recursion_loop_factory(launcher, clock: Callable[[], float], credentials, en
     return build(launcher, clock, credentials, environ, **options)
 
 
+def _wall(wall_clock: object) -> Callable[[], float]:
+    """The wall clock a drive reads. One that cannot be called is refused here, not after the engine has started."""
+    if wall_clock is None:
+        return time.time
+    if not callable(wall_clock):
+        raise TypeError("wall_clock must be a 0-arg callable or None")
+    return wall_clock
+
+
 def _post_guard_env_launcher(launcher, extra_env: tuple[tuple[str, str], ...]):
     """Attach static non-secret engine flags (e.g. ``OPENCODE_DISABLE_AUTOUPDATE=1``) after guard checks pass."""
     additions = dict(extra_env)
@@ -147,7 +156,7 @@ def opencode_factory(
 
     check_operator_home(operator_home)
     checked_binary = fleet.validate_binary(binary, oc.DEFAULT_EXECUTABLE) if binary is not None else None
-    wall = wall_clock if wall_clock is not None else time.time
+    wall = _wall(wall_clock)
 
     def driver(process, request: dict, deadline_at: float, events: list[dict]) -> dict:
         return fleet.drive_opencode(process, request, deadline_at, events, clock=clock, wall_clock=wall)
@@ -181,7 +190,7 @@ def _make_profile_factory(engine: str):
         from recursion_core.routes import _fleet_pins as pins
 
         checked_binary = fleet.validate_binary(binary, engine) if binary is not None else None
-        wall = wall_clock if wall_clock is not None else time.time
+        wall = _wall(wall_clock)
         parsed_wrapper: WrapperInstall | None = None
         invalid_detail: str | None = None
         if wrapper is not None:
@@ -234,7 +243,7 @@ def _make_wrapper_factory(engine: str):
         from recursion_core.routes.wrapper_route import WrapperRouteAdapter
 
         checked_binary = fleet.validate_binary(binary, engine) if binary is not None else None
-        wall = wall_clock if wall_clock is not None else time.time
+        wall = _wall(wall_clock)
 
         def driver(process, request: dict, deadline_at: float, events: list[dict]) -> dict:
             return fleet.drive_jsonl_turn(engine, process, request, deadline_at, events,
@@ -295,21 +304,21 @@ def grok_factory(launcher, clock, credentials, environ, *, binary: str | None = 
                  wall_clock: Callable[[], float] | None = None) -> fleet.GrokAdapter:
     from recursion_core.routes import _fleet_drivers as fleet
 
-    return fleet.GrokAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
+    return fleet.GrokAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=_wall(wall_clock))
 
 
 def gemini_cli_factory(launcher, clock, credentials, environ, *, binary: str | None = None,
                        wall_clock: Callable[[], float] | None = None) -> fleet.GeminiCliAdapter:
     from recursion_core.routes import _fleet_drivers as fleet
 
-    return fleet.GeminiCliAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
+    return fleet.GeminiCliAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=_wall(wall_clock))
 
 
 def devin_factory(launcher, clock, credentials, environ, *, binary: str | None = None,
                   wall_clock: Callable[[], float] | None = None) -> fleet.DevinAdapter:
     from recursion_core.routes import _fleet_drivers as fleet
 
-    return fleet.DevinAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=wall_clock)
+    return fleet.DevinAdapter(launcher, clock, credentials, environ, binary=binary, wall_clock=_wall(wall_clock))
 
 
 FACTORIES = {

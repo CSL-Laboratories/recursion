@@ -90,9 +90,7 @@ def _check_posix_base_stat(st: Any) -> None:
         raise _err("mcp_config_dir_world_writable")
 
 
-def _posix_rollback(
-    base_fd: int, sub_fd: int, sub_name: str, created_files: list[str], sub_created: bool,
-) -> int:
+def _posix_rollback(base_fd: int, sub_fd: int, sub_name: str, created_files: list[str]) -> int:
     if sub_fd >= 0:
         for fname in reversed(created_files):
             try:
@@ -104,7 +102,7 @@ def _posix_rollback(
         except OSError:
             pass
         sub_fd = -1
-    if sub_created and sub_name:
+    if sub_name:
         try:
             os.rmdir(sub_name, dir_fd=base_fd)
         except OSError:
@@ -121,8 +119,8 @@ def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[s
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
+    created_files.append(name)  # before it exists: an interrupt as the open returns still removes it
     file_fd = os.open(name, file_flags, 0o600, dir_fd=sub_fd)
-    created_files.append(name)
     try:
         os.fchmod(file_fd, 0o600)
         file_st = os.fstat(file_fd)
@@ -160,20 +158,17 @@ def _write_posix_ephemeral_bundle(
         raise _err("mcp_config_dir_open_failed") from None
     sub_name = ""
     sub_fd = -1
-    sub_created = False
     created_files: list[str] = []
     try:
         _check_posix_base_stat(os.fstat(base_fd))
         for _ in range(_MAX_CREATE_ATTEMPTS):
-            candidate = f"recursion-mcp-{secrets.token_hex(12)}"
+            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"  # set first, as for the files
             try:
-                os.mkdir(candidate, 0o700, dir_fd=base_fd)
+                os.mkdir(sub_name, 0o700, dir_fd=base_fd)
+                break
             except FileExistsError:
-                continue
-            sub_name = candidate
-            sub_created = True
-            break
-        if not sub_created:
+                sub_name = ""
+        if not sub_name:
             raise _err("mcp_config_dir_create_failed")
         sub_fd = os.open(sub_name, open_dir_flags, dir_fd=base_fd)
         sub_st = os.fstat(sub_fd)
@@ -193,7 +188,7 @@ def _write_posix_ephemeral_bundle(
         _write_posix_file(sub_fd, file_name, payload, created_files)
         return run_dir, os.path.join(run_dir, file_name), lineage_path
     except BaseException as exc:
-        sub_fd = _posix_rollback(base_fd, sub_fd, sub_name, created_files, sub_created)
+        sub_fd = _posix_rollback(base_fd, sub_fd, sub_name, created_files)
         if isinstance(exc, c.RouteError):
             raise
         if isinstance(exc, OSError):
@@ -222,6 +217,8 @@ def _write_win32_file(
     file_handle = real.open_lock(sub_handle, name, sddl)
     try:
         win32_paths.check_owned(real, file_handle, sid, sddl)
+        if real.links(file_handle) != 1:  # before the write too: another name would keep the bytes
+            raise _err("mcp_config_file_hardlinked")
         # No O_TRUNC: the path is resolved again here, so nothing changes before it proves to be the checked file.
         write_flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
         fd = os.open(full_path, write_flags)
@@ -284,18 +281,16 @@ def _write_win32_ephemeral_bundle(
                 raise _err("mcp_config_dir_reparse_point")
             if not seen.is_dir:
                 raise _err("mcp_config_dir_not_directory")
-        sub_name = ""
         for _ in range(_MAX_CREATE_ATTEMPTS):
-            candidate = f"recursion-mcp-{secrets.token_hex(12)}"
+            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"
+            run_dir = os.path.join(norm_base, sub_name)  # set first: an interrupt as the call returns still removes it
             try:
-                sub_handle = real.create_dir(base_handle, candidate, sddl)
+                sub_handle = real.create_dir(base_handle, sub_name, sddl)
+                break
             except FileExistsError:
-                continue
-            sub_name = candidate
-            break
+                run_dir = ""
         if sub_handle is None:
             raise _err("mcp_config_dir_create_failed")
-        run_dir = os.path.join(norm_base, sub_name)
         win32_paths.check_owned(real, sub_handle, sid, sddl)
         lineage_path: str | None = None
         if lineage_grant is not None:
@@ -428,6 +423,9 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
 
     if not _is_native_posix():
         raise _err("mcp_config_platform_unsupported")
+    if _has_bad_chars(config_path) or not os.path.isabs(config_path) or ".." in config_path.split("/"):
+        raise _err("mcp_config_path_invalid")
+    run_dir = os.path.normpath(run_dir)  # O_NOFOLLOW follows a link spelled "link/."
     open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         dir_fd = os.open(run_dir, open_dir_flags)
@@ -450,7 +448,9 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
                 or st.st_size > _MAX_VERIFY_BYTES
             ):
                 raise _err("mcp_config_untrusted")
-            data = os.read(file_fd, _MAX_VERIFY_BYTES + 1)
+            data = b""
+            while len(data) <= _MAX_VERIFY_BYTES and (more := os.read(file_fd, _MAX_VERIFY_BYTES + 1 - len(data))):
+                data += more
         finally:
             os.close(file_fd)
         if len(data) > _MAX_VERIFY_BYTES:
@@ -471,10 +471,32 @@ def _is_ephemeral_dir_path(run_dir: str) -> bool:
     return bool(name and _EPHEMERAL_DIR_NAME.fullmatch(name))
 
 
+def _open_run_dir(path: str, uid: int, *, dir_fd: int | None = None) -> int:
+    """Open a run's directory for removal, with the owner access the run may have taken away. Never follows a link."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, dir_fd=dir_fd)
+    except PermissionError:
+        try:
+            os.chmod(path, 0o700, dir_fd=dir_fd, follow_symlinks=False)
+        except (ValueError, NotImplementedError):  # a link, or a host without this call
+            raise PermissionError("mode") from None
+        fd = os.open(path, flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise PermissionError("owner")
+        if (st.st_mode & 0o700) != 0o700:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _rmtree_posix_fd(dir_fd: int, *, uid: int, depth: int = 0) -> None:
     if os.listdir not in os.supports_fd:
         return
-    open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         names = os.listdir(dir_fd)
     except OSError:
@@ -488,18 +510,11 @@ def _rmtree_posix_fd(dir_fd: int, *, uid: int, depth: int = 0) -> None:
             if est.st_uid != uid or depth >= _MAX_CLEANUP_DEPTH:
                 continue
             try:
-                child_fd = os.open(name, open_dir_flags, dir_fd=dir_fd)
+                child_fd = _open_run_dir(name, uid, dir_fd=dir_fd)
             except OSError:
                 continue
             try:
-                cst = os.fstat(child_fd)
-                if stat.S_ISDIR(cst.st_mode) and cst.st_uid == uid:
-                    if (cst.st_mode & 0o700) != 0o700:
-                        try:
-                            os.fchmod(child_fd, cst.st_mode | 0o700)
-                        except OSError:
-                            pass
-                    _rmtree_posix_fd(child_fd, uid=uid, depth=depth + 1)
+                _rmtree_posix_fd(child_fd, uid=uid, depth=depth + 1)
             finally:
                 os.close(child_fd)
             try:
@@ -511,6 +526,18 @@ def _rmtree_posix_fd(dir_fd: int, *, uid: int, depth: int = 0) -> None:
                 os.unlink(name, dir_fd=dir_fd)
             except OSError:
                 pass
+
+
+def _remove_nt(remove: Callable[[str], None], path: str) -> None:
+    """``os.unlink`` or ``os.rmdir``, once more without the read-only attribute, which refuses both."""
+    try:
+        try:
+            remove(path)
+        except PermissionError:
+            os.chmod(path, stat.S_IWRITE)
+            remove(path)
+    except OSError:
+        pass
 
 
 def _rmtree_nt(dir_path: str, *, depth: int = 0) -> None:
@@ -545,21 +572,9 @@ def _rmtree_nt(dir_path: str, *, depth: int = 0) -> None:
         if is_dir:
             if depth < _MAX_CLEANUP_DEPTH:
                 _rmtree_nt(epath, depth=depth + 1)
-            try:
-                os.rmdir(epath)
-            except OSError:
-                pass
+            _remove_nt(os.rmdir, epath)
         else:
-            try:
-                os.unlink(epath)
-            except PermissionError:
-                try:
-                    os.chmod(epath, stat.S_IWRITE)
-                    os.unlink(epath)
-                except OSError:
-                    pass
-            except OSError:
-                pass
+            _remove_nt(os.unlink, epath)
 
 
 def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> None:
@@ -568,22 +583,34 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
         return
     if _is_native_posix():
         if run_dir:
+            run_dir = os.path.normpath(run_dir)  # O_NOFOLLOW follows a link spelled "link/": judge the name itself
+            if _is_ephemeral_dir_path(run_dir):
+                uid = os.geteuid()
+                try:
+                    dir_fd = _open_run_dir(run_dir, uid)
+                except OSError:
+                    return
+                try:
+                    _rmtree_posix_fd(dir_fd, uid=uid)
+                finally:
+                    os.close(dir_fd)
+                try:
+                    os.rmdir(run_dir)
+                except OSError:
+                    pass
+                return
             open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
                 dir_fd = os.open(run_dir, open_dir_flags)
             except OSError:
                 return
             try:
-                uid = os.geteuid()
                 st = os.fstat(dir_fd)
-                if stat.S_ISDIR(st.st_mode) and st.st_uid == uid:
-                    if _is_ephemeral_dir_path(run_dir):
-                        _rmtree_posix_fd(dir_fd, uid=uid)
-                    elif config_path:
-                        try:
-                            os.unlink(os.path.basename(config_path), dir_fd=dir_fd)
-                        except OSError:
-                            pass
+                if config_path and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                    try:
+                        os.unlink(os.path.basename(config_path), dir_fd=dir_fd)
+                    except OSError:
+                        pass
             finally:
                 os.close(dir_fd)
             try:
@@ -597,11 +624,8 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
         return
     if run_dir and _is_ephemeral_dir_path(run_dir):
         _rmtree_nt(run_dir)
-        try:
-            if not _is_reparse_nt(run_dir):
-                os.rmdir(run_dir)
-        except OSError:
-            pass
+        if not _is_reparse_nt(run_dir):
+            _remove_nt(os.rmdir, run_dir)
         return
     if config_path:
         try:

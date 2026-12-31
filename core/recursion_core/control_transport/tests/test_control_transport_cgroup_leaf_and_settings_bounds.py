@@ -1,6 +1,7 @@
 """Boundary contracts using only local data, controlled handles and temporary directories."""
 
 import datetime
+import io
 import math
 import os
 from pathlib import Path
@@ -163,8 +164,24 @@ class Frames(unittest.TestCase):
                     read(sock, *args, max_bytes=bad)
             with self.subTest(encode=bad), self.assertRaises(ct.FrameError):
                 fr.write_frame(sock, {}, max_bytes=bad)
+            with self.subTest(exact=bad), self.assertRaises(ct.FrameError):
+                fr._recv_exact(sock, 1, max_bytes=bad)
             sock.recv.assert_not_called()
             sock.sendall.assert_not_called()
+
+    def test_large_frame_round_trip_with_explicit_limits(self):
+        limit = fr.MAX_FRAME_BYTES + 64
+        message = {'x': 'a' * (limit - len(b'{"x":""}'))}
+        wire = fr.encode_frame(message, max_bytes=limit)
+        self.assertEqual(len(wire), fr.HEADER.size + limit)
+        for read, args in ((fr.read_frame, ()), (fr.read_frame_buffered, (bytearray(),))):
+            with self.subTest(read=read), self.assertRaisesRegex(ct.FrameError, 'frame_too_large'):
+                read(SimpleNamespace(recv=io.BytesIO(wire).read), *args)
+            for ceiling in (limit, 0xffffffff):
+                with self.subTest(read=read, ceiling=ceiling):
+                    sock = SimpleNamespace(recv=io.BytesIO(wire).read)
+                    self.assertEqual(read(sock, *args, max_bytes=ceiling), message)
+        self.assertEqual(fr.try_decode_chunk(wire, bytearray(), max_bytes=limit), (True, message))
 
     def test_deadline_covers_buffered_data_and_never_reaches_socket_if_invalid(self):
         for bad in BAD_SECONDS + (0, 9.5):
@@ -184,7 +201,7 @@ class Frames(unittest.TestCase):
         with self.assertRaises(ct.FrameError):
             fr.read_frame(sock)
         self.assertLessEqual(sock.recv.call_args.args[0], 65536)
-        for bad in (-1, True, Number(4), fr.MAX_FRAME_BYTES + 1):
+        for bad in (-1, 0, True, Number(4), fr.MAX_FRAME_BYTES + 1):
             with self.subTest(bad=bad), self.assertRaises(ct.FrameError):
                 fr._recv_exact(sock, bad)
         for bad in (b'too much', Blob(b'1234'), bytearray(b'1234')):
@@ -529,23 +546,70 @@ if os.name == 'nt':
                 looked.assert_not_called()
 else:
     class SettingsFiles(unittest.TestCase):
-        def test_no_symlink_or_writable_ancestor_and_no_embedded_nul(self):
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                directory = root / 'config' / 'recursion'
-                directory.mkdir(parents=True)
-                target = directory / 'settings.toml'
-                target.write_text('version=1\nplugin_host.gil_check=false', encoding='ascii')
-                target.chmod(0o600)
-                alias = root / 'alias'
-                alias.symlink_to(directory.parent, target_is_directory=True)
-                for base in (str(alias), str(directory.parent) + '\0', str(directory.parent)):
-                    if base == str(directory.parent):
-                        directory.chmod(0o777)
-                    with self.subTest(base=base):
-                        loaded = st.load({'XDG_CONFIG_HOME': base})
-                        self.assertIs(loaded['plugin_host.gil_check'], True)
-                        self.assertEqual(loaded.notes[0].code, st.UNREADABLE)
+        def make_settings(self):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+            directory = root / 'private' / 'var' / 'recursion'
+            directory.mkdir(parents=True)
+            target = directory / 'settings.toml'
+            target.write_text('version=1\nplugin_host.gil_check=false', encoding='ascii')
+            target.chmod(0o600)
+            return root, target
+
+        def test_root_link_resolves_through_checked_directories_only(self):
+            root, target = self.make_settings()
+            alias = root / 'var'
+            env = {'XDG_CONFIG_HOME': str(alias)}
+            real = os.lstat
+
+            def lookup(name, **kwargs):
+                info = real(name, **kwargs)
+                if name == alias.name and stat.S_ISLNK(info.st_mode):
+                    return SimpleNamespace(st_mode=info.st_mode, st_uid=uid)
+                return info
+
+            with patch.object(os, 'lstat', lookup):
+                uid = 0
+                for dest in ('private/var', target.parent.parent):
+                    with self.subTest(dest=dest):
+                        alias.symlink_to(dest, target_is_directory=True)
+                        loaded = st.load(env)
+                        self.assertEqual(loaded.notes, ())
+                        self.assertIs(loaded['plugin_host.gil_check'], False)
+                        alias.unlink()
+                alias.symlink_to('private/var', target_is_directory=True)
+                uid = os.geteuid() or 1
+                loaded = st.load(env)
+                self.assertIs(loaded['plugin_host.gil_check'], True)
+                self.assertEqual(loaded.notes[0].code, st.UNREADABLE)
+                uid = 0
+                (root / 'private').chmod(0o777)
+                self.assertEqual(st.load(env).notes[0].code, st.UNREADABLE)
+                alias.unlink()
+                alias.symlink_to('var')
+                with self.assertRaises(PermissionError):
+                    st._file_info(alias / 'recursion' / 'settings.toml')
+
+        def test_symlinked_settings_file_is_never_followed(self):
+            root, target = self.make_settings()
+            saved = target.rename(root / 'saved.toml')
+            target.symlink_to(saved)
+            self.assertTrue(stat.S_ISLNK(st._file_info(target).st_mode))
+            loaded = st.load({'XDG_CONFIG_HOME': str(target.parent.parent)})
+            self.assertIs(loaded['plugin_host.gil_check'], True)
+            self.assertEqual(loaded.notes[0].code, st.UNREADABLE)
+
+        def test_no_writable_ancestor_or_embedded_nul(self):
+            _, target = self.make_settings()
+            base = str(target.parent.parent)
+            loaded = st.load({'XDG_CONFIG_HOME': base + '\0'})
+            self.assertIs(loaded['plugin_host.gil_check'], True)
+            self.assertEqual(loaded.notes[0].code, st.UNREADABLE)
+            for mode in (0o720, 0o777, 0o1777):
+                with self.subTest(mode=mode):
+                    target.parent.chmod(mode)
+                    loaded = st.load({'XDG_CONFIG_HOME': base})
+                    self.assertIs(loaded['plugin_host.gil_check'], True)
+                    self.assertEqual(loaded.notes[0].code, st.UNREADABLE)
 
         def test_interrupted_ancestor_validation_releases_the_directory(self):
             with tempfile.TemporaryDirectory() as tmp:

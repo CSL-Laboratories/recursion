@@ -21,7 +21,8 @@ _CHUNK = 65536
 _MAX_DEPTH = 256
 
 
-def _limit(size: int, ceiling: int = MAX_FRAME_BYTES) -> None:
+def _limit(size: int, ceiling: int = 0xffffffff) -> None:
+    """Explicit channel limits may use the full unsigned 32-bit length field."""
     if type(size) is not int or not 0 < size <= ceiling:
         raise FrameError("frame_too_large")
 
@@ -62,7 +63,7 @@ def _snapshot(message, budget):
 
 def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
     # The plugin load channel uses a larger explicit limit than local control.
-    _limit(max_bytes, 0xffffffff)
+    _limit(max_bytes)
     if type(message) is not dict:
         raise FrameError("frame_not_object")
     try:
@@ -137,10 +138,12 @@ def _recv_deadline(sock: socket.socket, size: int, deadline: float | None) -> by
     return chunk
 
 
-def _recv_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes | None:
+def _recv_exact(
+    sock: socket.socket, n: int, deadline: float | None = None, *, max_bytes: int = MAX_FRAME_BYTES
+) -> bytes | None:
     """Read exactly n bytes within one deadline. A clean close before byte one returns None."""
-    if type(n) is not int or not 0 <= n <= MAX_FRAME_BYTES:
-        raise FrameError("frame_too_large")
+    _limit(max_bytes)
+    _limit(n, max_bytes)
     data = bytearray()
     while len(data) < n:
         chunk = _recv_deadline(sock, min(_CHUNK, n - len(data)), deadline)
@@ -161,11 +164,9 @@ def read_frame(
     if header is None:
         return None
     (length,) = HEADER.unpack(header)
-    if length > max_bytes:
-        raise FrameError("frame_too_large")
     if length == 0:
         raise FrameError("frame_not_json")
-    body = _recv_exact(sock, length, deadline)
+    body = _recv_exact(sock, length, deadline, max_bytes=max_bytes)
     if body is None:
         raise FrameError("frame_truncated")
     return decode_body(body)

@@ -6,10 +6,8 @@ ownership, parsing or version checks leaves every default in force and produces 
 Unknown keys warn and are skipped. Invalid values keep their own defaults. A broken TOGETHER
 rule restores every row in that rule. The command and start log show sources, notes and tiers.
 
-SETTINGS is append-only. Risk rows stay off even if set in the file. Loaded.set_in_file
-retains their requested values for display. Meta and risk rows are person_only. A model_tunes
-row needs a closed harmless band and live application. tier_in_force applies class ceilings,
-personal overrides and policy caps to plugin declarations. No model moves rows in this build.
+SETTINGS is append-only. Meta and risk rows are person_only. No model moves rows in this build.
+Plugin declarations are subject to class ceilings, personal overrides and policy caps.
 """
 
 from __future__ import annotations
@@ -346,13 +344,8 @@ class Note:
 
 @dataclass(frozen=True)
 class Loaded:
-    """The settings in force: one ``Value`` per declared setting, the file looked at, and the notes.
-
-    A row that carries ``risk`` is in force only when the family's own check (``control/accept_risk.py``) says so,
-    and in this build it never does. So for such a row every reader of these settings (``loaded[name]``, ``values``
-    by index, ``get`` or iteration, and what is made from them: ``lines``, a log, a child's environment) is handed
-    its off default with source default, whatever the file says. What the file sets for it is kept only to be
-    shown as set and not in force, through ``set_in_file``."""
+    """Effective values, source file and notes. Risk rows stay at their off defaults.
+    Only ``set_in_file`` exposes the requested risk values for display."""
 
     path: str | None
     values: MappingProxyType
@@ -379,16 +372,12 @@ class Loaded:
         return self.values[name].value
 
     def set_in_file(self, name: str) -> Value | None:
-        """For SHOWING a row that carries ``risk``: the ``Value`` the person's file sets for it, which is NOT in force
-        (None when the file does not set it, and for every ordinary row). Only the family's own module and the
-        settings command read it; a use of a setting never does."""
+        """Return the requested risk value for display, or None for ordinary or unset rows."""
         return self._set_in_file(name)
 
 
 def settings_path(environ) -> Path | None:
-    """``$XDG_CONFIG_HOME/recursion/settings.toml`` of ``environ``, or under ``$HOME/.config``. A relative
-    ``XDG_CONFIG_HOME`` is ignored (the base directory specification); None when no absolute folder is known."""
-
+    """Use an absolute XDG_CONFIG_HOME, falling back to HOME/.config."""
     if type(environ) is not dict and type(environ) is not MappingProxyType and environ is not os.environ:
         return None
     for key, suffix in (("XDG_CONFIG_HOME", ()), ("HOME", (".config",))):
@@ -412,21 +401,34 @@ def owner_only_file(info: os.stat_result) -> bool:
 
 
 def _file_info(path):
-    """Resolve the original inode without following any directory links."""
-    if ".." in path.parts or "\0" in str(path):
+    """Expand only root-owned ancestor links. Leave the final entry unfollowed."""
+    if not path.is_absolute() or ".." in path.parts or "\0" in str(path):
         raise ValueError("invalid settings path")
-    if not path.is_absolute() or not hasattr(os, "O_DIRECTORY"):
+    if not hasattr(os, "O_DIRECTORY"):
         return os.lstat(path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    pending = list(reversed(path.parts[1:-1]))
+    uid, hops = os.geteuid(), 0
     fd = os.open(path.anchor, flags)
     try:
-        for part in path.parts[1:-1]:
+        while True:
+            info = os.fstat(fd)
+            sticky = bool(pending) and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if _reparse(info) or info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not sticky):
+                raise PermissionError("unsafe settings directory")
+            if not pending:
+                return os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            part = pending.pop()
+            entry = os.lstat(part, dir_fd=fd)
+            if stat.S_ISLNK(entry.st_mode):
+                hops += 1
+                if entry.st_uid != 0 or info.st_mode & 0o022 or hops > 40:
+                    raise PermissionError("unsafe settings link")
+                # An absolute target starts with '/', which reopens the root below.
+                pending.extend(reversed(Path(os.readlink(part, dir_fd=fd)).parts))
+                continue
             parent, fd = fd, os.open(part, flags, dir_fd=fd)
             os.close(parent)
-            info = os.fstat(fd)
-            if _reparse(info) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-                raise PermissionError("unsafe settings directory")
-        return os.stat(path.name, dir_fd=fd, follow_symlinks=False)
     finally:
         os.close(fd)
 
@@ -523,8 +525,6 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
         return None, f"must be a regular file (not a link) owned by this user and not group or other writable: {fault}"
     if info.st_nlink != 1:
         return None, "must not have multiple hard links; put an unlinked regular file there"
-    if not path.is_absolute():
-        return None, "must be an absolute path"
     try:
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))

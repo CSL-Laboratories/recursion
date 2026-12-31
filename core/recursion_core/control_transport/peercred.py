@@ -55,8 +55,10 @@ def get_peer_cred(sock: socket.socket) -> PeerCred:
         return checked_cred(PeerCred(pid, uid, gid))
     if sys.platform == "darwin":
         raw = sock.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
-        if type(raw) is not bytes or len(raw) != _XUCRED_SIZE:
+        if type(raw) is not bytes or len(raw) > _XUCRED_SIZE:
             raise OSError("invalid LOCAL_PEERCRED layout")
+        if len(raw) < _XUCRED_SIZE:
+            raise OSError("xucred is shorter than the LOCAL_PEERCRED layout")
         version, uid = _XUCRED_PREFIX.unpack_from(raw)
         if version != XUCRED_VERSION:
             raise OSError("xucred cr_version is not XUCRED_VERSION")

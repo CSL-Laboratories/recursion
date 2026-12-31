@@ -131,17 +131,17 @@ def _egress_err(cause: str, origin: str) -> EgressRefused:
 
 
 class _Frozen:
-    __slots__ = ()
+    __slots__ = __match_args__ = ()
 
     def __setattr__(self, name, value): raise AttributeError(f"cannot assign to field {name!r}")
     def __delattr__(self, name): raise AttributeError(f"cannot delete field {name!r}")
-    def _values(self): return tuple(getattr(self, name) for name in self.__slots__)
+    def _values(self): return tuple(getattr(self, name) for name in self.__match_args__)
     def __hash__(self): return hash(self._values())
     def __reduce__(self): return type(self), self._values()
     def __eq__(self, other):
         return self._values() == other._values() if type(self) is type(other) else NotImplemented
     def _replace(self, **changes):
-        values = {k: getattr(self, k) for k in self.__slots__}
+        values = {k: getattr(self, k) for k in self.__match_args__}
         values.update(changes)
         return type(self)(**values)
     __replace__ = _replace
@@ -172,19 +172,27 @@ class EgressPolicy(_Frozen):
                  proxy_env: Mapping[str, str] | None = None) -> None:
         allowed_https_hosts = frozenset(allowed_https_hosts)  # the caller's own set may change later
         values = locals()
-        for name in self.__slots__:
+        for name in self.__match_args__:
             object.__setattr__(self, name, values[name])
+        object.__setattr__(self, "_normalized", None)
 
     __annotations__ = __init__.__annotations__.copy()
     del __annotations__["return"]
-    __slots__ = __match_args__ = tuple(__annotations__)
+    __match_args__ = tuple(__annotations__)
+    __slots__ = (*__match_args__, "_normalized")
 
     def __repr__(self):
-        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k != "proxy_env")
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__match_args__ if k != "proxy_env")
         return f"EgressPolicy({fields})"
 
     def normalized_https_hosts(self) -> frozenset[str]:
-        return frozenset(h.lower().rstrip(".") for h in self.allowed_https_hosts if isinstance(h, str) and h)
+        hosts, cached = self.allowed_https_hosts, self._normalized
+        if cached is not None and cached[0] is hosts: return cached[1]
+        normalized = frozenset(h.lower().rstrip(".") for h in hosts if isinstance(h, str) and h)
+        # A str subclass can change the result of lower() between validations.
+        if type(hosts) is frozenset and all(type(h) is str for h in hosts):
+            object.__setattr__(self, "_normalized", (hosts, normalized))
+        return normalized
 
 
 DEFAULT_POLICY = EgressPolicy()
@@ -229,20 +237,21 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
         if var_key in env: break
     else: return False
     from recursion_core.child_env import policy as _policy
-    active_vars: set[str] = set()
+    active_vars: list[str] = []
     for names, schemes in _broker._PROXY_CHECKS:
         for var_key in names:
             val = env.get(var_key)
             if not val: continue
             if not isinstance(val, str) or "\0" in val: raise EgressRefused("proxy_malformed", "proxy")
-            cause = _policy._unsafe_proxy(val, schemes)
-            if cause is not None: raise EgressRefused(cause, "proxy")
-            active_vars.add(var_key.lower())
+            if (cause := _policy._unsafe_proxy(val, schemes)) is not None: raise EgressRefused(cause, "proxy")
+            active_vars.append(var_key.lower())
     no_proxy_lists: list[tuple[str, str]] = []
     for var_key in _policy.NO_PROXY_NAMES:
         val = env.get(var_key, ...)  # one read: another thread may unset it between a test and a lookup
         if val is ...: continue
-        if not isinstance(val, str) or any("\0" in entry for entry in _policy._no_proxy_entries(val)):
+        # Separators and scheme prefixes cannot consume a NUL.
+        if not isinstance(val, str) or ("\0" in val if type(val) is str else
+                                        any("\0" in entry for entry in _policy._no_proxy_entries(val))):
             raise EgressRefused("no_proxy_unparseable", "no_proxy")
         no_proxy_lists.append((var_key, val))
     if active_vars and no_proxy_lists:
@@ -253,7 +262,7 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
             for _var_key, val in no_proxy_lists:
                 found = _policy._no_proxy_route_bypass(val, target_host)
                 if found is not None: raise EgressRefused(found[1], "no_proxy")
-    if scheme == "unix" or not active_vars or not (("all_proxy" in active_vars) or (f"{scheme}_proxy" in active_vars)):
+    if scheme == "unix" or not active_vars or ("all_proxy" not in active_vars and f"{scheme}_proxy" not in active_vars):
         return False
     if is_loopback and target_host:
         for _var_key, val in no_proxy_lists:
@@ -368,15 +377,12 @@ def _lookup_and_pin_ips(bare_host: str, port: int, resolver: Resolver | None, ta
                         clock: Callable[[], float] = time.monotonic) -> tuple[str, ...]:
     raw_ips = _run_resolver_bounded(resolver or _default_resolver, bare_host, port,
                                     cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
-    if not raw_ips:
-        raise _egress_err("dns_lookup_empty", target)
+    if not raw_ips: raise _egress_err("dns_lookup_empty", target)
     validated: list[str] = []
     for candidate in raw_ips:
         if not isinstance(candidate, str) or not candidate:
             raise _egress_err("dns_lookup_invalid", target)
-        ip_cause = validate_ip_address(candidate)
-        if ip_cause is not None:
-            raise _egress_err(ip_cause, target)
+        if (ip_cause := validate_ip_address(candidate)) is not None: raise _egress_err(ip_cause, target)
         validated.append(str(_get_ip_tables()[0].ip_address(candidate.strip("[]"))))
     return tuple(validated)
 
@@ -386,26 +392,26 @@ def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
                     cancel_event: Any = None, timeout_s: float | None = None,
                     clock: Callable[[], float] = time.monotonic) -> EgressTarget:
     """Validate an outbound URL or ``unix://`` UDS target before any socket is created."""
-    if type(policy) is not EgressPolicy:
-        raise TypeError("policy must be an EgressPolicy")
+    if type(policy) is not EgressPolicy: raise TypeError("policy must be an EgressPolicy")
     if type(target) is not str or not target or len(target) > _MAX_TARGET_LEN:
         raise EgressRefused("target_malformed")
-    if _CONTROL_RE.search(target) or _SURROGATE_RE.search(target) or any(ch.isspace() for ch in target):
+    if (_CONTROL_RE.search(target) or _SURROGATE_RE.search(target) or " " in target
+            or (not target.isascii() and any(ch.isspace() for ch in target))):
         raise _egress_err("target_malformed", target)
     effective_env = env if env is not None else policy.proxy_env
-    if target.lower().startswith("unix:"):
+    if target[:5].lower() == "unix:":
         _check_proxy_env(effective_env, "", "unix", is_loopback=True)
         return _validate_uds(target, policy)
     match = _BASE_URL.match(target)
-    cause = _base_url_problem(match)
-    if cause is not None:
-        raise _egress_err(cause, target)
+    if (cause := _base_url_problem(match)) is not None: raise _egress_err(cause, target)
     assert match is not None
     scheme = match["scheme"].lower()
     host_lower = match["host"].lower()
     bare_host = host_lower[1:-1] if host_lower.startswith("[") else host_lower.rstrip(".")
-    port = int(match["port"]) if match["port"] is not None else (443 if scheme == "https" else 80)
+    raw_port = match["port"]
+    port = int(raw_port) if raw_port is not None else (443 if scheme == "https" else 80)
     path = match["path"] or ""
+    del match, raw_port
     literal = scheme == "http" and host_lower in _LOOPBACK
     canonical_ip = _parse_ip(bare_host, literal=literal)
     if not literal and canonical_ip is None and _parse_host_ip(bare_host) is not None:
@@ -413,27 +419,23 @@ def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
     if scheme == "http":
         if not _is_canonical_loopback(host_lower, parsed_ip=canonical_ip, _parsed_bare=bare_host):
             raise _egress_err("plaintext_http_refused", target)
-        if not policy.allow_loopback_http:
-            raise _egress_err("loopback_http_disabled", target)
+        if not policy.allow_loopback_http: raise _egress_err("loopback_http_disabled", target)
         proxy_req = _check_proxy_env(effective_env, bare_host, "http", is_loopback=True)
         dial_ip = str(canonical_ip) if canonical_ip is not None else "127.0.0.1"
         label = f"[{dial_ip}]" if ":" in dial_ip else bare_host
         return EgressTarget("loopback_http", "http", bare_host, port, path, f"http://{label}:{port}",
                             resolved_ips=(dial_ip,), proxy_required=proxy_req)
-    if scheme != "https":
-        raise _egress_err("scheme_refused", target)
-    if not policy.allow_https:
-        raise _egress_err("https_disabled", target)
-    if bare_host in _METADATA_HOSTS:
-        raise _egress_err("ssrf_metadata_refused", target)
+    if scheme != "https": raise _egress_err("scheme_refused", target)
+    if not policy.allow_https: raise _egress_err("https_disabled", target)
+    if bare_host in _METADATA_HOSTS: raise _egress_err("ssrf_metadata_refused", target)
+    pinned_ips: tuple[str, ...] = ()
     if canonical_ip is not None:
-        ip_cause = validate_ip_address(str(canonical_ip))
-        if ip_cause is not None:
-            raise _egress_err(ip_cause, target)
+        dial_ip = str(canonical_ip)
+        if (ip_cause := validate_ip_address(dial_ip)) is not None: raise _egress_err(ip_cause, target)
+        pinned_ips = (dial_ip,)
     if bare_host not in policy.normalized_https_hosts():
         raise _egress_err("https_host_not_allowlisted", target)
     proxy_req = _check_proxy_env(effective_env, bare_host, "https", is_loopback=False)
-    pinned_ips: tuple[str, ...] = (str(canonical_ip),) if canonical_ip is not None else ()
     if not pinned_ips and (resolver is not None or policy.resolve_dns):
         pinned_ips = _lookup_and_pin_ips(bare_host, port, resolver, target,
                                          cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
@@ -474,8 +476,9 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
     if type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value) or (
             name == "connection" and raw_value.strip(" ").lower() not in ("close", "keep-alive")):
         raise EgressRefused("header_value_invalid", name)
-    if any(mark in raw_value.lower() for mark in _SUBSCRIPTION_MARKS):
-        raise EgressRefused("subscription_token_refused", name)
+    lowered = raw_value.lower()
+    for mark in _SUBSCRIPTION_MARKS:
+        if mark in lowered: raise EgressRefused("subscription_token_refused", name)
     return name, raw_value
 
 
@@ -486,41 +489,38 @@ def _format_http_request(target: EgressTarget, method: str, path: str,
         raise EgressRefused("http_method_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
     if type(path) is not str or not _REQ_PATH_RE.fullmatch(path):
         raise EgressRefused("http_path_invalid", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
-    if not isinstance(body, (bytes, bytearray)):
-        raise TypeError("body must be bytes")
-    body = memoryview(body).tobytes()  # one copy for Content-Length and the wire: a bytearray can still change
-    pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
+    if type(body) is not bytes:
+        if not isinstance(body, (bytes, bytearray)): raise TypeError("body must be bytes")
+        body = memoryview(body).tobytes()  # snapshot mutable buffers and subclasses
+    pairs = headers if type(headers) is tuple else list(headers.items() if isinstance(headers, Mapping) else headers)
     clean: dict[str, str] = {}
     for pair in pairs:
         if type(pair) is not tuple or len(pair) != 2:
             raise EgressRefused("header_malformed", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
         name, val = _validate_header_pair(pair[0], pair[1], allow_credential=False)
-        if name in clean:
-            raise EgressRefused("header_duplicate", name)
+        if name in clean: raise EgressRefused("header_duplicate", name)
         clean[name] = val
     if target.transport == "uds":
-        host_header = "localhost"
+        clean["host"] = "localhost"
     elif target.transport == "https" and target.port == 443:
-        host_header = f"[{target.host}]" if ":" in target.host else target.host
+        clean["host"] = f"[{target.host}]" if ":" in target.host else target.host
     else:
-        host_header = f"[{target.host}]:{target.port}" if ":" in target.host else f"{target.host}:{target.port}"
-    clean["host"] = host_header
+        clean["host"] = f"[{target.host}]:{target.port}" if ":" in target.host else f"{target.host}:{target.port}"
     clean.setdefault("connection", "close")
     clean.setdefault("accept", "text/event-stream, application/json")
     clean.setdefault("user-agent", "recursion-core/1.0")
-    if body or method == "POST":
-        clean["content-length"] = str(len(body))
-    lines = [f"{method} {path} HTTP/1.1", *(f"{n}: {clean[n]}" for n in sorted(clean))]
-    if auth_provider is not None:
-        injected = auth_provider(target)
-        if injected is not None:
-            if type(injected) is not tuple or len(injected) != 2:
-                raise EgressRefused("auth_provider_malformed", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
-            auth_name, auth_val = _validate_header_pair(injected[0], injected[1], allow_credential=True)
-            if auth_name not in _CRED_HEADERS:
-                raise EgressRefused("auth_provider_header_not_allowed", auth_name)
-            lines.append(f"{auth_name}: {auth_val}")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
+    if body or method == "POST": clean["content-length"] = str(len(body))
+    lines = [f"{method} {path} HTTP/1.1"]
+    for name in sorted(clean): lines.append(f"{name}: {clean[name]}")
+    if auth_provider is not None and (injected := auth_provider(target)) is not None:
+        if type(injected) is not tuple or len(injected) != 2:
+            raise EgressRefused("auth_provider_malformed", _broker.shown_address(target.origin, schemes=_SHOWN_SCHEMES), _pre_shown=True)
+        auth_name, auth_val = _validate_header_pair(injected[0], injected[1], allow_credential=True)
+        if auth_name not in _CRED_HEADERS:
+            raise EgressRefused("auth_provider_header_not_allowed", auth_name)
+        lines.append(f"{auth_name}: {auth_val}")
+    lines.append("\r\n")
+    return "\r\n".join(lines).encode("ascii") + body
 
 
 def _default_ssl_context() -> _broker.ssl.SSLContext:

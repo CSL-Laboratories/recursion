@@ -47,13 +47,20 @@ def spawn(
     if not isinstance(argv, (list, tuple)):
         raise EnvRefused(None, "argv_malformed")
     argv = tuple(argv)
-    if not argv or not all(map(_plain_text, argv)):
+    if not argv or not all(map(_plain_text, argv)) or not argv[0]:
         raise EnvRefused(None, "argv_malformed")
+    if any(type(name) is not str for name in popen_kwargs):
+        raise TypeError("launch option names must be plain text")
     bad = sorted(_FORBIDDEN.intersection(popen_kwargs))
     if "start_new_session" in popen_kwargs and popen_kwargs["start_new_session"] is not True:
         bad.append("start_new_session")  # the child always gets its own session (cleanup signals its group)
-    if cwd is not None and not _plain_text(os.fspath(cwd)):
-        bad.append("cwd")
+    if cwd is not None:
+        try:
+            cwd = os.fspath(cwd)  # validate the exact spelling handed to Popen
+        except TypeError:
+            raise EnvRefused(None, "launch_option_denied:cwd") from None
+        if not _plain_text(cwd) or not cwd:
+            bad.append("cwd")
     if bad:
         raise EnvRefused(None, "launch_option_denied:" + ",".join(bad))
     executable = _resolve_executable(argv[0], env)

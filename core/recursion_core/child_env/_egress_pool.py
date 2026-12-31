@@ -38,6 +38,7 @@ __all__ = [
 DEFAULT_MAX_TOTAL = 32
 DEFAULT_MAX_PER_KEY = 8
 DEFAULT_IDLE_TTL_S = 30.0
+_MAX_TIMEOUT_S = 1_000_000.0  # Windows stores socket timeouts in milliseconds in a C int.
 
 PoolKey = tuple[str, str, tuple[str, ...], int, str | None, tuple[int, int] | None, int | str | None]
 
@@ -67,7 +68,7 @@ def _close_sockets_quietly(sockets: list[socket.socket]) -> None:
 
 def _is_finite_timestamp(value: object) -> bool:
     try:
-        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+        return (type(value) is int or type(value) is float) and math.isfinite(value)
     except OverflowError:  # an int no float can hold
         return False
 
@@ -92,6 +93,13 @@ def _is_stale_write_error(exc: BaseException) -> bool:
     return isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)) or _is_tls_eof_error(exc)
 
 
+def _send_chunk(sock: socket.socket, chunk: memoryview) -> int:
+    written = sock.send(chunk)
+    if type(written) is not int or not 0 <= written <= len(chunk):
+        raise OSError("invalid socket write count")
+    return written
+
+
 def send_all_track_zero(
     sock: socket.socket,
     data: bytes,
@@ -106,13 +114,16 @@ def send_all_track_zero(
     settimeout = getattr(sock, "settimeout", None)
     while sent < len(view):
         if deadline_at is not None:
-            rem = deadline_at - clock()
+            now = clock()
+            if not _is_finite_timestamp(now):
+                raise TimeoutError("egress write timeout")
+            rem = deadline_at - now
             if not _is_finite_timestamp(rem) or rem <= 0:
                 raise TimeoutError("egress write timeout")
             if callable(settimeout):
-                settimeout(rem)
+                settimeout(min(rem, _MAX_TIMEOUT_S))
         try:
-            written = sock.send(view[sent:sent + 65536])
+            written = _send_chunk(sock, view[sent:sent + 65536])
         except OSError as exc:
             if sent == 0 and _is_stale_write_error(exc):
                 raise StalePooledWriteError("pooled socket closed before write") from None
@@ -123,9 +134,18 @@ def send_all_track_zero(
             raise BrokenPipeError("socket connection broken during write")
         sent += written
     if deadline_at is not None:
-        rem_after = deadline_at - clock()
-        if not _is_finite_timestamp(rem_after) or rem_after < 0:
+        now = clock()
+        if not _is_finite_timestamp(now) or now > deadline_at:
             raise TimeoutError("egress write timeout")
+
+
+def _wait_socket(sock: socket.socket, events: int, timeout_s: float, *, connect: bool = False) -> bool:
+    if connect and sys.platform == "win32":
+        _r, wlist, xlist = select.select([], [sock], [sock], timeout_s)
+        return bool(wlist or xlist)
+    with selectors.DefaultSelector() as sel:
+        sel.register(sock, events)
+        return bool(sel.select(timeout_s))
 
 
 def _has_selectable_fd(sock: socket.socket) -> bool:
@@ -143,9 +163,10 @@ def is_idle_socket_healthy(sock: socket.socket | None) -> bool:
     pending_fn = getattr(sock, "pending", None)
     if callable(pending_fn):
         try:
-            if pending_fn() > 0:
+            pending = pending_fn()
+            if type(pending) is not int or pending != 0:
                 return False
-        except OSError:
+        except (OSError, ValueError):
             return False
     fileno_fn = getattr(sock, "fileno", None)
     if not callable(fileno_fn):
@@ -165,16 +186,16 @@ def is_idle_socket_healthy(sock: socket.socket | None) -> bool:
         with selectors.DefaultSelector() as sel:
             sel.register(sock, selectors.EVENT_READ)
             return not sel.select(0.0)
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, OverflowError):
         return False
 
 
 def _uds_identity(uds_path: str | None) -> tuple[int, int] | None:
-    if not uds_path:
+    if type(uds_path) is not str or not uds_path or "\0" in uds_path:
         return None
     try:
         st = os.lstat(uds_path)
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     return (st.st_dev, st.st_ino)
 
@@ -274,6 +295,9 @@ class EgressConnectionPool:
         ssl_factory_id: int | None = None,
     ) -> PoolKey | None:
         """Build a strict security-pinned pool key for ``target`` (or ``None`` if unpoolable)."""
+        port = target.port
+        if type(port) is not int or (port != 0 if target.transport == "uds" else not 1 <= port <= 65535):
+            return None
         uds_ident: tuple[int, int] | None = None
         if target.transport == "uds":
             uds_ident = _uds_identity(target.uds_path)
@@ -289,7 +313,7 @@ class EgressConnectionPool:
             target.transport,
             target.origin,
             tuple(sorted(set(target.resolved_ips))),
-            int(target.port),
+            port,
             target.uds_path,
             uds_ident,
             ssl_key,
@@ -311,7 +335,14 @@ class EgressConnectionPool:
             return
         with self._lock:
             if not self._closed:
-                self._track_checked_out_locked(sock, key, from_pool=from_pool)
+                self._register_locked(sock, key, from_pool=from_pool)
+
+    def _register_locked(self, sock, key, *, from_pool: bool) -> None:
+        try:
+            self._track_checked_out_locked(sock, key, from_pool=from_pool)
+        except BaseException:
+            self._checked_out.pop(id(sock), None)
+            raise
 
     def take_pooled_flag(self, sock: socket.socket | None) -> bool:
         """Consume and return True iff ``sock`` was checked out from this pool (preserving its open key)."""
@@ -432,8 +463,8 @@ class EgressConnectionPool:
                         pending_sock = None
                         self._misses += 1
                         break
+                    self._register_locked(pending_sock, key, from_pool=True)
                     self._hits += 1
-                    self._track_checked_out_locked(pending_sock, key, from_pool=True)
                     chosen, pending_sock = pending_sock, None
                     break
         finally:
@@ -501,7 +532,7 @@ class EgressConnectionPool:
                         sock_ref = None
                     if self._total >= self._max_total or len(self._buckets.get(key, ())) >= self._max_per_key:
                         self._prune_expired_locked(ts, evicted)
-                    bucket = self._buckets.setdefault(key, [])
+                    bucket = self._buckets.get(key, [])
                     while len(bucket) >= self._max_per_key:
                         dropped = bucket.pop(0)
                         evicted.append(dropped.sock)
@@ -526,12 +557,10 @@ class EgressConnectionPool:
                             self._buckets.pop(oldest_key, None)
                         self._discard_weak_locked(dropped)
                     bucket = self._buckets.setdefault(key, [])
-                    entry = _PoolEntry(sock=sock, stored_at=ts, ssl_ctx_ref=ctx_ref, seq=self._seq + 1, weak_id=weak_id)
                     prev_seq, prev_total, prev_checkins = self._seq, self._total, self._checkins
-                    appended = False
                     try:
+                        entry = _PoolEntry(sock, ts, ctx_ref, self._seq + 1, weak_id)
                         bucket.append(entry)
-                        appended = True
                         if weak_id is not None and sock_ref is not None:
                             self._weak_socks[weak_id] = sock_ref
                         self._seq += 1
@@ -540,7 +569,7 @@ class EgressConnectionPool:
                         stored = True
                     except BaseException:
                         if not stored:
-                            if appended:
+                            if bucket and bucket[-1].sock is sock:
                                 bucket.pop()
                             if not bucket:
                                 self._buckets.pop(key, None)
@@ -551,7 +580,9 @@ class EgressConnectionPool:
             return stored
         finally:
             if not stored and not untracked:
-                self.take_open_key(sock)
+                with self._lock:
+                    self._checked_out.pop(id(sock), None)
+                    self._drop_idle_locked(sock)
             to_close = evicted if stored else [sock, *evicted]
             _close_sockets_quietly(to_close)
 

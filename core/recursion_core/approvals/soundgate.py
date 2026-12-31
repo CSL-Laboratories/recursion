@@ -287,7 +287,14 @@ class SoundgateBarrier:
         self._dropped = 0
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._worker = threading.Thread(target=self._drain, name="soundgate-audit", daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException:
+            # start() can be interrupted after the thread has begun waiting.
+            self._queue.put(_RETIRE)
+            if self._worker.ident is not None:
+                self._worker.join()
+            raise
 
     # ----------------------------------------------------------------------------------- the audit thread
 
@@ -395,45 +402,37 @@ class SoundgateBarrier:
         if effect is EffectClass.EMERGENCY_STOP:
             return self.request_emergency_stop()
         on_worker = threading.get_ident() == self._worker.ident
-        with self._lock:
-            if self._stopped:
-                return self._decide(Verdict.DENY, Reason.STOPPED, effect)
-            if self._retired:
-                return self._decide(Verdict.DENY, Reason.RETIRED, effect)
-            if on_worker:
-                return self._decide(Verdict.DENY, Reason.AUDIT_REENTRY, effect)
-            if self._mode is None:
-                return self._decide(Verdict.DENY, Reason.UNKNOWN_PRINCIPAL, effect)
-            if type(effect) is not EffectClass:
-                return self._decide(Verdict.DENY, Reason.UNKNOWN_EFFECT, effect)
-            reads = effect is EffectClass.READ_ONLY
-            if self._principal is PrincipalKind.LOCAL_READONLY and not reads:
-                return self._decide(Verdict.DENY, Reason.READ_ONLY_PRINCIPAL, effect)
-            if approved is True:
-                verdict, reason = Verdict.ALLOW, Reason.APPROVED
-            elif self._held:
-                verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.SESSION_HOLD
-            elif reads:
-                return self._decide(Verdict.ALLOW, Reason.READ_DIRECT, effect)
-            elif (self._principal, effect) in self._policy.auto_allow:
-                verdict, reason = Verdict.ALLOW, Reason.AUTO_ALLOW
-            else:
-                verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.PER_CALL_APPROVAL
-            if self._pending >= self._policy.max_pending_audit:
-                return self._decide(Verdict.DENY, Reason.AUDIT_BACKLOG, effect)
-            ticket = self._new_ticket("decision", verdict, reason, effect)
-            try:
+        ticket = None
+        try:
+            with self._lock:
+                if self._stopped:
+                    return self._decide(Verdict.DENY, Reason.STOPPED, effect)
+                if self._retired:
+                    return self._decide(Verdict.DENY, Reason.RETIRED, effect)
+                if on_worker:
+                    return self._decide(Verdict.DENY, Reason.AUDIT_REENTRY, effect)
+                if self._mode is None:
+                    return self._decide(Verdict.DENY, Reason.UNKNOWN_PRINCIPAL, effect)
+                if type(effect) is not EffectClass:
+                    return self._decide(Verdict.DENY, Reason.UNKNOWN_EFFECT, effect)
+                reads = effect is EffectClass.READ_ONLY
+                if self._principal is PrincipalKind.LOCAL_READONLY and not reads:
+                    return self._decide(Verdict.DENY, Reason.READ_ONLY_PRINCIPAL, effect)
+                if approved is True:
+                    verdict, reason = Verdict.ALLOW, Reason.APPROVED
+                elif self._held:
+                    verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.SESSION_HOLD
+                elif reads:
+                    return self._decide(Verdict.ALLOW, Reason.READ_DIRECT, effect)
+                elif (self._principal, effect) in self._policy.auto_allow:
+                    verdict, reason = Verdict.ALLOW, Reason.AUTO_ALLOW
+                else:
+                    verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.PER_CALL_APPROVAL
+                if self._pending >= self._policy.max_pending_audit:
+                    return self._decide(Verdict.DENY, Reason.AUDIT_BACKLOG, effect)
+                ticket = self._new_ticket("decision", verdict, reason, effect)
                 self._waiting.add(ticket)
                 self._enqueue(ticket)
-            except BaseException:  # the sink may take the record, and its caller never runs the effect
-                self._interrupted(ticket)
-                raise
-        return self._confirm(ticket, verdict, reason, effect)
-
-    def _confirm(self, ticket: _Ticket, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:
-        """Wait, with no lock held, for the sink to take the record; deny on a failure, a timeout, a stop or a
-        retirement."""
-        try:
             taken = ticket.done.wait(self._policy.audit_timeout_s)
             with self._lock:
                 self._waiting.discard(ticket)
@@ -445,7 +444,8 @@ class SoundgateBarrier:
                     seq = self._override(ticket, reason)
                 return BarrierDecision(verdict, reason, seq, self._principal, effect, self._mode)
         except BaseException:
-            self._interrupted(ticket)
+            if ticket is not None:
+                self._interrupted(ticket)
             raise
 
     def request_emergency_stop(self) -> BarrierDecision:
@@ -454,10 +454,12 @@ class SoundgateBarrier:
         waiting: tuple = ()
         try:
             with self._lock:
+                # Keep a sink's first stop, but never feed it another stop in response to its own marker.
+                reentry = self._stopped and threading.get_ident() == self._worker.ident
                 self._stopped = True
                 waiting = tuple(self._waiting)  # each caller takes its own ticket out; until then retire() names it
                 ticket = self._record("stop", Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, EffectClass.EMERGENCY_STOP,
-                                      keep=True, quiet=len(self._stop_markers) >= self._policy.max_pending_audit)
+                                      keep=True, quiet=reentry or len(self._stop_markers) >= self._policy.max_pending_audit)
         finally:  # an interrupted stop is latched, so it wakes them as well
             for other in waiting:
                 other.done.set()
@@ -502,7 +504,9 @@ class SoundgateBarrier:
                      tuple(sorted(self._stop_markers)), self._delivered, self._failures, self._dropped)
         return BarrierSnapshot(*state)
 
-    def _end(self) -> None:
+    def _end(self, waiting: tuple) -> None:
+        for ticket in waiting:
+            self._override(ticket, Reason.RETIRED)
         self._retired = True  # from here on nothing is queued, so nothing waits behind the end marker
         self._queue.put(_RETIRE)
 
@@ -524,12 +528,10 @@ class SoundgateBarrier:
             with self._lock:
                 if not self._retired:
                     waiting = tuple(sorted(self._waiting, key=lambda ticket: ticket.record.seq))
-                    for ticket in waiting:  # named before the end marker, so the sink still takes each override
-                        self._override(ticket, Reason.RETIRED)
                     try:
-                        self._end()
-                    except BaseException:  # the put may have failed, and no later retire would put the marker
-                        self._end()
+                        self._end(waiting)
+                    except BaseException:  # overrides are idempotent, including after an interrupted put
+                        self._end(waiting)
                         raise
         finally:
             for ticket in waiting:

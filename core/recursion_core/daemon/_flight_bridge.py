@@ -85,22 +85,41 @@ def _is_link_or_reparse_path(path: Path | str) -> bool:
     )
 
 
-def _fold_path(path: str) -> str:
-    """One spelling for every name this system reads as the same path."""
-    folded = os.path.normcase(os.path.normpath(path))
-    if sys.platform == 'darwin':  # its volumes ignore case and composition, and realpath keeps the spelling it was given
-        import unicodedata
-        folded = unicodedata.normalize('NFD', unicodedata.normalize('NFD', folded).casefold())
-    return folded
+def _spelled_under(candidate: str, ancestor: str) -> bool:
+    try:
+        return os.path.commonpath([candidate, ancestor]) == ancestor
+    except ValueError:
+        return False
 
 
 def _same_or_under(candidate: str, ancestor: str) -> bool:
-    c_norm = _fold_path(candidate)
-    a_norm = _fold_path(ancestor)
+    """Whether ``candidate`` is ``ancestor`` or lies in it. At least one of the two is a folder that exists."""
+    c_norm = os.path.normcase(os.path.normpath(candidate))
+    a_norm = os.path.normcase(os.path.normpath(ancestor))
+    if _spelled_under(c_norm, a_norm):
+        return True
+    return sys.platform == 'darwin' and _darwin_same_or_under(c_norm, a_norm)
+
+
+def _darwin_same_or_under(candidate: str, ancestor: str) -> bool:
+    """Ask the volume: APFS reads names with or without case, and realpath keeps the spelling it was given."""
     try:
-        return os.path.commonpath([c_norm, a_norm]) == a_norm
-    except ValueError:
-        return False
+        try:
+            own = os.stat(ancestor)
+        except (FileNotFoundError, NotADirectoryError):
+            return False  # nothing lies in a folder that is not there, under any spelling
+        path = candidate
+        while not os.path.samestat(os.stat(path), own):
+            parent = os.path.dirname(path)
+            if parent == path:
+                return False
+            path = parent
+        return True
+    except OSError:  # the volume does not say: refuse every spelling that some volume reads as the same name
+        import unicodedata
+        folded = [unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+                  for path in (candidate, ancestor)]
+        return _spelled_under(*folded)
 
 
 def resolve_launch_workspace(
@@ -129,7 +148,7 @@ def resolve_launch_workspace(
             state_real = os.path.realpath(os.path.abspath(os.fspath(state_dir)))
         except OSError:
             return None
-        if _fold_path(real) == _fold_path(state_real):
+        if _same_or_under(real, state_real) and _same_or_under(state_real, real):  # each in the other: one folder
             return None
         for sub in _DAEMON_INTERNAL_SUBDIRS:
             if _same_or_under(real, os.path.join(state_real, sub)):
@@ -573,12 +592,12 @@ def dispatch_run_api(control, method: str, params) -> dict:
             return err
     token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
     prev_ws = getattr(_START_CTX, 'workspace', None)
-    # Reserved last: only the cleanup below gives a reservation back, so nothing may fail in between.
+    # Reserved last: only the cleanup below gives a reservation back, so nothing that can fail stands in between.
     reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
     if key_err is not None:
         return key_err
-    _START_CTX.workspace = ws_hint
     try:
+        _START_CTX.workspace = ws_hint
         if ws_hint is not None:
             control._flight_pre_start_observers.notify('before', token, params)
         # The API writes the launch intent before the starter knows the run. reconcile() must not

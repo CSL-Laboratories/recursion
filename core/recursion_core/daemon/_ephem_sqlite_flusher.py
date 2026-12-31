@@ -247,8 +247,10 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
         raise TypeError("member_pids")
     if clean is not None and type(clean) is not bool:
         raise TypeError("clean_shutdown")
-    if job is not None and not isinstance(job, str):
-        raise TypeError("job_name")
+    if job is not None:
+        if not isinstance(job, str):
+            raise TypeError("job_name")
+        str.encode(job, "utf-8")  # the strict reader refuses a lone surrogate, and with that row the whole store
     mem_s = None
     if members or clean or job:
         pairs = []
@@ -334,7 +336,7 @@ class EphemeralSqliteFlusher:
         self._closed = False
         self._dead = False
         self._worker: threading.Thread | None = None
-        self._starting = False
+        self._starting: threading.Thread | None = None  # the worker whose start() has not returned
 
     @staticmethod
     def _merge(pending: dict[str, _Entry], run_id: str, cur: _Record | _FrozenMetaRow,
@@ -372,28 +374,31 @@ class EphemeralSqliteFlusher:
     def ensure_worker_started(self) -> None:
         """Start outside all queue/state locks, even when several producers race."""
         worker = threading.Thread(target=self._run, name="ephem-sqlite-flush", daemon=True)
-        with self._cond:
-            if self._worker is not None or self._closed or self._dead:
-                return
-            self._worker = worker
-            self._starting = True
-        try:
+        try:  # from before it is registered: an interrupt as the queue lock is released must not leave it there unstarted
+            with self._cond:
+                if self._worker is not None or self._closed or self._dead:
+                    return
+                self._worker = self._starting = worker
             worker.start()
         except BaseException as exc:
             with self._cond:
                 alive = worker.is_alive()  # an interrupt can arrive after the thread began
-                if not alive:
+                if not alive and self._worker is worker:
                     self._worker = None  # a later producer starts another; this one ends itself in _run
-                self._starting = False
-                self._cond.notify_all()
+                self._started_locked(worker)
             if alive or not isinstance(exc, Exception):
                 raise
             with self._db_lock:
                 self.flush_locked(relax=False)
         else:
             with self._cond:
-                self._starting = False
-                self._cond.notify_all()
+                self._started_locked(worker)
+
+    def _started_locked(self, worker: threading.Thread) -> None:
+        """End the start of ``worker`` alone: if it died, the worker that replaced it may still be starting."""
+        if self._starting is worker:
+            self._starting = None
+            self._cond.notify_all()
 
     def _delay_locked(self) -> float:
         due = self._retry_at
@@ -525,6 +530,6 @@ class EphemeralSqliteFlusher:
             return
         deadline = time.monotonic() + _wait_seconds(timeout, "timeout")
         with self._cond:
-            if not self._cond.wait_for(lambda: not self._starting, timeout) or worker is not self._worker:
+            if not self._cond.wait_for(lambda: self._starting is not worker, timeout) or worker is not self._worker:
                 return
         worker.join(timeout=max(0.0, deadline - time.monotonic()))

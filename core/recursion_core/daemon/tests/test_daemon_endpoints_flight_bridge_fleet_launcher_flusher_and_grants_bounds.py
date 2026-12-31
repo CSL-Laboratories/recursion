@@ -19,6 +19,7 @@ import stat
 import sys
 import tempfile
 import threading
+import unicodedata
 import unittest
 from collections import OrderedDict
 from pathlib import Path
@@ -30,6 +31,8 @@ from recursion_core import daemon
 from recursion_core.control_transport.errors import InsecureSocketPath
 from recursion_core.daemon import END_RECORD
 from recursion_core.daemon import _compose_lifecycle as lifecycle
+from recursion_core.daemon import _crossos_registry as crossos
+from recursion_core.daemon import _daemon as daemon_module
 from recursion_core.daemon import _ephem_sqlite_flusher as ef
 from recursion_core.daemon import _fleet_launcher as fleet
 from recursion_core.daemon import _flight_bridge as fb
@@ -77,6 +80,14 @@ def raising(error: BaseException):
         raise error
 
     return call
+
+
+def runs_db(path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE IF NOT EXISTS crossos_run_meta(run_id PRIMARY KEY, pid, process_create_time, pgid, "
+                 "cgroup, observed_json, result_json, exit_code, member_pids_json, updated_at)")
+    conn.execute("CREATE TABLE IF NOT EXISTS crossos_runs(run_id PRIMARY KEY, record_json, updated_at)")
+    return conn
 
 
 class TempCase(unittest.TestCase):
@@ -128,6 +139,73 @@ class FlusherTests(unittest.TestCase):
         self.assertTrue(both.wait(WAIT_S), "no worker writes the queue")
         self.assertEqual(written, ["run-1", "run-2"])
 
+    def test_a_start_that_ends_late_leaves_the_worker_that_took_over_alone(self) -> None:
+        real_start = threading.Thread.start
+        for error in (None, RuntimeError("can't start new thread"), KeyboardInterrupt()):
+            with self.subTest(type(error).__name__):
+                workers, registered, begin = [], threading.Event(), threading.Event()
+                self.addCleanup(begin.set)
+
+                class Failing(threading.Condition):
+                    def wait(self, timeout=None):
+                        if threading.current_thread() is workers[0]:
+                            raise MemoryError
+                        return super().wait(timeout)
+
+                flusher = self.flusher(lambda *_: None, idle_window_s=0.0, max_defer_s=0.0)
+                flusher._cond = Failing(flusher._q_lock)
+                other = threading.Thread(target=flusher.ensure_worker_started, daemon=True)
+
+                def start(thread) -> None:
+                    workers.append(thread)
+                    if len(workers) == 2:  # registered by the other producer, and held before it begins
+                        registered.set()
+                        begin.wait(WAIT_S)
+                        return real_start(thread)
+                    real_start(thread)
+                    thread.join(WAIT_S)  # it died, and the call that started it has not returned
+                    self.assertEqual(flusher.enqueue_locked_state("run-2", {"run_id": "run-2"}, None), (True, True))
+                    real_start(other)
+                    self.assertTrue(registered.wait(WAIT_S))
+                    if error is not None:
+                        raise error
+
+                flusher.enqueue_locked_state(RUN, {"run_id": RUN}, None)
+                with mock.patch.object(threading, "excepthook"), mock.patch.object(threading.Thread, "start", start):
+                    if isinstance(error, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            flusher.ensure_worker_started()
+                    else:
+                        flusher.ensure_worker_started()
+                    second = flusher.begin_close()
+                    self.assertIs(second, workers[1], "the worker that took over was forgotten")
+                    # Joined here, a thread that has not begun raised RuntimeError out of the daemon's shutdown.
+                    flusher.join(second, 0.01)
+                    begin.set()
+                    other.join(WAIT_S)
+                flusher.join(second, WAIT_S)
+                self.assertEqual((other.is_alive(), second.is_alive(), len(workers)), (False, False, 2))
+
+    def test_an_interrupt_as_a_worker_is_registered_does_not_leave_it_there_unstarted(self) -> None:
+        class Interrupting(threading.Condition):
+            armed = True
+
+            def __exit__(self, *args):
+                answer = super().__exit__(*args)
+                if self.armed:
+                    self.armed = False
+                    raise KeyboardInterrupt
+                return answer
+
+        written = threading.Event()
+        flusher = self.flusher(lambda *_: written.set(), idle_window_s=0.0, max_defer_s=0.0)
+        flusher._cond = Interrupting(flusher._q_lock)
+        with self.assertRaises(KeyboardInterrupt):
+            flusher.ensure_worker_started()
+        self.assertEqual(flusher.enqueue_locked_state(RUN, {"run_id": RUN}, None), (True, True))
+        flusher.ensure_worker_started()
+        self.assertTrue(written.wait(WAIT_S), "no worker writes the queue")
+
     def test_a_worker_that_was_told_to_end_is_still_the_one_that_close_joins(self) -> None:
         flusher = self.flusher(lambda *_: None, idle_window_s=0.0, max_defer_s=0.0)
         flusher.enqueue_locked_state(RUN, {"run_id": RUN}, None)
@@ -148,11 +226,8 @@ class FlusherTests(unittest.TestCase):
         self.assertEqual([row[:2] for row in committed], [("run-good", '{"run_id": "run-good"}')])
         self.assertEqual((quarantined, pending), ([("run-deep", ValueError)], {}))
         # The same for the queue: a batch with one row that cannot be encoded was put back whole, again and again.
-        conn = sqlite3.connect(":memory:")
+        conn = runs_db(":memory:")
         self.addCleanup(conn.close)
-        conn.execute("CREATE TABLE crossos_run_meta(run_id PRIMARY KEY, pid, process_create_time, pgid, cgroup, "
-                     "observed_json, result_json, exit_code, member_pids_json, updated_at)")
-        conn.execute("CREATE TABLE crossos_runs(run_id PRIMARY KEY, record_json, updated_at)")
         flusher = self.flusher(lambda batch, _relax: ef._write_rows(conn, batch, background=False))
         entries = {rid: (rid, cur, None) for rid, cur in (("run-deep", {"observed": deep}), ("run-good", {"pid": 7}))}
         with self.assertLogs(ef.__name__, "WARNING"):
@@ -228,6 +303,47 @@ class FlusherTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "store_corrupt")
         self.assertIs(decode('{"clean_shutdown": true, "members": []}')["clean_shutdown"], True)
 
+    def test_a_process_row_that_was_written_can_be_read(self) -> None:
+        lone = ("\ud800", "job\udcff", "\udfffjob", "\ud83d\ude00")  # the last: two halves, read back as one character
+        for job in lone:
+            for write in (ef._meta_row_args, ef._freeze_meta_row):
+                with self.subTest(job=ascii(job)), self.assertRaises(UnicodeEncodeError) as caught:
+                    write(RUN, {"job_name": job})
+                self.assertTrue(ef._is_data_error(caught.exception), "it is that row's error and no other's")
+        for job in ("Local\\recursion-job-1", "caf\u00e9", "\U0001f600", "a\0b", '"\\', Renamed("job"), "", None):
+            for members in ([], [(7, "ct"), ((1 << 63) - 1, "\u00e9")]):
+                for clean in (True, False, None):
+                    with self.subTest(job=ascii(job), members=len(members), clean=clean):
+                        cur = {"job_name": job, "member_pids": members, "clean_shutdown": clean, "cgroup": "cg",
+                               "observed": {"detail": "\udcff"}, "result": {"exit": math.inf}}
+                        got = ef._decode_meta_row(ef._meta_row_args(RUN, cur)[:-1])
+                        self.assertEqual((got["job_name"], got["member_pids"], got["clean_shutdown"]),
+                                         (job or None, members, bool(clean)))
+                        self.assertEqual((got["observed"], got["result"]), (cur["observed"], cur["result"]))
+
+    def test_a_job_name_that_cannot_be_read_back_does_not_close_the_store_for_good(self) -> None:
+        root = tempfile.mkdtemp(prefix="daemon-tier2-")
+        self.addCleanup(shutil.rmtree, root, True)
+        # The registry over a real file; how a host proves the folder private is not this case's subject.
+        self.enterContext(mock.patch.object(
+            crossos, "_open_runs_sqlite", lambda state: (runs_db(os.path.join(state, "runs.db")), Path(state))))
+
+        def save(registry, run_id: str, job: str) -> None:
+            registry.save_process_meta(run_id, pid=7, process_create_time="ct", pgid=7, cgroup="cg", job_name=job)
+
+        registry = crossos.DurableLocalRunRegistry(root)
+        try:
+            save(registry, "run-good", "caf\u00e9")
+            for run_id in ("run-bad", "run-good"):
+                with self.assertRaises(UnicodeEncodeError):
+                    save(registry, run_id, "job\udcff")
+        finally:
+            registry.close()
+        registry = crossos.DurableLocalRunRegistry(root)  # StoreError("store_corrupt"), and so at every later start
+        self.addCleanup(registry.close)
+        self.assertEqual(registry.meta_run_ids(), ("run-good",))
+        self.assertEqual(registry.get_meta_field("run-good", "job_name"), "caf\u00e9")
+
 
 # -- _flight_bridge ---------------------------------------------------------------------------------------------
 class FlightBridgeTests(TempCase):
@@ -280,6 +396,26 @@ class FlightBridgeTests(TempCase):
                 self.assertEqual(getattr(control, "_start_key_inflight", {}), {})
                 self.assertEqual(self.start(control, "/b"), {"code": "started"})
 
+    def test_a_start_interrupted_as_its_workspace_is_noted_gives_its_key_back(self) -> None:
+        class Interrupting(threading.local):
+            armed = True
+
+            def __setattr__(self, name, value) -> None:
+                if self.armed:
+                    self.__dict__["armed"] = False
+                    raise error
+                super().__setattr__(name, value)
+
+        for error in (MemoryError(), KeyboardInterrupt()):
+            with self.subTest(type(error).__name__), mock.patch.object(fb, "_START_CTX", Interrupting()):
+                control = self.control()
+                with self.assertRaises(type(error)):
+                    self.start(control, "/a")
+                control.api.call.assert_not_called()
+                self.assertEqual(control._start_key_inflight, {}, "the key is refused to every other workspace for good")
+                self.assertIsNone(fb.current_start_workspace())
+                self.assertEqual(self.start(control, "/b"), {"code": "started"})
+
     def test_a_binding_with_two_answers_is_corrupt(self) -> None:
         for extra in ('"workspace_dir": "/w"', '"x": NaN', '"x": 1e999'):
             self.bind('{"run_id": "%s", "workspace_dir": "/other", %s}' % (RUN, extra))
@@ -305,25 +441,64 @@ class FlightBridgeTests(TempCase):
         self.assertIs(fb._write_persisted_workspace_binding(self.root, RUN, "/w"), True)
         self.assertEqual(fb._read_persisted_workspace_binding(self.root, RUN), (True, "/w"))
 
-    def test_the_daemons_own_folders_are_refused_in_any_case_on_macos(self) -> None:
-        # APFS takes /S/state/RUNS for /S/state/runs, and realpath keeps the spelling it was given.
-        folder = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700)
+    @staticmethod
+    def volume(same, *folders, unread=()) -> SimpleNamespace:
+        """The ``os`` of a POSIX host with these folders, on a volume where ``same`` gives one folder's names one key."""
+        nodes: dict = {}
+        for folder in folders:
+            while folder != "/":
+                nodes.setdefault(same(folder), len(nodes) + 2)
+                folder = posixpath.dirname(folder)
+        nodes["/"] = 1
+
+        def look(path) -> SimpleNamespace:
+            if path in unread:
+                raise PermissionError(errno.EACCES, "denied", path)
+            if same(path) not in nodes:
+                raise FileNotFoundError(errno.ENOENT, "absent", path)
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_dev=1, st_ino=nodes[same(path)])
+
         path = SimpleNamespace(
             isabs=posixpath.isabs, abspath=posixpath.normpath, normpath=posixpath.normpath, join=posixpath.join,
-            normcase=posixpath.normcase, commonpath=posixpath.commonpath, realpath=lambda text, strict=False: text)
-        fake = SimpleNamespace(path=path, name="posix", fspath=os.fspath, lstat=lambda _path: folder)
-        own = ("/S/caf\u00e9/RUNS/x", "/S/Caf\u00e9/runs", "/s/CAFE\u0301", "/S/cafe\u0301/Plugins/p")
-        with mock.patch.object(fb, "os", fake):
-            for platform, allowed in (("darwin", False), ("linux", True)):
-                with mock.patch.object(sys, "platform", platform):
-                    for workspace in own:
-                        with self.subTest(platform=platform, workspace=ascii(workspace)):
-                            got = fb.resolve_launch_workspace(workspace, state_dir="/S/caf\u00e9")
-                            exact = workspace == "/S/caf\u00e9/runs"
-                            self.assertEqual(got is not None, allowed and not exact)
-                    self.assertIsNone(fb.resolve_launch_workspace("/S/caf\u00e9/runs/x", state_dir="/S/caf\u00e9"))
-                    for workspace in ("/S/caf\u00e9/work", "/S/caf\u00e9/runs2", "/S"):
-                        self.assertIsNotNone(fb.resolve_launch_workspace(workspace, state_dir="/S/caf\u00e9"))
+            normcase=posixpath.normcase, commonpath=posixpath.commonpath, dirname=posixpath.dirname,
+            samestat=posixpath.samestat, realpath=lambda text, strict=False: text)
+        return SimpleNamespace(path=path, name="posix", fspath=os.fspath, lstat=look, stat=look)
+
+    def allowed(self, fake, platform: str, state: str, *workspaces: str) -> list:
+        with mock.patch.object(fb, "os", fake), mock.patch.object(sys, "platform", platform):
+            return [ws for ws in workspaces if fb.resolve_launch_workspace(ws, state_dir=state) is not None]
+
+    def test_the_daemons_own_folders_are_refused_in_every_spelling_the_volume_reads(self) -> None:
+        composed = lambda text: unicodedata.normalize("NFD", text)  # noqa: E731  what a case-sensitive APFS ignores
+        caseless = lambda text: composed(composed(text).casefold())  # noqa: E731
+        state = "/S/caf\u00e9"
+        folders = [state + tail for tail in ("/runs/x", "/plugins/p", "/work", "/runs2")]
+        free = (state + "/work", state + "/runs2", "/S")
+        exact = (state, state + "/runs", state + "/runs/x")
+        spelled = ("/S/cafe\u0301", "/S/cafe\u0301/plugins/p")
+        cased = (state + "/RUNS/x", state + "/RUNS", "/S/Caf\u00e9/runs", "/s/CAFE\u0301", "/S/cafe\u0301/Plugins/p")
+        every = (*free, *exact, *spelled, *cased)
+        # Case-insensitive, as macOS formats a disk: realpath keeps the spelling it was given, the folder is the same.
+        self.assertEqual(self.allowed(self.volume(caseless, *folders), "darwin", state, *every), [*free])
+        # Case-sensitive: what differs in case is another folder, there or not, and its owner may work in it.
+        apart = self.volume(composed, *folders, *cased)
+        self.assertEqual(self.allowed(apart, "darwin", state, *every), [*free, *cased])
+        new = self.volume(composed, "/Work/State/RUNS/x", "/Work/state/RUNS/x")
+        self.assertEqual(self.allowed(new, "darwin", "/Work/state", "/Work/State", "/Work/State/RUNS",
+                                      "/Work/state/RUNS/x", "/Work/state"),
+                         ["/Work/State", "/Work/State/RUNS", "/Work/state/RUNS/x"])
+        # No other POSIX host reads two spellings as one name, and none of them is asked.
+        linux = self.volume(str, *folders, *spelled, *cased)
+        linux.stat = raising(AssertionError("asked"))
+        self.assertEqual(self.allowed(linux, "linux", state, *every), [*free, *spelled, *cased])
+
+    def test_a_volume_that_does_not_answer_gives_away_no_folder_of_the_daemon(self) -> None:
+        state, folders = "/S/state", ("/S/state/RUNS/x", "/S/State/work", "/S/state/work")
+        unread = [state + "/" + sub for sub in fb._DAEMON_INTERNAL_SUBDIRS]
+        for hidden in (unread, [*unread, state]):
+            fake = self.volume(str, *folders, unread=hidden)
+            self.assertEqual(self.allowed(fake, "darwin", state, *folders), [*folders[1:]])
+        self.assertEqual(self.allowed(self.volume(str, "/S/STATE", unread=[state]), "darwin", state, "/S/STATE"), [])
 
 
 # -- _fleet_launcher --------------------------------------------------------------------------------------------
@@ -466,15 +641,43 @@ class DaemonTests(TempCase):
         service.start(RUN, Changing(["/x", "safe"]))
         service.manager.start.assert_called_once_with(UNIT, ["/x", "safe"])
 
+    def host(self, name: str, encoding: str, errors: str = "surrogateescape"):
+        """A host whose ``subprocess`` encodes arguments so. ``os.fsencode`` is what POSIX ``subprocess`` uses."""
+        fake = SimpleNamespace(name=name, fsencode=lambda text: text.encode(encoding, errors))
+        return mock.patch.object(daemon_module, "os", fake)
+
     def test_an_argument_no_process_can_be_given_leaves_no_run_behind(self) -> None:
         service = self.service(start=mock.Mock(), observe=lambda _unit: "running")
-        for bad in ("\ud800", "a\udfff", "\udc7f"):
-            with self.subTest(ascii(bad)), self.assertRaisesRegex(ValueError, "argv must be"):
-                service.start(RUN, ["/x", bad])
-        service.registry.add.assert_not_called()
-        # U+DC80 to U+DCFF spell the bytes of a POSIX argument that is not UTF-8.
-        service.start(RUN, ["/x", "caf\u00e9", "\udc80\udcff"])
+        with self.host("posix", "utf-8"):
+            for bad in ("\ud800", "a\udfff", "\udc7f", "a\0b"):
+                with self.subTest(ascii(bad)), self.assertRaisesRegex(ValueError, "argv must be"):
+                    service.start(RUN, ["/x", bad])
+            service.registry.add.assert_not_called()
+            # U+DC80 to U+DCFF spell the bytes of a POSIX argument that is not UTF-8.
+            service.start(RUN, ["/x", "caf\u00e9", "\udc80\udcff"])
         service.manager.start.assert_called_once_with(UNIT, ["/x", "caf\u00e9", "\udc80\udcff"])
+
+    def test_an_argument_the_locale_cannot_encode_leaves_no_run_behind(self) -> None:
+        # LC_ALL=C without UTF-8 mode: subprocess raised UnicodeEncodeError after the run was registered.
+        service = self.service(start=mock.Mock(), observe=lambda _unit: "running")
+        for encoding, bad, good in (("ascii", "cafe\u0301", "\udcc3\udca9"), ("ascii", "caf\u00e9", "cafe"),
+                                    ("latin-1", "\u20ac", "caf\u00e9")):
+            with self.subTest(encoding=encoding, bad=ascii(bad)), self.host("posix", encoding):
+                service.registry.add.reset_mock()
+                service.manager.start.reset_mock()
+                with self.assertRaisesRegex(ValueError, "argv must be"):
+                    service.start(RUN, ["/x", bad])
+                service.registry.add.assert_not_called()
+                service.start(RUN, ["/x", good])
+                service.manager.start.assert_called_once_with(UNIT, ["/x", good])
+
+    def test_windows_arguments_are_checked_as_before(self) -> None:
+        # There os.fsencode lets every lone surrogate pass, and no locale decides what a command line can hold.
+        with self.host("nt", "utf-8", "surrogatepass"):
+            for arg, want in (("caf\u00e9", True), ("\U0001f600", True), ("\ud800", False), ("a\udfff", False),
+                              ("a\0b", False), (Renamed("a"), False), (b"a", False), (None, False)):
+                with self.subTest(ascii(arg)):
+                    self.assertIs(daemon_module._launchable(arg), want)
 
     def test_a_kill_count_that_is_no_count_is_not_a_memory_kill(self) -> None:
         run = daemon.Run(RUN, UNIT, False, "running", "boot", "")

@@ -29,12 +29,15 @@ def _is_unconfigured_mock_identity(registry, identity):
 
 
 def _launchable(arg):
-    """Text a process can be given: exact, with no NUL and no lone surrogate but those that spell a POSIX byte."""
+    """Text a process can be given: exact, with no NUL, and on POSIX encodable as ``subprocess`` will encode it."""
     if type(arg) is not str or '\0' in arg:
         return False
     if not arg.isascii():
         try:
-            arg.encode('utf-8', 'surrogateescape')
+            if os.name == 'nt':
+                arg.encode('utf-8', 'surrogateescape')
+            else:  # in the locale's encoding, which need not be UTF-8
+                os.fsencode(arg)
         except UnicodeEncodeError:
             return False
     return True

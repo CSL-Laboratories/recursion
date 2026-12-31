@@ -45,7 +45,9 @@ One ``LegacySession`` serves one client over one stdio pair (``serve``). What it
 
 The MCP face has no Stop path of its own: ``recursion_run_stop`` forwards to ``run.stop`` and answers
 what it answered (``stopped`` only when cleanup is confirmed, otherwise ``pending``). A call that raises,
-or whose answer is not an object, answers ``control_api_unavailable`` with ``delivered: "unknown"``.
+or whose answer is not an object, answers ``control_api_unavailable`` with ``delivered: "unknown"``. An answer
+JSON cannot hold (NaN, a cycle, nesting past the encoder) is ``-32603`` for that call alone, and so is a
+``tools/list`` whose descriptors JSON cannot hold: neither ends the session.
 
 ADMISSION AND OVERLOAD. The reader never waits for capacity, nor for stdout (REPLIES), so a Stop or a
 cancellation behind a busy moment is still read. A call takes one of ``max_in_flight`` ordinary slots; the
@@ -84,7 +86,9 @@ a thread of its own; it is bounded, and an event that does not fit is dropped an
 that captures stderr and stops reading it never stops the reader either. At its end ``serve`` waits for
 the events still queued, its last line included, for at most ``max_diagnostic_drain_s`` (2 s) and then
 returns, so a client that never reads stderr does not keep the process alive after end of input; what
-stderr has not taken by then is lost. An in-process session calls its ``log`` directly.
+stderr has not taken by then is lost. An in-process session calls its ``log`` directly; an ``Exception`` it
+raises is dropped with the event, since nothing the session does depends on a diagnostic. What a client chose
+the length of (a method, a tool's name, its own name) is logged and answered cut (``jsonrpc.shown``).
 
 OUTPUT FAILURE. When a write to stdout fails, the session stops forwarding: no frame read afterwards and no
 waiting call is sent, a call that has been admitted but not yet sent is not sent, the reader's answers not
@@ -112,7 +116,8 @@ from recursion_core.control import mcp_tools
 
 from . import jsonrpc
 from .framing import MAX_INT_DIGITS, NOT_JSON, NOT_UTF8, NUMBER_TOO_LONG, TOO_LARGE, Frame, FrameWriter, read_frames
-from .diagnostics import DIAGNOSTIC_DRAIN_S, MAX_PENDING_DIAGNOSTIC_BYTES, DiagnosticQueue, check_seconds
+from .diagnostics import DIAGNOSTIC_DRAIN_S, MAX_PENDING_DIAGNOSTIC_BYTES, DiagnosticQueue, check_count, check_seconds
+from .jsonrpc import shown
 from .replies import MAX_PENDING_REPLY_BYTES, ReplyQueue
 from .tools import Tool, check_arguments, tool_table
 
@@ -199,13 +204,15 @@ class LegacySession:
                  max_in_flight: int = MAX_IN_FLIGHT, reserved_stop: int = RESERVED_STOP,
                  max_waiting: int = MAX_WAITING, max_waiting_stops: int = MAX_WAITING_STOPS,
                  log: Log | None = None, output_open: Callable[[], bool] = _always_open) -> None:
-        if max_in_flight < 1 or min(reserved_stop, max_waiting, max_waiting_stops) < 0:
-            raise ValueError("max_in_flight must be positive and the other limits not negative")
+        check_count(max_in_flight, "max_in_flight", 1)
+        for limit, limit_name in ((reserved_stop, "reserved_stop"), (max_waiting, "max_waiting"),
+                                  (max_waiting_stops, "max_waiting_stops")):
+            check_count(limit, limit_name, 0)
         self._api = api
         self._write = write
         self._reply = reply if reply is not None else self._write_now
         self._reply_encoded = reply_encoded
-        self._log = log or _quiet
+        self._sink = log or _quiet
         self._output_open = output_open
         self._call_tool = call_tool
         self._tools = {t.name: t for t in (tool_table() if tools is None else tools)}
@@ -227,6 +234,16 @@ class LegacySession:
         self._pool_gen = 0
         self.initialized = False
 
+    def _log(self, event: dict) -> None:
+        with contextlib.suppress(Exception):  # DIAGNOSTICS: a log that raises changes nothing the session does
+            self._sink(event)
+
+    def _write_failed(self, exc: BaseException) -> None:
+        try:
+            self._log({"event": "write_failed", "detail": type(exc).__name__})
+        finally:  # an exit or an interrupt from the log goes on, but only once nothing more can be sent
+            self.output_lost()
+
     def _write_now(self, message: dict) -> bool:
         """``reply`` of an in-process session: the answer is written at once, by the reader. A write that
         raises is a failed output (OUTPUT FAILURE) and the answer is not taken; an exit or an interrupt then
@@ -236,8 +253,7 @@ class LegacySession:
             self._write(message)
             return True
         except BaseException as exc:
-            self._log({"event": "write_failed", "detail": type(exc).__name__})
-            self.output_lost()
+            self._write_failed(exc)
             if not isinstance(exc, Exception):
                 raise
             return False
@@ -312,7 +328,7 @@ class LegacySession:
             else:
                 self._tools_call(req)
         else:
-            self._reply(jsonrpc.error(req.id, jsonrpc.METHOD_NOT_FOUND, f"Method not found: {req.method}"))
+            self._reply(jsonrpc.error(req.id, jsonrpc.METHOD_NOT_FOUND, f"Method not found: {shown(req.method)}"))
 
     # -- lifecycle ------------------------------------------------------------------------------------
     def _initialize(self, req: jsonrpc.Request) -> None:
@@ -341,20 +357,25 @@ class LegacySession:
         if not taken:  # the answer was dropped (REPLIES): the client never sees it, so nothing changes
             return
         self.initialized = True
-        self._log({"event": "initialize", "requested": requested, "answered": answered, "client": info["name"]})
+        self._log({"event": "initialize", "requested": shown(requested), "answered": answered,
+                   "client": shown(info["name"])})
 
     # -- tools ------------------------------------------------------------------------------------------
     def _tools_list(self, req: jsonrpc.Request) -> None:
         if "cursor" in req.params:
             self._reply(jsonrpc.error(req.id, jsonrpc.INVALID_PARAMS, "Invalid params: unknown cursor"))
             return
-        if self._reply_encoded is not None:
-            desc_bytes = self._descriptors_json
-            if desc_bytes is None:
+        desc_bytes = self._descriptors_json
+        if desc_bytes is None:
+            try:
                 desc_bytes = json.dumps(
                     self._descriptors, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"),
                 ).encode("ascii")
-                self._descriptors_json = desc_bytes
+            except (TypeError, ValueError, RecursionError):  # a plugin's descriptor: only the list is refused
+                self._reply(jsonrpc.error(req.id, jsonrpc.INTERNAL_ERROR, "Internal error: the tool list is not JSON"))
+                return
+            self._descriptors_json = desc_bytes
+        if self._reply_encoded is not None:
             req_id = req.id
             id_bytes = (
                 str(req_id).encode("ascii")
@@ -365,16 +386,17 @@ class LegacySession:
                 b'{"id":' + id_bytes + b',"jsonrpc":"2.0","result":{"tools":' + desc_bytes + b'}}\n'
             )
             return
-        self._reply(jsonrpc.result(req.id, {"tools": self._descriptors}))
+        # A copy: arguments are checked against the session's own descriptors, which no reader may change.
+        self._reply(jsonrpc.result(req.id, {"tools": json.loads(desc_bytes)}))
 
     def _tools_call(self, req: jsonrpc.Request) -> None:
         name = req.params.get("name")
-        if not isinstance(name, str):
+        if type(name) is not str:
             self._reply(jsonrpc.error(req.id, jsonrpc.INVALID_PARAMS, "Invalid params: name must be a string"))
             return
         tool = self._tools.get(name)
         if tool is None:
-            self._reply(jsonrpc.error(req.id, jsonrpc.INVALID_PARAMS, f"Unknown tool: {name}"))
+            self._reply(jsonrpc.error(req.id, jsonrpc.INVALID_PARAMS, f"Unknown tool: {shown(name)}"))
             return
         arguments = req.params["arguments"] if "arguments" in req.params else {}
         try:
@@ -489,7 +511,7 @@ class LegacySession:
             worker = threading.Thread(target=self._run, args=(call,), name="mcp-tools-call", daemon=True)
         try:
             worker.start()
-        except RuntimeError:  # no thread could be started: nothing was sent to the daemon
+        except Exception:  # noqa: BLE001 - no thread, or no memory for one: nothing was sent to the daemon
             if not patched:
                 with self._pool_lock:
                     self._workers.discard(worker)
@@ -512,6 +534,8 @@ class LegacySession:
                         outcome = preval(self._api, call.tool.name, call.arguments, call.tool.input_schema)
                     else:
                         outcome = caller(self._api, call.tool.name, call.arguments)
+                    if not (isinstance(outcome, dict) and isinstance(outcome.get("structuredContent", {}), dict)):
+                        raise TypeError("the answer is not an object")
                 except BaseException as exc:  # noqa: BLE001 - an answer is owed; the call's effect is unknown
                     outcome = _unknown_outcome(exc)
                 with self._cond:
@@ -528,12 +552,11 @@ class LegacySession:
         try:
             try:
                 self._write(jsonrpc.result(call.request_id, outcome))
-            except (TypeError, ValueError):  # an answer JSON cannot hold; it claims nothing either way
+            except (TypeError, ValueError, RecursionError):  # an answer JSON cannot hold; it claims nothing
                 self._write(jsonrpc.error(call.request_id, jsonrpc.INTERNAL_ERROR,
                                           "Internal error: the answer is not JSON"))
         except BaseException as exc:  # noqa: BLE001 - a write that raises anything is an output that failed
-            self._log({"event": "write_failed", "detail": type(exc).__name__})
-            self.output_lost()
+            self._write_failed(exc)
 
     def _finish(self, call: _Call) -> None:
         """The call is over and its answer, if wanted, written: give its slot and id back, start what waits."""

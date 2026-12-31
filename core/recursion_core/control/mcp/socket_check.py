@@ -15,7 +15,7 @@ Every path (default or overridden) must pass all five checks in this order, each
    belongs to this user (``socket_foreign_owner``) and grants no group or other bit (``socket_mode``);
    the daemon's server makes it 0600;
 5. one read through the socket gets an answer in the control API's shape, an object with a string
-   ``code`` (``daemon_unreachable``, with the client's detail): ``run.list`` with ``limit: 1``. The
+   ``code`` (``daemon_unreachable``, with the client's detail, cut by ``jsonrpc.shown``): ``run.list`` with ``limit: 1``. The
    connection itself checks that the listening process runs as this user (``UnixControlClient``,
    SO_PEERCRED), and the daemon refuses a peer inside a run unit (``daemon:scope_refused``), so a server
    started by an engine inside a run does not start. An answer that is not a success
@@ -47,6 +47,8 @@ from recursion_core.control.client import UNAVAILABLE, SocketAPI, socket_path
 from recursion_core.control_transport import PlatformNotSupported
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import encode_frame
+
+from .jsonrpc import shown
 
 PROBE = ("run.list", {"limit": 1})
 ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
@@ -109,7 +111,7 @@ def check_path(path: str) -> None:
         st = os.lstat(directory)
     except FileNotFoundError:
         raise SocketCheckFailed("socket_dir_missing", directory) from None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a path no file can have (a NUL, a lone surrogate)
         raise SocketCheckFailed("socket_dir_missing", f"{directory}: {type(exc).__name__}") from None
     if not stat.S_ISDIR(st.st_mode):  # lstat: a symlink is not a directory
         raise SocketCheckFailed("socket_dir_not_a_directory", directory)
@@ -118,7 +120,7 @@ def check_path(path: str) -> None:
         st = os.lstat(path)
     except FileNotFoundError:
         raise SocketCheckFailed("socket_missing", path) from None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise SocketCheckFailed("socket_missing", f"{path}: {type(exc).__name__}") from None
     if not stat.S_ISSOCK(st.st_mode):
         raise SocketCheckFailed("socket_not_a_socket", path)
@@ -172,5 +174,6 @@ def check(
     code = answer.get("code") if isinstance(answer, dict) else None
     if not isinstance(code, str) or code == UNAVAILABLE:
         detail = answer.get("detail") if isinstance(answer, dict) else None
-        raise SocketCheckFailed("daemon_unreachable", str(detail) if detail else "no control answer")
+        raise SocketCheckFailed("daemon_unreachable",
+                                shown(detail) if isinstance(detail, str) and detail else "no control answer")
     return api

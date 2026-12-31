@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import stat
@@ -18,15 +19,58 @@ from pathlib import Path
 
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 REF = re.compile(r"(?!.*\.\.)[A-Za-z0-9._/-]+\Z")
+MAX_EXECUTION_BYTES = 64_000_000
+MAX_STATE_BYTES = 4096
+# A malformed or failed read. RecursionError: receipts parse JSON found in comment text.
+READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError)
+
+
+def _pairs(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return value
+
+
+def _number(text):
+    value = float(text)  # NaN, Infinity and an overflowing 1e999 all arrive here
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def strict_json(text):
+    """json.loads where a repeated key, a non-finite number or runaway nesting is a ValueError."""
+    try:
+        return json.loads(text, object_pairs_hook=_pairs, parse_float=_number, parse_constant=_number)
+    except RecursionError as error:
+        raise ValueError("JSON nesting is too deep") from error
+
+
+def read_regular(path, limit):
+    """The text of a regular file of at most ``limit`` bytes; a link, FIFO or device is refused unopened."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError("not a regular file")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file is too large")
+    return data.decode("utf-8")
 
 
 def command(args, **kwargs):
     kwargs.setdefault("timeout", 30)
+    if args[0] == "git":
+        # A replace ref or graft in the checkout must not forge the ancestry this guard proves.
+        kwargs.setdefault("env", {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull})
     return subprocess.check_output(args, text=True, stderr=subprocess.PIPE, **kwargs).strip()
 
 
 def api(path, timeout=30):
-    return json.loads(command(["gh", "api", path], timeout=timeout))
+    return strict_json(command(["gh", "api", path], timeout=timeout))
 
 
 class AuditReadError(RuntimeError):
@@ -103,7 +147,7 @@ def receipt_audit(config, read, consumer):
             raise ValueError("head changed during receipt audit")
         details = "; ".join(f"{r['root']}={r['status']}" for r in reports)
         return f"Per-root receipt audit at `{head}`: {details}."
-    except (AuditReadError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+    except (AuditReadError, *READ_ERRORS):
         return "Per-root receipt audit: unverified (read, context, snapshot or bounded-budget failure)."
 
 
@@ -188,7 +232,7 @@ def execution_reason(path, outcome):
     """Read only coarse result fields; never echo model text or command inputs."""
     fallback = "execution-result-unavailable" if outcome == "success" else "model-step-failed-or-timed-out"
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = strict_json(read_regular(path, MAX_EXECUTION_BYTES))
         items = data if isinstance(data, list) else [data]
         results = [r for r in items if isinstance(r, dict) and r.get("type") == "result"]
         if not results:
@@ -213,7 +257,7 @@ def terminal(config, state_path, execution, outcome, read=api, consumer=None):
     reason = execution_reason(execution, outcome)
     pushed = "unverified"
     try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = strict_json(read_regular(state_path, MAX_STATE_BYTES))
         candidate = state.get("candidate", "")
         live = current_pr(config, read)
         if SHA.fullmatch(candidate) and candidate != config["base"]:
@@ -221,7 +265,7 @@ def terminal(config, state_path, execution, outcome, read=api, consumer=None):
             live_compare = read(f"repos/{config['repo']}/compare/{candidate}...{live}")
             if base_compare.get("status") == "ahead" and live_compare.get("status") in {"ahead", "identical"}:
                 pushed = candidate
-    except (AuditReadError, OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+    except (AuditReadError, *READ_ERRORS):
         pass  # Unknown is not successful, and never a needs-human result receipt.
     return (f"Claude fixer terminal audit: {reason}. Checkout `{config['base']}`. "
             f"Guarded candidate reachable on the live PR: `{pushed}`.\n\n"
@@ -286,14 +330,16 @@ def model_api(config, args, run=command, read=None):
     # including a file replaced between the earlier path check and open.
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(file, flags), "r", encoding="utf-8") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        info = os.fstat(handle.fileno())
+        # A second hard link is another name for a file outside the reply directory (.env, say).
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("comment file is not regular")
         body = handle.read(65001)
     if not body.strip() or len(body) > 65000:
         raise ValueError("invalid comment body")
     if args[0] == "reply":
         # Do not rely on server routing to bind a repository-wide comment ID.
-        target = json.loads(run(["gh", "api", "--method", "GET", f"{root}/pulls/comments/{args[1]}"]))
+        target = strict_json(run(["gh", "api", "--method", "GET", f"{root}/pulls/comments/{args[1]}"]))
         if (not isinstance(target, dict) or type(target.get("id")) is not int
                 or target["id"] != int(args[1]) or target.get("in_reply_to_id") is not None
                 or str(target.get("pull_request_url") or "").casefold() != ("https://api.github.com/" + pull).casefold()):
@@ -311,7 +357,7 @@ def main():
             ("repo", "REPO"), ("number", "PR_NUMBER"),
             ("base", "HEAD_SHA"), ("ref", "HEAD_REF"))}
         validate(config)
-        config["receipts"] = json.loads(os.environ.get("RECEIPT_CONTEXT") or "[]")
+        config["receipts"] = strict_json(os.environ.get("RECEIPT_CONTEXT") or "[]")
         label = os.environ.get("MODEL_API_LABEL", "")
         if label not in {"", HANDOFF_LABEL}:
             raise ValueError("unsupported model-api label")
@@ -320,13 +366,13 @@ def main():
         Path(__file__).chmod(0o700)
         command(["git", "config", "--local", "core.hooksPath", str(directory)])
         return 0
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config = strict_json(config_path.read_text(encoding="utf-8"))
     if mode == "model-api":
         try:
             if len(sys.argv) < 4 or sys.argv[2] != "--":
                 raise ValueError("invalid model-api invocation")
             print(model_api(config, sys.argv[3:]))
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except READ_ERRORS:
             print("PR API operation failed or is not permitted.", file=sys.stderr)
             return 1
         return 0
@@ -334,8 +380,9 @@ def main():
         consumer = None
         try:
             spec = importlib.util.spec_from_file_location("workflow_receipts", directory / "receipts.py")
-            consumer = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(consumer)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            consumer = module  # only once it loaded whole: a half-run module proves nothing
         except (OSError, ImportError, ValueError, AttributeError, SyntaxError, TypeError):
             pass
         body = terminal(config, state_path, os.environ.get("EXECUTION_FILE", ""),
@@ -363,7 +410,7 @@ def main():
         print("Claude fixer push stopped: the PR is paused for humans (claude:pause or hold label). "
               "Stop this run; do not push, retry or remove the label.", file=sys.stderr)
         return 1
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except READ_ERRORS:
         print("Claude fixer push stopped: stale/invalid head, unavailable read, or attempt already used. "
               "Stop this run; no fetch, rebase, merge or second push.", file=sys.stderr)
         return 1

@@ -11,6 +11,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping
+from itertools import islice
 from pathlib import Path
 
 _ORIG_PATH_READ_BYTES = Path.read_bytes
@@ -24,6 +25,12 @@ _SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "c
 _SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
 _SECRET_KEY_RE = re.compile(r"_bearer_|_(?:user)?pin(?:code|number)?s?_|(?:otp|ssn|cvv|cvc)(?:code|number)?s?_")
 _SECRET_KEY_SUBSTR = _SECRET_SUBSTR + ("pwd", "apikey", "privatekey", "cookie")
+# An identifier or a label that names one of these holds it. Not "cookie": that is nearly always a consent banner.
+_SECRET_ID_SUBSTR = ("pwd", "apikey", "privatekey")
+_SECRET_LABEL_RE = re.compile(r"\b(?:(?:api|private)[ _-]?keys?|t?otps?|cvv2?|cvc2?|ssn|pwd|pins)\b")
+_MAX_SNAPSHOT_ITEMS = 100_000  # over a whole snapshot: shared containers would otherwise be walked 2**depth times
+_MAX_TRUSTED_ISSUERS = 1024
+_DICT_ITEMS = type({}.items())
 # Words that only contain a secret one. They are left out of a key; its other words are still judged.
 _ORDINARY_WORD_RE = re.compile(r"(?:de|pre)?tokeni[sz](?:e|ed|er|ers|es|ing|ation)|secretar(?:y|ies|ial|iat)|insecure")
 # Each form below describes a WHOLE key, word by word and in order. A key with any other word, or with these words in
@@ -67,8 +74,18 @@ _ORDINARY_PIN_RE = re.compile(
 )
 
 
+def _plain(text: str) -> str:
+    """``text`` as it is read on screen: full-width letters folded, soft hyphens and zero-width characters removed."""
+    if text.isascii():
+        return text
+    import unicodedata
+
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+
+
 def _key_words(key: str) -> str:
     """The words of ``key`` as "_a_b_" ("userPIN" -> "_user_pin_"), or "_" when the whole key is an ordinary one."""
+    key = _plain(key)
     snake = re.sub(r"([a-z0-9])([A-Z])|([A-Z])(?=[A-Z][a-z])", r"\1\3_\2", key)
     words = [w for w in re.split(r"[^a-z]+", snake.lower()) if w]
     whole = "_" + "_".join(words) + "_"
@@ -83,11 +100,16 @@ def _key_words(key: str) -> str:
 
 def is_secret_marker(val: str, *, include_states: bool = False) -> bool:
     """True when ``val``, a role, an identifier or a label, names a secret."""
+    val = _plain(val)
     low = val.strip().lower()
     compact = re.sub(r"[^a-z0-9]+", "", low)
     if re.fullmatch(r"[a-z0-9_.-]+", low):  # an identifier is judged like a key; a label ("PIN, length 4") is not
         val = _key_words(val)
         low = compact = val.replace("_", "")
+        if _SECRET_KEY_RE.search(val) or any(tok in low for tok in _SECRET_ID_SUBSTR):
+            return True
+    elif _SECRET_LABEL_RE.search(low):
+        return True
     if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
         return True
     words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
@@ -109,13 +131,17 @@ def key_holds_secret(key: str, val: object) -> bool:
     return True
 
 
+def _read_flags() -> int:
+    """Read-only, never through a link, and never waiting for the writer of a FIFO put there after the check."""
+    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
 def journal_bytes_match(path: Path, expected: bytes) -> bool | None:
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size != len(expected):
             return False
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
+        fd = os.open(path, _read_flags())
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return False
@@ -251,7 +277,7 @@ def read_journal_payload(path: Path, latch, *, max_bytes: int, error_cls) -> byt
         return raw
     fd = -1
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, _read_flags())
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
             latch.tainted = True
@@ -292,41 +318,62 @@ def parse_journal_data(raw: bytes, expected_keys, state_enum, check_snapshot, la
         raise error_cls("E_CUA_JOURNAL_TAINTED") from exc
 
 
-def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=False):
+def _snapshot_name(key, error_cls):
+    """``(key, folded name)``. A str subclass is read as the text it stores, not as what its ``__str__`` answers."""
+    if issubclass(type(key), str):
+        key = str.__str__(key)
+        return key, key.casefold()
+    try:
+        return key, str.casefold(str(key))
+    except Exception as exc:  # noqa: BLE001 - a key that cannot be named cannot be judged
+        raise error_cls("E_CUA_SCHEMA_INVALID") from exc
+
+
+def _snapshot_items(mapping, budget, error_cls):
+    """The pairs of ``mapping``, charged to ``budget``; an endless or malformed ``items()`` is refused."""
+    try:
+        view = mapping.items()
+        # A dict's own view is copied in one step, so another thread cannot tear it.
+        items = list(view) if type(view) is _DICT_ITEMS else list(islice(view, budget[0] + 1))
+    except Exception as exc:  # noqa: BLE001 - a foreign mapping may raise anything
+        raise error_cls("E_CUA_SCHEMA_INVALID") from exc
+    budget[0] -= len(items)
+    if budget[0] < 0 or any(type(pair) is not tuple or len(pair) != 2 for pair in items):
+        raise error_cls("E_CUA_SCHEMA_INVALID")
+    return items
+
+
+def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=False, budget=None):
+    if budget is None:
+        budget = [_MAX_SNAPSHOT_ITEMS]
     if depth > 40:
         raise error_cls("E_CUA_SCHEMA_INVALID")
-    if isinstance(value, token_types):
-        raw_items = list(vars(value).items())
-        return {
-            k: snapshot_value(v, token_types=token_types, blocked=blocked, error_cls=error_cls,
-                              depth=depth + 1, proof=proof or k in ("crop_digest", "identity"))
-            for k, v in raw_items
-        }
-    if not isinstance(value, Mapping) and hasattr(value, "__dict__"):
-        try:
-            items = list(vars(value).items())
-        except (RuntimeError, TypeError) as exc:
-            raise error_cls("E_CUA_SCHEMA_INVALID") from exc
-        for key, item in items:
-            name = str(key).casefold()
+
+    def copied(item, inner_proof):
+        return snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
+                              depth=depth + 1, proof=inner_proof, budget=budget)
+
+    def checked(mapping):
+        for key, item in _snapshot_items(mapping, budget, error_cls):
+            key, name = _snapshot_name(key, error_cls)
             if any(word in name for word in blocked):
                 raise error_cls("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
-            snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
-                           depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
+            yield key, copied(item, proof or name in ("crop_digest", "identity"))
+
+    if isinstance(value, token_types):
+        return {k: copied(v, proof or k in ("crop_digest", "identity"))
+                for k, v in _snapshot_items(vars(value), budget, error_cls)}
+    if not isinstance(value, Mapping) and hasattr(value, "__dict__"):
+        for _ in checked(vars(value)):
+            pass
         if not isinstance(value, (list, tuple)):
             return value  # a sequence subclass also has items, which are checked and copied below
     if isinstance(value, Mapping):
-        try:
-            items = list(value.items())
-        except (RuntimeError, TypeError) as exc:
-            raise error_cls("E_CUA_SCHEMA_INVALID") from exc
         out = {}
-        for key, item in items:
-            name = str(key).casefold()
-            if any(word in name for word in blocked):
-                raise error_cls("E_CUA_PERCEPTUAL_ONLY" if proof else "E_CUA_CLIENT_HASH")
-            out[key] = snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
-                                      depth=depth + 1, proof=proof or name in ("crop_digest", "identity"))
+        for key, item in checked(value):
+            if key in out:  # two keys that hold the same text: which one counts is not decided here
+                raise error_cls("E_CUA_SCHEMA_INVALID")
+            out[key] = item
         return out
     if isinstance(value, (list, tuple)):
         base = tuple if isinstance(value, tuple) else list
@@ -336,9 +383,10 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
             seq = list.copy(value) if base is list else list(tuple.__iter__(value))
         except (RuntimeError, TypeError) as exc:
             raise error_cls("E_CUA_SCHEMA_INVALID") from exc
-        copied = [snapshot_value(item, token_types=token_types, blocked=blocked, error_cls=error_cls,
-                                 depth=depth + 1, proof=proof) for item in seq]
-        return base(copied)
+        budget[0] -= len(seq)
+        if budget[0] < 0:
+            raise error_cls("E_CUA_SCHEMA_INVALID")
+        return base([copied(item, proof) for item in seq])
     return value
 
 
@@ -346,11 +394,15 @@ def normalize_trusted_issuers(trusted_issuer_pubkeys, *, public_key_re, error_cl
     if trusted_issuer_pubkeys is None:
         return frozenset()
     try:
-        if isinstance(trusted_issuer_pubkeys, (str, bytes)):
+        # A mapping is refused: its keys alone would pin an issuer whatever its value says ({key: False}).
+        if isinstance(trusted_issuer_pubkeys, (str, bytes, Mapping)):
             raise TypeError
-        keys = frozenset(trusted_issuer_pubkeys)
-    except TypeError as exc:
+        listed = list(islice(trusted_issuer_pubkeys, _MAX_TRUSTED_ISSUERS + 1))
+        keys = frozenset(listed)
+    except Exception as exc:  # noqa: BLE001 - a foreign iterable may raise anything
         raise error_cls("E_CUA_UNTRUSTED_ISSUER", "trusted issuers must be an iterable of keys") from exc
+    if len(listed) > _MAX_TRUSTED_ISSUERS:
+        raise error_cls("E_CUA_UNTRUSTED_ISSUER", "too many trusted issuers")
     for key in keys:
         if type(key) is not str or not (public_key_re.fullmatch(key) or re.fullmatch(r"ed25519:[0-9a-f]{32}", key)):
             raise error_cls("E_CUA_UNTRUSTED_ISSUER", "invalid issuer key")
@@ -409,8 +461,15 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
 def downscale_box_gray_impl(pixels: bytes, width: int, height: int, dst_w: int, dst_h: int, *, error_cls) -> bytes:
     if (not isinstance(pixels, (bytes, bytearray, memoryview))
             or not all(type(v) is int for v in (width, height, dst_w, dst_h))
-            or not (0 < dst_w <= width and 0 < dst_h <= height and len(pixels) == width * height)):
+            or not (0 < dst_w <= width and 0 < dst_h <= height)):
         raise error_cls("E_CUA_SCHEMA_INVALID")
+    try:
+        view = memoryview(pixels)
+        if view.format != "B" or view.ndim != 1 or view.nbytes != width * height:
+            raise ValueError
+        pixels = bytes(view)  # the stored bytes, fixed now: wider items or a subclass would answer out of 0..255
+    except ValueError as exc:
+        raise error_cls("E_CUA_SCHEMA_INVALID") from exc
 
     def spans(size, dest):
         for i in range(dest):

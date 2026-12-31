@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from recursion_core.control._lazy_log import lazy_logger
+from ._summary_cache import copy_summary
+
 log = lazy_logger(__name__)
 
 # The installer's unit is a short regular file. A larger file at that name is not treated as one.
@@ -41,7 +43,11 @@ class ObserverList:
         self._replace(lambda seen: seen if observer in seen else [*seen, observer])
 
     def remove(self, observer) -> None:
-        self._replace(lambda seen: [item for item in seen if item != observer])
+        def without(seen):
+            kept = [item for item in seen if not (item is observer or item == observer)]
+            return seen if len(kept) == len(seen) else kept
+
+        self._replace(without)
 
     def _failed(self, args) -> None:
         raise NotImplementedError
@@ -56,9 +62,16 @@ class ObserverList:
         interruption = None
         for observer in observers:
             try:
-                observer(*args)
+                # A callback may retain or change its arguments after it returns.
+                observer(*(copy_summary(arg) if isinstance(arg, (dict, list)) else arg for arg in args))
             except Exception:  # noqa: BLE001 - an observer failure never breaks what it observes
-                self._failed(args)
+                try:
+                    self._failed(args)
+                except Exception:
+                    pass  # A broken logging handler must not suppress subsequent callbacks.
+                except BaseException as exc:
+                    if interruption is None:
+                        interruption = exc
             except BaseException as exc:  # noqa: BLE001 - raised below, once every observer was called
                 if interruption is None:
                     interruption = exc
@@ -90,7 +103,11 @@ def observe_run_record(control, record, *, full: bool = True) -> dict | None:
         return None
     from recursion_core.control.registry import _copy_record
 
-    copy_rec = _copy_record(dict(record))  # nested members too: neither side can change the other's
+    snapshot = dict(record)
+    try:
+        copy_rec = _copy_record(snapshot)
+    except RecursionError:
+        copy_rec = copy_summary(snapshot)
     observe = getattr(control, '_observe', None) if control is not None else None
     if callable(observe):
         try:
@@ -117,14 +134,20 @@ def _candidate_homes(environ):
     if env_home:
         raw.append(env_home)
     elif not raw:
-        raw.append(str(Path.home()))
+        try:
+            raw.append(str(Path.home()))
+        except (RuntimeError, OSError):
+            return []
     candidates = []
     seen = set()
     for entry in raw:
-        path = Path(entry)
-        if not path.is_absolute():
+        try:
+            path = Path(entry)
+            if not path.is_absolute() or '\0' in str(path):
+                continue
+            real = os.path.realpath(str(path))
+        except (TypeError, ValueError, OSError):
             continue
-        real = os.path.realpath(str(path))
         if real in seen:
             continue
         seen.add(real)
@@ -140,18 +163,25 @@ def _unit_bytes(path):
         return None
     try:
         fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
-    except OSError:
+        try:
+            return _read_unit(fd)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError):
         return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _UNIT_MARKER_MAX or info.st_size < 0:
-            return None
-        data = os.read(fd, _UNIT_MARKER_MAX + 1)
-    except OSError:
+
+
+def _read_unit(fd):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_size <= _UNIT_MARKER_MAX:
         return None
-    finally:
-        os.close(fd)
-    return data if len(data) <= _UNIT_MARKER_MAX else None
+    data = bytearray()
+    while len(data) <= _UNIT_MARKER_MAX:
+        chunk = os.read(fd, _UNIT_MARKER_MAX + 1 - len(data))
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+    return None
 
 
 def _installed_profile_store_refusal(state_dir, environ=None):

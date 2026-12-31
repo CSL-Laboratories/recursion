@@ -68,6 +68,13 @@ def _win32_ctypes():
     return ctypes
 
 
+def _api_errors():
+    # Keep ctypes off the cold import path, even for exception matching.
+    from ctypes import ArgumentError
+
+    return (OSError, AttributeError, ValueError, TypeError, ArgumentError)
+
+
 @cache
 def _power_throttling_state_type():
     import ctypes
@@ -110,8 +117,9 @@ def opt_out_win32_ecoqos(*, force: bool = False) -> bool:
                 _PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
                 0,
             )
-            ok = bool(set_info(get_current(), _PROCESS_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
-        except (OSError, AttributeError, ValueError):
+            handle = get_current()
+            ok = bool(handle and set_info(handle, _PROCESS_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
+        except _api_errors():
             ok = False
         _APPLIED = ok
         return ok
@@ -136,7 +144,7 @@ def _apply_thread_qos(priority: int | None) -> bool:
         handle = get_current()
         if not handle:
             return False
-    except (OSError, AttributeError, ValueError):
+    except _api_errors():
         return False
     try:
         set_info = kernel32.SetThreadInformation
@@ -145,7 +153,7 @@ def _apply_thread_qos(priority: int | None) -> bool:
         state_type = _power_throttling_state_type()
         state = state_type(1, 1, 0)
         qos_ok = bool(set_info(handle, _THREAD_POWER_THROTTLING, ctypes.byref(state), ctypes.sizeof(state)))
-    except (OSError, AttributeError, ValueError):
+    except _api_errors():
         qos_ok = False
     if priority is None:
         return qos_ok
@@ -154,7 +162,7 @@ def _apply_thread_qos(priority: int | None) -> bool:
         set_priority.argtypes = (ctypes.c_void_p, ctypes.c_int)
         set_priority.restype = ctypes.c_int
         prio_ok = bool(set_priority(handle, priority))
-    except (OSError, AttributeError, ValueError):
+    except _api_errors():
         prio_ok = False
     return qos_ok and prio_ok
 
@@ -187,11 +195,12 @@ def enter_daemon_timer_tuning() -> bool:
             try:
                 winmm = ctypes.WinDLL("winmm")
                 begin = winmm.timeBeginPeriod
-                begin.argtypes = (ctypes.c_uint,)
-                begin.restype = ctypes.c_uint
+                end = winmm.timeEndPeriod
+                begin.argtypes = end.argtypes = (ctypes.c_uint,)
+                begin.restype = end.restype = ctypes.c_uint
                 if begin(_DAEMON_TIMER_PERIOD_MS) != 0:
                     return False
-            except (OSError, AttributeError, ValueError):
+            except _api_errors():
                 return False
             _TIMER_WINMM = winmm
         _TIMER_ACTIVE += 1
@@ -210,13 +219,8 @@ def leave_daemon_timer_tuning() -> None:
             winmm, _TIMER_WINMM = _TIMER_WINMM, None
             if winmm is not None:
                 try:
-                    end = winmm.timeEndPeriod
-                    ctypes = _win32_ctypes()
-                    if ctypes is not None:
-                        end.argtypes = (ctypes.c_uint,)
-                        end.restype = ctypes.c_uint
-                    end(_DAEMON_TIMER_PERIOD_MS)
-                except (OSError, AttributeError, ValueError):
+                    winmm.timeEndPeriod(_DAEMON_TIMER_PERIOD_MS)
+                except _api_errors():
                     pass
 
 
@@ -306,18 +310,23 @@ class _TuningToken(tuple):
 def enter_daemon_runtime_tuning() -> tuple[bool, bool]:
     """Acquire daemon GC and GIL runtime settings as one lifetime token."""
     gc_tuned = enter_daemon_gc_tuning()
+    gil_tuned = False
     try:
         gil_tuned = enter_daemon_gil_tuning()
+        return _TuningToken((gc_tuned, gil_tuned))
     except BaseException:
-        if gc_tuned:
-            leave_daemon_gc_tuning()
+        try:
+            if gil_tuned:
+                leave_daemon_gil_tuning()
+        finally:
+            if gc_tuned:
+                leave_daemon_gc_tuning()
         raise
-    return _TuningToken((gc_tuned, gil_tuned))
 
 
 def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -> None:
     """Release only the runtime tuning references acquired by ``token``."""
-    if isinstance(token, tuple):
+    if type(token) is tuple or type(token) is _TuningToken:
         if len(token) != 2 or not all(type(held) is bool for held in token):
             raise TypeError("a runtime tuning token is (gc_tuned, gil_tuned)")
         if type(token) is _TuningToken:
@@ -326,10 +335,10 @@ def leave_daemon_runtime_tuning(token: tuple[bool, bool] | bool | None = None) -
             if released:
                 return
         gc_tuned, gil_tuned = token
-    elif token is not None and not isinstance(token, int):  # not a token: it names no reference to release
-        raise TypeError(f"not a runtime tuning token: {type(token).__name__}")
-    elif token is not None and not token:
+    elif token is False or (type(token) is int and token == 0):
         return
+    elif token is not None and token is not True:
+        raise TypeError(f"not a runtime tuning token: {type(token).__name__}")
     else:
         # Legacy callers may own only GC tuning if the GIL changed between entries.
         with _GC_LOCK, _GIL_LOCK:

@@ -14,8 +14,9 @@ MAX_WAIT_S = 3600.0  # no start, Stop or flush holds its caller's thread longer
 def bounded_wait_s(timeout_s):
     """``timeout_s`` as a wait that ends: 0 for NaN (which no deadline ever reaches) or a negative value, and
     ``MAX_WAIT_S`` for anything longer, infinity (which no lock accepts) included."""
-    wanted = float(timeout_s)
-    return min(wanted, MAX_WAIT_S) if wanted > 0.0 else 0.0
+    if type(timeout_s) is not int and type(timeout_s) is not float:
+        raise ValueError("timeout_s must be a number")
+    return float(min(timeout_s, MAX_WAIT_S)) if timeout_s > 0 else 0.0
 
 
 class RunContext:
@@ -29,6 +30,7 @@ class RunContext:
         self.cgroup = None
         self.process = None
         self.result = None
+        self._finished = False
         self.cancelled = False
         self.launches = 0
         self.changed = threading.Condition()
@@ -40,7 +42,7 @@ class RunContext:
         is never both answered as timed out and left running where no Stop can find it.
         """
         with self.changed:
-            if self.cancelled:
+            if self.cancelled or self._finished or self.cgroup is not None or cgroup is None or process is None:
                 return False
             self.cgroup, self.process = cgroup, process
             self.changed.notify_all()
@@ -53,18 +55,20 @@ class RunContext:
             if self.cgroup is not None:
                 return False
             self.cancelled = True
+            self.changed.notify_all()
             return True
 
     def finished(self, result):
         with self.changed:
             self.result = result
+            self._finished = True
             self.changed.notify_all()
 
     def wait_started(self, timeout_s):
         """True when the launch is recorded, False when the request ended or the wait ran out first."""
         deadline = time.monotonic() + bounded_wait_s(timeout_s)
         with self.changed:
-            while self.cgroup is None and self.result is None:
+            while self.cgroup is None and not self._finished and not self.cancelled:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
@@ -79,12 +83,14 @@ class bound_run:
     without its breaker, by an inner one that ended."""
 
     def __init__(self, ctx):
-        self.ctx, self._outer = ctx, []
+        self.ctx = ctx
 
     def __enter__(self):
-        self._outer.append(getattr(_current, "ctx", None))
+        if not hasattr(_current, "outer"):
+            _current.outer = []
+        _current.outer.append(getattr(_current, "ctx", None))
         _current.ctx = self.ctx
         return self.ctx
 
     def __exit__(self, *_):
-        _current.ctx = self._outer.pop()
+        _current.ctx = _current.outer.pop()

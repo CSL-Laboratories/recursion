@@ -45,9 +45,15 @@ def _win32_plain_dir(real: Any, handle: Any) -> bool:
 
 def _win32_open_child_dir(wapi: Any, real: Any, parent: Any, name: str, access: int, share: int) -> Any:
     """``name`` opened relative to ``parent`` without following it: a local, non-reparse directory, else None."""
-    _st, handle = wapi._nt_open(parent, name, access, wapi.FILE_OPEN, wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT, share=share)
+    from ._win32_result_publish import _valid_handle, _valid_leaf
+    if not _valid_handle(parent) or not _valid_leaf(name):
+        return None
+    flags = wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT
+    _st, handle = wapi._nt_open(parent, name, access, wapi.FILE_OPEN, flags, share=share)
+    if not _valid_handle(handle):
+        return None
     try:
-        if handle is not None and _win32_plain_dir(real, handle) and real.local_volume(handle):
+        if _win32_plain_dir(real, handle) and real.local_volume(handle):
             handle, out = None, handle
             return out
         return None
@@ -55,15 +61,23 @@ def _win32_open_child_dir(wapi: Any, real: Any, parent: Any, name: str, access: 
         if handle is not None: wapi._release(handle)
 
 
+def _directory_path(directory):
+    raw = os.fspath(directory)
+    if type(raw) is not str or not raw or "\0" in raw or ".." in raw.replace("/", "\\").split("\\"):
+        raise ValueError("invalid directory")
+    return os.path.abspath(raw)
+
+
 def _win32_open_dir_no_reparse(directory: str, *, access: int = 0x00100082, share: int | None = None) -> Any:
     """Handle on ``directory`` walked by handle from its drive root, refusing a reparse point at any level
     (so a junctioned ancestor is refused, never followed); None on any refusal, with no handle leaked."""
     from recursion_core.win32 import _api as wapi, paths as wpaths
-    try: root, names = wpaths.split_root(wpaths.normalize_windows_path(os.path.abspath(os.fspath(directory))))
+    try: root, names = wpaths.split_root(wpaths.normalize_windows_path(_directory_path(directory)))
     except Exception: names = None  # noqa: BLE001 - an unparseable path is refused
     if not names: return None
-    real, parent = wapi.Api(), None
+    parent = result = None
     try:
+        real = wapi.Api()
         parent = real.open_root_attr(root)
         if not _win32_plain_dir(real, parent): return None
         for name in names[:-1]:
@@ -71,10 +85,17 @@ def _win32_open_dir_no_reparse(directory: str, *, access: int = 0x00100082, shar
             previous, parent = parent, child
             wapi._release(previous)
             if parent is None or not _win32_plain_dir(real, parent): return None
-        return _win32_open_child_dir(wapi, real, parent, names[-1], access, wapi.FILE_SHARE_ALL if share is None else share)
+        result = _win32_open_child_dir(wapi, real, parent, names[-1], access, wapi.FILE_SHARE_ALL if share is None else share)
     except Exception: return None  # noqa: BLE001 - any refusal or OS error yields no handle
     finally:
-        if parent is not None: wapi._release(parent)
+        if parent is not None:
+            try:
+                wapi._release(parent)
+            except BaseException:
+                if result is not None:
+                    wapi._release(result)
+                raise
+    return result
 
 
 def _win32_open_run_dir_under(runs_handle: Any, runs_root: Any, run_dir_str: str) -> Any:
@@ -82,10 +103,10 @@ def _win32_open_run_dir_under(runs_handle: Any, runs_root: Any, run_dir_str: str
     if runs_handle is None or runs_root is None: return None
     from recursion_core.win32 import _api as wapi
     try:
-        absdir = os.path.abspath(os.fspath(run_dir_str))
+        from ._local_endpoint_win32 import _same_name
+        absdir = _directory_path(run_dir_str)
         leaf = os.path.basename(absdir)
-        if (os.path.normcase(os.path.dirname(absdir)) != os.path.normcase(os.path.abspath(os.fspath(runs_root)))
-                or not RUN_ID.fullmatch(leaf)):
+        if not RUN_ID.fullmatch(leaf) or not _same_name(os.path.dirname(absdir), _directory_path(runs_root)):
             return None
         return _win32_open_child_dir(wapi, wapi.Api(), runs_handle, leaf, 0x00100082, wapi.FILE_SHARE_ALL)
     except Exception: return None  # noqa: BLE001 - refused: the caller falls back to the full no-reparse walk
@@ -147,6 +168,7 @@ class _Win32RunSlotPool:
         self._ready: collections.deque[tuple[str, Path, Any, Any]] = collections.deque()
         self._claimed: dict[str, tuple[Path, Any, Any]] = {}
         self._in_flight: dict[str, float] = {}  # run_id -> acquired_at: refill debt until released
+        self._newest_debt = None
         self._publishing = 0
         self._publish_waiters = 0
         self._publish_started = self._last_publish_end = self._last_acquire = 0.0
@@ -157,9 +179,14 @@ class _Win32RunSlotPool:
         with self._cond:
             if self._activated or self._closed or self._size == 0: return
             worker = threading.Thread(target=self._refill_loop, name="inproc-slot-pool", daemon=True)
-            try: worker.start()
-            except RuntimeError: return
             self._activated, self._thread = True, worker
+            try:
+                worker.start()
+            except BaseException as exc:
+                if worker.ident is None:
+                    self._activated, self._thread = False, None
+                if not isinstance(exc, RuntimeError):
+                    raise
 
     # -- publication window -------------------------------------------------------------------------------
     def begin_publish(self) -> None:
@@ -192,16 +219,20 @@ class _Win32RunSlotPool:
         """Lock-free flusher hint covering active publication and fresh run-slot acquires."""
         if self._publishing > 0:
             return True
-        if not self._in_flight or self._debt_defer_s <= 0.0:
-            return False
-        last = self._last_acquire
-        return last > 0.0 and (time.monotonic() - last) < self._debt_defer_s
+        last = self._newest_debt
+        return last is not None and self._debt_defer_s > 0.0 and (time.monotonic() - last) < self._debt_defer_s
+
+    def _retire_locked(self, run_id):
+        removed = self._in_flight.pop(run_id, None)
+        if removed is not None and removed == self._newest_debt:
+            self._newest_debt = next(reversed(self._in_flight.values()), None)
+        return removed is not None
 
     def release_debt(self, run_id: str) -> None:
         """Idempotently retire ``run_id``'s refill debt (published, refused, cancelled, or aborted)."""
-        if not run_id: return
+        if type(run_id) is not str or not run_id: return
         with self._cond:
-            removed = self._in_flight.pop(run_id, None) is not None
+            removed = self._retire_locked(run_id)
             if removed or len(self._ready) < self._size: self._cond.notify_all()
 
     # -- pacing ---------------------------------------------------------------------------------------------
@@ -231,8 +262,8 @@ class _Win32RunSlotPool:
         except Exception: return None  # noqa: BLE001 - transient create failure backs off
         if not res: return None
         raw_dir, fresh, dir_h = res[0], res[1], res[2]
-        if not fresh or dir_h is None:  # only a folder this mint made is removed
-            self._cleanup_slot(raw_dir if fresh else None, dir_h, None)
+        if fresh is not True or dir_h is None:  # only a folder this mint made is removed
+            self._cleanup_slot(raw_dir if fresh is True else None, dir_h, None)
             return None
         slot = tmp_h = None
         try:
@@ -263,12 +294,16 @@ class _Win32RunSlotPool:
 
     def _refill_loop(self) -> None:
         try:
-            from ._win32_qos import apply_win32_worker_qos
-            apply_win32_worker_qos(elevate_priority=False)
-        except Exception:
-            pass
-        delay = 0.0
-        try:
+            with self._cond:
+                # An interrupted start can still reach its target after a retry.
+                if self._thread is not threading.current_thread():
+                    return
+            try:
+                from ._win32_qos import apply_win32_worker_qos
+                apply_win32_worker_qos(elevate_priority=False)
+            except Exception:
+                pass
+            delay = 0.0
             while True:
                 with self._cond:
                     if delay and not self._closed: self._cond.wait(delay)
@@ -279,42 +314,56 @@ class _Win32RunSlotPool:
                         else: break
                     if self._closed: return
                 slot = self._mint()  # one slot, outside _cond; pacing is re-evaluated before the next
-                with self._cond:
-                    closed = self._closed
-                    if slot is not None and not closed: self._ready.append(slot)
-                if slot is not None and closed: self._cleanup_slot(*slot[1:])
+                enqueued = False
+                try:
+                    with self._cond:
+                        closed = self._closed
+                        if slot is not None and not closed:
+                            self._ready.append(slot)
+                            enqueued = True
+                finally:
+                    if slot is not None and not enqueued:
+                        self._cleanup_slot(*slot[1:])
                 if closed: return
                 delay = 0.0 if slot is not None else min(2.0, max(0.05, delay * 2))
         finally:
             with self._cond:  # ended by an error: the next activate() starts another thread
-                if not self._closed and self._thread is threading.current_thread():
+                if self._thread is threading.current_thread():
                     self._activated, self._thread = False, None
+                    if self._closed:
+                        self._creator = None
 
     # -- claims ---------------------------------------------------------------------------------------------
     def acquire(self) -> tuple[str, Any, Any] | None:
         with self._cond:
             if not self._activated or self._closed or not self._ready: return None
-            run_id, run_dir, dir_h, tmp_h = self._ready.popleft()
             now = time.monotonic()
+            # Notify before transferring ownership. The worker cannot inspect the queue until unlock.
+            left = len(self._ready) - 1
+            if left <= self._low_water or left == self._size - 1: self._cond.notify_all()
+            run_id, run_dir, dir_h, tmp_h = self._ready.popleft()
             self._claimed[run_id] = (run_dir, dir_h, tmp_h)
-            self._in_flight[run_id] = self._last_acquire = now
+            self._in_flight[run_id] = self._last_acquire = self._newest_debt = now
             if len(self._in_flight) > _DEBT_PRUNE_AT:
                 stale = now - max(self._debt_defer_s, 1.0)
                 for rid in [rid for rid, at in self._in_flight.items() if at < stale]: del self._in_flight[rid]
-            left = len(self._ready)  # Recheck pacing at low water and when leaving a full pool.
-            if left <= self._low_water or left == self._size - 1: self._cond.notify_all()
         return run_id, dir_h, tmp_h
 
     def take(self, run_id: str) -> tuple[Path, Any, Any] | None:
+        if type(run_id) is not str: return None
         with self._cond: return self._claimed.pop(run_id, None)
 
     def discard(self, run_id: str) -> bool:
-        with self._cond:
-            slot = self._claimed.pop(run_id, None)
-            if slot is not None:  # after take() the taker owns the debt; it retires via release_debt()
-                self._in_flight.pop(run_id, None)
-                self._cond.notify_all()
-        if slot is not None: self._cleanup_slot(*slot)
+        if type(run_id) is not str: return False
+        slot = None
+        try:
+            with self._cond:
+                slot = self._claimed.pop(run_id, None)
+                if slot is not None:  # after take() the taker owns the debt; it retires via release_debt()
+                    self._retire_locked(run_id)
+                    self._cond.notify_all()
+        finally:
+            if slot is not None: self._cleanup_slot(*slot)
         return slot is not None
 
     @staticmethod
@@ -345,22 +394,31 @@ class _Win32RunSlotPool:
             raise first_error
 
     def close(self, timeout_s: float = 5.0) -> None:
+        first_error: BaseException | None = None
         with self._cond:
             self._closed, worker = True, self._thread
-            self._cond.notify_all()
-        first_error: BaseException | None = None
+            try:
+                self._cond.notify_all()
+            except BaseException as exc:
+                first_error = exc
         try:
+            if (type(timeout_s) is not int and type(timeout_s) is not float) or not (timeout_s >= 0):
+                raise ValueError("timeout_s must be a nonnegative number")
             if worker is not None and worker is not threading.current_thread():
-                worker.join(min(max(0.0, float(timeout_s)), threading.TIMEOUT_MAX))
+                worker.join(min(float(timeout_s), threading.TIMEOUT_MAX))
+                if not worker.is_alive():
+                    with self._cond:
+                        if self._thread is worker: self._thread = None
         except BaseException as exc:  # an interrupted wait still releases every slot below
-            first_error = exc
+            if first_error is None:
+                first_error = exc
         with self._cond:
-            if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
             if self._thread is None: self._creator = None
             slots = [slot[1:] for slot in self._ready] + list(self._claimed.values())
             self._ready.clear()
             self._claimed.clear()
             self._in_flight.clear()
+            self._newest_debt = None
         for slot in slots:
             try:
                 self._cleanup_slot(*slot)

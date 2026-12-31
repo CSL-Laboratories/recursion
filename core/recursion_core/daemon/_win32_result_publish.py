@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -26,6 +27,25 @@ _BIND_LOCK = threading.RLock()
 _BOUND_SET_INFO = None
 _CT_CACHE = None
 _RENAME_TEMPLATES: dict[bool, tuple[bytes, int]] = {}
+_INVALID_HANDLE = 2 * sys.maxsize + 1
+_STATUS_PENDING = 0x103
+
+
+def _valid_handle(handle):
+    # ctypes converts to a pointer modulo the word size, including for negative integers.
+    return type(handle) is int and 0 < handle < _INVALID_HANDLE
+
+
+def _valid_leaf(name):
+    if type(name) is not str or not name or len(name) > 32767:
+        return False
+    if name == "result.json":
+        return True
+    from recursion_core.win32.paths import is_device_name
+
+    return (not name.endswith((" ", ".")) and not is_device_name(name)
+            and not any(ch in '\\/:<>"|?*' or ch < " " or ch == "\x7f" or "\ud800" <= ch <= "\udfff"
+                        for ch in name))
 
 
 def _ct_types():
@@ -82,7 +102,7 @@ class RenameCapableTempFile:
 
     def __post_init__(self) -> None:
         # Minted off the publication path. A failed close can be reported after rename.
-        if is_native_win32() and isinstance(self.handle, int) and not isinstance(self.handle, bool) and self.handle:
+        if is_native_win32() and _valid_handle(self.handle):
             ctypes = _ct_types()[0]
             try:
                 object.__setattr__(self, "_identity", _file_id(self.handle))
@@ -104,21 +124,21 @@ class RenameCapableTempFile:
                     from ._inproc_fastpath import _win32_open_dir_no_reparse
 
                     opened_dir = dir_handle = _win32_open_dir_no_reparse(str(Path(os.fspath(path)).parent))
-                if not dir_handle or dir_handle == wapi._INVALID:
+                if not _valid_handle(dir_handle):
                     return False
                 _, candidate = wapi._nt_open(
                     dir_handle, "result.json", 0x00010000 | wapi.SYNCHRONIZE, wapi.FILE_OPEN,
                     wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
                     share=wapi.FILE_SHARE_NO_DELETE,
                 )
-                if candidate and candidate != wapi._INVALID and _file_id(candidate) == self._identity:
+                if _valid_handle(candidate) and _file_id(candidate) == self._identity:
                     marked = mark_handle_delete_on_close(candidate) is True
             finally:
                 try:
-                    if candidate and candidate != wapi._INVALID:
+                    if _valid_handle(candidate):
                         closed = bool(wapi._kernel32.CloseHandle(candidate))
                 finally:
-                    if opened_dir and opened_dir != wapi._INVALID:
+                    if _valid_handle(opened_dir):
                         try:
                             wapi._kernel32.CloseHandle(opened_dir)
                         except OSError:
@@ -129,7 +149,7 @@ class RenameCapableTempFile:
 
 
 def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | None:
-    if not dir_handle:
+    if not _valid_handle(dir_handle):
         return None
     from recursion_core.win32 import _api as wapi
 
@@ -141,15 +161,18 @@ def create_rename_capable_slot_tmp(dir_handle: Any) -> RenameCapableTempFile | N
         )
     except (OSError, wapi.Win32Refused):
         return None
-    if h is None or h in (0, wapi._INVALID):
+    if not _valid_handle(h):
         return None
     try:
         return RenameCapableTempFile(handle=h)
     except BaseException:
         try:
-            mark_handle_delete_on_close(h)
-        finally:
-            wapi._release(h)
+            try:
+                mark_handle_delete_on_close(h)
+            finally:
+                wapi._release(h)
+        except BaseException:
+            pass  # Preserve the original failure after attempting both cleanup steps.
         raise
 
 
@@ -194,9 +217,7 @@ def rename_temp_handle_in_place(
 
     ``target_leaf`` is exactly a ``str``: a subclass can pass the checks as one name and encode as another."""
     raw_h = unwrap_win32_handle(handle)
-    if not raw_h or type(target_leaf) is not str or target_leaf in ("", ".", ".."):
-        return False
-    if any(ch in target_leaf for ch in "\\/\0:"):
+    if not _valid_handle(raw_h) or type(replace_if_exists) is not bool or not _valid_leaf(target_leaf):
         return False
     try:
         utf16_bytes = target_leaf.encode("utf-16-le")
@@ -207,18 +228,15 @@ def rename_temp_handle_in_place(
     ctypes, _, rename_head_cls, _ = _ct_types()
     from recursion_core.win32 import _api as wapi
 
-    if raw_h == wapi._INVALID:
-        return False
     if target_leaf == "result.json":
         # Cache only immutable bytes. Every NT request owns its writable buffer and status block.
-        replace = bool(replace_if_exists)
-        template = _RENAME_TEMPLATES.get(replace)
+        template = _RENAME_TEMPLATES.get(replace_if_exists)
         if template is None:
             with _BIND_LOCK:
-                template = _RENAME_TEMPLATES.get(replace)
+                template = _RENAME_TEMPLATES.get(replace_if_exists)
                 if template is None:
-                    initial, length = _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes, replace)
-                    _RENAME_TEMPLATES[replace] = template = (initial.raw, length)
+                    initial, length = _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes, replace_if_exists)
+                    _RENAME_TEMPLATES[replace_if_exists] = template = (initial.raw, length)
         raw_bytes, buf_len = template
         buf = ctypes.create_string_buffer(raw_bytes, buf_len)
     else:
@@ -227,20 +245,18 @@ def rename_temp_handle_in_place(
     set_info = ensure_nt_set_information_file(wapi)
     try:
         status = set_info(raw_h, ctypes.byref(iosb), buf, buf_len, FILE_RENAME_INFORMATION)
-    except OSError:
+    except (OSError, ctypes.ArgumentError):
         return False
-    return (int(status) & 0x80000000) == 0
+    return status != _STATUS_PENDING and (int(status) & 0x80000000) == 0
 
 
 def mark_handle_delete_on_close(handle: Any) -> bool:
     raw_h = unwrap_win32_handle(handle)
-    if not raw_h:
+    if not _valid_handle(raw_h):
         return False
     ctypes, _, _, disp_cls = _ct_types()
     from recursion_core.win32 import _api as wapi
 
-    if raw_h == wapi._INVALID:
-        return False
     info = disp_cls(1)
     iosb = wapi._IO_STATUS_BLOCK()
     set_info = ensure_nt_set_information_file(wapi)
@@ -248,6 +264,6 @@ def mark_handle_delete_on_close(handle: Any) -> bool:
         status = set_info(
             raw_h, ctypes.byref(iosb), ctypes.byref(info), ctypes.sizeof(info), FILE_DISPOSITION_INFORMATION,
         )
-    except OSError:
+    except (OSError, ctypes.ArgumentError):
         return False
-    return (int(status) & 0x80000000) == 0
+    return status != _STATUS_PENDING and (int(status) & 0x80000000) == 0

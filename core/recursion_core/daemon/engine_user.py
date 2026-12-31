@@ -14,6 +14,7 @@ absence today. Same-uid operator runs (`Daemon.start`) are not filtered by them.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import re
@@ -70,8 +71,8 @@ def refuse_session_launch(argv):
     For the later cross-uid engine spawn (B7, CSL-734), not for same-uid operator runs.
     """
     # A str is a sequence of one-character strings, so it is refused by its type, not by its items.
-    if (not isinstance(argv, (list, tuple)) or not argv
-            or not all(type(a) is str and '\0' not in a for a in argv)):
+    argv = tuple(argv) if isinstance(argv, (list, tuple)) else ()
+    if not argv or not all(type(a) is str and '\0' not in a for a in argv) or not argv[0]:
         raise SessionLaunchRefused('argv must be a non-empty list of strings')
     # Under its own name and under the name of the file a link leads to.
     names = {os.path.basename(argv[0]), os.path.basename(os.path.realpath(argv[0]))}
@@ -92,7 +93,7 @@ def _refuse_session_options(words):
         if word == '--' and not value:
             return
         if PAM_PROPERTY.search(word):
-            raise SessionLaunchRefused(f'systemd-run {word} opens a PAM session; refused')
+            raise SessionLaunchRefused('systemd-run PAMName= opens a PAM session; refused')
         if value:
             value = False
         elif word.startswith('--'):
@@ -120,6 +121,16 @@ def _account_uid(user):
         return pwd.getpwnam(user).pw_uid
     except (ImportError, KeyError):
         return None
+
+
+def _runtime_root(root):
+    try:
+        path = Path(root)
+    except (TypeError, ValueError) as exc:
+        raise EngineManagerPresent('invalid runtime root') from exc
+    if not path.is_absolute() or '\0' in str(path):
+        raise EngineManagerPresent('invalid runtime root')
+    return path
 
 
 def _refuse_present(path, found):
@@ -152,16 +163,18 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     if not _positive_uid(uid):
         raise ValueError('engine uid must be a positive int (never root)')
     # The probe reads linger by name and the manager by uid: both must be one account's.
-    if _account_uid(user) not in (None, uid):
+    account = _account_uid(user)
+    if account is not None and (not _positive_uid(account) or account != uid):
         raise ValueError('engine user name and uid are two different accounts')
-    if operator_uid is not None and (type(operator_uid) is not int or operator_uid < 0):
-        raise ValueError('operator uid must be an int')
     if operator_uid is None:
         if not hasattr(os, 'getuid'):  # Windows: no uid to compare, so no pass
             raise EngineManagerPresent('platform_unsupported: no os.getuid to name the operator uid')
         operator_uid = os.getuid()
+    if type(operator_uid) is not int or not 0 <= operator_uid <= _MAX_UID:
+        raise ValueError('operator uid must be an int in range')
     if uid == operator_uid:
         raise EngineManagerPresent('engine uid equals the operator uid, which keeps linger')
+    socket = _runtime_root(runtime_root) / str(uid) / 'systemd' / 'private'
     evidence = {}
     try:
         linger = call(['loginctl', 'show-user', user, '--property=Linger', '--value'],
@@ -171,21 +184,23 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         raise EngineManagerPresent(f'probe could not run: {type(exc).__name__}') from exc
 
-    out, err = (linger.stdout or '').strip(), (linger.stderr or '').strip()
+    if (type(linger.returncode) is not int or type(active.returncode) is not int
+            or type(linger.stdout) is not str or type(linger.stderr) is not str or type(active.stdout) is not str):
+        raise EngineManagerPresent('probe could not run: invalid response')
+    out, err = linger.stdout.strip(' \t\r\n'), linger.stderr.strip(' \t\r\n')
     if linger.returncode == 0 and out == 'no':
         evidence['linger'] = 'no'
-    elif linger.returncode != 0 and any(marker in err for marker in NO_SESSION):
+    elif linger.returncode == 1 and not out and any(marker in err for marker in NO_SESSION):
         evidence['linger'] = 'no such user session'
     else:
         raise EngineManagerPresent(f'engine Linger not confirmed off (rc={linger.returncode}, '
                                    f'out={out[:40]!r})')
 
-    state = (active.stdout or '').strip()
-    if state != 'inactive' or active.returncode == 0:
+    state = active.stdout.strip(' \t\r\n')
+    if state != 'inactive' or active.returncode != 3:
         raise EngineManagerPresent(f'user@{uid}.service is {state[:40]!r}, not inactive')
     evidence['user_manager'] = 'inactive'
 
-    socket = Path(runtime_root) / str(uid) / 'systemd' / 'private'
     _refuse_present(socket, 'an engine user manager is listening')
     evidence['manager_socket'] = 'absent'
     return evidence
@@ -206,15 +221,20 @@ def signin_without_session_bus(engine_env, uid, runtime_root=Path('/run/user')):
     """
     if not _positive_uid(uid):
         raise ValueError('engine uid must be a positive int (never root)')
+    if not isinstance(engine_env, Mapping):
+        raise EngineManagerPresent('engine environment must be a mapping')
+    engine_env = dict(engine_env)
+    runtime = engine_env.get('XDG_RUNTIME_DIR')
+    if 'XDG_RUNTIME_DIR' in engine_env and (type(runtime) is not str or not os.path.isabs(runtime) or '\0' in runtime):
+        raise EngineManagerPresent('engine XDG_RUNTIME_DIR is not an absolute path')
+    if not all(type(k) is str and k and '=' not in k and '\0' not in k and type(v) is str and '\0' not in v
+               for k, v in engine_env.items()):
+        raise EngineManagerPresent('engine environment needs valid names and text values')
     leaked = sorted(name for name in SESSION_BUS_NAMES if name in engine_env)
     if leaked:
         raise EngineManagerPresent(f'engine env names a session bus: {", ".join(leaked)}')
-    runtime = engine_env.get('XDG_RUNTIME_DIR')
-    buses = [Path(runtime_root) / str(uid) / 'bus']
+    buses = [_runtime_root(runtime_root) / str(uid) / 'bus']
     if runtime is not None:
-        if type(runtime) is not str or not os.path.isabs(runtime):
-            # The engine would resolve it in its own working directory, which this check cannot look at.
-            raise EngineManagerPresent('engine XDG_RUNTIME_DIR is not an absolute path')
         buses.append(Path(runtime) / 'bus')  # sd-bus falls back to $XDG_RUNTIME_DIR/bus
     for bus in buses:
         _refuse_present(bus, 'a session bus is reachable for the engine')

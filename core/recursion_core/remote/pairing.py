@@ -176,7 +176,10 @@ def _checked_time(now: float) -> float:
 
 def read_clock(clock: Callable[[], float]) -> float:
     """One reading of ``clock``, refused ``bad_clock`` unless it is a finite number."""
-    return _checked_time(clock())
+    now = time_or_none(clock)
+    if now is None:
+        raise PairingRefused("bad_clock", "the clock gave no finite time")
+    return now
 
 
 def time_or_none(clock: Callable[[], float]) -> float | None:
@@ -191,7 +194,10 @@ def time_or_none(clock: Callable[[], float]) -> float | None:
 
 def _drawn(random_bytes: Callable[[int], bytes], count: int, code: str) -> str:
     """``count`` random bytes as URL-safe text, or the refusal ``code``: a short draw is a code one can guess."""
-    raw = random_bytes(count)
+    try:
+        raw = random_bytes(count)
+    except Exception as exc:
+        raise PairingRefused(code, "random source unavailable") from exc
     if type(raw) is not bytes or len(raw) != count:
         raise PairingRefused(code, "the random source did not give the bytes asked for")
     return _urlsafe(raw)
@@ -321,6 +327,18 @@ class _Offer:
     redeemed_at: float | None = None
 
 
+def _check_source(source: str) -> None:
+    if type(source) is not str or len(source) > _SOURCE_MAX_CHARS:
+        raise PairingRefused("source_invalid", f"a source is a string of at most {_SOURCE_MAX_CHARS} characters")
+
+
+def _deadline(now: float, ttl: float) -> float:
+    end = now + ttl
+    if not finite_number(end) or end <= now:
+        raise PairingRefused("bad_clock", "the clock cannot represent the deadline")
+    return end
+
+
 class AttemptLimiter:
     """Failed tries in a sliding window: at most ``per_source`` from one source, ``overall`` from all.
 
@@ -340,10 +358,11 @@ class AttemptLimiter:
         self._all: deque[float] = deque(maxlen=min(overall, sys.maxsize))
 
     def _prune(self, times: deque[float], now: float) -> None:
-        while times and times[0] <= now - self.window_s:
+        while times and now - times[0] >= self.window_s:
             times.popleft()
 
     def allow(self, source: str, now: float) -> bool:
+        _check_source(source)
         _checked_time(now)
         self._prune(self._all, now)
         if len(self._all) >= self.overall:
@@ -355,6 +374,7 @@ class AttemptLimiter:
         return len(times) < self.per_source
 
     def record_failure(self, source: str, now: float) -> None:
+        _check_source(source)
         _checked_time(now)  # a NaN kept here would never leave the window, nor would any try after it
         self._all.append(now)
         times = self._by_source.pop(source, None)
@@ -397,6 +417,7 @@ class OfferBook:
             now = read_clock(self.clock)
             if sum(1 for offer in self._offers.values() if self._state(offer, now) == OPEN) >= self.max_open:
                 raise PairingRefused("pairing_busy", f"at most {self.max_open} offers are open at once")
+            deadline = _deadline(now, self.ttl_s)
             offer_id = _drawn(self.random_bytes, 9, "pairing_busy")
             code = _drawn(self.random_bytes, CODE_BYTES, "pairing_busy")
             if offer_id in self._offers:
@@ -407,8 +428,8 @@ class OfferBook:
                 if oldest is None:
                     raise PairingRefused("pairing_busy", "offer book full")
                 del self._offers[oldest]
-            self._offers[offer_id] = _Offer(offer_id, _digest(code), checked, name, now, now + self.ttl_s)
-            return IssuedOffer(offer_id, code, checked, name, now + self.ttl_s)
+            self._offers[offer_id] = _Offer(offer_id, _digest(code), checked, name, now, deadline)
+            return IssuedOffer(offer_id, code, checked, name, deadline)
 
     def redeem(self, offer_id: object, code: object, *, source: str) -> PairingGrant:
         """Redeem an offer once. Every refusal but the rate limit counts as a failed try from ``source``.
@@ -416,8 +437,7 @@ class OfferBook:
         ``source`` is the door's name for where the try came from (the overlay peer's address, say): exactly a
         ``str``, since the failed tries are counted by it, of at most ``_SOURCE_MAX_CHARS`` characters.
         """
-        if type(source) is not str or len(source) > _SOURCE_MAX_CHARS:
-            raise PairingRefused("source_invalid", f"a source is a string of at most {_SOURCE_MAX_CHARS} characters")
+        _check_source(source)
         with self._lock:
             now = read_clock(self.clock)
             if not self.limiter.allow(source, now):
@@ -514,6 +534,7 @@ class AssertionBook:
             raise PairingRefused("action_not_dangerous", "only a dangerous action takes an assertion")
         with self._lock:
             now = read_clock(self.clock)
+            _deadline(now, DANGEROUS_ASSERTION_TTL_S)
             assertion_id = _drawn(self.random_bytes, 9, "assertion_busy")
             if assertion_id in self._by_id:
                 raise PairingRefused("assertion_busy", "assertion id collision")

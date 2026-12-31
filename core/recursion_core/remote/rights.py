@@ -86,7 +86,9 @@ class RightsRefused(ValueError):
 def shown_word(word: object) -> str:
     """A refused word for the refusal's text: bounded, and never another object's own ``repr`` (that of a deep
     list or of an int past the digit limit raises instead of answering)."""
-    return ascii(word[:64]) if type(word) is str else f"of type {type(word).__name__}"
+    if type(word) is str:
+        return ascii(word[:64])[:160]
+    return "of type " + ascii(type(word).__name__[:64])[1:-1][:150]
 
 
 def listed_words(words: Iterable[str]) -> tuple:
@@ -103,7 +105,9 @@ def listed_words(words: Iterable[str]) -> tuple:
             items.append(word)
             if len(items) > len(RIGHTS) + len(METHOD_RIGHTS):
                 raise RightsRefused(words, "more words than there are rights and methods")
-    except TypeError:
+    except RightsRefused:
+        raise
+    except (TypeError, ValueError, OSError, RuntimeError, OverflowError):
         raise RightsRefused(words, "rights are a list of words") from None
     return tuple(items)
 
@@ -130,6 +134,8 @@ def frame_method(frame: Mapping[str, Any]) -> tuple[str, str]:
 
     The name is the method of a ``control`` frame, the op of a transport op, and ``op:<op>`` for any other
     op; it is for the refusal's text only, never looked up again."""
+    if not isinstance(frame, Mapping) or any(type(key) is not str for key in frame):
+        return "op:invalid", NEEDS_ALL
     op = frame.get("op")
     if type(op) is str and op == CONTROL_OP:
         method = frame.get("method")
@@ -148,9 +154,7 @@ def needs(rights: Iterable[str], frame: Mapping[str, Any]) -> tuple[str, str] | 
     all four rights is covered for everything, a name the table does not have included. Only an exact
     ``str`` is a right: a subclass could equal a right it does not spell. A mapping is refused as in
     ``key_rights`` (``RightsRefused``): read by its keys, ``{"run": False}`` would hold run."""
-    if isinstance(rights, Mapping):
-        raise RightsRefused(rights, "rights are a list of words, not a mapping")
-    held = frozenset(word for word in rights if type(word) is str)
+    held = frozenset(word for word in listed_words(rights) if type(word) is str)
     if held >= ALL_RIGHTS:
         return None
     name, right = frame_method(frame)

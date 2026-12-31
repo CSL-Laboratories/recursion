@@ -25,11 +25,14 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 
-from recursion_core.remote.pairing import finite_number
+from recursion_core.control._integrity import loads
+from recursion_core.control_transport.framing import MAX_FRAME_BYTES
+from recursion_core.remote.pairing import finite_number, time_or_none
 
 try:  # the one place this module takes POSIX file locks from
     import fcntl
@@ -43,7 +46,11 @@ WINDOW_FILE = "window-{key}.json"
 STOP_WINDOW_FILE = "stop-window-{key}.json"
 RECORD_FILE = "refusals.jsonl"
 FOLDER_MODE, FILE_MODE = 0o700, 0o600
-_OPEN_FLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_OPEN_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+               | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+# Windows are one JSON array. Refusal logs can grow without limit, so bound each line separately.
+_MAX_WINDOW_BYTES = 16 << 20
+_KEY = re.compile(r"[A-Za-z0-9_.-]{1,71}")  # device- plus a 64-character id
 
 
 # The code of the refusal on a host without POSIX file locks (a word a program reads; the words are for people).
@@ -75,10 +82,16 @@ def require_file_locks() -> None:
 
 def window_time(clock: Callable[[], float]) -> float:
     """One reading of a window's clock. NaN is in no window, so a frame timed by it would never be counted."""
-    now = clock()
-    if not finite_number(now):
+    now = time_or_none(clock)
+    if now is None:
         raise RelayStateRefused("the relay's clock gave no finite time", code=CLOCK_INVALID)
     return now
+
+
+def _folder_path(folder: str) -> str:
+    if type(folder) is not str or not folder or "\x00" in folder:
+        raise RelayStateRefused("a state folder must be a nonempty path without NUL")
+    return folder
 
 
 def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
@@ -86,7 +99,9 @@ def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
 
     On a host without POSIX file locks it refuses first, before anything is made (``require_file_locks``)."""
     require_file_locks()
-    if not os.path.isabs(state_dir):
+    if uid is not None and (type(uid) is not int or uid < 0):
+        raise RelayStateRefused("uid must be a non-negative integer")
+    if not os.path.isabs(_folder_path(state_dir)):
         raise RelayStateRefused(f"the state folder {state_dir!r} is not an absolute path")
     missing, folder = [], state_dir
     while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
@@ -118,13 +133,20 @@ class _Locked:
 
     def __init__(self, path: str, *, read_only: bool = False) -> None:
         self.path = path
-        self.flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) if read_only else _OPEN_FLAGS
+        self.flags = _OPEN_FLAGS | (os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT)
 
     def __enter__(self) -> int:
         require_file_locks()
         while True:
+            try:
+                if not stat.S_ISREG(os.lstat(self.path).st_mode):
+                    raise OSError(errno.EINVAL, "relay state must be a regular file")
+            except FileNotFoundError:
+                pass
             fd = os.open(self.path, self.flags, FILE_MODE)
             try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "relay state must be a regular file")
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 if os.path.samestat(os.fstat(fd), os.stat(self.path, follow_symlinks=False)):
                     self.fd = fd
@@ -138,21 +160,25 @@ class _Locked:
         os.close(self.fd)  # closing the descriptor lets the lock go
 
 
-def _read_all(fd: int) -> bytes:
-    os.lseek(fd, 0, os.SEEK_SET)
-    chunks = []
-    while chunk := os.read(fd, 65536):
-        chunks.append(chunk)
-    return b"".join(chunks)
+def _window_data(fd: int) -> bytes:
+    data = bytearray()
+    while len(data) <= _MAX_WINDOW_BYTES:
+        chunk = os.read(fd, min(65536, _MAX_WINDOW_BYTES + 1 - len(data)))
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+    raise RelayStateRefused("window file too large", code=WINDOW_INVALID)
 
 
-def _replace(path: str, data: bytes) -> None:
+def _replace(path: str, data: bytes | Iterable[bytes]) -> None:
     # Keep both inodes locked across the rename. No separate lock file is needed.
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     published = False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        _write_at_end(fd, data)
+        chunks = (data,) if isinstance(data, bytes) else data
+        for chunk in chunks:
+            _write_at_end(fd, chunk)
         os.fsync(fd)
         os.replace(tmp, path)
         published = True
@@ -161,7 +187,10 @@ def _replace(path: str, data: bytes) -> None:
             os.close(fd)
         finally:
             if not published:
-                os.unlink(tmp)
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
 
 
 class KeyWindow:
@@ -169,7 +198,9 @@ class KeyWindow:
     own window (``STOP_WINDOW_FILE``), kept apart from the window of every other frame."""
 
     def __init__(self, folder: str, key: str, *, stop: bool = False) -> None:
-        self.path = os.path.join(folder, (STOP_WINDOW_FILE if stop else WINDOW_FILE).format(key=key))
+        if type(stop) is not bool or type(key) is not str or not _KEY.fullmatch(key) or key in (".", ".."):
+            raise RelayStateRefused("invalid window key or stop flag", code=WINDOW_INVALID)
+        self.path = os.path.join(_folder_path(folder), (STOP_WINDOW_FILE if stop else WINDOW_FILE).format(key=key))
 
     def take(self, clock: Callable[[], float], max_frames: int, window_s: float) -> int | None:
         """Let one frame through and return ``None``, or return how many were already in the window.
@@ -184,21 +215,45 @@ class KeyWindow:
                                     code=WINDOW_INVALID)
         with _Locked(self.path) as fd:
             now = window_time(clock)
+            data = _window_data(fd)
             try:
-                stamps = json.loads(_read_all(fd) or b"[]")
+                stamps = json.loads(data or b"[]")
+            except RecursionError:
+                raise RelayStateRefused("window is too deeply nested", code=WINDOW_INVALID) from None
             except ValueError:
-                stamps = []  # a file cut short by a crash between truncate and write: an empty window
-            if not isinstance(stamps, list):
+                stamps = []  # legacy truncated file
+            if type(stamps) is not list:
                 stamps = []
-            # Between two finite numbers a time is finite: NaN, an infinity or an int no float holds is dropped.
-            kept = [t for t in stamps if type(t) in (int, float) and now - window_s < t <= now]
-            if len(kept) >= max_frames:
-                if len(kept) != len(stamps):
-                    _replace(self.path, json.dumps(kept).encode("ascii"))
-                return len(kept)
-            kept.append(now)
-            _replace(self.path, json.dumps(kept).encode("ascii"))
-            return None
+            kept = [t for t in stamps if finite_number(t) and t <= now and now - t < window_s]
+            full = len(kept) >= max_frames
+            if not full:
+                kept.append(now)
+            if not full or len(kept) != len(stamps):
+                updated = json.dumps(kept, allow_nan=False).encode("ascii")
+                if len(updated) > _MAX_WINDOW_BYTES:
+                    raise RelayStateRefused("window file too large", code=WINDOW_INVALID)
+                _replace(self.path, updated)
+            return len(kept) if full else None
+
+
+def _entry(line: bytes) -> dict:
+    if len(line) > MAX_FRAME_BYTES:
+        raise RelayStateRefused("refusal line too large")
+    try:
+        entry = loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise RelayStateRefused("invalid refusal JSON") from None
+    if type(entry) is not dict:
+        raise RelayStateRefused("a refusal must be an object")
+    return entry
+
+
+def _entries(fd: int) -> Iterator[tuple[bytes, dict]]:
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(fd, "rb", closefd=False) as source:
+        while line := source.readline(MAX_FRAME_BYTES + 1):
+            if len(line) > MAX_FRAME_BYTES or line.strip():
+                yield line, _entry(line)
 
 
 class RefusalRecord:
@@ -209,52 +264,69 @@ class RefusalRecord:
     line counts."""
 
     def __init__(self, folder: str, max_entries: int | None, *, key: str | None = None) -> None:
-        self.path = os.path.join(folder, RECORD_FILE)
+        if max_entries is not None and (type(max_entries) is not int or max_entries < 0):
+            raise RelayStateRefused("max_entries must be a non-negative integer or None")
+        if key is not None and type(key) is not str:
+            raise RelayStateRefused("record key must be a string")
+        self.path = os.path.join(_folder_path(folder), RECORD_FILE)
         self.max_entries = max_entries
         self.key = key
 
     def add(self, event: dict) -> None:
         if self.max_entries == 0:
             return
-        line = (json.dumps(event, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+        if type(event) is not dict or any(type(name) is not str for name in event):
+            raise RelayStateRefused("a refusal must be an object with string keys")
+        try:
+            line = (json.dumps(event, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+        except (TypeError, ValueError, RecursionError):
+            raise RelayStateRefused("invalid refusal event") from None
+        if not self._owns(_entry(line)):
+            raise RelayStateRefused("record key mismatch")
         with _Locked(self.path) as fd:
-            if self.max_entries is None:
-                os.lseek(fd, 0, os.SEEK_END)
+            if self.max_entries is not None:
+                count = sum(self._owns(entry) for _, entry in _entries(fd))
+                if count >= self.max_entries:
+                    _replace(self.path, self._trimmed(fd, count + 1 - self.max_entries, line))
+                    return
+            # Avoid copying an unlimited log on every append. Roll back partial writes under the lock.
+            end = os.lseek(fd, 0, os.SEEK_END)
+            if end:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    line = b"\n" + line
+            try:
                 _write_at_end(fd, line)
-                return
-            lines = _read_all(fd).splitlines(keepends=True)
-            lines.append(line)
-            own = [n for n, kept in enumerate(lines) if self.key is None or _key_of(kept) == self.key]
-            if len(own) > self.max_entries:
-                dropped = set(own[:len(own) - self.max_entries])
-                _replace(self.path, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
+            except BaseException:
+                os.ftruncate(fd, end)
+                raise
+
+    def _owns(self, entry: dict) -> bool:
+        return self.key is None or entry.get("key") == self.key
+
+    def _trimmed(self, fd: int, drop: int, line: bytes) -> Iterator[bytes]:
+        for raw, entry in _entries(fd):
+            if drop and self._owns(entry):
+                drop -= 1
             else:
-                os.lseek(fd, 0, os.SEEK_END)
-                _write_at_end(fd, line)
-
-
-def _key_of(line: bytes) -> object:
-    """The ``key`` a line of the record names; ``None`` for a line that is not a JSON object."""
-    try:
-        entry = json.loads(line)
-    except ValueError:
-        return None
-    return entry.get("key") if isinstance(entry, dict) else None
+                yield raw if raw.endswith(b"\n") else raw + b"\n"
+        yield line
 
 
 def _write_at_end(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         written = os.write(fd, view)
-        if written <= 0:
+        if type(written) is not int or not 0 < written <= len(view):
             raise OSError(errno.EIO, "short write")
         view = view[written:]
 
 
 def read_refusals(folder: str) -> list[dict]:
     """The record as a list of refusals, oldest first (for status and for tests)."""
+    require_file_locks()
     try:
-        with _Locked(os.path.join(folder, RECORD_FILE), read_only=True) as fd:
-            return [json.loads(line) for line in _read_all(fd).splitlines() if line.strip()]
+        with _Locked(os.path.join(_folder_path(folder), RECORD_FILE), read_only=True) as fd:
+            return [entry for _, entry in _entries(fd)]
     except FileNotFoundError:
         return []

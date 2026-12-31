@@ -88,7 +88,8 @@ from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.approvals import model
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.model import ApprovalRefused
-from recursion_core.approvals.record import APPROVAL_DEADLINE_SECONDS, SURFACES, binding_problem, milliseconds
+from recursion_core.approvals.record import (APPROVAL_DEADLINE_SECONDS, SURFACES, binding_problem, milliseconds,
+                                             timestamp_of)
 
 try:  # EVENTS' store: a COMMIT that raised may or may not have been made durable
     from recursion_core.events.db import CommitUnknown as _CommitUnknown, require_no_transaction
@@ -150,14 +151,6 @@ def _wake_waiters_of(store, approval_ids) -> None:
         queue._wake_waiters(approval_ids)
 
 
-def timestamp_of(seconds: float) -> str:
-    """Epoch seconds as a record timestamp (UTC, milliseconds)."""
-    import datetime
-
-    moment = datetime.datetime.fromtimestamp(int(seconds * 1000) / 1000, datetime.timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
-
-
 class _Generation:
     def __init__(self):
         self.wake = threading.Event()
@@ -192,6 +185,9 @@ class ApprovalQueue:
 
     def __init__(self, *, clock: Callable[[], float] = time.time, deadlines: dict | None = None,
                  mint: Callable[[], str] | None = None, retry_seconds: float = RETRY_SECONDS) -> None:
+        if (type(retry_seconds) is not int and type(retry_seconds) is not float
+                or not 0 <= retry_seconds <= threading.TIMEOUT_MAX):
+            raise ApprovalRefused("timeout")  # the worker pauses for it after a failure: a NaN there would end it
         self._clock = clock
         self._deadlines = dict(DEADLINE_SECONDS if deadlines is None else deadlines)
         self._mint = mint or (lambda: "apr-" + os.urandom(16).hex())
@@ -438,11 +434,9 @@ class ApprovalQueue:
         approval_id = self._mint()
         if type(source) is not str or source not in self._deadlines:
             raise ApprovalRefused("source")
-        if type(display) is not list and type(display) is not tuple or any(type(d) is not dict for d in display):
-            raise ApprovalRefused("display")
         record = model.new_request(approval_id=approval_id, source=source, effect=effect, session_id=session_id,
                                    run_id=run_id, turn_id=turn_id, requested_at=timestamp_of(now),
-                                   expires_at=timestamp_of(now + self._deadlines[source]), display=list(display))
+                                   expires_at=timestamp_of(now + self._deadlines[source]), display=display)
         binding = None
         if source == "engine_tool":
             binding = {"approval_id": approval_id, "run_id": record["effect"]["run_id"],
@@ -508,6 +502,8 @@ class ApprovalQueue:
         if timeout is not None and (type(timeout) is not int and type(timeout) is not float
                                     or not -math.inf < timeout <= threading.TIMEOUT_MAX):
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
+        if self._store is None or type(approval_id) is not str:
+            raise ApprovalRefused("store_absent" if self._store is None else "record_invalid")
         with self._lock:
             done = self._done.setdefault(approval_id, threading.Event())
             token = id(done)
@@ -711,7 +707,7 @@ class ApprovalQueue:
         """approval.open inside the dispatcher's transaction. Whoever calls it, what it would write is held to
         the record's own shape first: a principal that is not an approver exactly as a record keeps one is
         refused (``scope_refused``), and a surface that is not one of ``SURFACES`` is ``request_invalid``."""
-        refusal = model.principal_refusal(principal)
+        refusal = model.principal_refusal(principal) or model._names_refusal(params)
         if refusal is not None:
             return refusal
         if type(params) is not dict or params.get("surface") not in SURFACES:
@@ -730,7 +726,7 @@ class ApprovalQueue:
         """approval.answer inside the dispatcher's transaction; waiters and drivers are told after commit. A
         principal that is not an approver exactly as a record keeps one is refused here too (``scope_refused``),
         whoever calls it."""
-        refusal = model.principal_refusal(principal)
+        refusal = model.principal_refusal(principal) or model._names_refusal(params)
         if refusal is not None:
             return refusal
         if type(params) is not dict or type(params.get("approval_id")) is not str:
@@ -750,7 +746,10 @@ class ApprovalQueue:
         return answer
 
     def list_page(self, params: dict) -> dict:
-        """approval.list: summaries only; it counts as showing nothing."""
+        """approval.list: summaries only, showing nothing; held to its parameters whoever calls it."""
+        refusal = model.list_params_refusal(params)
+        if refusal is not None:
+            return refusal
         with self._store.transaction() as tx:
             summaries, next_after = rows.list_summaries(
                 tx, session_id=params.get("session_id"), state=params.get("state"),
@@ -770,6 +769,8 @@ class ApprovalQueue:
         tried again from a fresh read (a short, bounded backoff), which finds it consumed and refuses
         ``already_consumed``. A store still refusing after that is ``store_busy``, never a raw store error.
         """
+        if self._store is None:
+            raise ApprovalRefused("store_absent")
         for attempt in range(_CONSUME_ATTEMPTS):
             try:
                 with self._store.transaction() as tx:

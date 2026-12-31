@@ -8,12 +8,16 @@ the same rule is checked on real files as well.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 import errno
+import functools
 import json
 import os
 import posixpath
 import shutil
 import stat
+import sys
 import tempfile
 import types
 import unittest
@@ -67,7 +71,8 @@ class MemoryPosix:
 
     As on Linux: a link named last is followed when the path ends in ``/`` or ``/.``, whatever ``O_NOFOLLOW`` says; a
     folder is listed with its read bit and changed with its write bit; a NUL in a path is a ``ValueError``.
-    ``interrupt`` names a call that raises ``KeyboardInterrupt`` once it has done its work, as a signal handler does.
+    ``interrupt`` names a call that leaves a signal ``pending`` once it has done its work; ``Case.signals`` delivers it.
+    ``open`` and ``mkdir`` are partials, so a call to them is a call to C, as it is for the real ones.
     """
 
     path = posixpath
@@ -78,7 +83,8 @@ class MemoryPosix:
         self.base = folder(**base)
         self.root = folder(0o755, 0, base=self.base)
         self.fds: dict[int, list] = {}
-        self.count, self.chunk, self.interrupt = 100, 1 << 20, ""
+        self.count, self.chunk, self.interrupt, self.pending = 100, 1 << 20, "", False
+        self.open, self.mkdir = functools.partial(self.do_open), functools.partial(self.do_mkdir)
 
     @property
     def supports_fd(self) -> tuple:
@@ -86,8 +92,7 @@ class MemoryPosix:
 
     def done(self, call: str) -> None:
         if self.interrupt == call:
-            self.interrupt = ""
-            raise KeyboardInterrupt
+            self.interrupt, self.pending = "", True
 
     def geteuid(self) -> int:
         return UID
@@ -148,7 +153,7 @@ class MemoryPosix:
     def fstat(self, fd: int):
         return self.info(self.fds[fd][0])
 
-    def open(self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    def do_open(self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
         if flags & self.O_CREAT:
             node = self.add(path, dir_fd, regular(mode=mode))
         else:
@@ -159,9 +164,9 @@ class MemoryPosix:
                 raise NotADirectoryError(path)
             if not node.mode & 0o400:
                 raise PermissionError(path)
-        self.done("open:" + posixpath.basename(path))
         self.count += 1
         self.fds[self.count] = [node, 0]
+        self.done("open:" + posixpath.basename(path))
         return self.count
 
     def close(self, fd: int) -> None:
@@ -180,7 +185,7 @@ class MemoryPosix:
     def listdir(self, fd: int) -> list[str]:
         return list(self.fds[fd][0].children)
 
-    def mkdir(self, path: str, mode: int, *, dir_fd: int | None = None) -> None:
+    def do_mkdir(self, path: str, mode: int, *, dir_fd: int | None = None) -> None:
         self.add(path, dir_fd, folder(mode))
         self.done("mkdir")
 
@@ -232,6 +237,28 @@ class Case(unittest.TestCase):
         self.platform(posix=True)
         self.enterContext(mock.patch.object(fs, "os", fake))
         return fake
+
+    def signals(self, sources: list) -> None:
+        """Raise the ``pending`` interrupt of any of ``sources`` where CPython runs a signal handler.
+
+        That is as a call from ``_mcp_fs`` into C comes back, before its answer is stored: ``fd = os.open(...)`` has
+        opened a descriptor by then and ``fd`` is not set. An interrupt raised inside the fake would hide that.
+        """
+        mon, home = sys.monitoring, fs._write_all.__code__.co_filename
+        tool = next(number for number in (3, 4) if mon.get_tool(number) is None)
+
+        def returned(code, _offset, _call, _first) -> None:
+            for source in sources if code.co_filename == home else ():
+                if source.pending:
+                    source.pending = False
+                    raise KeyboardInterrupt
+
+        mon.use_tool_id(tool, "routes-tier2")
+        self.addCleanup(mon.free_tool_id, tool)
+        mon.register_callback(tool, mon.events.C_RETURN, returned)
+        self.addCleanup(mon.register_callback, tool, mon.events.C_RETURN, None)
+        mon.set_events(tool, mon.events.CALL)  # C_RETURN comes with CALL and cannot be asked for alone
+        self.addCleanup(mon.set_events, tool, 0)
 
 
 # ------------------------------------------------------------------------------------------ removal of a run directory
@@ -311,13 +338,38 @@ class InterruptTests(Case):
     REQUEST = {"mcp_socket": SOCK, "mcp_config_dir": "/base", "_mcp_caller_grant": HEX}
 
     def test_a_folder_or_file_made_as_the_interrupt_came_is_removed(self) -> None:
-        for call in ("mkdir", "open:lineage.grant", "open:codex-mcp.json"):
+        """No descriptor is left either: the two folders and the two files are each interrupted as they open."""
+        fakes: list[MemoryPosix] = []
+        self.signals(fakes)
+        self.enterContext(mock.patch.object(fs.secrets, "token_hex", return_value=RUN_NAME.rpartition("-")[2]))
+        for call in ("open:base", "mkdir", "open:" + RUN_NAME, "open:lineage.grant", "open:codex-mcp.json"):
             with self.subTest(call=call):
                 fake = self.memory()
                 fake.interrupt = call
+                fakes.append(fake)
                 with self.assertRaises(KeyboardInterrupt):
                     inject.prepare_engine_mcp("codex", self.REQUEST, {})
-                self.assertEqual(("", {}, {}), (fake.interrupt, fake.base.children, fake.fds))
+                self.assertEqual(("", False, {}, {}), (fake.interrupt, fake.pending, fake.base.children, fake.fds))
+
+    def test_a_windows_descriptor_opened_as_the_interrupt_came_is_closed(self) -> None:
+        """Left open it also kept the file, and the grant in it, from being removed."""
+        base, real, opened, really_open = self.tmpdir(), mock.Mock(), [], os.open
+        source = types.SimpleNamespace(pending=False)
+        with open(os.path.join(base, "a.json"), "wb"):
+            pass
+
+        def opening(*args, **kwargs) -> int:
+            opened.append(really_open(*args, **kwargs))
+            source.pending = True
+            return opened[-1]
+
+        real.links.return_value = 1
+        self.signals([source])
+        with mock.patch.object(fs.os, "open", functools.partial(opening)), self.assertRaises(KeyboardInterrupt):
+            fs._write_win32_file(real, mock.Mock(), "dir", SID, "sddl", base, "a.json", b"{}")
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+        real.release_handle.assert_called_once_with(real.open_lock.return_value)
 
     def test_a_windows_folder_made_as_the_interrupt_came_is_removed(self) -> None:
         base = self.tmpdir()
@@ -361,16 +413,22 @@ class InterruptTests(Case):
             def close(self) -> None:
                 self.closed += 1
 
-        for error in (KeyboardInterrupt, RuntimeError):
-            api = Api(lambda *_: {})
-            with self.subTest(error=error.__name__), mock.patch.object(_local_client, "check_local", return_value=api), \
-                    mock.patch.object(extension_tools, "make_dispatcher", side_effect=error):
-                with self.assertRaises(error):
-                    inject.build_direct_loop_mcp_bridge(socket_path=SOCK)
-                self.assertEqual(1, api.closed)
-                with self.assertRaises(error):
-                    inject.build_direct_loop_mcp_bridge(api=api)
-                self.assertEqual(1, api.closed, "a connection the caller gave is the caller's to close")
+        steps = ((extension_tools, "make_dispatcher"), (inject.weakref, "finalize"), (inject, "DirectLoopMcpBridge"))
+        for error in (KeyboardInterrupt, MemoryError, RuntimeError):
+            for owner, step in steps:
+                api, given = Api(lambda *_: {}), Api(lambda *_: {})
+                with self.subTest(error=error.__name__, step=step), \
+                        mock.patch.object(_local_client, "check_local", return_value=api), \
+                        mock.patch.object(owner, step, side_effect=error):
+                    with self.assertRaises(error):
+                        inject.build_direct_loop_mcp_bridge(socket_path=SOCK)
+                    self.assertTrue(api.closed)
+                    if step == "finalize":  # it is for a connection opened here only
+                        inject.build_direct_loop_mcp_bridge(api=given)
+                    else:
+                        with self.assertRaises(error):
+                            inject.build_direct_loop_mcp_bridge(api=given)
+                    self.assertEqual(0, given.closed, "a connection the caller gave is the caller's to close")
         api = Api(None)
         with mock.patch.object(_local_client, "check_local", return_value=api):
             self.refused("mcp_api_invalid", inject.build_direct_loop_mcp_bridge, socket_path=SOCK)
@@ -427,6 +485,40 @@ class FileTests(Case):
             node.data += b"x"
             self.refused("mcp_config_untrusted", fs.read_verified_ephemeral_file, self.PATH)
 
+    def test_a_file_that_already_has_the_name_is_not_removed(self) -> None:
+        """The name was listed for removal before the exclusive open refused it, so the rollback deleted that file."""
+        def bundle(base: str, put) -> None:
+            def render(lineage_path: str) -> bytes:
+                put(os.path.dirname(lineage_path))
+                return b"{}"
+
+            self.refused("mcp_config_write_failed", fs.write_ephemeral_bundle, base, "a.json", render, lineage_grant=HEX)
+
+        if fs._is_native_posix():
+            base, runs = self.tmpdir(), []
+
+            def put_real(run: str) -> None:
+                runs.append(run)
+                with open(os.path.join(run, "a.json"), "wb") as out:
+                    out.write(b"theirs")
+
+            bundle(base, put_real)
+            self.assertEqual(["a.json"], os.listdir(runs[0]))
+            with open(os.path.join(runs[0], "a.json"), "rb") as kept:
+                self.assertEqual(b"theirs", kept.read())
+        for error in (None, errno.EMFILE):  # with no descriptor left the open fails before it looks at the name
+            with self.subTest(error=error):
+                fake, theirs = self.memory(), regular(b"theirs")
+
+                def put(_run: str, fake=fake, theirs=theirs, error=error) -> None:
+                    next(iter(fake.base.children.values())).children["a.json"] = theirs
+                    if error:
+                        fake.open = mock.Mock(side_effect=OSError(error, "a.json"))
+
+                bundle("/base", put)
+                (run,) = fake.base.children.values()
+                self.assertEqual(({"a.json": theirs}, b"theirs", {}), (run.children, theirs.data, fake.fds))
+
     def test_nothing_is_written_to_a_file_with_a_second_name(self) -> None:
         """The refusal came after the write, so the other name kept the grant that cleanup then removed here."""
         base = self.tmpdir()
@@ -473,12 +565,20 @@ class CarrierTests(Case):
             "pi": inject.EphemeralMcpConfig(engine="pi", active=True, spec=spec, config_path="/r/c.json"),
         }
         self.addCleanup(lambda: [config._finalizer.detach() for config in held.values() if config._finalizer])
-        for argv in ("codex", b"codex", {"codex": 1}, {"codex"}, None):
+        for argv in ("codex", b"codex", bytearray(b"codex"), memoryview(b"codex"), collections.UserString("codex"),
+                     {"codex": 1}, {"codex"}, None):
             for name, config in held.items():
                 with self.subTest(argv=argv, name=name):
                     self.refused("mcp_command_invalid", config.apply_argv, argv)
-        for config in held.values():
-            self.assertEqual("codex", config.apply_argv(("codex", "app-server"))[0])
+        for kind in (list, tuple, collections.UserList, collections.deque):  # any other sequence of texts is an argv
+            argv = kind(("codex", "app-server"))
+            for name, config in held.items():
+                with self.subTest(kind=kind.__name__, name=name):
+                    got = config.apply_argv(argv)
+                    self.assertEqual((list, config.apply_argv(["codex", "app-server"])), (type(got), got))
+                    self.assertEqual(["codex", "app-server"], [text for text in got if text in argv])
+                    self.assertEqual(kind(("codex", "app-server")), argv)
+        self.assertEqual(("-m", "x"), self.spec(args=collections.UserList(["-m", "x"])).args)
 
     def test_a_spec_takes_no_single_text_for_its_arguments(self) -> None:
         for args in ("-m", b"-m", ("-m", 1), ("-m", DashBlind("x")), None):
@@ -511,9 +611,22 @@ class CarrierTests(Case):
         self.assertEqual(("-m", "x"), spec.args)
         self.assertEqual({"mcpServers": {"recursion": {
             "command": "/usr/bin/python3", "args": ["-m", "x"], "env": {"LANG": "C"}}}}, spec.to_claude_config())
-        for held in (spec.env, request.extra_env):
-            with self.assertRaises(TypeError):
-                held["LD_PRELOAD"] = "/tmp/evil.so"
+        with self.assertRaises(TypeError):
+            spec.env["LD_PRELOAD"] = "/tmp/evil.so"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            request.extra_env = env
+
+    def test_a_request_can_be_copied_to_a_dict(self) -> None:
+        """``asdict`` deep-copies a field it does not know, and a ``mappingproxy`` cannot be copied."""
+        env = {"LANG": "C"}
+        request = inject.resolve_mcp_request({"mcp_socket": SOCK, "mcp_env": env}, {})
+        env["TZ"] = "UTC"
+        got = dataclasses.asdict(request)
+        self.assertEqual({"socket_path": SOCK, "config_dir": None, "python_executable": None, "extensions_enabled": True,
+                          "extra_env": {"LANG": "C"}, "caller_grant": None}, got)
+        self.assertIs(dict, type(got["extra_env"]))
+        got["extra_env"]["TZ"] = "UTC"
+        self.assertEqual({"LANG": "C"}, request.extra_env)
 
 
 # ------------------------------------------------------------------------------------------ OpenCode

@@ -13,6 +13,7 @@ ownership, protected DACL, and single hard-link count before returning.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 import os
 import re
 import secrets
@@ -90,24 +91,27 @@ def _check_posix_base_stat(st: Any) -> None:
         raise _err("mcp_config_dir_world_writable")
 
 
-def _posix_rollback(base_fd: int, sub_fd: int, sub_name: str, created_files: list[str]) -> int:
-    if sub_fd >= 0:
-        for fname in reversed(created_files):
-            try:
-                os.unlink(fname, dir_fd=sub_fd)
-            except OSError:
-                pass
+def _open_into(held: list[int], path: str, flags: int, dir_fd: int | None = None) -> int:
+    """Open and append to ``held`` in one C call, so an interrupt as the open returns cannot lose the descriptor.
+
+    ``fd = os.open(...)`` can: the interrupt comes before the assignment. ``held`` has it exactly when the open worked.
+    """
+    held.extend(map(partial(os.open, mode=0o600, dir_fd=dir_fd), (path,), (flags,)))
+    return held[-1]
+
+
+def _posix_rollback(fds: list[int], sub_name: str, created_files: list[str]) -> None:
+    """Remove what this run made. ``fds`` holds the base directory, then the run directory once it is open."""
+    for fname in reversed(created_files):
         try:
-            os.close(sub_fd)
+            os.unlink(fname, dir_fd=fds[1])
         except OSError:
             pass
-        sub_fd = -1
     if sub_name:
         try:
-            os.rmdir(sub_name, dir_fd=base_fd)
+            os.rmdir(sub_name, dir_fd=fds[0])
         except OSError:
             pass
-    return sub_fd
 
 
 def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[str]) -> None:
@@ -119,16 +123,18 @@ def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[s
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    created_files.append(name)  # before it exists: an interrupt as the open returns still removes it
-    file_fd = os.open(name, file_flags, 0o600, dir_fd=sub_fd)
+    held: list[int] = []
     try:
+        file_fd = _open_into(held, name, file_flags, sub_fd)
         os.fchmod(file_fd, 0o600)
         file_st = os.fstat(file_fd)
         if not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != os.geteuid() or (file_st.st_mode & 0o077) != 0:
             raise _err("mcp_config_file_mode_failed")
         _write_all(file_fd, data)
     finally:
-        os.close(file_fd)
+        if held:  # O_EXCL made this file here; a file that already had the name is never listed for removal
+            created_files += [name]
+            os.close(held[0])
 
 
 def _write_posix_ephemeral_bundle(
@@ -152,17 +158,17 @@ def _write_posix_ephemeral_bundle(
         raise _err("mcp_config_dir_unreadable") from None
     _check_posix_base_stat(base_st)
     open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        base_fd = os.open(base_dir, open_dir_flags)
-    except OSError:
-        raise _err("mcp_config_dir_open_failed") from None
+    fds: list[int] = []
     sub_name = ""
-    sub_fd = -1
     created_files: list[str] = []
     try:
+        try:
+            base_fd = _open_into(fds, base_dir, open_dir_flags)
+        except OSError:
+            raise _err("mcp_config_dir_open_failed") from None
         _check_posix_base_stat(os.fstat(base_fd))
         for _ in range(_MAX_CREATE_ATTEMPTS):
-            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"  # set first, as for the files
+            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"  # set first: an interrupt in mkdir still removes it
             try:
                 os.mkdir(sub_name, 0o700, dir_fd=base_fd)
                 break
@@ -170,7 +176,7 @@ def _write_posix_ephemeral_bundle(
                 sub_name = ""
         if not sub_name:
             raise _err("mcp_config_dir_create_failed")
-        sub_fd = os.open(sub_name, open_dir_flags, dir_fd=base_fd)
+        sub_fd = _open_into(fds, sub_name, open_dir_flags, base_fd)
         sub_st = os.fstat(sub_fd)
         if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_uid != os.geteuid():
             raise _err("mcp_config_dir_untrusted")
@@ -188,16 +194,18 @@ def _write_posix_ephemeral_bundle(
         _write_posix_file(sub_fd, file_name, payload, created_files)
         return run_dir, os.path.join(run_dir, file_name), lineage_path
     except BaseException as exc:
-        sub_fd = _posix_rollback(base_fd, sub_fd, sub_name, created_files)
+        _posix_rollback(fds, sub_name, created_files)
         if isinstance(exc, c.RouteError):
             raise
         if isinstance(exc, OSError):
             raise _err("mcp_config_write_failed") from None
         raise
     finally:
-        if sub_fd >= 0:
-            os.close(sub_fd)
-        os.close(base_fd)
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _win32_release_all(real: Any, *handles: Any) -> None:
@@ -221,8 +229,9 @@ def _write_win32_file(
             raise _err("mcp_config_file_hardlinked")
         # No O_TRUNC: the path is resolved again here, so nothing changes before it proves to be the checked file.
         write_flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-        fd = os.open(full_path, write_flags)
+        held: list[int] = []
         try:
+            fd = _open_into(held, full_path, write_flags)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or real.file_info_with_id(file_handle)[3] != (st.st_dev, st.st_ino):
                 raise _err("mcp_config_file_untrusted")
@@ -230,7 +239,8 @@ def _write_win32_file(
             if os.fstat(fd).st_size != len(data):
                 raise _err("mcp_config_write_failed")
         finally:
-            os.close(fd)
+            if held:
+                os.close(held[0])
         win32_paths.check_owned(real, file_handle, sid, sddl)
         if real.links(file_handle) != 1:
             raise _err("mcp_config_file_hardlinked")

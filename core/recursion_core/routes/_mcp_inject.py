@@ -7,6 +7,7 @@ for each engine's carrier.
 
 from __future__ import annotations
 
+from collections import UserString
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
@@ -127,7 +128,7 @@ class McpLaunchRequest:
     caller_grant: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "extra_env", MappingProxyType(dict(self.extra_env)))
+        object.__setattr__(self, "extra_env", dict(self.extra_env))  # a copy, and one dataclasses.asdict() can copy
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,7 +501,8 @@ def _toml_str_list(values: Sequence[str]) -> str:
 
 
 def _argv_list(argv: object) -> list[str]:
-    if not isinstance(argv, (list, tuple)):  # one string would become one argument per letter
+    # One text is a sequence too, and would become one argument per letter.
+    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes, bytearray, memoryview, UserString)):
         raise McpInjectionError("mcp_command_invalid")
     return list(argv)
 
@@ -699,11 +701,11 @@ def build_direct_loop_mcp_bridge(
         from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
         env = dict(environ or {})
         env[ENV_CONTROL_SOCKET] = env[LOCAL_ENDPOINT_ENV] = checked_socket
+        sock_types = (socket_check.CheckedSocketAPI, CheckedLocalControlAPI)
         try:
             api = check_local(env)
         except socket_check.SocketCheckFailed as exc:
             raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
-        is_socket = isinstance(api, (socket_check.CheckedSocketAPI, CheckedLocalControlAPI))
     else:
         sc_mod = sys.modules.get("recursion_core.control.mcp.socket_check")
         lc_mod = sys.modules.get("recursion_core.control.mcp._local_client")
@@ -712,8 +714,8 @@ def build_direct_loop_mcp_bridge(
             getattr(lc_mod, "CheckedLocalControlAPI", None),
             getattr(sys.modules.get("recursion_core.daemon._local_transport"), "CheckedLocalControlAPI", None),
         ) if isinstance(t, type))
-        is_socket = bool(sock_types) and isinstance(api, sock_types)
     try:
+        is_socket = isinstance(api, sock_types)
         if not callable(getattr(api, "call", None)):
             raise McpInjectionError("mcp_api_invalid")
         raw_tools, openai_defs, tool_names = extension_tools.cached_direct_loop_tool_bundle(
@@ -724,30 +726,30 @@ def build_direct_loop_mcp_bridge(
         if fallback_executor is not None:
             from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
             fallback_cancel = accepts_cancel_event(fallback_executor)
+
+        def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
+            if name in tool_names:
+                outcome = dispatch(api, name, dict(args or {}))
+                if isinstance(outcome, Mapping):
+                    structured = outcome.get("structuredContent")
+                    if isinstance(structured, Mapping):
+                        if outcome.get("isError") is True:  # the body cannot deny the failure its envelope reports
+                            return {**dict(structured), "isError": True}
+                        return dict(structured)
+                return outcome
+            if fallback_executor is not None:
+                if fallback_cancel:
+                    return fallback_executor(name, args, cancel_event=cancel_event)
+                return fallback_executor(name, args)
+            return {"error": f"unknown_tool:{name}"}
+
+        if owned_api and isinstance(api, CheckedLocalControlAPI):
+            weakref.finalize(execute, api.close)
+        return DirectLoopMcpBridge(tools=openai_defs, tool_names=tool_names, tool_executor=execute, socket_path=checked_socket)
     except BaseException:
         if owned_api and isinstance(api, CheckedLocalControlAPI):  # opened here, and no bridge will close it
             api.close()
         raise
-
-    def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
-        if name in tool_names:
-            outcome = dispatch(api, name, dict(args or {}))
-            if isinstance(outcome, Mapping):
-                structured = outcome.get("structuredContent")
-                if isinstance(structured, Mapping):
-                    if outcome.get("isError") is True:  # the body cannot deny the failure its envelope reports
-                        return {**dict(structured), "isError": True}
-                    return dict(structured)
-            return outcome
-        if fallback_executor is not None:
-            if fallback_cancel:
-                return fallback_executor(name, args, cancel_event=cancel_event)
-            return fallback_executor(name, args)
-        return {"error": f"unknown_tool:{name}"}
-
-    if owned_api and isinstance(api, CheckedLocalControlAPI):
-        weakref.finalize(execute, api.close)
-    return DirectLoopMcpBridge(tools=openai_defs, tool_names=tool_names, tool_executor=execute, socket_path=checked_socket)
 
 
 def resolve_direct_loop_mcp(

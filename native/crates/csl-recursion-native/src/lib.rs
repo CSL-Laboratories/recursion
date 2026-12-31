@@ -1,7 +1,9 @@
 //! Interpreter boundary. Keep the wire model independent of Python.
 
 mod alloc_guard;
+mod py_batch;
 mod py_crypto;
+mod turn_lz4;
 mod py_jcs;
 mod py_mesh;
 mod py_ring;
@@ -110,6 +112,12 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NativeContractError", m.py().get_type::<NativeContractError>())?;
     m.add_class::<py_ring::NativeSpscRing>()?;
     m.add_class::<py_ring::NativeLease>()?;
+    m.add_function(wrap_pyfunction!(py_jcs::canonicalize_jcs_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_jcs::canonicalize_cbor_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::blake3_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::crc32c_masked_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::lz4_compress_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::lz4_decompress_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_parse_strict, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_verify_and_hash, m)?)?;

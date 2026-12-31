@@ -254,6 +254,7 @@ def _profile(value):
 
 _CBOR = object()
 _MAX_CANONICAL = 262144
+_CANONICAL_MODULE = sys.modules[_canonical_py.__module__]
 
 
 class _Budget:
@@ -559,7 +560,66 @@ def _diverge(module, name, args, kwargs, other, err):
     raise NativeDispatchError(E_NATIVE_SHADOW_DIVERGENCE, name, payload) from err
 
 
-_PURE = {**_native_mesh.OPS, "cbor_canonicalize": _cbor_canonicalize,
+# Match the mesh inventory ceiling and cap retained byte results at 64 MiB.
+_MAX_ITEMS, _MAX_OUTPUT = 65536, 64 * _FRAME
+
+
+def _batch_items(items):
+    _require(type(items) is list or type(items) is tuple, "E_BATCH_BOUND")
+    items = items[:_MAX_ITEMS + 1]
+    _require(len(items) <= _MAX_ITEMS, "E_BATCH_BOUND")
+    return items
+
+
+def _blocks(values):
+    result, left = [], _MAX_OUTPUT
+    for value in values:
+        left -= len(value)
+        _require(left >= 0, "E_BATCH_BOUND")
+        result.append(value)
+    return result
+
+
+def _jcs_batch(items, *, profile=RFC):
+    items = _batch_items(items)
+    profile = _profile(profile)
+    return _blocks(_canonicalize(item, profile=profile) for item in items)
+
+
+def _cbor_batch(items):
+    return _blocks(map(_cbor_canonicalize, _batch_items(items)))
+
+
+def _hash_batch(items, *, key=None, derive_context=None, out_len=32):
+    items = _batch_items(items)
+    if items:
+        _require(key is None or derive_context is None, "E_HASH_ARGS")
+        _require(type(out_len) is int and 1 <= out_len <= _FRAME, "E_HASH_OUT_LEN")
+        if key is not None:
+            key = _bytes(key, 32, "E_HASH_KEY_LEN")
+    return _blocks(_hash(item, key=key, derive_context=derive_context, out_len=out_len) for item in items)
+
+
+def _crc_batch(items):
+    return list(map(_crc, _batch_items(items)))
+
+
+def _compress_batch(items, *, max_out):
+    return _blocks(_compress(item, max_out=max_out) for item in _batch_items(items))
+
+
+def _decompress_batch(items, *, expected_lengths, max_out=_FRAME):
+    items, lengths = _batch_items(items), _batch_items(expected_lengths)
+    _require(len(items) == len(lengths), "E_BATCH_BOUND")
+    return _blocks(_decompress(item, expected_len=n, max_out=max_out) for item, n in zip(items, lengths))
+
+
+_BATCH = {"canonicalize_jcs_batch": _jcs_batch, "canonicalize_cbor_batch": _cbor_batch,
+          "blake3_batch": _hash_batch, "crc32c_masked_batch": _crc_batch,
+          "lz4_compress_batch": _compress_batch, "lz4_decompress_batch": _decompress_batch}
+
+
+_PURE = {**_BATCH, **_native_mesh.OPS, "cbor_canonicalize": _cbor_canonicalize,
          "jcs_verify_and_hash": _verify_and_hash, "jcs_canonicalize": _canonicalize, "jcs_parse_strict": _parse_strict,
          "ed25519_verify_strict": _ed25519, "mldsa65_verify": _mldsa, "crc32c_masked": _crc, "blake3_hash": _hash,
          "spsc_ring": _ring, "lz4_compress_bounded": _compress, "lz4_decompress_bounded": _decompress}
@@ -613,6 +673,25 @@ def _snap_obj(v, d=0, memo=None):
 
 
 def _snap_call(pure, args, kwargs):
+    if pure in _BATCH.values():
+        def freeze(k, v):
+            if k == "key":
+                return _snap_buf(v, 32)
+            if k not in (0, "items", "expected_lengths") or (type(v) is not list and type(v) is not tuple):
+                return v
+            items = v[:_MAX_ITEMS + 1]
+            if k == "expected_lengths" or len(items) > _MAX_ITEMS:
+                return items
+            if pure in (_jcs_batch, _cbor_batch):
+                return _snap_obj(items, d=-1)
+            # Repeated views of the same object need only one private copy.
+            buffers = {}
+            for item in items:
+                if id(item) not in buffers:
+                    buffers[id(item)] = _snap_buf(item)
+            return tuple(buffers[id(item)] for item in items)
+
+        return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
     if pure is _canonicalize or pure is _cbor_canonicalize:
         return tuple(_snap_obj(a) for a in args), ({k: (_snap_obj(v) if k == "obj" else v) for k, v in kwargs.items()} if kwargs else kwargs)
     if pure in _native_mesh.OPS.values():
@@ -673,10 +752,35 @@ def _native_or_none(name, mode, raw):
     if module is None:
         if mode == "1": raise NativeDispatchError("E_NATIVE_REQUIRED", name)
         return None
-    return pure if pure is _ring else _resolve_op(name, pure, module, mode)
+    # The wheel counts expanded nodes up to its fixed canonical byte cap.
+    # A tighter host item limit needs the host's bounded snapshot and parser.
+    if (mode == "auto" and _CANONICAL_MODULE._MAX_ITEMS < _MAX_CANONICAL
+            and pure in (_canonicalize, _parse_strict, _verify_and_hash, _jcs_batch)):
+        return None
+    op = pure if pure is _ring else _resolve_op(name, pure, module, mode)
+    if name not in _BATCH or op is pure:
+        return op
+
+    def batch(*args, **kwargs):
+        # Keep the standalone wheel independent of the host exception type.
+        try:
+            return op(*args, **kwargs)
+        except ValueError as exc:
+            if type(exc) is not getattr(module, "NativeContractError", None):
+                raise
+            raise NativeDispatchError(exc.code, exc.detail) from exc
+
+    return batch
 
 
 def impl(name: str):
+    """Resolve one operation for the currently admitted backend.
+
+    Batch operations accept an exact list or tuple of up to 65,536 inputs,
+    return an ordered list (at most 64 MiB of byte results), and raise on
+    the first invalid item. Options apply to every item. LZ4 decompression
+    takes a matching expected_lengths sequence instead of expected_len.
+    """
     if name not in _PURE: raise NativeDispatchError("E_NATIVE_UNKNOWN_OP", name)
     raw, mode = _raw_and_mode()
     return _PURE[name] if (op := _native_or_none(name, mode, raw)) is None else op

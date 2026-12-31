@@ -38,7 +38,7 @@ fn bytes(py: Python<'_>, value: &Key) -> Py<PyBytes> {
 }
 
 // Snapshot a bounded slice, including one sentinel for oversized lists.
-fn sequence<'py>(v: &Bound<'py, PyAny>, cap: usize, code: &'static str) -> PyResult<Bound<'py, PyTuple>> {
+pub(crate) fn sequence<'py>(v: &Bound<'py, PyAny>, cap: usize, code: &'static str) -> PyResult<Bound<'py, PyTuple>> {
     if let Ok(t) = v.cast_exact::<PyTuple>() {
         if t.len() <= cap { return Ok(t.clone()); }
     } else if let Ok(l) = v.cast_exact::<PyList>() {

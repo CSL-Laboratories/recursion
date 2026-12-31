@@ -10,10 +10,13 @@ Percentiles are nearest ranks. Memory is in MiB (Python allocations only
 when using tracemalloc). Source bytes use LF line endings. Native ratio is
 elapsed native / elapsed Python for the same JCS inputs (lower is better).
 The delta is null when either side has only the fallback.
+On SQLite versions affected by the WAL-reset bug, the worker reports the
+real version and stubs the version check only when opening disposable logs.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -86,23 +89,48 @@ def _turns():
     ]
 
 
-def _append(path, turns):
+@contextmanager
+def _temporary_turnlog(parent, runtime):
+    import sqlite3
+
+    from recursion_core.events.db import sqlite_wal_affected
     from recursion_core.events.turnlog import TurnLog
 
-    log = TurnLog(path, clock=lambda: 1700000000.0)
-    try:
+    version = sqlite3.sqlite_version
+    affected = sqlite_wal_affected(version)
+    runtime.update(sqlite_version=version, sqlite_wal_stub_used=affected)
+    # Even a directly invoked worker must never open an existing store under the stub.
+    with tempfile.TemporaryDirectory(dir=parent) as scratch:
+        path = Path(scratch) / "turns.db"
+        try:
+            if affected:
+                from recursion_core.events.tests.sqlite_wal_stub import REPAIRED
+
+                sqlite3.sqlite_version = REPAIRED
+            log = TurnLog(path, clock=lambda: 1700000000.0)
+        finally:
+            if affected:
+                sqlite3.sqlite_version = version
+        try:
+            yield log
+        finally:
+            log.close()
+
+
+def _append(directory, turns, runtime):
+    with _temporary_turnlog(directory, runtime) as log:
         start = perf_counter_ns()
         seqs = log.append_turns(turns)
         elapsed = perf_counter_ns() - start
         if seqs != list(range(1, len(turns) + 1)):
             raise ValueError("unexpected turn sequence")
         return len(turns) * 1e9 / elapsed
-    finally:
-        log.close()
 
 
-def _memory_and_append(directory, rounds):
+def _memory_and_append(directory, rounds, runtime=None):
     # Run first in a fresh worker. Never charge tracing overhead to throughput.
+    if runtime is None:
+        runtime = {}
     rates = []
     try:
         import resource
@@ -112,20 +140,20 @@ def _memory_and_append(directory, rounds):
         tracemalloc.start()
         try:
             turns = _turns()
-            _append(directory / "memory.db", turns)
+            _append(directory, turns, runtime)
             peak = tracemalloc.get_traced_memory()[1] / (1024 ** 2)
         finally:
             tracemalloc.stop()
         source = "tracemalloc"
     else:
         turns = _turns()
-        rates.append(_append(directory / "0.db", turns))
+        rates.append(_append(directory, turns, runtime))
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         peak = rss / (1024 ** 2 if sys.platform == "darwin" else 1024)
         source = "getrusage"
 
-    for i in range(len(rates), rounds):
-        rates.append(_append(directory / f"{i}.db", turns))
+    for _ in range(len(rates), rounds):
+        rates.append(_append(directory, turns, runtime))
     return peak, source, median(rates)
 
 
@@ -187,7 +215,8 @@ def _frames():
 
 def _worker():
     directory, rounds = Path(sys.argv[1]), int(sys.argv[2])
-    peak, source, tps = _memory_and_append(directory, rounds)
+    runtime = {}
+    peak, runtime["memory_source"], tps = _memory_and_append(directory, rounds, runtime)
     from recursion_core.plugin_security import _native_dispatch as dispatch
 
     bodies = [{"kind": t["kind"], "payload": t["payload"], "refs": {}} for t in _turns()]
@@ -201,7 +230,7 @@ def _worker():
         "tui_frame_render_p99_ms": p99,
         NATIVE: _native_ratio(dispatch, bodies, rounds),
     }
-    print(json.dumps([metrics, source], allow_nan=False))
+    print(json.dumps([metrics, runtime], allow_nan=False))
 
 
 def _wheel_bytes():
@@ -224,7 +253,7 @@ def measure(quick=False):
     with tempfile.TemporaryDirectory(prefix="recursion-perf-") as directory:
         cmd = [*_python(), "-c", "from perf_baseline import _worker; _worker()",
                directory, str(rounds)]
-        metrics, source = json.loads(subprocess.check_output(cmd, cwd=ROOT, env=env))
+        metrics, runtime = json.loads(subprocess.check_output(cmd, cwd=ROOT, env=env))
     metrics[STARTUP] = _startup(env, samples)
     metrics["import_module_count"] = _import_count(env)
     metrics["wheel_source_bytes"] = _wheel_bytes()
@@ -235,7 +264,7 @@ def measure(quick=False):
             "platform": sys.platform,
             "gil_enabled": getattr(sys, "_is_gil_enabled", lambda: True)(),
             "utf8_mode": bool(sys.flags.utf8_mode),
-            "memory_source": source,
+            **runtime,
         },
         "workload": {"startup_samples": samples, "rounds": rounds,
                      "turns": TURN_COUNT, "frames": FRAME_COUNT},

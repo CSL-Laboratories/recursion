@@ -13,7 +13,12 @@ An error whose request id cannot be read carries ``id: null`` (JSON-RPC 2.0, sec
 Request ids are compared as JSON values. ``"1"`` and ``1`` are different requests (a Python dict keeps
 them apart too). ``1.0`` and ``true`` are not ids at all, so neither can name the request ``1`` (Python
 alone would take ``1.0 == 1`` and ``True == 1``): a request carrying one is refused with ``id: null``,
-and a cancellation naming one is ignored.
+and a cancellation naming one is ignored. An id and a method are exactly a ``str`` (an id also exactly an
+``int``): a subclass, which only an in-process caller can hand over, brings its own equality and hash, and could
+name another request or method than the one it is written as.
+
+A name the client chose (a method, a tool, an argument) is repeated in an answer or a log line through
+``shown``, so a 2 MiB name does not come back as a 6 MiB answer.
 """
 
 from __future__ import annotations
@@ -27,11 +32,19 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
+MAX_SHOWN_CHARS = 256
+
+
+def shown(text: str) -> str:
+    """``text`` as an answer or a log line repeats it: its first ``MAX_SHOWN_CHARS`` characters, ``...`` for a cut."""
+
+    return text if len(text) <= MAX_SHOWN_CHARS else text[:MAX_SHOWN_CHARS] + "..."
+
 
 def valid_id(value: Any) -> bool:
-    """A string, or an integer that is not a boolean."""
+    """A string, or an integer that is not a boolean; exactly a ``str`` or an ``int``, never a subclass."""
 
-    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+    return type(value) is str or type(value) is int
 
 
 def result(request_id: Any, value: dict) -> dict:
@@ -86,7 +99,7 @@ def classify(message: Any) -> Request | Notification | Response | Invalid:
             return Response()
         return Invalid(readable_id, INVALID_REQUEST, "Invalid Request: no method")
     method = message["method"]
-    if not isinstance(method, str) or not method:
+    if type(method) is not str or not method:
         return Invalid(readable_id, INVALID_REQUEST, "Invalid Request: method must be a non-empty string")
     params = message.get("params", {})
     if "id" not in message:

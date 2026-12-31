@@ -13,8 +13,8 @@ Commands are ordered by painter: ``chrome`` (the header), ``transcript`` (runs, 
 ``apply_ansi(plan, color)`` turns a plan into cursor-addressed updates. Applied over the screen the previous
 frame left, they leave exactly the cells (characters and styles) that ``view.to_ansi`` of the new frame
 would: each row is written with the same ``view`` row encoding and ends with an erase to the end of the row.
-A first frame, a new size or a forced repaint (a stopped epoch) is a full plan: clear the screen, write
-every row.
+A first frame, a new size, a width of 0 (unknown) or a forced repaint (a stopped epoch) is a full plan: clear the
+screen, write every row. A plan never holds a row past ``height``: the terminal would write it over the last one.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import heapq
 from typing import NamedTuple
 
 from recursion_core.tui.sanitize import cell_width
-from recursion_core.tui.view import Row, _row, has_uncertain_width
+from recursion_core.tui.view import Row, _row, checked_rows, has_uncertain_width
 
 MAX_REGIONS = 8
 _SPAN = 16  # characters of a row compared one by one; a longer shared start is compared as whole strings
@@ -66,8 +66,13 @@ def merge_regions(changed: list[int], limit: int = MAX_REGIONS) -> list[tuple[in
     """Runs of changed rows as half-open ranges; while there are more than ``limit``, the two with the
     smallest gap between them (the first such pair on a tie) become one."""
 
+    if type(limit) is not int:  # infinity would merge nothing
+        raise ValueError("limit is not a whole number of regions")
+    rows = sorted(set(changed))
+    if not {int}.issuperset(map(type, rows)):
+        raise ValueError("a changed row is not a whole number")
     runs: list[tuple[int, int]] = []
-    for r in sorted(set(changed)):
+    for r in rows:
         if runs and runs[-1][1] == r:
             runs[-1] = (runs[-1][0], r + 1)
         else:
@@ -93,7 +98,7 @@ def _columns(text: str) -> int:
 
     if type(text) is str and text.isascii():
         return len(text)
-    return sum(cell_width(ch) for ch in text)
+    return sum(1 if ch < "\x80" else cell_width(ch) for ch in text)
 
 
 def _same_prefix(old: str, new: str) -> int:
@@ -134,10 +139,14 @@ def _by_painter(commands: list[Command]) -> tuple[Command, ...]:
 
 def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, *, full: bool = False) -> Plan:
     """The plan that turns the screen ``previous`` left into ``frame`` (``height`` rows of at most ``width``
-    cells). ``previous`` None, of another height, or ``full`` gives a full plan."""
+    cells). ``previous`` None, of another height, or ``full`` gives a full plan. A size that is not a whole number, 0
+    or more, is a ValueError: no comparison with NaN holds, so rows would keep old cells."""
 
-    rows = list(frame)
-    if full or previous is None or len(previous) != len(rows) or len(rows) != height:
+    if type(width) is not int or type(height) is not int or width < 0 or height < 0:
+        raise ValueError("width and height are not whole numbers of cells, 0 or more")
+    rows = checked_rows(frame)[:height]
+    previous = None if previous is None else checked_rows(previous)
+    if full or previous is None or not width or len(previous) != len(rows) or len(rows) != height:
         commands = [Command("clear", None, 0, "", None, CHROME)]
         commands += [Command("text", r, 0, text, style, layer_of(style)) for r, (text, style) in enumerate(rows)]
         cleared, rest = commands[0], _by_painter(commands[1:])

@@ -10,7 +10,7 @@ and every answer still goes out.
 
 BOUND. The queue holds at most ``max_bytes`` of events, each counted as its compact JSON; the event being
 delivered counts until it has been delivered, and one event is always taken into an empty queue. An event
-that does not fit is dropped and counted; the next event taken is preceded by
+that does not fit, or that JSON cannot hold, is dropped and counted; the next event taken is preceded by
 ``{"event": "diagnostics_dropped", "dropped": n}``, and so is the end (``close``). Diagnostics are best
 effort (the 2025-06-18 stdio transport lets a client capture, forward or ignore stderr): nothing the
 session does depends on one being delivered.
@@ -54,11 +54,26 @@ def check_seconds(value: float | None, name: str) -> None:
         raise ValueError(f"{name} must be None or a number of seconds from 0 to {MAX_WAIT_S}")
 
 
-def _snapshot(event: dict) -> tuple[dict, int]:
-    """Detach the event from its caller using the same ASCII JSON we count."""
+def check_count(value: int, name: str, least: int) -> None:
+    """Refuse a bound that is not a whole number of at least ``least``: ``ValueError`` for a number out of range
+    (a bool, a fraction, NaN and an infinity included: nothing is ever over a bound of NaN, so it bounds
+    nothing), ``TypeError`` for a value that is not a number."""
 
-    encoded = json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
-    return json.loads(encoded), len(encoded)
+    if type(value) is int and value >= least:
+        return
+    if isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a whole number of at least {least}")
+    raise TypeError(f"{name} must be a whole number")
+
+
+def _snapshot(event: dict) -> tuple[dict, int] | None:
+    """Detach the event from its caller using the same ASCII JSON we count; ``None`` when JSON cannot hold it."""
+
+    try:
+        encoded = json.dumps(event, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
+        return json.loads(encoded), len(encoded)
+    except Exception:  # noqa: BLE001 - keys that do not sort, a cycle, a repr that raises: never the session's failure
+        return None
 
 
 def join_ending(thread: threading.Thread) -> None:
@@ -70,8 +85,7 @@ def join_ending(thread: threading.Thread) -> None:
 
 class DiagnosticQueue:
     def __init__(self, log: Log, *, max_bytes: int = MAX_PENDING_DIAGNOSTIC_BYTES) -> None:
-        if max_bytes < 1:
-            raise ValueError("max_bytes must be positive")
+        check_count(max_bytes, "max_bytes", 1)
         self._log = log
         self._max_bytes = max_bytes
         self._cond = threading.Condition()
@@ -85,20 +99,30 @@ class DiagnosticQueue:
         self._thread = threading.Thread(target=self._run, name="mcp-diagnostics", daemon=True)
 
     def start(self) -> None:
-        """Start the queue's thread; once only (a second call does nothing)."""
+        """Start the queue's thread; once only (a second call does nothing). When no thread can be started that
+        raises, and a later call tries again: ``close`` must not wait for a thread that never was."""
 
         with self._cond:
             if self._started:
                 return
             self._started = True
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            with self._cond:
+                self._started = False
+            raise
 
     def offer(self, event: dict) -> bool:
-        """Take one event without waiting; ``False`` when it was dropped (no room, closed, or ``log`` failed)."""
+        """Take one event without waiting; ``False`` when it was dropped (no room, not JSON, closed, or ``log``
+        failed). It never raises."""
 
         item = _snapshot(event)
         with self._cond:
             if self._failed or self._closing:
+                return False
+            if item is None:
+                self._dropped += 1
                 return False
             if not self._enqueue(item):
                 return False
@@ -112,6 +136,7 @@ class DiagnosticQueue:
         notice = None
         if self._dropped:
             notice = _snapshot({"event": "diagnostics_dropped", "dropped": self._dropped})
+            assert notice is not None
             size += notice[1]
         if not final and self._bytes and self._bytes + size > self._max_bytes:
             self._dropped += 1
@@ -153,9 +178,11 @@ class DiagnosticQueue:
 
         check_seconds(timeout, "timeout")  # before anything changes
         self.start()  # a queue never started still delivers what it took
+        item = _snapshot(last) if last is not None else None
         with self._cond:
             if not self._closing and not self._failed:
-                self._enqueue(_snapshot(last) if last is not None else None, final=True)
+                self._dropped += last is not None and item is None
+                self._enqueue(item, final=True)
             self._closing = True
             self._cond.notify_all()
             drained = self._cond.wait_for(lambda: not self._pending, timeout)

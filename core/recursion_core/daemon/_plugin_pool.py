@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextvars
+import math
 import os
 import threading
 
@@ -15,6 +16,8 @@ _REAL_THREAD = threading.Thread
 _THREAD_HAS_CONTEXT = "context" in _REAL_THREAD.__init__.__code__.co_varnames
 _WIN32_POOL_LOCK = threading.Lock()
 _WIN32_POOL: _Win32PluginPool | None = None
+
+_MAX_WORKERS = 64  # each one is a thread that stays warm
 
 _LAUNCH_PENDING = 0
 _LAUNCH_COMMITTED = 1
@@ -44,57 +47,56 @@ class _TaskHandle:
         self._lock = threading.Lock()
         self._settled = False
 
-    def _claim_done(self) -> threading.Semaphore | None:
+    def _settle(self, value: Any, error: BaseException | None) -> None:
+        """Book the one outcome and wake the caller. Once settled, a later outcome is dropped."""
         with self._lock:
             if self._settled:
-                return None
+                return
             self._settled = True
-            done = self._done
+            results, errors, idx, done = self._results, self._errors, self._idx, self._done
             self._fn = None
             self._args = None
             self._results = None
             self._errors = None
             self._done = None
-            return done
+        try:
+            # A caller's bad list or index is that caller's error: raised here it would end the worker, and
+            # with it the queued tasks of every other caller.
+            if error is None and results is not None:
+                try:
+                    results[idx] = value
+                except BaseException as exc:  # noqa: BLE001
+                    error = exc
+            if error is not None and errors is not None:
+                try:
+                    errors[idx] = error
+                except BaseException:  # noqa: BLE001
+                    pass
+        finally:
+            error = None
+            if done is not None:
+                done.release()
 
     def run(self) -> None:
         with self._lock:
-            if self._settled:
+            if self._settled or self._args is None:  # ended, or already running elsewhere
                 return
             fn, args = self._fn, self._args
-            results, errors, idx = self._results, self._errors, self._idx
             self._fn = None
             self._args = None
+        value: Any = None
+        error: BaseException | None = None
         try:
-            assert results is not None and args is not None
-            results[idx] = contextvars.Context().run(fn, *args)
+            value = contextvars.Context().run(fn, *args)
         except BaseException as exc:  # noqa: BLE001
-            if errors is not None:
-                errors[idx] = exc
+            error = exc
+        try:
+            self._settle(value, error)
         finally:
-            done = self._claim_done()
-            if done is not None:
-                done.release()
+            error = None  # its traceback holds this frame
 
     def fail(self, exc: BaseException) -> None:
-        with self._lock:
-            if self._settled:
-                return
-            self._settled = True
-            errors, idx, done = self._errors, self._idx, self._done
-            self._fn = None
-            self._args = None
-            self._results = None
-            self._errors = None
-            self._done = None
-        try:
-            if errors is not None:
-                errors[idx] = exc
-        except BaseException:  # noqa: BLE001
-            pass
-        finally:
-            if done is not None:
-                done.release()
+        self._settle(None, exc)
 
 
 class _Launch:
@@ -155,12 +157,13 @@ class _Win32PluginPool:
     """Zero-overhead Semaphore-woken warm daemon pool eliminating Future overhead on 3.14t."""
 
     def __init__(self, *, max_workers: int = 4, idle_timeout_s: float = 30.0) -> None:
-        if max_workers < 1:
-            raise ValueError("max_workers must be >= 1")
-        if not (idle_timeout_s >= 0):
-            raise ValueError("idle_timeout_s must be >= 0")
+        if type(max_workers) is not int or not 1 <= max_workers <= _MAX_WORKERS:
+            raise ValueError(f"max_workers must be >= 1 and <= {_MAX_WORKERS}")
+        exact = type(idle_timeout_s) is int or type(idle_timeout_s) is float
+        if not exact or not 0 <= idle_timeout_s < math.inf:
+            raise ValueError("idle_timeout_s must be >= 0 and finite")
         self._max_workers = max_workers
-        self._idle_timeout_s = idle_timeout_s
+        self._idle_timeout_s = min(idle_timeout_s, threading.TIMEOUT_MAX)  # a longer wait raises in the worker
         self._lock = threading.Lock()
         self._idle: list[_IdleSlot] = []
         self._queue: collections.deque[_TaskHandle] = collections.deque()

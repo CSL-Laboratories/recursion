@@ -31,6 +31,7 @@ daemon keeps serving reads and Stop, and refuses every start (``breaker_store_un
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -51,6 +52,8 @@ STORE_FILE = 'breaker.sqlite3'
 HOST = 'host'  # plugin_security.protocol.HOST: reserved, so no plugin manifest can carry it
 RESTORED_SOURCE = 'recursion.breaker_store'
 STORE_PROBE_LEASE_S = 300.0  # plugin_security.ConnectionBreaker's default probe_lease_seconds
+# What the store raises: its refusals, SQLite's errors, and ValueError for a clock it cannot lease on.
+STORE_ERRORS = (Refused, sqlite3.Error, ValueError)
 
 
 def store_path(state_dir):
@@ -82,13 +85,15 @@ def open_breaker_store(state_dir, *, clock, probe_lease_seconds=None):
     created = False
     if not os.path.lexists(path):
         tmp = path.with_name(f'{STORE_FILE}.{os.getpid()}.tmp')
-        for leftover in (tmp, Path(f'{tmp}-wal'), Path(f'{tmp}-shm')):
-            try:
-                os.unlink(leftover)
-            except FileNotFoundError:
-                pass
-        create_breaker_store(str(tmp))
-        os.replace(tmp, path)
+        _remove_store_files(tmp)
+        try:
+            create_breaker_store(str(tmp))
+            os.replace(tmp, path)
+        except BaseException:
+            # Named by this pid, so no later start would remove it.
+            with contextlib.suppress(OSError):
+                _remove_store_files(tmp)
+            raise
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
@@ -97,8 +102,16 @@ def open_breaker_store(state_dir, *, clock, probe_lease_seconds=None):
         created = True
     for item in (path, Path(f'{path}-wal'), Path(f'{path}-shm')):
         _require_own_file(item, required=item == path)
-    lease_s =STORE_PROBE_LEASE_S if probe_lease_seconds is None else float(probe_lease_seconds)
+    lease_s = STORE_PROBE_LEASE_S if probe_lease_seconds is None else probe_lease_seconds
     return StoredBreaker(str(path), clock=clock, probe_lease_seconds=lease_s), created
+
+
+def _remove_store_files(path):
+    for item in (path, Path(f'{path}-wal'), Path(f'{path}-shm')):
+        try:
+            os.unlink(item)
+        except FileNotFoundError:
+            pass
 
 
 def _require_own_file(path, *, required):
@@ -128,7 +141,7 @@ class DurableRouteBreaker:
         self._lock = threading.RLock()
         self._restored = set()  # connections whose stored trip this process has already taken over
         self._generations = {}  # connection -> current trip generation
-        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease)
+        self._probes = {}       # (connection, route token) -> (scope, generation, optional store lease, route key)
 
     # -- the store, with its refusals and errors kept out of a route request -------------------
     def tripped(self, connection):
@@ -191,29 +204,48 @@ class DurableRouteBreaker:
             # as tripped; the next request reads the store again (ADV2-1).
             return {'admitted': False, 'code': c.BREAKER_OPEN, 'probe': None, 'retry_at': None, 'key': connection}
         answer = self._inner.admit(connection, model, tenant, deadline_s=deadline_s)
-        if answer.get('admitted'):
-            ctx = getattr(_current, 'ctx', None)
-            if ctx is not None:
-                ctx.admitted = (connection, str(model))
         probe = answer.get('probe')
         if answer.get('admitted') and probe is not None:
-            scope = 'connection' if answer.get('key') == connection else 'model'
+            key = answer.get('key')
+            scope = 'connection' if key == connection else 'model'
             generation = self._generations.get(connection, 0)
+            # The route breaker leases one probe per key, so an earlier one on this key is over: it can no
+            # longer close anything, and a store lease it kept would refuse this probe its own.
+            for old in [held for held, entry in self._probes.items() if held[0] == connection and entry[3] == key]:
+                self._spend(connection, self._probes.pop(old)[2])
             lease = None
             if scope == 'connection' and self.tripped(connection):
                 try:
                     lease = self._stored.begin_probe(connection)
+                except ValueError as exc:
+                    # No finite time to lease on, so no cooldown can be known to be over either: fail closed.
+                    log.error('no probe lease from the breaker store: %s', _code(exc))
+                    self._inner.record(connection, model, tenant, {'code': c.ENGINE_ERROR}, probe)
+                    return {'admitted': False, 'code': c.BREAKER_OPEN, 'probe': None, 'retry_at': None, 'key': connection}
                 except (Refused, sqlite3.Error) as exc:
                     log.error('no probe lease from the breaker store: %s', _code(exc))
-            self._probes[connection, probe] = scope, generation, lease
+            self._probes[connection, probe] = scope, generation, lease, key
+        if answer.get('admitted'):
+            ctx = getattr(_current, 'ctx', None)
+            if ctx is not None:
+                ctx.admitted = (connection, str(model))
         return answer
+
+    def _spend(self, connection, lease):
+        """Give back the store lease of a probe that proved nothing. The trip stays."""
+        if lease is None:
+            return
+        try:
+            self._stored.reset_after_probe(connection, lease, False)
+        except STORE_ERRORS as exc:
+            log.error('a probe lease was not returned to the breaker store: %s', _code(exc))
 
     def record(self, connection, model, tenant, outcome, probe=None):
         with self._lock:
             return self._record_locked(connection, model, tenant, outcome, probe)
 
     def _record_locked(self, connection, model, tenant, outcome, probe):
-        scope, generation, lease = self._probes.pop((connection, probe), (None, None, None))
+        scope, generation, lease, _key = self._probes.pop((connection, probe), (None, None, None, None))
         effect = self._inner.record(connection, model, tenant, outcome, probe)
         try:
             if effect == 'opened':
@@ -221,6 +253,8 @@ class DurableRouteBreaker:
                 if isinstance(limit, dict) and limit.get('scope') == 'connection':
                     self._generations[connection] = self._generations.get(connection, 0) + 1
                     self._stored.report(connection, c.PLAN_LIMIT)  # also drops any lease the store held
+                else:
+                    self._spend(connection, lease)  # a model's own limit says nothing about the connection
             elif effect == 'closed' and scope == 'connection':
                 if self._stored.tripped(connection) and not self._clear_stored_trip(connection, generation, lease):
                     if generation != self._generations.get(connection, 0):
@@ -233,7 +267,7 @@ class DurableRouteBreaker:
                     return 'none'
             elif lease is not None:
                 self._stored.reset_after_probe(connection, lease, False)  # the probe proved nothing: spend it
-        except (Refused, sqlite3.Error) as exc:
+        except STORE_ERRORS as exc:
             # The in-memory breaker already holds the outcome; what did not reach the store is said.
             log.error('breaker store was not updated (%s after %s): the change is not durable', _code(exc), effect)
             if effect == 'closed':
@@ -257,7 +291,7 @@ class DurableRouteBreaker:
             if lease is not None:
                 log.warning("the breaker store's probe lease ended before the probe did; leasing again to clear the trip")
             return self._stored.reset_after_probe(connection, self._stored.begin_probe(connection), True)
-        except (Refused, sqlite3.Error) as exc:  # e.g. probe_lease_held: the trip stays in the store
+        except STORE_ERRORS as exc:  # e.g. probe_lease_held: the trip stays in the store
             log.error('breaker store trip not cleared: %s', _code(exc))
             return False
 

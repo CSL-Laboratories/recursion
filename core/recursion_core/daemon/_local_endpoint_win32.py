@@ -37,14 +37,12 @@ _SDDL_CACHE: dict[str, str] = {}
 _DACL_CACHE: dict[tuple[str | None, str], bool] = {}
 _NORM_DIR_CACHE: dict[str, tuple[str, str, bool]] = {}
 _PAYLOAD_CACHE: dict[tuple[Any, bytes], dict[str, Any]] = {}
-_FIXED_VOL_SERIAL_CACHE: dict[int, bool] = {}
 _DOS_DEV_CACHE: dict[tuple[str, int], str] = {}
 _CACHE_MAX = 64
 _PAYLOAD_CACHE_MAX = 16
 _VOL_CACHE_MAX = 16
 _SHARED_API: Any = None
 _WAPI_MOD: Any = None
-_REAL_LOCAL_VOLUME: Any = None
 _REAL_FINAL_PATH_DOS: Any = None
 _CTYPES_MOD: Any = None
 _EP_MOD: Any = None
@@ -59,12 +57,11 @@ _OBJECT_NAME_INFO_CLASS = 1
 
 
 def _get_wapi() -> Any:
-    global _WAPI_MOD, _REAL_LOCAL_VOLUME, _REAL_FINAL_PATH_DOS
+    global _WAPI_MOD, _REAL_FINAL_PATH_DOS
     mod = _WAPI_MOD
     if mod is None:
         from recursion_core.win32 import _api as wapi
 
-        _REAL_LOCAL_VOLUME = wapi.Api.local_volume
         _REAL_FINAL_PATH_DOS = wapi.Api.final_path_dos
         _WAPI_MOD = wapi
         return wapi
@@ -120,8 +117,9 @@ def cached_native_allowed_owners(user_sid: str) -> frozenset[str]:
         return cached
     owners = {wpaths._sid_key(user_sid)}
     extra = _process_token_owner_sid()
-    if extra:
-        owners.add(wpaths._sid_key(extra))
+    if not extra:  # the token could not be read this time: the next call asks again
+        return frozenset(owners)
+    owners.add(wpaths._sid_key(extra))
     result = frozenset(owners)
     with _CACHE_LOCK:
         if user_sid not in _NATIVE_OWNERS_CACHE and len(_NATIVE_OWNERS_CACHE) >= _CACHE_MAX:
@@ -143,6 +141,8 @@ def cached_protected_sddl(user_sid: str) -> str:
 
 
 def cached_user_only_dacl(dacl: str | None, user_sid: str) -> bool:
+    if type(dacl) is not str or type(user_sid) is not str:  # a subclass can equal a cached key it does not spell
+        return False
     key = (dacl, user_sid)
     cached = _DACL_CACHE.get(key)
     if cached is not None:
@@ -157,6 +157,8 @@ def cached_user_only_dacl(dacl: str | None, user_sid: str) -> bool:
 
 def _normalize_dir_cached(directory: str) -> tuple[str, str, bool]:
     """Normalize a Windows directory path purely lexically and cache ``(norm_dir, drive, has_names)``."""
+    if type(directory) is not str:
+        raise wpaths.Win32Refused("path_refused")
     cached = _NORM_DIR_CACHE.get(directory)
     if cached is not None:
         return cached
@@ -198,7 +200,7 @@ def _ensure_nt_extras(wapi: Any) -> tuple[Any, Any]:
                 _NT_EXTRA_INIT = True
         ct = ctypes
     tls = _NT_TLS
-    if not hasattr(tls, "dos_buf"):
+    if not hasattr(tls, "obj_us"):  # the last one made: an interrupted set-up starts over
         tls.dos_buf = ct.create_unicode_buffer(256)
         tls.obj_buf = ct.create_string_buffer(1024)
         tls.obj_len = ct.c_ulong(0)
@@ -208,25 +210,13 @@ def _ensure_nt_extras(wapi: Any) -> tuple[Any, Any]:
     return ct, tls
 
 
-def _is_local_volume_cached(real: Any, wapi: Any, handle: object, vol_serial: int | None) -> bool:
-    """Verify fixed local volume, reusing cached positive verdicts only for unpatched native Win32."""
-    unpatched = (
-        vol_serial is not None
-        and vol_serial != 0
-        and getattr(wapi, "_NATIVE_WIN32_DLLS", False)
-        and type(real) is wapi.Api
-        and "local_volume" not in getattr(real, "__dict__", ())
-        and wapi.Api.local_volume is _REAL_LOCAL_VOLUME
-    )
-    if unpatched and vol_serial in _FIXED_VOL_SERIAL_CACHE:
-        return True
-    ok = bool(real.local_volume(handle))
-    if ok and unpatched:
-        with _CACHE_LOCK:
-            if vol_serial not in _FIXED_VOL_SERIAL_CACHE and len(_FIXED_VOL_SERIAL_CACHE) >= _VOL_CACHE_MAX:
-                _FIXED_VOL_SERIAL_CACHE.pop(next(iter(_FIXED_VOL_SERIAL_CACHE)))
-            _FIXED_VOL_SERIAL_CACHE[vol_serial] = True
-    return ok
+def _is_local_volume_cached(real: Any, _wapi: Any, handle: object, _vol_serial: int | None) -> bool:
+    """Whether the volume behind ``handle`` is a fixed local one, asked live every time.
+
+    A verdict was once kept per serial number. That number is copied with a volume and can be set to any value,
+    so a removable or remote volume could take over the verdict of the system drive. The name stays for its callers.
+    """
+    return bool(real.local_volume(handle))
 
 
 def _fast_final_path_dos(
@@ -290,12 +280,24 @@ def _parse_payload_cached(parse_payload: Callable[[bytes], dict[str, Any]], raw:
     return doc
 
 
+def _same_name(left: str, right: str) -> bool:
+    """Equal without case as NTFS compares: one character to one, so U+212A is not ``k`` and U+00DF is not ``ss``."""
+    if left == right:
+        return True
+    if len(left) != len(right) or left.isascii() != right.isascii():
+        return False
+    if left.isascii():
+        return left.lower() == right.lower()
+    return all(a == b or (a.upper() == b.upper() and a.lower() == b.lower() and len(a.upper()) == 1)
+               for a, b in zip(left, right))
+
+
 def _final_path_matches(real: Any, norm_dir: str, final_path: str | None) -> bool:
     """Return True iff ``final_path`` matches ``norm_dir`` without traversing any reparse point."""
     if final_path is None:
         return False
     expected_final = norm_dir if norm_dir.startswith("\\\\?\\") else ("\\\\?\\" + norm_dir)
-    if final_path.lower() == expected_final.lower():
+    if _same_name(final_path, expected_final):
         return True
     if "~" not in norm_dir:
         return False
@@ -314,11 +316,11 @@ def _final_path_matches(real: Any, norm_dir: str, final_path: str | None) -> boo
     if long_root.lower() != root.lower() or len(long_names) != last_tilde + 1:
         return False
     for orig_part, exp_part in zip(names[: last_tilde + 1], long_names):
-        if orig_part.lower() != exp_part.lower() and "~" not in orig_part:
+        if "~" not in orig_part and not _same_name(orig_part, exp_part):
             return False
     drive_root = root[4:] if root.startswith("\\\\?\\") else root
     expected_long = "\\\\?\\" + drive_root + "\\".join(long_names + names[last_tilde + 1 :])
-    return final_path.lower() == expected_long.lower()
+    return _same_name(final_path, expected_long)
 
 
 def fast_win32_read_verified_endpoint(
@@ -337,6 +339,7 @@ def fast_win32_read_verified_endpoint(
     if not has_names:
         raise InsecureSocketPath("cannot use a drive root as a control endpoint directory")
 
+    real = _get_native_api()
     dir_h = wapi._kernel32.CreateFileW(
         norm_dir,
         wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
@@ -349,7 +352,6 @@ def fast_win32_read_verified_endpoint(
     if dir_h in (None, 0, wapi._INVALID):
         return None
 
-    real = _get_native_api()
     file_h: object | None = None
     try:
         try:
@@ -412,7 +414,9 @@ def fast_win32_read_verified_endpoint(
 
 
 def _check_win32_component(name: str) -> str:
-    if not isinstance(name, str) or not name or name in (".", "..") or any(c in name for c in "/\\\x00"):
+    """One stored name. ``file:stream`` would open another stream of ``file``, and NTFS stores no such character."""
+    if (type(name) is not str or name in ("", ".", "..")
+            or any(c in '/\\:<>"|?*' or c < " " or "\ud800" <= c <= "\udfff" for c in name)):
         raise InsecureSocketPath("invalid_path_component")
     return name
 
@@ -439,6 +443,7 @@ def win32_open_verified_directory(
     access = wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE
     if list_dir:
         access |= _FILE_LIST_DIRECTORY | wapi.SYNCHRONIZE
+    real = _get_native_api()
     dir_h = wapi._kernel32.CreateFileW(
         norm_dir,
         access,
@@ -449,7 +454,6 @@ def win32_open_verified_directory(
         None,
     )
     if dir_h not in (None, 0, wapi._INVALID):
-        real = _get_native_api()
         keep_handle = False
         try:
             try:
@@ -484,11 +488,18 @@ def win32_open_verified_directory(
 
         _EP_MOD = ep_mod
     real, dir_h, sid, _sddl, _is_native = ep_mod.win32_open_verified_dir(directory, create=False, repair=False)
+    keep_handle = False
     try:
-        _is_d, _is_r, _lks, vol_serial, _sz = real.file_meta(dir_h)
-    except OSError:
-        vol_serial = None
-    return real, dir_h, sid, cached_native_allowed_owners(sid), vol_serial
+        try:
+            _is_d, _is_r, _lks, vol_serial, _sz = real.file_meta(dir_h)
+        except OSError:
+            vol_serial = None
+        allowed_owners = cached_native_allowed_owners(sid)
+        keep_handle = True
+        return real, dir_h, sid, allowed_owners, vol_serial
+    finally:
+        if not keep_handle:
+            real.release_handle(dir_h)
 
 
 def win32_open_verified_subdir(
@@ -634,7 +645,7 @@ def win32_list_verified_dir(
         while True:
             nxt = unpack("<I", raw, off)[0]
             attrs, nlen, ea_size = unpack("<III", raw, off + 56)
-            name = raw[off + 68 : off + 68 + nlen].decode("utf-16-le")
+            name = raw[off + 68 : off + 68 + nlen].decode("utf-16-le", "surrogatepass")  # NTFS stores any unit
             if name not in (".", ".."):
                 is_rep_raw = bool(attrs & rep_flag)
                 has_dir = bool(attrs & dir_flag)

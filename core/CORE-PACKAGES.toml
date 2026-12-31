@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 17
+for_owner_max = 0
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -76,8 +76,11 @@ placed_by = [
 
 [[package]]
 name = "plugin_host"
-section = "for_owner"
+section = "core"
 what = "The plugin host's own wall on Linux: Landlock read paths, one deny-by-default call filter, and the record wall.v1."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "G5", contract = "pinned" },
 ]
@@ -129,40 +132,57 @@ placed_by = [
 
 [[package]]
 name = "_entrypoints"
-section = "for_owner"
+section = "core"
 what = "The recursiond console script: install, upgrade, uninstall and serve, each answer one JSON line."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
 name = "__main__"
-section = "for_owner"
+section = "core"
 what = "The package module launcher delegates to the daemon console entrypoint."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
 name = "child_env"
-section = "for_owner"
+section = "core"
 what = "The environment of an engine child process: which names reach it."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "F5", contract = "pinned" },
 ]
 
 [[package]]
 name = "computer_site"
-section = "for_owner"
+section = "leaving"
 what = "Test ground for the browser front: a sealed local site of two loopback servers with request logs of their own."
+moves_to = "tests/fixtures/computer_site"
+leave_by = "2027-03-31"
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "G1", contract = "pinned" },
 ]
 
 [[package]]
 name = "control_transport"
-section = "for_owner"
+section = "core"
 what = "The local control socket (Unix, peer credentials) with no network listener."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
   { kind = "lane", ref = "D3", contract = "pinned" },
@@ -170,8 +190,11 @@ builds_it = [
 
 [[package]]
 name = "daemon"
-section = "for_owner"
+section = "core"
 what = "The per-user daemon: durable intent, reconciliation, the breaker and engine launch."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
   { kind = "section", ref = "3.1", contract = "pinned" },
@@ -179,24 +202,33 @@ builds_it = [
 
 [[package]]
 name = "daemon_install"
-section = "for_owner"
+section = "core"
 what = "The per-user installer: the daemon's systemd user unit written, upgraded and removed, read as systemd reads it."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
 name = "events"
-section = "for_owner"
+section = "core"
 what = "The one SQLite event store and its transaction helper."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "F7", contract = "pinned" },
 ]
 
 [[package]]
 name = "gui"
-section = "for_owner"
+section = "core"
 what = "The operator GUI served by the daemon over the control client."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "G1", contract = "pinned" },
   { kind = "lane", ref = "G6", contract = "pinned" },
@@ -204,8 +236,11 @@ builds_it = [
 
 [[package]]
 name = "hostos"
-section = "for_owner"
+section = "core"
 what = "Start-path hooks chosen by host: the operator check and the runtime folder on Linux, macOS and Windows."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "P3", contract = "pinned" },
   { kind = "lane", ref = "D1", contract = "pinned" },
@@ -214,40 +249,55 @@ builds_it = [
 # settings entered recursion_core upon landing the user settings configuration slice (owner decision, 2026-11-25).
 [[package]]
 name = "settings"
-section = "for_owner"
+section = "core"
 what = "A person's own settings: one owner-only file read at daemon start, each trade-off a setting with a default."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
 name = "setup"
-section = "for_owner"
+section = "core"
 what = "Host setup commands (doctor, up, observe, dry-run import), config introspection, sign-in deny/open guards, adapter posture, and hooks."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
 name = "shown_address"
-section = "for_owner"
+section = "core"
 what = "One shown form for every address so no sign-in, query, fragment, or untrusted path is shown."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "section", ref = "3.3", contract = "pinned" },
 ]
 
 [[package]]
 name = "tui"
-section = "for_owner"
+section = "core"
 what = "A terminal client that fills the screen and talks to the control API."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "G8", contract = "pinned" },
 ]
 
 [[package]]
 name = "win32"
-section = "for_owner"
+section = "core"
 what = "The Windows state folder kept to its user by an access list, and the lock that lets one daemon run for that user."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "P2", contract = "pinned" },
   { kind = "lane", ref = "D1", contract = "pinned" },
@@ -282,8 +332,13 @@ what = "The launch check, named by the hooks seam."
 
 [[package]]
 name = "remote"
-section = "for_owner"
+section = "leaving"
 what = "Remote control over a person's own login, named by the hooks seam."
+moves_to = "recursion-plugin-remote-control"
+leave_by = "2027-03-31"
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-31" },
+]
 builds_it = [
   { kind = "lane", ref = "D0", contract = "pinned" },
 ]

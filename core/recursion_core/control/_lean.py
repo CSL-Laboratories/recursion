@@ -203,7 +203,7 @@ def call(method, params, *, host, timeout_s=DEFAULT_TIMEOUT_S):
 def socket_path(host):
     if not host.posix:
         raise _Unavailable(False, "platform_unsupported")
-    return joined(socket_directory(host), SOCKET_NAME)
+    return joined(socket_directory(host, for_client=True), SOCKET_NAME)
 
 
 def _runtime_parent(host, xdg):
@@ -220,20 +220,20 @@ def runtime_dir(host, path=None):
     return _check_private_runtime(host, path) if host.platform == "darwin" else path
 
 
-def socket_directory(host, *, check=runtime_dir):
-    """One directory choice for lean verbs, SocketAPI and compose_control.
+def socket_directory(host, *, for_client=False, check=runtime_dir):
+    """Resolve the installed bind directory, with socket discovery only for clients.
 
     XDG names a parent on both systems. Linux otherwise uses /run/user/<uid>.
     On macOS the LaunchAgent leaves XDG unset. The daemon prepares its private
-    /tmp/recursion-<uid> before binding under it. Prefer its socket when both
-    exist. A leftover parent alone must not hide local-serve's Application
-    Support socket. With no HOME, keep the installed default.
+    /tmp/recursion-<uid> before binding under it, even if local-serve is
+    running. Clients prefer the installed socket when both exist. A leftover
+    parent alone must not hide local-serve's Application Support socket.
 
     The check is read-only. The full client supplies hostos' typed refusals.
     """
     xdg = (host.environ.get("XDG_RUNTIME_DIR") or "").strip()
     parent = _runtime_parent(host, xdg)
-    if host.platform == "darwin" and not xdg:
+    if for_client and host.platform == "darwin" and not xdg:
         home = (host.environ.get("HOME") or "").strip()
         if home:
             local = joined(home, "Library/Application Support/Recursion/runtime")

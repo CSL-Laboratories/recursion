@@ -50,8 +50,8 @@ def _joined(base, name: str) -> str:
     return _lean.joined(base, name)
 
 
-def socket_directory(environ=None) -> str:
-    """Use the lean resolver for both daemon binding and client connections."""
+def socket_directory(environ=None, *, for_client: bool = False) -> str:
+    """Return the installed bind directory unless a client requests discovery."""
     environ = os.environ if environ is None else environ
     if os.name == "nt" or not hasattr(os, "getuid"):
         raise PlatformNotSupported(
@@ -61,11 +61,11 @@ def socket_directory(environ=None) -> str:
     def check(_host, path):
         return select().runtime_dir({"XDG_RUNTIME_DIR": path}, create=False)
 
-    return _lean.socket_directory(_lean.Host(environ), check=check)
+    return _lean.socket_directory(_lean.Host(environ), for_client=for_client, check=check)
 
 
 def socket_path(environ=None) -> str:
-    return _joined(socket_directory(environ), _lean.SOCKET_NAME)
+    return _joined(socket_directory(environ, for_client=True), _lean.SOCKET_NAME)
 
 
 def state_directory(environ=None) -> str:

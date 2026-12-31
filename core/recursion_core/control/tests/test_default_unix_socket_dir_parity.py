@@ -70,7 +70,7 @@ class UnixSocketDirectoryTests(unittest.TestCase):
                 status = _lean.try_run(argv, host=host, out=out)
                 self.assertEqual((status, json.loads(out.getvalue())["code"]), (0, code))
 
-    def test_local_serve_and_all_control_paths_agree(self):
+    def test_clients_find_local_serve(self):
         for platform, default in (("linux", "/run/user/1000/recursion"), ("darwin", LOCAL)):
             self.platform.platform = platform
             for value in (None, "", "  ", "/private/run", " /private/run/ "):
@@ -84,21 +84,26 @@ class UnixSocketDirectoryTests(unittest.TestCase):
                     self.assertEqual(directory, expected)
                     endpoint = directory + "/control.sock"
                     self.paths.update((directory, endpoint))
-                    self.assertEqual(control_adapter.socket_directory(env), directory)
+                    bind = INSTALLED if directory == LOCAL else directory
+                    self.assertEqual(control_adapter.socket_directory(env), bind)
                     self.assertEqual(client.socket_path(env), endpoint)
                     self.assertEqual(_lean.socket_path(_lean.Host(env)), endpoint)
 
-    def test_darwin_socket_precedence(self):
+    def test_launch_agent_binds_its_own_directory_while_local_serve_is_running(self):
         env = {"HOME": HOME}
         self.paths.update((RUNTIME, LOCAL, LOCAL + "/control.sock"))
-        for expected in (LOCAL, INSTALLED, "/private/run/recursion"):
-            with self.subTest(directory=expected):
-                if expected == INSTALLED:
-                    self.paths.update((INSTALLED, INSTALLED + "/control.sock"))
-                elif expected != LOCAL:
-                    env["XDG_RUNTIME_DIR"] = "/private/run"
-                self.assertEqual(client.socket_directory(env), expected)
-                self.assertEqual(_lean.socket_path(_lean.Host(env)), expected + "/control.sock")
+        self.assertEqual(client.socket_path(env), LOCAL + "/control.sock")
+        self.assertEqual(_lean.socket_path(_lean.Host(env)), LOCAL + "/control.sock")
+        self.assertEqual(control_adapter.socket_directory(env), INSTALLED)
+
+    def test_darwin_socket_precedence(self):
+        self.paths.update((RUNTIME, INSTALLED, INSTALLED + "/control.sock", LOCAL, LOCAL + "/control.sock"))
+        for env, expected in (({"HOME": HOME}, INSTALLED),
+                              ({"HOME": HOME, "XDG_RUNTIME_DIR": "/private/run"}, "/private/run/recursion")):
+            with self.subTest(env=env):
+                endpoint = expected + "/control.sock"
+                self.assertEqual(client.socket_path(env), endpoint)
+                self.assertEqual(_lean.socket_path(_lean.Host(env)), endpoint)
 
     def test_darwin_refuses_a_nonprivate_selected_directory(self):
         self.posix.fstat = lambda fd: SimpleNamespace(st_uid=1000, st_mode=0o40755)
@@ -107,7 +112,7 @@ class UnixSocketDirectoryTests(unittest.TestCase):
             with self.subTest(directory=directory):
                 self.paths.add(directory)
                 with self.assertRaises(hostos.RuntimeDirRefused):
-                    client.socket_directory(env)
+                    client.socket_path(env)
                 self.assertEqual(_lean.call("ping", None, host=_lean.Host(env)), {
                     "code": "control_api_unavailable", "delivered": False, "detail": "runtime_dir_refused",
                 })
@@ -115,7 +120,7 @@ class UnixSocketDirectoryTests(unittest.TestCase):
     def test_no_home_keeps_the_installed_default(self):
         for env in ({}, {"XDG_RUNTIME_DIR": ""}):
             with self.subTest(env=env):
-                self.assertEqual(client.socket_directory(env), INSTALLED)
+                self.assertEqual(client.socket_path(env), INSTALLED + "/control.sock")
                 self.assertEqual(_lean.socket_path(_lean.Host(env)), INSTALLED + "/control.sock")
 
 

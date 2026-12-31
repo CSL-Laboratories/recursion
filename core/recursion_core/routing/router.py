@@ -51,7 +51,7 @@ def _entry_ok(engine: object, entry: object) -> bool:
     if not isinstance(engine, str) or engine not in ENGINES or not isinstance(entry, Mapping):
         return False
     routable, reason = entry.get("routable"), entry.get("reason")
-    if not isinstance(routable, bool):
+    if type(routable) is not bool:
         return False
     if routable:
         return reason is None
@@ -74,14 +74,14 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
         if not isinstance(engines, Mapping):
             return None, "detection_malformed"
         rows = dict(engines)
-    except (KeyError, RuntimeError):
+    except (KeyError, RuntimeError, TypeError, ValueError):
         return None, "detection_malformed"
     out: dict[str, dict] = {}
     for eng, row in rows.items():
         try:
             entry = ({"routable": row.get("routable"), "reason": _plain(row.get("reason"))}
                      if isinstance(row, Mapping) else None)
-        except (KeyError, RuntimeError):
+        except (KeyError, RuntimeError, TypeError, ValueError):
             return None, "detection_malformed"
         eng = _plain(eng)
         if eng in out:  # two keys with one text: neither row can be trusted
@@ -115,12 +115,25 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
         kind = fields.get("task_kind")
         tags = fields.get("tags")
         hand = fields.get("hand_pick")
-    except (KeyError, RuntimeError):
+    except (KeyError, RuntimeError, TypeError, ValueError):
         raise _Refuse("bad_task", "task changed") from None
-    if isinstance(tags, list):
-        tags = [_plain(tag) for tag in tags.copy()]
-    if isinstance(kind, str) and kind:
-        kind = _plain(kind)
+    if hand is not None:
+        if not isinstance(hand, Mapping):
+            raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
+        try:
+            hand = dict(hand)
+        except (KeyError, RuntimeError, TypeError, ValueError):
+            raise _Refuse("bad_hand_pick", "hand_pick changed") from None
+    try:
+        if isinstance(tags, list):
+            tags = tags.copy()
+            if not isinstance(tags, list):
+                raise _Refuse("bad_task", "tags")
+            tags = [_plain(tag) for tag in tags]
+        if isinstance(kind, str) and kind:
+            kind = _plain(kind)
+    except (KeyError, RuntimeError, TypeError, ValueError):
+        raise _Refuse("bad_task", "task changed") from None
     if kind is not None and not (isinstance(kind, str) and kind):
         raise _Refuse("bad_task", "task_kind")
     if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) and t for t in tags)):
@@ -130,15 +143,9 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
         try:
             if task.get("hand_pick") is not None:
                 raise _Refuse("bad_hand_pick", "hand_pick changed")
-        except (KeyError, RuntimeError):
+        except (KeyError, RuntimeError, TypeError, ValueError):
             raise _Refuse("bad_hand_pick", "hand_pick changed") from None
         return kind, frozenset(tags or ()), None
-    if not isinstance(hand, Mapping):
-        raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")
-    try:
-        hand = dict(hand)
-    except (KeyError, RuntimeError):
-        raise _Refuse("bad_hand_pick", "hand_pick changed") from None
     engine, model = _plain(hand.get("engine")), _plain(hand.get("model"))
     if set(hand) - {"engine", "model"} or not isinstance(engine, str) or engine not in ENGINES:
         raise _Refuse("bad_hand_pick", "hand_pick must be {engine, model}")

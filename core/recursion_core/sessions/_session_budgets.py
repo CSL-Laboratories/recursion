@@ -87,33 +87,38 @@ def _too_deep(value: object) -> bool:
     return any(isinstance(node, (dict, list)) for node in level)
 
 
-def detached_metadata(metadata: object) -> tuple[dict[str, Any] | None, str | None]:
+def detached_metadata(metadata: object, *, launcher: bool = False) -> tuple[dict[str, Any] | None, str | None]:
     """Return (a detached JSON copy of metadata, None), or (None, the refusal detail)."""
 
     if metadata is None:
         return None, None
     if not isinstance(metadata, dict):
         return None, "metadata"
+    if launcher:
+        # Launchers add run ids after preview, outside the caller's metadata byte allowance.
+        clean, size = wire_copy(metadata)
+        if not size:
+            return None, "metadata"
+        return (None, "metadata_too_deep") if _too_deep(clean) else (clean, None)
     try:
-        text = _WIRE.encode(metadata)
-        size = len(text.encode("utf-8"))
-        clean = json.loads(text) if size <= MAX_METADATA_BYTES else None
-    except (TypeError, ValueError, RecursionError):  # not JSON, a cycle, NaN, a surrogate, or too deep
+        data = bytearray()
+        for part in _WIRE.iterencode(metadata):
+            if len(data) + len(part) > MAX_METADATA_BYTES:
+                return None, "metadata_too_large"
+            data.extend(part.encode("utf-8"))
+            if len(data) > MAX_METADATA_BYTES:
+                return None, "metadata_too_large"
+        clean = _strict_loads(data.decode("utf-8"))
+    except (TypeError, ValueError, RuntimeError):  # includes RecursionError and concurrent dict resize
         return None, "metadata"
-    if clean is None:
-        return None, "metadata_too_large"
     return (None, "metadata_too_deep") if _too_deep(clean) else (clean, None)
-
-
-def _fields(rec: SessionRecord | SubagentRecord) -> dict[str, Any]:
-    return {name: getattr(rec, name) for name in rec.__slots__}
 
 
 def session_view(rec: SessionRecord, budget: int) -> tuple[dict[str, Any], int]:
     """Return (rec.to_dict() cut to its newest turns that fit budget, its wire size)."""
 
-    view = _fields(rec)
-    turns, view["turns"] = rec.turns, []
+    view = rec._fields()
+    turns, view["turns"] = view["turns"], []
     used, first = wire_size(view), len(turns)
     while first:
         size = wire_size(turns[first - 1]) + 1
@@ -234,7 +239,7 @@ def _fit_subagents(subs: Sequence[SubagentRecord], sizes: Sequence[int], left: i
     for group in (active, finished):
         slim_sizes: dict[int, int] = {}
         for i in group:
-            slim = _fields(subs[i])
+            slim = subs[i]._fields()
             slim.update(prompt="", result=None, truncated_fields=["prompt", "result"])
             size = wire_size(slim) + 1
             if 1 < size <= left:  # a size of 1 is its comma alone: no frame can carry the rest
@@ -242,7 +247,7 @@ def _fit_subagents(subs: Sequence[SubagentRecord], sizes: Sequence[int], left: i
                 left -= size
         for i, size in slim_sizes.items():
             if sizes[i] > 1 and sizes[i] - size <= left:
-                kept[i] = wire_copy(_fields(subs[i]))[0]
+                kept[i] = wire_copy(subs[i]._fields())[0]
                 left -= sizes[i] - size
     return [kept[i] for i in sorted(kept)]
 
@@ -251,12 +256,12 @@ def status_reply(rec: SessionRecord, subs: Sequence[SubagentRecord]) -> dict[str
     """The session.status answer: whole when it fits, else both lists cut and marked as cut."""
 
     budget = WIRE_BUDGET_BYTES - ENVELOPE_BYTES
-    sizes = [wire_size(_fields(sub)) + 1 for sub in subs]
+    sizes = [wire_size(sub._fields()) + 1 for sub in subs]
     total = sum(sizes)
     # Neither list can push the other out: subagents hold at most half unless the session leaves more.
     session, used = session_view(rec, budget - min(total, budget // 2))
     if total <= budget - used and 1 not in sizes:  # one body no frame can carry would lose the whole reply
-        return {"code": "ok", "session": session, "subagents": [wire_copy(_fields(sub))[0] for sub in subs]}
+        return {"code": "ok", "session": session, "subagents": [wire_copy(sub._fields())[0] for sub in subs]}
     return {
         "code": "ok", "session": session, "subagents": _fit_subagents(subs, sizes, budget - used),
         "subagents_truncated": True, "subagent_count": len(subs),
@@ -276,25 +281,24 @@ def stop_confirmed(stopper: Callable[[SubagentRecord], Any] | None, sub: Subagen
     return not isinstance(verdict, Mapping) or verdict.get("code") in ("stopped", "ended", None)
 
 
-class StopTarget:
-    """What one Stop was asked for, read before anything it does can wait: who stops the runs, and whose they are.
+class SessionTarget:
+    """Pin a session across refresh, policy checks and launch, even if its ids are reused.
 
-    A detach unwires the orchestrator's callbacks meanwhile, and a finished session can be evicted and its
-    session, thread and run ids used again. The table of a session's agents is made once per session, so that
-    object tells it from a later one; a session that is gone does not come back.
+    The store creates the agent directory once per root. It keeps the directory through
+    status changes and removes it on eviction.
     """
 
-    __slots__ = ("store", "stopper", "session_stopper", "session_id", "thread_id", "root_id", "_agents", "_runs")
+    __slots__ = ("store", "session_id", "thread_id", "root_id", "_agents", "stop_gen")
 
     def __init__(
         self, orchestrator: CrossFamilyOrchestrator, *, session_id: str | None = None, thread_id: str | None = None,
     ) -> None:
         self.store = orchestrator.store
-        self.stopper, self.session_stopper = orchestrator._stopper, orchestrator._session_stopper
         self.session_id, self.thread_id, self.root_id = session_id, thread_id, None
         self._agents: object = None
-        self._runs: frozenset[str] = frozenset()
-        self.known()
+        with self.store._lock:
+            self.known()
+            self.stop_gen = self.store.stop_generation(session_id) if session_id is not None else 0
 
     def known(self) -> bool:
         """Whether the ids still name what they first named. Ids that named nothing so far are looked up again."""
@@ -315,6 +319,19 @@ class StopTarget:
         if self.session_id is not None:
             return {"code": "session_unknown", "session_id": self.session_id}
         return {"code": "thread_unknown", "detail": self.thread_id}
+
+
+class StopTarget(SessionTarget):
+    """A Stop must keep the callbacks it began with even if the bridge detaches."""
+
+    __slots__ = ("stopper", "session_stopper", "_runs")
+
+    def __init__(
+        self, orchestrator: CrossFamilyOrchestrator, *, session_id: str | None = None, thread_id: str | None = None,
+    ) -> None:
+        self.stopper, self.session_stopper = orchestrator._stopper, orchestrator._session_stopper
+        self._runs: frozenset[str] = frozenset()
+        super().__init__(orchestrator, session_id=session_id, thread_id=thread_id)
 
     def _bridge(self) -> Any:
         """The daemon bridge session_stopper belongs to, or None when it is any other callable."""
@@ -448,7 +465,7 @@ def _forget_session(store: SessionStore, sid: str) -> None:
             table.pop(agent_id, None)
         store._inboxes.pop((tid, agent_id), None)
         if sub is not None:
-            for table in (store._thread_root, store._child_thread_to_subagent, store._children):
+            for table in (store._thread_root, store._child_thread_to_subagent):
                 table.pop(sub.child_thread_id, None)
             store._thread_stopped.discard(sub.child_thread_id)
     for run_id in store._root_aliases.pop(tid, ()):
@@ -456,7 +473,7 @@ def _forget_session(store: SessionStore, sid: str) -> None:
         store._root_runs.pop(run_id, None)
         store._run_to_subagent.pop(run_id, None)
     for table in (
-        store._thread_to_session, store._thread_root, store._children, store._thread_seq,
+        store._thread_to_session, store._thread_root, store._thread_seq,
         store._thread_history, store._thread_stop_gen, store._active_subagents_by_root,
     ):
         table.pop(tid, None)

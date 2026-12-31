@@ -16,12 +16,17 @@ def occupy_standard_fds() -> None:
     """Put the null device on each of fds 0, 1 and 2 that is not open.
 
     ``open`` takes the lowest free number, so one open per hole fills 0, then 1, then 2.
-    A descriptor that is already open is left alone. The open does not set ``O_CLOEXEC``, so a
-    later exec keeps the hole filled.
+    A descriptor that is already open is left alone. Python opens every file ``O_CLOEXEC`` (PEP 446),
+    so the new one is made inheritable: a later exec keeps the hole filled. A number other than the
+    hole's (another thread filled it first) is given back, not leaked.
     """
 
     for fd in (0, 1, 2):
         try:
             os.fstat(fd)
         except OSError:
-            os.open(os.devnull, os.O_RDWR)
+            opened = os.open(os.devnull, os.O_RDWR)
+            if opened == fd:
+                os.set_inheritable(fd, True)
+            else:
+                os.close(opened)

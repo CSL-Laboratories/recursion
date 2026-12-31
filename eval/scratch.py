@@ -13,9 +13,11 @@ import os
 import re
 import shutil
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+
+from eval.gitutil import _is_link_or_reparse as is_link
 
 DEFAULT_TMP_BASE = Path("/var/tmp/csl-lanes-eval")
 DEFAULT_XDG_BASE = Path("/dev/shm/csl-lanes-eval")
@@ -54,6 +56,8 @@ def check_bases(tmp_base: Path, xdg_base: Path) -> None:
     xdg_resolved = xdg_base.resolve()
     if xdg_resolved == runtime or runtime in xdg_resolved.parents:
         raise ScratchError(f"XDG_RUNTIME_DIR base {xdg_base} is the real runtime folder {runtime}")
+    if tmp_resolved == xdg_resolved:
+        raise ScratchError(f"both scratch bases are {tmp_base}: an attempt's two folders would be one")
     for base in (tmp_base, xdg_base):
         # The base, or the nearest part of it that exists, must be a folder: a file there (or a dangling
         # link) is the caller's mistake, refused here, not once per attempt.
@@ -71,24 +75,50 @@ def _make_base(base: Path) -> None:
         raise ScratchError(f"{base} is not a folder this user owns")
 
 
-def _rmtree(path: Path) -> None:
-    def onexc(function, target, _exc):
-        # A read-only folder the engine made: let the owner write it, then try once more.
-        parent = os.path.dirname(target)
-        for item in (parent, target):
-            try:
-                os.chmod(item, stat.S_IRWXU)
-            except OSError:
-                pass
+def unlock(folder) -> None:
+    """Give the owner back every right on a real folder. Nothing else is changed: chmod follows a link, and
+    a file may be a hard link, so either could change the mode of a file outside the tree."""
+    info = os.lstat(folder)
+    if stat.S_ISDIR(info.st_mode) and not is_link(info) and info.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.chmod(folder, stat.S_IRWXU)
+
+
+def remove(path: Path) -> None:
+    """Remove what stands at ``path``: a tree whatever modes the engine left on its folders, a file, or a
+    link (never what it leads to)."""
+    def onexc(function, target, exc):
+        # Every folder of the tree is unlocked before this runs. What can still refuse is the folder above
+        # the path itself or, on Windows, a read-only file; a hard-linked one is shared, so it is left.
+        if function not in (os.unlink, os.rmdir) or not isinstance(exc, PermissionError):
+            raise exc
+        unlock(os.path.dirname(target))
+        info = os.lstat(target)
+        if os.name == "nt" and stat.S_ISREG(info.st_mode) and not is_link(info) and info.st_nlink == 1:
+            os.chmod(target, stat.S_IWRITE)
         function(target)
 
-    if path.is_symlink():
-        path.unlink()
-    elif path.exists():
-        try:
-            shutil.rmtree(path, onexc=onexc)
-        except TypeError:  # Python 3.11 and older: onerror
-            shutil.rmtree(path, onerror=onexc)
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if stat.S_ISDIR(info.st_mode) and not is_link(info):
+        with suppress(OSError):  # what cannot be unlocked is reported by the removal
+            unlock(path)
+        for folder, names, _ in os.walk(path):  # top down: a folder is unlocked before it is listed
+            for name in names:
+                with suppress(OSError):
+                    unlock(os.path.join(folder, name))
+        shutil.rmtree(path, onexc=onexc)
+        return
+    try:
+        os.unlink(path)
+    except PermissionError as exc:
+        onexc(os.unlink, os.fspath(path), exc)
+
+
+def _rmtree(path: Path) -> None:
+    """One of an attempt's own two folders, when the attempt ends."""
+    remove(path)
 
 
 @contextmanager

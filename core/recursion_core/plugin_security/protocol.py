@@ -64,6 +64,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -179,8 +180,15 @@ class CoreService:
         self._breaker = breaker
         self._health = health
         self._authority = authority
+        # A string is read as its letters and a mapping as its keys: ``"order"`` would name no permission, and an
+        # order would then be authorized with no authority profile and no charge.
+        if isinstance(authority_required, (str, bytes, Mapping)):
+            raise TypeError("authority_required is a set of permission names")
         self._effect_permissions = dict(effect_permissions)
         self._authority_required = frozenset(authority_required)
+        if not all(type(name) is str for name in (*self._authority_required, *self._effect_permissions,
+                                                  *self._effect_permissions.values())):
+            raise TypeError("effect_permissions and authority_required hold strings")
         if commit_fence is not None and type(commit_fence) is not CommitFence:
             raise TypeError("commit_fence must be a CommitFence")
         self._commit_fence = commit_fence if commit_fence is not None else CommitFence()

@@ -10,7 +10,8 @@ import re
 from eval.competition.adapters import FixtureAdapter, Observation
 from eval.competition.task_protocol import Snapshot
 
-_ECHO = re.compile(r"echo ([^>]*) > ([A-Za-z0-9_./-]+)")
+# One line only: a control character (a newline starts a second command) is not echo text.
+_ECHO = re.compile(r"echo ([^>\x00-\x1f\x7f]*) > ([A-Za-z0-9_./-]+)")
 
 
 def tool_shell(env, command: str) -> Observation:

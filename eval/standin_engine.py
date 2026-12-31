@@ -182,7 +182,8 @@ def write_files(files, modes=None):
     good = {}
     for name, content in (files or {}).items():
         if (not name or name == "." or name.startswith("/") or ".." in name.split("/")
-                or any(c in name for c in ("\0", "\\", ":")) or posixpath.normpath(name) != name):
+                or any(c in name for c in ("\0", "\\", ":")) or posixpath.normpath(name) != name
+                or any(part.lower() in (".git", "git~1") for part in name.split("/"))):
             emit(type="system", subtype="stand_in_bad_path", path=name)
             continue
         good[name] = content
@@ -220,7 +221,7 @@ def main():
     for line in sys.stdin:
         try:
             prompt = json.loads(line)["message"]["content"][0]["text"]
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
             emit(type="system", subtype="stand_in_bad_input")
     if prompt is None:
         emit(type="result", subtype="error_during_execution", is_error=True, result="stand-in engine got no prompt")
@@ -230,8 +231,14 @@ def main():
     if plan_path:
         with open(plan_path, encoding="utf-8") as handle:
             plan = json.load(handle)
-    trial = int(os.environ.get("EVAL_STANDIN_TRIAL") or "1")
-    outcomes = plan.get("outcomes") or ["idle"]
+    number = os.environ.get("EVAL_STANDIN_TRIAL") or "1"
+    trial = int(number) if number.isascii() and number.isdigit() else 0
+    outcomes = (plan.get("outcomes") or ["idle"]) if isinstance(plan, dict) else None
+    # Trial 0 would count back from the end of the list, and one string would be read as its letters.
+    if trial < 1 or not isinstance(outcomes, list):
+        emit(type="result", subtype="error_during_execution", is_error=True,
+             result="stand-in engine got no usable plan or trial number")
+        return 2
     behaviour = outcomes[(trial - 1) % len(outcomes)]
     if behaviour not in BEHAVIOURS:
         emit(type="system", subtype="stand_in_unknown_behaviour", behaviour=behaviour)

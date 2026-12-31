@@ -69,7 +69,7 @@ _REGISTRY_SEGMENT = re.compile(r"[A-Za-z0-9._+-]+")
 _ABS = re.compile(r"/[A-Za-z0-9._/-]+")
 # A registry's local path may also hold a space (a mirror under "Plugin Registries").
 _REGISTRY_ABS = re.compile(r"/[A-Za-z0-9._/ -]+")
-_HTTPS = re.compile(r"https://[A-Za-z0-9.-]+(?::([0-9]{1,5}))?(/[A-Za-z0-9._-]+)+")
+_HTTPS = re.compile(r"https://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(/[A-Za-z0-9._-]+)+")
 # A link target that a Windows reader takes as a path of its own: a backslash anywhere, or a drive.
 _WINDOWS_TARGET = re.compile(r"[A-Za-z]:|[^\\]*\\")
 # The names Windows gives to devices, whatever extension follows.
@@ -150,10 +150,12 @@ def registry_address(address: object) -> tuple[str, str]:
     """``(kind, value)`` for a registry address: ``local`` with a folder path, or ``https`` with the URL.
 
     A ``file://`` address is its folder path, percent-decoded. Every other scheme, a ``git@`` path, a URL with a user,
-    a query or a fragment, a ``file://`` address that names a host, an ``https://`` one with a ``.`` or ``..`` part or
-    a port past 65535, and a relative path refuse ``registry_address_refused``.
+    a query or a fragment, a ``file://`` address that names a host, an ``https://`` one with a ``.`` or ``..`` part, a
+    port outside 1 to 65535 or a host label that is empty or starts or ends with a dash, a relative path, a character
+    that cannot be printed and percent-encoded bytes that are no text refuse ``registry_address_refused``. The folder
+    path is not checked here: ``_require_local`` does that, a decoded NUL or line end among what it refuses.
     """
-    if type(address) is not str or not address or "\x00" in address or "\n" in address:
+    if type(address) is not str or not address or not address.isprintable():
         raise SourceRefused("registry_address_refused")
     lowered = address.lower()
     if lowered.startswith("file://"):
@@ -161,10 +163,14 @@ def registry_address(address: object) -> tuple[str, str]:
         if not rest.startswith("/") or "?" in rest or "#" in rest:  # a host, a user, a query or a fragment
             raise SourceRefused("registry_address_refused")
         # A file:// address is percent-encoded ("%20" is a space); the decoded path is checked as any other.
-        return "local", urllib.parse.unquote(rest)
+        try:
+            return "local", urllib.parse.unquote(rest, errors="strict")
+        except UnicodeDecodeError:  # never read as another path, with a mark in place of each byte
+            raise SourceRefused("registry_address_refused") from None
     if lowered.startswith("https://"):
         form = _HTTPS.fullmatch(address)
-        if (form is not None and int(form[1] or 0) <= 65535
+        if (form is not None and 1 <= int(form[2] or 443) <= 65535
+                and not any(not label or label[0] == "-" or label[-1] == "-" for label in form[1].split("."))
                 and not {".", ".."}.intersection(address.split("/"))):
             return "https", address
         raise SourceRefused("registry_address_refused")
@@ -337,9 +343,13 @@ def _require_local(repository: object, pattern: re.Pattern = _ABS) -> Path:
         if part in ("", ".", ".."):
             raise SourceRefused("source_not_local")
         current = current / part
-        if current.is_symlink():
+        try:
+            linked, present = current.is_symlink(), current.exists()
+        except OSError:  # a name too long, or a folder that may not be searched
+            raise SourceRefused("source_unavailable") from None
+        if linked:
             raise SourceRefused("source_not_local")
-        if not current.exists():
+        if not present:
             raise SourceRefused("source_unavailable")
     if not current.is_dir():
         raise SourceRefused("source_unavailable")
@@ -349,7 +359,12 @@ def _require_local(repository: object, pattern: re.Pattern = _ABS) -> Path:
 def _make_scratch() -> Path:
     raw = os.environ.get("TMPDIR") or "/tmp"
     parent = Path(raw)
-    if parent.is_symlink() or not parent.is_dir():
+    # A relative TMPDIR is refused: git runs in other folders than this one, so it would name another place there.
+    try:
+        usable = parent.is_absolute() and not parent.is_symlink() and parent.is_dir()
+    except OSError:
+        usable = False
+    if not usable:
         raise SourceRefused("source_unavailable")
     path = parent / f"plugin-fetch-{secrets.token_hex(8)}"
     try:
@@ -362,12 +377,14 @@ def _make_scratch() -> Path:
             child = path / name
             os.mkdir(child, 0o700)
             os.chmod(child, 0o700)
-    except OSError:
+    except BaseException as exc:  # an interrupt too: no caller knows the folder yet, so none could remove it
         try:
             _remove_tree(path)
         except OSError:
             pass
-        raise SourceRefused("source_unavailable") from None
+        if isinstance(exc, OSError):
+            raise SourceRefused("source_unavailable") from None
+        raise
     return path
 
 
@@ -584,13 +601,17 @@ def _leaves_tree(name: str, targets: dict) -> bool:
     """Whether following ``name`` part by part, through each link met on the way, ever stands above the tree.
 
     ``..`` after a link goes up from where that link leads, not from where it stands, so the text alone does not
-    say where a link ends. A link that is not at its end after ``_MAX_LINK_STEPS`` parts is taken as leaving.
+    say where a link ends. A link that is not at its end after ``_MAX_LINK_STEPS`` parts is taken as leaving, and
+    so, at once, is one with as many parts ahead as steps left: it cannot reach its end, and a link that adds
+    thousands of parts at each step is not followed through them.
     """
     at: list = []
     ahead = name.split("/")[::-1]
-    for _step in range(_MAX_LINK_STEPS):
+    for step in range(_MAX_LINK_STEPS):
         if not ahead:
             return False
+        if len(ahead) >= _MAX_LINK_STEPS - step:
+            return True
         part = ahead.pop()
         if part in ("", "."):
             continue
@@ -608,13 +629,21 @@ def _leaves_tree(name: str, targets: dict) -> bool:
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove a scratch tree. A symlink is unlinked and not followed."""
+    """Remove a scratch tree. A symlink is unlinked and not followed.
+
+    An entry that cannot be removed never keeps the others: they go, and then the first error is raised."""
     if not os.path.lexists(path):
         return
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         os.unlink(path)
         return
+    failed = None
     for name in os.listdir(path):
-        _remove_tree(path / name)
+        try:
+            _remove_tree(path / name)
+        except OSError as exc:
+            failed = exc if failed is None else failed
+    if failed is not None:
+        raise failed
     os.rmdir(path)

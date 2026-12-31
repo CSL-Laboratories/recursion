@@ -17,6 +17,7 @@ import math
 import socket
 import threading
 import time
+from types import MappingProxyType
 from typing import NamedTuple
 
 from recursion_core.child_env import egress_broker as _broker
@@ -24,9 +25,9 @@ from recursion_core.child_env.egress_broker import (
     AuthProvider, EgressBroker, EgressCancelled, EgressTarget, EgressTimeout, Resolver,
     StalePooledWriteError,
 )
-from recursion_core.routes import serving_profile as sp
+from recursion_core.routes import contract as c, serving_profile as sp, usage as u
 from recursion_core.routes.engines._http_framing import (
-    StreamError, StreamProtocolError, _chunk_size, _is_chunked, _parse_response_head,
+    StreamError, StreamProtocolError, _chunk_size, _is_chunked, _parse_response_head, strict_json,
 )
 
 __all__ = [
@@ -54,11 +55,11 @@ class LocalEngineProfile:
     extra_body: tuple[tuple[str, object], ...] = ()
 
 
-LOCAL_ENGINE_PROFILES: Mapping[str, LocalEngineProfile] = {
+LOCAL_ENGINE_PROFILES: Mapping[str, LocalEngineProfile] = MappingProxyType({
     "llama_server": LocalEngineProfile("llama_server", LLAMA_SERVER_PROFILE, extra_body=(("cache_prompt", True),)),
     "vllm": LocalEngineProfile("vllm", sp.PROFILES["vllm_apc_v1"]),
     "sglang": LocalEngineProfile("sglang", sp.PROFILES["sglang_radix_v1"]),
-}
+})
 _LOCAL_ALIASES = {"llama_server": "llama_server", "llama-server": "llama_server",
                   "llamacpp": "llama_server", "vllm": "vllm", "sglang": "sglang"}
 
@@ -69,7 +70,7 @@ def resolve_local_profile(kind: object) -> LocalEngineProfile:
         raise ValueError("local engine kind must be a non-empty string")
     key = _LOCAL_ALIASES.get(kind.strip().lower())
     if key is None:
-        raise ValueError(f"unsupported local engine kind: {kind!r}")
+        raise ValueError(f"unsupported local engine kind: {kind[:64]!r}")
     return LOCAL_ENGINE_PROFILES[key]
 
 
@@ -90,7 +91,7 @@ class StreamLimits:
                 raise ValueError(f"{name} must be a positive integer")
         for name in ("connect_timeout_s", "read_poll_s"):
             val = getattr(self, name)
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+            if not c.finite_number(val) or not 0 < val <= threading.TIMEOUT_MAX:  # a longer wait overflows settimeout
                 raise ValueError(f"{name} must be a finite positive number")
 
 
@@ -132,6 +133,7 @@ class StreamHttpError(StreamError):
 
     def __init__(self, status_code: int, error_type: str | None = None,
                  retry_after_s: float | None = None, message: str = "") -> None:
+        error_type, message = error_type[:64] if error_type else error_type, message[:256]  # the endpoint's own text
         super().__init__(f"http {status_code}" + (f" ({error_type})" if error_type else ""))
         self.status_code, self.error_type = status_code, error_type
         self.retry_after_s, self.message = retry_after_s, message
@@ -144,10 +146,9 @@ def _shut_socket(sock: socket.socket | None) -> None:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
-    try:
-        sock.close()
-    except OSError:
-        pass
+    finally:
+        try: sock.close()
+        except OSError: pass
 
 
 def _conn_tokens(raw: str | None) -> frozenset[str]:
@@ -161,6 +162,7 @@ def _release_or_shut(broker: object, sock: socket.socket | None, target: EgressT
     if target is not None and callable(release_fn):
         try: release_fn(sock, target, reusable=reusable, ssl_context=ssl_context, clock=clock); return
         except OSError: pass
+        except BaseException: _shut_socket(sock); raise
     _shut_socket(sock)
 
 
@@ -174,8 +176,8 @@ def _check_cancel_and_deadline(
         raise StreamCancelled(f"stream cancelled {stage}")
     if deadline_at is None:
         return None
-    remaining = deadline_at - clock()
-    if remaining <= 0:
+    remaining = deadline_at - clock() if c.finite_number(deadline_at) else 0.0
+    if not remaining > 0:  # NaN too: a deadline or a clock that bounds nothing has passed, as in base.read_message
         raise StreamTimeout(f"stream deadline exceeded {stage}")
     return remaining
 
@@ -309,14 +311,19 @@ class _BoundedSocketReader:
             raise StreamProtocolError("ambiguous http response framing")
         expected = self._content_length(headers)
         max_payload, total = self._limits.max_payload_bytes, 0
+        spare = self._limits.max_header_bytes  # for every chunk extension and trailer line of this body together
         self.body_complete = False
         if _is_chunked(headers):
             self.framed = True
             while True:
-                chunk_len = _chunk_size(self.read_crlf_line(1024))
+                line = self.read_crlf_line(1024)
+                chunk_len = _chunk_size(line)
+                spare -= max(0, len(line) - 16)
+                while chunk_len == 0 and spare >= 0 and (line := self.read_crlf_line(4096)):
+                    spare -= len(line) + 2
+                if spare < 0:
+                    raise StreamLimitExceeded("http chunk framing exceeded limit")
                 if chunk_len == 0:
-                    while self.read_crlf_line(4096):
-                        pass
                     self.body_complete = True
                     return
                 if total + chunk_len > max_payload:
@@ -364,17 +371,13 @@ class _BoundedSocketReader:
 
 
 def _parse_retry_after(raw: str | None) -> float | None:
-    if not raw:
+    if not raw or "_" in raw:  # float() reads "1_0" as 10
         return None
     try:
         val = float(raw.strip())
     except ValueError:
         return None
     return val if math.isfinite(val) and val > 0 else None
-
-
-def _whole_int(val: object) -> int | None:
-    return val if type(val) is int and val >= 0 else None
 
 
 def _extract_usage(raw: object) -> dict[str, int] | None:
@@ -392,7 +395,7 @@ def _extract_usage(raw: object) -> dict[str, int] | None:
     out: dict[str, int] = {}
     for target_key, candidates in fields:
         for cand in candidates:
-            num = _whole_int(cand)
+            num = u.whole(cand)
             if num is not None:
                 out[target_key] = num
                 break
@@ -423,8 +426,8 @@ def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChu
         err = obj["error"]
         etype = err.get("type") if isinstance(err.get("type"), str) else err.get("code")
         msg = err.get("message") if isinstance(err.get("message"), str) else ""
-        status = err.get("status") if type(err.get("status")) is int else None
-        raise StreamHttpError(status or 500, etype if isinstance(etype, str) else None, None, msg)
+        status = err.get("status")
+        raise StreamHttpError(status if type(status) is int and 400 <= status <= 599 else 500, etype if isinstance(etype, str) else None, None, msg)
     choices = obj.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
         first = choices[0]
@@ -489,13 +492,13 @@ def _raise_http_error(status_code: int, headers: Mapping[str, str], reader: _Bou
                 taken += len(body_parts[-1])
     except (StreamCancelled, StreamTimeout):
         raise
-    except StreamError:
+    except (StreamError, OSError):  # a reset inside the body does not undo the status already read
         pass
     err_type, msg = None, ""
     raw_body = b"".join(body_parts).decode("utf-8", "replace").strip()
     if raw_body.startswith("{"):
         try:
-            parsed = json.loads(raw_body)
+            parsed = strict_json(raw_body)
         except ValueError:
             parsed = None
         if isinstance(parsed, Mapping):
@@ -503,7 +506,7 @@ def _raise_http_error(status_code: int, headers: Mapping[str, str], reader: _Bou
             if isinstance(err, Mapping):
                 raw_t = err.get("type") if isinstance(err.get("type"), str) else err.get("code")
                 err_type = raw_t if isinstance(raw_t, str) else None
-                msg = err.get("message", "")[:256] if isinstance(err.get("message"), str) else ""
+                msg = err["message"] if isinstance(err.get("message"), str) else ""
             elif isinstance(err, str):
                 err_type = err
     raise StreamHttpError(status_code, err_type, _parse_retry_after(headers.get("retry-after")), msg)
@@ -539,7 +542,7 @@ def _apply_stream_usage_option(body_dict: dict[str, object], req_path: str, host
 
 def _parse_json_frame(data: str) -> tuple[list[StreamChunk], str | None, bool]:
     try:
-        parsed = json.loads(data)
+        parsed = strict_json(data)
     except ValueError:
         raise StreamProtocolError("stream frame is not valid json") from None
     if not isinstance(parsed, Mapping):
@@ -585,8 +588,12 @@ class LocalUdsClient:
             if cancel_event is not None and cancel_event.is_set():
                 raise StreamCancelled("stream cancelled during connect") from None
             raise StreamTimeout("stream deadline exceeded during connect") from None
-        take_flag = getattr(self._broker, "take_pooled_flag", None)
-        was_pooled = bool(take_flag(sock)) if callable(take_flag) else False
+        try:
+            take_flag = getattr(self._broker, "take_pooled_flag", None)
+            was_pooled = bool(take_flag(sock)) if callable(take_flag) else False
+        except BaseException:
+            _release_or_shut(self._broker, sock, target, reusable=False, ssl_context=self._ssl_context, clock=self._clock)
+            raise
         return sock, target, was_pooled
 
     def _write_for_stream(
@@ -663,10 +670,10 @@ class LocalUdsClient:
             raw_tools = body_dict.get("tools")
             if type(raw_tools) is bytes:
                 body_no_tools = {k: v for k, v in body_dict.items() if k != "tools"}
-                head_bytes = json.dumps(body_no_tools, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                head_bytes = json.dumps(body_no_tools, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
                 body_bytes = head_bytes[:-1] + (b',"tools":' if len(head_bytes) > 2 else b'"tools":') + raw_tools + b"}"
             else:
-                body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
             try:
                 self._write_for_stream(
                     sock, target, req_path, req_headers, body_bytes, auth_provider=auth_provider,
@@ -699,7 +706,9 @@ class LocalUdsClient:
                     json_text = raw_json.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise StreamProtocolError("invalid_utf8_json") from exc
-                chunks, finish, _done = _parse_json_frame(json_text)
+                chunks, finish, done = _parse_json_frame(json_text)
+                if not (chunks or done):  # any other 200 object is no completion: never an empty success
+                    raise StreamProtocolError("truncated_stream")
                 yield from chunks
                 yield StreamChunk("done", finish_reason=finish or "stop")
                 reusable = self._can_reuse(reader, resp_headers, want_keepalive, cancel_event)

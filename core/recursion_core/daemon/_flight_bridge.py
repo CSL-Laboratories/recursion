@@ -28,6 +28,7 @@ from recursion_core.daemon._run_observers import ObserverList
 log = lazy_logger(__name__)
 _START_CTX = threading.local()
 _HOLD_GUARD = threading.local()  # ids of runs _hold_publishing_run is re-observing on this thread
+_START_HOLD = threading.local()  # ``held``: the _Held of the start this thread is making
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _UNIT_PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
 _DAEMON_INTERNAL_SUBDIRS = ('flight', 'runs', 'homes', 'plugins', 'breaker')
@@ -340,6 +341,17 @@ def _write_persisted_workspace_binding(state_dir: Path | None, run_id: str, norm
         raise
 
 
+class _Held:
+    """What one start has to give back. Each field changes in one line with the count it stands for, and that line
+    calls nothing: an interrupt lands before it or after it, so what is noted here is exactly what is held."""
+
+    __slots__ = ('key', 'counted')
+
+    def __init__(self) -> None:
+        self.key: tuple | None = None  # (table key, workspace) while ``_start_key_inflight`` counts this start
+        self.counted = False  # while ``_starts_in_flight`` counts it
+
+
 def _workspace_tables(control) -> tuple[dict, OrderedDict]:
     inflight = getattr(control, '_start_key_inflight', None)
     if not isinstance(inflight, dict):
@@ -380,7 +392,9 @@ def _trim_workspace_cache_locked(control, cache: OrderedDict) -> None:
 def _reserve_start_key_workspace(
     control, params, ws_hint: str | None,
 ) -> tuple[tuple[str, str] | None, str | None, dict | None]:
-    """Check retained/in-flight keyed start workspace bindings and reserve this start atomically."""
+    """Check retained/in-flight keyed start workspace bindings and reserve this start atomically.
+
+    The reservation is noted in the caller's ``_START_HOLD.held``, which gives it back even when this never returns."""
     if not isinstance(params, Mapping):
         return None, None, None
     if not set(params).issubset({'tenant', 'engine', 'prompt', 'client_key'}):
@@ -392,6 +406,7 @@ def _reserve_start_key_workspace(
         return None, None, None
     norm_ws = _normalize_workspace_binding(ws_hint)
     key = (tenant, client_key)
+    held = getattr(_START_HOLD, 'held', None) or _Held()
     with control._starts_lock:
         inflight, cache = _workspace_tables(control)
         active = inflight.get(key)
@@ -399,7 +414,7 @@ def _reserve_start_key_workspace(
             active_ws, count = active
             if active_ws != norm_ws:
                 return None, None, {'code': 'request_invalid', 'detail': 'client_key_reused'}
-            inflight[key] = (active_ws, count + 1)
+            inflight[key], held.key = (active_ws, count + 1), (key, norm_ws)
             return key, norm_ws, None
         try:
             prior = _read_retained_start(control, tenant, client_key)
@@ -409,11 +424,23 @@ def _reserve_start_key_workspace(
             ok, bound_ws = _lookup_run_workspace_locked(control, cache, prior['run_id'])
             if not ok or bound_ws != norm_ws:
                 return None, None, {'code': 'request_invalid', 'detail': 'client_key_reused'}
-        inflight[key] = (norm_ws, 1)
+        inflight[key], held.key = (norm_ws, 1), (key, norm_ws)
         return key, norm_ws, None
 
 
-def _finalize_start_key_workspace(control, key: tuple[str, str] | None, norm_ws: str | None) -> None:
+def _release_start_key_locked(inflight: dict, key: tuple[str, str], held: _Held) -> None:
+    active = inflight.get(key)
+    if active is None:
+        held.key = None
+    elif active[1] > 1:
+        inflight[key], held.key = (active[0], active[1] - 1), None
+    else:
+        del inflight[key]; held.key = None
+
+
+def _finalize_start_key_workspace(
+    control, key: tuple[str, str] | None, norm_ws: str | None, held: _Held | None = None,
+) -> None:
     """Persist binding whenever ControlAPI retained a start record (including ``start_failed``)."""
     if key is None:
         return
@@ -429,13 +456,7 @@ def _finalize_start_key_workspace(control, key: tuple[str, str] | None, norm_ws:
                     cache[rid] = (norm_ws, persisted)
                     _trim_workspace_cache_locked(control, cache)
         finally:
-            active = inflight.get(key)
-            if active is not None:
-                active_ws, count = active
-                if count <= 1:
-                    inflight.pop(key, None)
-                else:
-                    inflight[key] = (active_ws, count - 1)
+            _release_start_key_locked(inflight, key, held or _Held())
 
 
 def _observe_started_run(control, run: dict) -> None:
@@ -592,23 +613,42 @@ def dispatch_run_api(control, method: str, params) -> dict:
             return err
     token = f'st-{uuid.uuid4().hex}' if ws_hint is not None else ''  # the token only tags pre-start observers
     prev_ws = getattr(_START_CTX, 'workspace', None)
-    # Reserved last: only the cleanup below gives a reservation back, so nothing that can fail stands in between.
-    reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
-    if key_err is not None:
-        return key_err
+    held = _Held()
     try:
+        return _run_start(control, method, params, api_params, ws_hint, token, held, prev_ws)
+    finally:  # its own cleanup can be interrupted too: what that left is given back here
+        _START_CTX.workspace = prev_ws
+        if held.counted:  # or reconcile() would wait for this start for good
+            _count_start_out(control, held)
+        if held.key is not None:  # or the key would be refused to every other workspace for good
+            _finalize_start_key_workspace(control, *held.key, held)
+
+
+def _count_start_out(control, held: _Held) -> None:
+    with control._starts_lock:
+        control._starts_in_flight, held.counted = control._starts_in_flight - 1, False
+
+
+def _run_start(control, method: str, params, api_params, ws_hint, token: str, held: _Held, prev_ws) -> dict:
+    _START_HOLD.held = held
+    began = False
+    try:
+        _key, _ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
+        if key_err is not None:
+            return key_err
+        began = True
         _START_CTX.workspace = ws_hint
         if ws_hint is not None:
             control._flight_pre_start_observers.notify('before', token, params)
         # The API writes the launch intent before the starter knows the run. reconcile() must not
         # read that gap as a start that never reached a unit (ADV1-8).
-        with control._starts_lock:
-            control._starts_in_flight += 1
         try:
+            with control._starts_lock:
+                control._starts_in_flight, held.counted = control._starts_in_flight + 1, True
             answer = control.api.call(method, api_params)
         finally:
-            with control._starts_lock:
-                control._starts_in_flight -= 1
+            if held.counted:
+                _count_start_out(control, held)
         if answer.get('code') == 'start_failed':
             failure = control.starter.failures.get(answer.get('run_id'))
             if failure is not None:
@@ -624,10 +664,10 @@ def dispatch_run_api(control, method: str, params) -> dict:
         return answer
     finally:
         try:
-            _finalize_start_key_workspace(control, reserved_key, reserved_ws)
+            _finalize_start_key_workspace(control, *(held.key or (None, None)), held)
         finally:
             try:
-                if ws_hint is not None:
+                if began and ws_hint is not None:
                     control._flight_pre_start_observers.notify('after', token, params)
             finally:
                 _START_CTX.workspace = prev_ws  # or this thread's next start would inherit this one's workspace

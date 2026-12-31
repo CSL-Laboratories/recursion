@@ -20,7 +20,7 @@ else:
     # Keep postponed hints resolvable when typing is imported after this module.
     Any = getattr(sys.modules.get("typing"), "Any", 'sys.modules["typing"].Any')
 
-from recursion_core.control._integrity import loads as _strict_loads
+from recursion_core.control._integrity import _pairs as _unique_keys
 from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.registry import _copy_record
@@ -196,20 +196,33 @@ def _flush_deferred_close(
         del pending[row[0]]
 
 
+def _readable_job_name(value: Any) -> str | None:
+    """The job name of a stored row. Earlier daemons also stored one with a lone surrogate, and such a row must not
+    close the store. No job this daemon makes or opens has that name, so it is read as none: the row's next write,
+    which ``_meta_row_args`` would refuse with it, then goes through."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def _decode_meta_row(row: tuple) -> _Record:
     rid, pid, ct, pgid, cg, obs_s, res_s, ec, mem_s = row
     try:
         obs = json.loads(obs_s) if obs_s else None
         res = json.loads(res_s) if res_s else None
-        raw_mem = _strict_loads(mem_s) if mem_s else None  # of two "clean_shutdown" the last would win
+        # Of two "clean_shutdown" the last would win. Nothing else that an earlier daemon read is refused.
+        raw_mem = json.loads(mem_s, object_pairs_hook=_unique_keys) if mem_s else None
     except (ValueError, TypeError, RecursionError):
         raise events_db.StoreError("store_corrupt", f"invalid_meta_json:{rid}") from None
     clean_sd = False
     job_name: str | None = None
     if isinstance(raw_mem, dict):
         clean_sd = raw_mem.get("clean_shutdown") is True
-        raw_jn = raw_mem.get("job_name")
-        job_name = raw_jn if isinstance(raw_jn, str) and raw_jn else None
+        job_name = _readable_job_name(raw_mem.get("job_name"))
         raw_items = raw_mem.get("members") or []
         if not isinstance(raw_items, list):
             raise events_db.StoreError("store_corrupt", f"invalid_meta_members:{rid}")
@@ -250,7 +263,7 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
     if job is not None:
         if not isinstance(job, str):
             raise TypeError("job_name")
-        str.encode(job, "utf-8")  # the strict reader refuses a lone surrogate, and with that row the whole store
+        str.encode(job, "utf-8")  # a lone surrogate names no job, and is not read back
     mem_s = None
     if members or clean or job:
         pairs = []

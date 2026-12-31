@@ -7,6 +7,7 @@ without end is stopped by a counter, never by a clock.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import itertools
 import json
@@ -29,15 +30,11 @@ from unittest import mock
 import recursion_core.win32 as win32_package
 from recursion_core import daemon
 from recursion_core.control_transport.errors import InsecureSocketPath
-from recursion_core.daemon import END_RECORD
-from recursion_core.daemon import _compose_lifecycle as lifecycle
-from recursion_core.daemon import _crossos_registry as crossos
-from recursion_core.daemon import _daemon as daemon_module
-from recursion_core.daemon import _ephem_sqlite_flusher as ef
-from recursion_core.daemon import _fleet_launcher as fleet
-from recursion_core.daemon import _flight_bridge as fb
-from recursion_core.daemon import _local_endpoint as ep
-from recursion_core.daemon import _mcp_grants as grants
+from recursion_core.daemon import (
+    END_RECORD, _compose_lifecycle as lifecycle, _crossos_registry as crossos, _daemon as daemon_module,
+    _ephem_sqlite_flusher as ef, _fleet_launcher as fleet, _flight_bridge as fb, _local_endpoint as ep,
+    _mcp_grants as grants,
+)
 from recursion_core.events import db as events_db
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.routes import _mcp_inject as inject
@@ -96,7 +93,6 @@ class TempCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
 
 
-# -- _ephem_sqlite_flusher ------------------------------------------------------------------------------------
 class FlusherTests(unittest.TestCase):
     def flusher(self, write, **timing) -> ef.EphemeralSqliteFlusher:
         made = ef.EphemeralSqliteFlusher(threading.RLock(), write, **timing)
@@ -248,17 +244,9 @@ class FlusherTests(unittest.TestCase):
             for deadline in (math.nan, -math.inf, 0.0):
                 with self.subTest(deadline=deadline), self.assertRaises(sqlite3.OperationalError):
                     ef._retry_close(endless(raising(locked)), deadline)
-
-    def test_a_retry_before_its_deadline_still_goes_on(self) -> None:
-        answers = iter([sqlite3.OperationalError("database is locked"), None])
-
-        def write() -> None:
-            if (error := next(answers)) is not None:
-                raise error
-
-        with mock.patch.object(ef.time, "sleep"):
+            write = mock.Mock(side_effect=[locked, None])  # before its deadline a retry still goes on
             ef._retry_close(write, ef.time.monotonic() + WAIT_S)
-        self.assertEqual(list(answers), [])
+        self.assertEqual(write.call_count, 2)
 
     def test_a_join_takes_only_a_wait_it_can_make(self) -> None:
         flusher, worker = self.flusher(lambda *_: None), mock.Mock()
@@ -276,14 +264,13 @@ class FlusherTests(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.execute("PRAGMA busy_timeout=4321")
 
-        class Interrupted:
-            def execute(self, sql):
-                answer = conn.execute(sql)
-                if sql == "PRAGMA busy_timeout=0":
-                    raise KeyboardInterrupt
-                return answer
+        def execute(sql):
+            answer = conn.execute(sql)
+            if sql == "PRAGMA busy_timeout=0":
+                raise KeyboardInterrupt
+            return answer
 
-        with self.assertRaises(KeyboardInterrupt), ef._nonblocking_sqlite(Interrupted()):
+        with self.assertRaises(KeyboardInterrupt), ef._nonblocking_sqlite(SimpleNamespace(execute=execute)):
             self.fail("the body ran")
         # At 0 every later foreground write on this connection fails at once with "database is locked".
         self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (4321,))
@@ -297,7 +284,8 @@ class FlusherTests(unittest.TestCase):
 
         # Clean with no members reads as "the run is gone": the last of two answers must not decide that.
         for text in ('{"clean_shutdown": false, "clean_shutdown": true, "members": []}',
-                     '{"clean_shutdown": true, "members": [[7, "ct"]], "members": []}'):
+                     '{"clean_shutdown": true, "members": [[7, "ct"]], "members": []}',
+                     '{"clean_shutdown": false, "clean_shutdown": true, "job_name": "job\\udcff"}'):
             with self.subTest(text), self.assertRaises(events_db.StoreError) as caught:
                 decode(text)
             self.assertEqual(caught.exception.code, "store_corrupt")
@@ -321,12 +309,34 @@ class FlusherTests(unittest.TestCase):
                                          (job or None, members, bool(clean)))
                         self.assertEqual((got["observed"], got["result"]), (cur["observed"], cur["result"]))
 
-    def test_a_job_name_that_cannot_be_read_back_does_not_close_the_store_for_good(self) -> None:
+    def store(self) -> str:
+        """A folder for the registry over a real file; how a host proves it private is no subject here."""
         root = tempfile.mkdtemp(prefix="daemon-tier2-")
         self.addCleanup(shutil.rmtree, root, True)
-        # The registry over a real file; how a host proves the folder private is not this case's subject.
         self.enterContext(mock.patch.object(
             crossos, "_open_runs_sqlite", lambda state: (runs_db(os.path.join(state, "runs.db")), Path(state))))
+        return root
+
+    def test_a_store_that_an_earlier_daemon_wrote_opens_and_takes_writes(self) -> None:
+        root = self.store()
+        conn = runs_db(os.path.join(root, "runs.db"))
+        for run_id, job in (("run-old", "job\udcff"), ("run-good", "Local\\job")):  # serialized as that daemon did
+            text = json.dumps({"clean_shutdown": True, "members": [[7, "ct"]], "job_name": job}, sort_keys=True)
+            conn.execute("INSERT INTO crossos_run_meta VALUES(?, 7, 'ct', 7, 'cg', NULL, NULL, NULL, ?, 0)", (run_id, text))
+        conn.commit()
+        conn.close()
+        fields = ("pid", "member_pids", "clean_shutdown", "job_name", "exit_code")
+        for code in (None, 3):  # as it was left, then as this daemon wrote it
+            registry = crossos.DurableLocalRunRegistry(root)
+            try:
+                for run_id, last in (("run-old", (None, code)), ("run-good", ("Local\\job", None))):
+                    self.assertEqual(registry.get_meta_fields(run_id, fields), (7, [(7, "ct")], True, *last))
+                registry.save_observation("run-old", observed={"state": "terminated"}, exit_code=3)
+            finally:
+                registry.close()
+
+    def test_a_job_name_that_cannot_be_read_back_does_not_close_the_store_for_good(self) -> None:
+        root = self.store()
 
         def save(registry, run_id: str, job: str) -> None:
             registry.save_process_meta(run_id, pid=7, process_create_time="ct", pgid=7, cgroup="cg", job_name=job)
@@ -345,7 +355,6 @@ class FlusherTests(unittest.TestCase):
         self.assertEqual(registry.get_meta_field("run-good", "job_name"), "caf\u00e9")
 
 
-# -- _flight_bridge ---------------------------------------------------------------------------------------------
 class FlightBridgeTests(TempCase):
     KEY = ("t", "k")
 
@@ -369,14 +378,8 @@ class FlightBridgeTests(TempCase):
 
     def test_a_key_that_cannot_be_looked_up_starts_nothing(self) -> None:
         # The API asks the registry again. When that second read works, the run bound to /a was answered for /b.
-        answers = iter([sqlite3.OperationalError("disk I/O error"), {"run_id": RUN}, {"run_id": RUN}])
-
-        def find_start(*_args):
-            answer = next(answers)
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-
+        failed, found = sqlite3.OperationalError("disk I/O error"), {"run_id": RUN}
+        find_start = mock.Mock(side_effect=[failed, found, found])
         self.bind(json.dumps({"run_id": RUN, "workspace_dir": fb._normalize_workspace_binding("/a")}))
         control = self.control(find_start)
         self.assertEqual(self.start(control, "/b"),
@@ -387,34 +390,53 @@ class FlightBridgeTests(TempCase):
         self.assertEqual(self.start(control, "/b"), {"code": "request_invalid", "detail": "client_key_reused"})
         self.assertEqual(self.start(self.control(lambda *_: {"run_id": RUN}), "/a"), {"code": "started"})
 
-    def test_a_start_that_fails_before_it_begins_reserves_no_key(self) -> None:
-        for error in (MemoryError(), KeyboardInterrupt()):
-            with self.subTest(type(error).__name__):
-                control = self.control()
-                with mock.patch.object(fb.uuid, "uuid4", side_effect=error), self.assertRaises(type(error)):
-                    self.start(control, "/a")
-                self.assertEqual(getattr(control, "_start_key_inflight", {}), {})
-                self.assertEqual(self.start(control, "/b"), {"code": "started"})
+    def interrupted(self, arm, kind) -> int:
+        """Interrupt a start at its first step, its second, and so on to its end; after each, nothing may be held."""
+        workspace = fb._normalize_workspace_binding("/a")
+        for others in ({}, {self.KEY: (workspace, 1)}):  # alone, and beside another start of the same key
+            for step in itertools.count(1):
+                control, ended = self.control(), False
+                control._start_key_inflight, control._starts_lock = dict(others), mock.MagicMock()
+                with self.subTest(kind.__name__, others=len(others), step=step):
+                    with contextlib.suppress(kind), arm(control, step, kind()):
+                        ended = self.start(control, "/a") == {"code": "started"}
+                    self.assertEqual((control._start_key_inflight, control._starts_in_flight), (others, 0))
+                    self.assertIsNone(fb.current_start_workspace())
+                    control._starts_lock = threading.Lock()
+                    self.assertEqual(self.start(control, "/a" if others else "/b"), {"code": "started"})
+                if ended:
+                    break
+        return step
 
-    def test_a_start_interrupted_as_its_workspace_is_noted_gives_its_key_back(self) -> None:
-        class Interrupting(threading.local):
-            armed = True
+    def test_a_start_interrupted_at_any_line_gives_back_what_it_holds(self) -> None:
+        @contextlib.contextmanager
+        def arm(_control, step, error):
+            steps, before = itertools.count(1), sys.gettrace()
 
-            def __setattr__(self, name, value) -> None:
-                if self.armed:
-                    self.__dict__["armed"] = False
-                    raise error
-                super().__setattr__(name, value)
+            def trace(frame, event, _arg):
+                if frame.f_globals is not vars(fb):
+                    return None
+                if event != "exception" and next(steps) == step:
+                    raise error  # at a "return" too: the reservation is made and its caller does not have the answer
+                return trace
 
-        for error in (MemoryError(), KeyboardInterrupt()):
-            with self.subTest(type(error).__name__), mock.patch.object(fb, "_START_CTX", Interrupting()):
-                control = self.control()
-                with self.assertRaises(type(error)):
-                    self.start(control, "/a")
-                control.api.call.assert_not_called()
-                self.assertEqual(control._start_key_inflight, {}, "the key is refused to every other workspace for good")
-                self.assertIsNone(fb.current_start_workspace())
-                self.assertEqual(self.start(control, "/b"), {"code": "started"})
+            sys.settrace(trace)
+            try:
+                yield
+            finally:
+                sys.settrace(before)
+
+        for kind in (KeyboardInterrupt, MemoryError):
+            self.assertGreater(self.interrupted(arm, kind), 50)
+
+    def test_a_start_interrupted_as_a_lock_is_released_gives_back_what_it_holds(self) -> None:
+        def arm(control, step, error):
+            leave = itertools.chain([False] * (step - 1), [error], itertools.repeat(False))
+            control._starts_lock.__exit__.side_effect = leave
+            return contextlib.nullcontext()
+
+        for kind in (KeyboardInterrupt, MemoryError):
+            self.assertEqual(self.interrupted(arm, kind), 5, "reserved, counted in, counted out, given back")
 
     def test_a_binding_with_two_answers_is_corrupt(self) -> None:
         for extra in ('"workspace_dir": "/w"', '"x": NaN', '"x": 1e999'):
@@ -501,7 +523,6 @@ class FlightBridgeTests(TempCase):
         self.assertEqual(self.allowed(self.volume(str, "/S/STATE", unread=[state]), "darwin", state, "/S/STATE"), [])
 
 
-# -- _fleet_launcher --------------------------------------------------------------------------------------------
 class FleetLauncherTests(TempCase):
     MINE, OTHER = ("/tmp/recursion-mcp-" + digit * 24 for digit in "ab")
 
@@ -555,30 +576,18 @@ class FleetLauncherTests(TempCase):
                                  sorted((inject.ENV_MCP_COMMAND, carrier)))
 
 
-# -- _compose_lifecycle -----------------------------------------------------------------------------------------
 class ComposeLifecycleTests(TempCase):
     def test_a_host_lock_taken_by_an_interrupted_start_is_released(self) -> None:
+        parts = dict(server=SimpleNamespace(), hooks=None, context=None, runtime_dir=None, state_dir=None)
         for error in (KeyboardInterrupt(), RuntimeError("late")):
             with self.subTest(type(error).__name__):
-                held: list = []
-
-                class Service:
-                    def __init__(self, *, hooks) -> None:
-                        self.hooks = hooks
-
-                    def acquire_for_composition(self, _context) -> None:
-                        held.append(self)
-                        raise error
-
-                    def release_for_composition(self) -> None:
-                        held.remove(self)
-
-                parts = dict(server=SimpleNamespace(), hooks=None, context=None, runtime_dir=None, state_dir=None)
-                with (mock.patch.object(lifecycle.hostos_hooks, "HostPersistenceService", Service),
+                service = mock.Mock(**{"acquire_for_composition.side_effect": error})  # once the lock is taken
+                with (mock.patch.object(lifecycle.hostos_hooks, "HostPersistenceService", return_value=service),
                       self.assertRaises(type(error)) as caught):
                     lifecycle.start_composition_locks(**parts)
                 self.assertIs(caught.exception, error)
-                self.assertEqual(held, [], "nobody else knows this service: its lock would be held for good")
+                # Nobody else knows this service: its lock would be held for good.
+                service.release_for_composition.assert_called_once_with()
 
     def test_the_lock_of_a_registered_service_is_left_to_its_owner(self) -> None:
         registered = mock.Mock()
@@ -593,10 +602,7 @@ class ComposeLifecycleTests(TempCase):
         for lacking in ("hooks", "door"):
             with self.subTest(lacking):
                 log: list = []
-
-                def step(name: str):
-                    return lambda *_args, **_kwargs: log.append(name)
-
+                step = lambda name: lambda *_args, **_kwargs: log.append(name)  # noqa: E731
                 parts = {
                     "hooks": SimpleNamespace(begin_close=step("begin"), finish_close=step("finish")),
                     "door": SimpleNamespace(close=step("door")),
@@ -614,7 +620,6 @@ class ComposeLifecycleTests(TempCase):
                 self.assertEqual(log, want)
 
 
-# -- _daemon ----------------------------------------------------------------------------------------------------
 class DaemonTests(TempCase):
     def setUp(self) -> None:
         super().setUp()
@@ -699,7 +704,6 @@ class DaemonTests(TempCase):
         self.assertEqual(service.remove_cleared_cgroup(RUN, "/mine/" + UNIT), "removed")
 
 
-# -- _mcp_grants ------------------------------------------------------------------------------------------------
 class GrantTests(unittest.TestCase):
     def test_a_run_that_ended_keeps_no_grant_however_its_id_is_typed(self) -> None:
         for ended in (Renamed(RUN), Agreeable(RUN)):
@@ -720,7 +724,6 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(store.resolve(grant), RUN)
 
 
-# -- _local_endpoint --------------------------------------------------------------------------------------------
 class LockFolder(SimpleNamespace):
     """The ``os`` of a POSIX host over one private folder with one lock file; ``fds`` holds what is open."""
 
@@ -728,11 +731,6 @@ class LockFolder(SimpleNamespace):
 
     def __init__(self) -> None:
         super().__init__(name="posix", path=posixpath, geteuid=lambda: 1000, fds={}, folder_error=None)
-
-    @staticmethod
-    def node(name: str) -> SimpleNamespace:
-        mode = stat.S_IFREG | 0o600 if name == "x.lock" else stat.S_IFDIR | 0o700
-        return SimpleNamespace(st_mode=mode, st_uid=1000, st_nlink=1, st_dev=1, st_ino=len(name))
 
     def mkdir(self, _path, _mode) -> None:
         raise FileExistsError
@@ -743,10 +741,11 @@ class LockFolder(SimpleNamespace):
         return fd
 
     def fstat(self, fd) -> SimpleNamespace:
-        return self.node(self.fds[fd])
+        return self.lstat(self.fds[fd])
 
     def lstat(self, name, dir_fd=None) -> SimpleNamespace:
-        return self.node(name)
+        mode = stat.S_IFREG | 0o600 if name == "x.lock" else stat.S_IFDIR | 0o700
+        return SimpleNamespace(st_mode=mode, st_uid=1000, st_nlink=1, st_dev=1, st_ino=len(name))
 
     def close(self, fd) -> None:
         if self.fds.pop(fd) == "/rt" and self.folder_error is not None:

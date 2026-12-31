@@ -143,7 +143,9 @@ def opencode_factory(
     from recursion_core.routes import _fleet_drivers as fleet
     from recursion_core.routes.engines import opencode as oc
     from recursion_core.routes.profile_route import ProfileRouteAdapter
+    from recursion_core.routes.wrapper_route import check_operator_home
 
+    check_operator_home(operator_home)
     checked_binary = fleet.validate_binary(binary, oc.DEFAULT_EXECUTABLE) if binary is not None else None
     wall = wall_clock if wall_clock is not None else time.time
 
@@ -351,6 +353,8 @@ def register_direct_loop(hooks) -> None:
 
 def register(hooks, *, include_direct_loop: bool = False) -> None:
     """Register every fleet engine factory into ``hooks.engines`` (called once by ``control.hooks.compose()``)."""
+    if type(include_direct_loop) is not bool:  # "false" is true: refused before anything is registered
+        raise TypeError("include_direct_loop")
     engines = getattr(hooks, "engines", None)
     if engines is None or not callable(getattr(engines, "register", None)):
         raise TypeError("hooks")

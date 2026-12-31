@@ -139,7 +139,7 @@ export async function listAllRuns(call, params = {}) {
   const joined = Object.fromEntries(Object.entries(answer).filter(([k]) => k !== "next_after"));
   const runs = [];
   const seen = new Set();
-  let cursor = null;
+  let cursor = base.after ?? null; // the caller's own cursor: the first page must move past it too
   let pages = 1;
   for (;;) {
     const page = answer.runs;
@@ -159,7 +159,8 @@ export async function listAllRuns(call, params = {}) {
     }
     const nxt = answer.next_after;
     const last = page.length ? page[page.length - 1].run_id : undefined;
-    if (!page.length || typeof nxt !== "string" || nxt !== last || (cursor !== null && !(nxt > cursor))) {
+    if (!page.length || typeof nxt !== "string" || nxt !== last
+      || (cursor !== null && (typeof cursor !== "string" || !(nxt > cursor)))) {
       return { code: LIST_INCOMPLETE, detail: `cursor_not_advancing:${pyStr(nxt)}`, pages };
     }
     if (pages >= LIST_FOLLOW_MAX_PAGES) return { code: LIST_INCOMPLETE, detail: "too_many_pages", pages };

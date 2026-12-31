@@ -388,6 +388,8 @@ export function renderRoutes(doc, list, answer) {
 }
 
 export const APPROVAL_EMPTY = "No approval request is open.";
+// A character that leaves a mark on the screen: white space and the blank braille pattern do not.
+const LEGIBLE = /[^\s\u2800]/u;
 
 // approval: the record approval.open answered, or null. Only its rendered lines are drawn: never its effect
 // or its display entries, which no surface reads.
@@ -399,14 +401,17 @@ export function renderApproval(doc, region, approval, { held = null, onAnswer = 
     return 0;
   }
   const list = el(doc, "ol", { class: "rendered" });
+  let legible = false;
   for (const line of approval.rendered.filter(isMapping)) {
+    const shown = field(line.text);
+    if (typeof line.text === "string" && LEGIBLE.test(shown)) legible = true;
     const trusted = line.trust === "trusted";
     const item = el(doc, "li", { "data-trust": trusted ? "trusted" : "untrusted" });
     if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
-    item.appendChild(el(doc, "span", { class: "text" }, field(line.text)));
+    item.appendChild(el(doc, "span", { class: "text" }, shown));
     list.appendChild(item);
   }
-  if (!list.children.length) {  // no line was drawn: nothing a person could approve or deny was shown
+  if (!legible) {  // no line, or only blank ones: nothing a person could approve or deny was shown
     parts.push(el(doc, "p", { class: "empty" }, APPROVAL_EMPTY));
     region.replaceChildren(...parts);
     return 0;

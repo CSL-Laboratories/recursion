@@ -28,7 +28,7 @@ from collections.abc import Mapping
 
 from recursion_core.control_transport import (FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
                                               TransportRefused, UnixControlClient)
-from recursion_core.control_transport.framing import encode_frame
+from recursion_core.control_transport.framing import HEADER, decode_body, encode_frame
 from recursion_core.hostos import RuntimeDirRefused, select
 
 SOCKET_DIR = "recursion"  # $XDG_RUNTIME_DIR/recursion/control.sock
@@ -36,6 +36,7 @@ UNAVAILABLE = "control_api_unavailable"
 # A Stop waits for the #916 procedure (about 2 s of SIGINT grace, then SIGKILL) and its confirmation;
 # a start waits for the unit to launch. The reply deadline has to cover both.
 DEFAULT_TIMEOUT_S = 60.0
+TIMEOUT_MAX_S = 2_000_000.0  # resident.TIMEOUT_MAX_S: poll() counts milliseconds in a C int
 
 
 def _joined(base, name: str) -> str:
@@ -98,6 +99,9 @@ def state_directory(environ=None) -> str:
 
 
 class SocketAPI:
+    """``timeout_s`` is a number of seconds above 0 and at most ``TIMEOUT_MAX_S``; anything else is a ValueError here,
+    as in ``ResidentAPI``, where it would otherwise leave ``call`` untyped, from the socket."""
+
     def __init__(
         self,
         path: str | None = None,
@@ -106,6 +110,8 @@ class SocketAPI:
         connect=UnixControlClient,
         caller_grant: str | None = None,
     ) -> None:
+        if (type(timeout_s) is not int and type(timeout_s) is not float) or not 0 < timeout_s <= TIMEOUT_MAX_S:
+            raise ValueError("timeout_s must be a positive number of seconds")
         self._unavailable = "platform_unsupported"
         try:
             self.path = path if path is not None else socket_path()
@@ -122,13 +128,20 @@ class SocketAPI:
             # The params are an object on the wire. Anything else is refused here, typed and before anything
             # is connected (the reads of #377 and #385 by DeepSeek V4.1 Flash, F9 and F6).
             return {"code": UNAVAILABLE, "delivered": False, "detail": "not_sent:params_not_object"}
-        message: dict = {"op": "control", "method": method, "params": dict(params or {})}
+        try:
+            # By its items, never its truth value: a mapping that only says it is empty would be sent as {}.
+            body = {} if params is None else dict(params)
+        except Exception:  # noqa: BLE001 - params that cannot be read were not sent
+            return {"code": UNAVAILABLE, "delivered": False, "detail": "not_sent:params_not_object"}
+        message: dict = {"op": "control", "method": method, "params": body}
         if self._caller_grant is not None:
             message["caller_grant"] = self._caller_grant
         try:
             # A request the transport cannot frame is refused before any byte is written, so it was
             # not delivered; reported after the write it read as "unknown" (Nov 12 review, finding 8).
-            encode_frame(message)
+            # What is sent is this frame's own copy, as the daemon reads it: the caller may still hold, and change,
+            # an object nested in the params, and a frame its reader would refuse (one key twice) is not sent.
+            message = decode_body(encode_frame(message)[HEADER.size:])
         except FrameError as err:
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"not_sent:{err}"}
         except (TypeError, ValueError):
@@ -137,7 +150,7 @@ class SocketAPI:
             client = self._connect(self.path, timeout_s=self._timeout_s)
         except PlatformNotSupported:
             return {"code": UNAVAILABLE, "delivered": False, "detail": "platform_unsupported"}
-        except (OSError, TransportRefused) as err:
+        except (OSError, ValueError, TransportRefused) as err:  # ValueError: a path no socket address can carry
             return {"code": UNAVAILABLE, "delivered": False, "detail": f"connect:{type(err).__name__}"}
         try:
             reply = client.request(message)

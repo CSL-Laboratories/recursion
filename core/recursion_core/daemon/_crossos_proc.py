@@ -23,10 +23,12 @@ from typing import Any
 
 from recursion_core.daemon._crossos_linux import (
     _linux_proc_stat,
+    is_pid,
     linux_boot_id,
     linux_pgroup_has_live_members,
     linux_pgroup_has_verified_descendant,
     linux_pgroup_session_matches,
+    parse_ascii_uint,
     parse_linux_create_time,
 )
 from recursion_core.daemon._local_endpoint import win32_allowed_owners
@@ -170,8 +172,20 @@ def _win32_apis():
 def close_proc_pipes(proc: Any) -> None:
     for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
         if pipe is not None:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
                 pipe.close()
+
+
+def pgroup_signalable(pgid: object) -> bool:
+    """Refuse a group ID ``killpg`` would broadcast (1 is ``kill(-1)``, 0 is the caller) or this daemon's own."""
+    return is_pid(pgid) and pgid != 1 and pgid != getattr(os, "getpgrp", int)()
+
+
+def _kill_unreaped_group(proc: Any, pgid: object) -> None:
+    """SIGKILL the group of a leader that still holds its ID. A reaped leader's ID can name another group."""
+    if proc.returncode is None and hasattr(os, "killpg") and pgroup_signalable(pgid):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, getattr(signal, "SIGKILL", 9))
 
 
 def close_win32_job(job_handle: int | None) -> None:
@@ -218,11 +232,7 @@ def win32_handle_creation_time(handle: int) -> str | None:
 def win32_parse_creation_ticks(create_time: str | None) -> int | None:
     if not isinstance(create_time, str) or not create_time.startswith("win32:"):
         return None
-    try:
-        val = int(create_time[6:])
-    except ValueError:
-        return None
-    return val if val > 0 else None
+    return parse_ascii_uint(create_time[6:]) or None
 
 
 def _open_query_process(pid: int) -> int | None:
@@ -257,6 +267,7 @@ def open_win32_job(job_name: str | None) -> int | None:
     h = k32.OpenJobObjectW(_JOB_OBJECT_ALL_ACCESS, False, job_name)
     if not h:
         return None
+    verified = False
     try:
         real = wapi.Api()
         sid = real.current_user_sid()
@@ -268,26 +279,25 @@ def open_win32_job(job_name: str | None) -> int | None:
             ctypes.byref(owner), None, None, None, ctypes.byref(sd),
         )
         if err:
-            k32.CloseHandle(h)
             return None
         try:
-            owner_sid = wapi._sid_string(owner)
+            verified = wapi._sid_string(owner) in allowed
         finally:
             wapi._kernel32.LocalFree(sd)
-        if owner_sid not in allowed:
-            k32.CloseHandle(h)
-            return None
-        return int(h)
+        return int(h) if verified else None
     except Exception:  # noqa: BLE001
-        with contextlib.suppress(OSError):
-            k32.CloseHandle(h)
+        verified = False
         return None
+    finally:
+        if not verified:  # Also on an interrupt, which ``except Exception`` lets through.
+            with contextlib.suppress(OSError):
+                k32.CloseHandle(h)
 
 
 def win32_open_verified_job_leader(pid: int, create_time: str, job_handle: int) -> int | None:
     """Open read-only handle to leader ``pid`` ONLY if verified inside ``job_handle`` with matching creation time."""
     expected_ticks = win32_parse_creation_ticks(create_time)
-    if not is_native_win32() or type(pid) is not int or pid <= 0 or expected_ticks is None:
+    if not is_native_win32() or not is_pid(pid) or expected_ticks is None:
         return None
     k32, _ntdll, ctypes, wintypes = _win32_apis()[:4]
     h = _open_query_process(pid)
@@ -372,12 +382,24 @@ def win32_job_member_identities(job_handle: int) -> list[tuple[int, str]] | None
     return members
 
 
+def _win32_live_ticks(k32: Any, h: Any) -> tuple[bool | None, int | None]:
+    """Return ``(active, creation_ticks)`` for ``h``, closing it when the query itself is interrupted."""
+    try:
+        active, _rc = win32_handle_exit_code(int(h))
+        return active, win32_handle_creation_ticks(int(h)) if active else None
+    except BaseException:
+        with contextlib.suppress(OSError):
+            k32.CloseHandle(h)
+        raise
+
+
 def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list[tuple[int, int, str]], bool]:
     """Open verified Win32 handles for ``seeds`` plus any live Toolhelp32 child processes.
 
     Returns ``([(pid, handle, create_time), ...], all_seeds_proven_gone)``. ``all_seeds_proven_gone``
     is True ONLY when every seed failed with ``ERROR_INVALID_PARAMETER`` (absent), already exited,
-    or had a mismatched ``CreationTime`` (never True on ``ACCESS_DENIED`` or other OpenProcess errors).
+    or had a mismatched ``CreationTime`` (never True on ``ACCESS_DENIED``, other OpenProcess errors, or a
+    malformed seed). This daemon's own process is never opened, even when a member of the tree started it.
     """
     if not is_native_win32() or not seeds:
         return [], False
@@ -387,23 +409,22 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
     all_seeds_proven_gone = True
     try:
         for pid, expected_ct in seeds:
-            if pid in opened or type(pid) is not int or pid <= 0:
-                continue
             expected_ticks = win32_parse_creation_ticks(expected_ct)
-            if expected_ticks is None:
+            if not is_pid(pid) or pid == os.getpid() or expected_ticks is None:
                 all_seeds_proven_gone = False
+                continue
+            if pid in opened:
                 continue
             h = k32.OpenProcess(access, False, pid)
             if not h:
                 if ctypes.get_last_error() != _ERROR_INVALID_PARAMETER:
                     all_seeds_proven_gone = False
                 continue
-            active, _rc = win32_handle_exit_code(int(h))
+            active, ticks = _win32_live_ticks(k32, h)
             if active is None:
                 all_seeds_proven_gone = False
                 k32.CloseHandle(h)
                 continue
-            ticks = win32_handle_creation_ticks(int(h)) if active else None
             if active and ticks == expected_ticks:
                 opened[pid] = (int(h), expected_ct, ticks)
                 all_seeds_proven_gone = False
@@ -434,13 +455,12 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
                     ppid = queue.pop(0)
                     parent_ticks = opened[ppid][2]
                     for cpid in by_parent.get(ppid, ()):
-                        if cpid in opened:
+                        if cpid in opened or cpid == os.getpid():
                             continue
                         h = k32.OpenProcess(access, False, cpid)
                         if not h:
                             continue
-                        active, _rc = win32_handle_exit_code(int(h))
-                        cticks = win32_handle_creation_ticks(int(h)) if active is True else None
+                        active, cticks = _win32_live_ticks(k32, h)
                         if active is True and cticks is not None and cticks >= parent_ticks:
                             opened[cpid] = (int(h), f"win32:{cticks}", cticks)
                             queue.append(cpid)
@@ -487,7 +507,7 @@ def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
         bid = linux_boot_id()
         if info is None or not bid:
             return None
-        ok = info[0] == "Z" if zombie else info[0] not in ("Z", "X")
+        ok = info[0] == "Z" if zombie else info[0] not in ("Z", "X", "x")
         return f"linux:{bid}:{info[2]}" if ok else None
     if sys.platform == "darwin":
         return _process.darwin_read_create_time(pid, zombie=zombie)
@@ -496,7 +516,7 @@ def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
 
 def read_process_create_time(pid: int, *, proc: Any = None) -> str | None:
     """Return kernel-verified creation-time identity for live ``pid`` (Windows/Linux/macOS), or None."""
-    if type(pid) is not int or pid <= 0:
+    if not is_pid(pid):
         return None
     if is_native_win32():
         raw_h = getattr(proc, "_handle", None) if proc is not None else None
@@ -516,7 +536,7 @@ def read_process_create_time(pid: int, *, proc: Any = None) -> str | None:
 
 def read_process_zombie_create_time(pid: int) -> str | None:
     """Return kernel-verified creation-time identity ONLY when POSIX ``pid`` is a zombie (``Z``)."""
-    if type(pid) is not int or pid <= 0 or is_native_win32():
+    if not is_pid(pid) or is_native_win32():
         return None
     return _read_posix_create_time(pid, zombie=True)
 
@@ -526,13 +546,13 @@ def verify_posix_process_group(proc: Any) -> int:
     if getattr(proc, "returncode", None) is not None:
         raise RuntimeError("process_already_reaped")
     pid = getattr(proc, "pid", None)
-    if type(pid) is not int or pid <= 0 or not hasattr(os, "getpgid") or not hasattr(os, "killpg"):
+    if not is_pid(pid) or not hasattr(os, "getpgid") or not hasattr(os, "killpg"):
         raise RuntimeError("process_group_required")
     try:
         pgid = os.getpgid(pid)
     except OSError as exc:
         raise RuntimeError("process_group_required") from exc
-    if pgid != pid or (hasattr(os, "getpgrp") and pgid == os.getpgrp()):
+    if pgid != pid or not pgroup_signalable(pgid):
         raise RuntimeError("process_group_required")
     return pgid
 
@@ -545,7 +565,7 @@ def posix_leader_exited_nowait(proc: Any) -> bool | str:
     wnohang = getattr(os, "WNOHANG", None)
     wnowait = getattr(os, "WNOWAIT", None)
     pid = getattr(proc, "pid", None)
-    if type(pid) is not int or pid <= 0:
+    if not is_pid(pid):
         return _WAITID_UNAVAILABLE
     if waitid is not None and p_pid is not None and wexited is not None and wnohang is not None and wnowait is not None:
         try:
@@ -599,17 +619,18 @@ class IsolatedProcess:
                 return
             self._claimed = True
             job, self._job_handle = self._job_handle, None
-        if job is not None:
-            with contextlib.suppress(OSError):
-                terminate_win32_job(job)
+        try:
+            if job is None:
+                _kill_unreaped_group(self.process, self.pgid)
+            else:
+                with contextlib.suppress(OSError):
+                    terminate_win32_job(job)
+        finally:  # The claim above is final: no later call can release these.
             close_win32_job(job)
-        elif self.pgid is not None and self.process.returncode is None and hasattr(os, "killpg"):
-            with contextlib.suppress(OSError):
-                os.killpg(self.pgid, getattr(signal, "SIGKILL", 9))
-        with contextlib.suppress(Exception):
-            if self.process.returncode is None and self.process.poll() is None:
-                self.process.kill()
-        close_proc_pipes(self.process)
+            with contextlib.suppress(Exception):
+                if self.process.returncode is None and self.process.poll() is None:
+                    self.process.kill()
+            close_proc_pipes(self.process)
 
 
 def _win32_create_named_job() -> tuple[int, str]:
@@ -659,9 +680,9 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
     subprocess = _process.subprocess
     if is_native_win32():
         k32, ntdll, ctypes, wintypes = _win32_apis()[:4]
-        job, job_name = _win32_create_named_job()
         kwargs = dict(popen_kwargs)
         kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
+        job, job_name = _win32_create_named_job()
         proc: subprocess.Popen[Any] | None = None
         query_h = wintypes.HANDLE()
         cur_proc = k32.GetCurrentProcess()
@@ -708,6 +729,8 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
             pgid = verify_posix_process_group(proc)
             ct = read_process_create_time(proc.pid)
         except BaseException:
+            # ``start_new_session`` made the child its own group leader, so early descendants end with it.
+            _kill_unreaped_group(proc, proc.pid)
             with contextlib.suppress(Exception):
                 if proc.returncode is None:
                     proc.kill()
@@ -735,6 +758,7 @@ __all__ = [
     "linux_pgroup_session_matches",
     "open_win32_job",
     "parse_linux_create_time",
+    "pgroup_signalable",
     "posix_leader_exited_nowait",
     "read_process_create_time",
     "read_process_zombie_create_time",

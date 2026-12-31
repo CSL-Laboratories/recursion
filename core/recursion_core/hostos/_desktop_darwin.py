@@ -24,7 +24,7 @@ import stat
 import struct
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 __all__ = [
@@ -189,13 +189,32 @@ class _DarwinNativeApi:
             if evt:
                 self._cf.CFRelease(evt)
 
-    def _post_and_release(self, evt: Any) -> None:
-        if not evt:
-            raise _prealloc_error()
+    @contextlib.contextmanager
+    def _held(self) -> Iterator[list[Any]]:
+        """The list a caller puts each new CGEvent in; every one is released, whatever ends the block."""
+        events: list[Any] = []
         try:
-            self._cg.CGEventPost(self.kCGHIDEventTap, evt)
+            yield events
         finally:
-            self._cf.CFRelease(evt)
+            self._release_all(events)
+
+    def _post_each(self, events: list[Any]) -> None:
+        """Post every event, also after an error or an interruption; the first one is raised at the end."""
+        failed: BaseException | None = None
+        for evt in events:
+            try:
+                self._cg.CGEventPost(self.kCGHIDEventTap, evt)
+            except BaseException as exc:  # noqa: BLE001 - a key or button left down outlives this call
+                failed = failed or exc
+        if failed is not None:
+            raise failed
+
+    def _post_pairs(self, events: list[Any]) -> None:
+        """Post ``[down, up, down, up, ...]``: no down is ever left without its up, and none follows a failure."""
+        if not all(events):
+            raise _prealloc_error()
+        for idx in range(0, len(events), 2):
+            self._post_each(events[idx : idx + 2])
 
     def _post_sequence_atomic_alloc(
         self,
@@ -203,27 +222,19 @@ class _DarwinNativeApi:
         *,
         always_post_tail_count: int = 0,
     ) -> None:
-        """Verify all CGEvents were created before posting any, releasing all handles deterministically."""
+        """Verify all CGEvents were created before posting any. The caller's ``_held`` block releases them."""
 
         if not all(events):
-            self._release_all(events)
             raise _prealloc_error()
         tail_count = max(0, min(always_post_tail_count, len(events)))
         head = events[: len(events) - tail_count]
-        tail = events[len(events) - tail_count :]
-        posted_count = 0
         try:
             for evt in head:
                 self._cg.CGEventPost(self.kCGHIDEventTap, evt)
-                posted_count += 1
         finally:
-            try:
-                if posted_count > 0:
-                    # For symmetric down/up tails (e.g. click/drag/chord), emit matching ups for anything pressed.
-                    for evt in tail:
-                        self._cg.CGEventPost(self.kCGHIDEventTap, evt)
-            finally:
-                self._release_all(events)
+            # For symmetric down/up tails (drag, chord), emit matching ups for anything pressed. An interrupted
+            # post may have pressed it, also when it was the first one.
+            self._post_each(events[len(head) :])
 
     def _mouse_types(self, button: str) -> tuple[int, int, int, int]:
         if button == "right":
@@ -234,103 +245,71 @@ class _DarwinNativeApi:
 
     def post_move(self, x: int, y: int) -> None:
         pt = self._CGPoint(float(x), float(y))
-        self._post_and_release(self._cg.CGEventCreateMouseEvent(None, self.kCGEventMouseMoved, pt, 0))
+        with self._held() as events:
+            events.append(self._cg.CGEventCreateMouseEvent(None, self.kCGEventMouseMoved, pt, 0))
+            self._post_sequence_atomic_alloc(events)
 
     def post_click(self, x: int, y: int, button: str, clicks: int) -> None:
         down, up, _drag, btn_num = self._mouse_types(button)
         pt = self._CGPoint(float(x), float(y))
-        pairs: list[tuple[Any, Any]] = []
-        allocated: list[Any] = []
-        for count in range(1, clicks + 1):
-            e_down = self._cg.CGEventCreateMouseEvent(None, down, pt, btn_num)
-            e_up = self._cg.CGEventCreateMouseEvent(None, up, pt, btn_num)
-            if e_down:
-                self._cg.CGEventSetIntegerValueField(e_down, self.kCGMouseEventClickState, count)
-            if e_up:
-                self._cg.CGEventSetIntegerValueField(e_up, self.kCGMouseEventClickState, count)
-            allocated.extend((e_down, e_up))
-            if not e_down or not e_up:
-                self._release_all(allocated)
-                raise _prealloc_error()
-            pairs.append((e_down, e_up))
-        try:
-            for e_down, e_up in pairs:
-                self._cg.CGEventPost(self.kCGHIDEventTap, e_down)
-                self._cg.CGEventPost(self.kCGHIDEventTap, e_up)
-        finally:
-            self._release_all(allocated)
+        with self._held() as events:
+            for count in range(1, clicks + 1):
+                for kind in (down, up):
+                    events.append(self._cg.CGEventCreateMouseEvent(None, kind, pt, btn_num))
+                    if not events[-1]:
+                        raise _prealloc_error()
+                    self._cg.CGEventSetIntegerValueField(events[-1], self.kCGMouseEventClickState, count)
+            self._post_pairs(events)
 
     def post_drag(self, x: int, y: int, to_x: int, to_y: int, button: str) -> None:
         down, up, drag, btn_num = self._mouse_types(button)
         p0, p1 = self._CGPoint(float(x), float(y)), self._CGPoint(float(to_x), float(to_y))
-        e_down = self._cg.CGEventCreateMouseEvent(None, down, p0, btn_num)
-        e_drag = self._cg.CGEventCreateMouseEvent(None, drag, p1, btn_num)
-        e_up = self._cg.CGEventCreateMouseEvent(None, up, p1, btn_num)
-        self._post_sequence_atomic_alloc([e_down, e_drag, e_up], always_post_tail_count=1)
+        with self._held() as events:
+            for kind, pt in ((down, p0), (drag, p1), (up, p1)):
+                events.append(self._cg.CGEventCreateMouseEvent(None, kind, pt, btn_num))
+            self._post_sequence_atomic_alloc(events, always_post_tail_count=1)
 
     def post_scroll(self, dx: int, dy: int, x: int | None, y: int | None) -> None:
         v_lines = (-max(1, min(abs(dy) // 100 or 1, 20)) if dy > 0 else max(1, min(abs(dy) // 100 or 1, 20))) if dy else 0
         h_lines = (-max(1, min(abs(dx) // 100 or 1, 20)) if dx > 0 else max(1, min(abs(dx) // 100 or 1, 20))) if dx else 0
-        events: list[Any] = []
-        if x is not None and y is not None:
-            pt = self._CGPoint(float(x), float(y))
-            events.append(self._cg.CGEventCreateMouseEvent(None, self.kCGEventMouseMoved, pt, 0))
-        events.append(self._cg.CGEventCreateScrollWheelEvent2(None, self.kCGScrollEventUnitLine, 2, v_lines, h_lines, 0))
-        self._post_sequence_atomic_alloc(events)
+        with self._held() as events:
+            if x is not None and y is not None:
+                pt = self._CGPoint(float(x), float(y))
+                events.append(self._cg.CGEventCreateMouseEvent(None, self.kCGEventMouseMoved, pt, 0))
+            events.append(self._cg.CGEventCreateScrollWheelEvent2(None, self.kCGScrollEventUnitLine, 2, v_lines, h_lines, 0))
+            self._post_sequence_atomic_alloc(events)
 
     def post_key_press(self, key: str, modifiers: list[str]) -> None:
         keycode = DARWIN_KEYCODES[key]
         flags = 0
-        mod_downs: list[Any] = []
-        mod_ups: list[Any] = []
-        for mod in modifiers:
-            flags |= DARWIN_MODIFIER_FLAGS[mod]
-            mod_downs.append(self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES[mod], True))
-        e_down = self._cg.CGEventCreateKeyboardEvent(None, keycode, True)
-        e_up = self._cg.CGEventCreateKeyboardEvent(None, keycode, False)
-        if flags:
-            if e_down:
-                self._cg.CGEventSetFlags(e_down, flags)
-            if e_up:
-                self._cg.CGEventSetFlags(e_up, flags)
-        for mod in reversed(modifiers):
-            mod_ups.append(self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES[mod], False))
-        events = [*mod_downs, e_down, e_up, *mod_ups]
-        self._post_sequence_atomic_alloc(events, always_post_tail_count=1 + len(mod_ups))
+        with self._held() as events:
+            for mod in modifiers:
+                flags |= DARWIN_MODIFIER_FLAGS[mod]
+                events.append(self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES[mod], True))
+            for is_down in (True, False):
+                events.append(self._cg.CGEventCreateKeyboardEvent(None, keycode, is_down))
+                if flags and events[-1]:
+                    self._cg.CGEventSetFlags(events[-1], flags)
+            for mod in reversed(modifiers):
+                events.append(self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES[mod], False))
+            self._post_sequence_atomic_alloc(events, always_post_tail_count=1 + len(modifiers))
 
     def post_type_text(self, text: str) -> None:
         """Pre-allocate all keyboard CGEvents for ``text`` before posting any event."""
 
-        pairs: list[tuple[Any, Any]] = []
-        allocated: list[Any] = []
-        for ch in text:
-            if ch == "\n":
-                e_down = self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES["enter"], True)
-                e_up = self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES["enter"], False)
-            elif ch == "\t":
-                e_down = self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES["tab"], True)
-                e_up = self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES["tab"], False)
-            else:
-                raw = ch.encode("utf-16-le")
-                units = [struct.unpack_from("<H", raw, off)[0] for off in range(0, len(raw), 2)]
-                arr = (self._ctypes.c_uint16 * len(units))(*units)
-                e_down = self._cg.CGEventCreateKeyboardEvent(None, 0, True)
-                e_up = self._cg.CGEventCreateKeyboardEvent(None, 0, False)
-                if e_down:
-                    self._cg.CGEventKeyboardSetUnicodeString(e_down, len(units), arr)
-                if e_up:
-                    self._cg.CGEventKeyboardSetUnicodeString(e_up, len(units), arr)
-            allocated.extend((e_down, e_up))
-            if not e_down or not e_up:
-                self._release_all(allocated)
-                raise _prealloc_error()
-            pairs.append((e_down, e_up))
-        try:
-            for e_down, e_up in pairs:
-                self._cg.CGEventPost(self.kCGHIDEventTap, e_down)
-                self._cg.CGEventPost(self.kCGHIDEventTap, e_up)
-        finally:
-            self._release_all(allocated)
+        with self._held() as events:
+            for ch in text:
+                named = {"\n": "enter", "\t": "tab"}.get(ch)
+                raw = b"" if named else ch.encode("utf-16-le")
+                units = struct.unpack(f"<{len(raw) // 2}H", raw)
+                for is_down in (True, False):
+                    events.append(self._cg.CGEventCreateKeyboardEvent(None, DARWIN_KEYCODES[named] if named else 0, is_down))
+                    if not events[-1]:
+                        raise _prealloc_error()
+                    if units:
+                        arr = (self._ctypes.c_uint16 * len(units))(*units)
+                        self._cg.CGEventKeyboardSetUnicodeString(events[-1], len(units), arr)
+            self._post_pairs(events)
 
 
 def create_darwin_api() -> Any | None:
@@ -406,7 +385,8 @@ def darwin_screen_capture_access(api: object | None = None) -> bool:
 def _read_bounded_regular_file(path: str, *, max_bytes: int) -> bytes:
     from recursion_core.hostos.computer_use import ComputerUseError
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    # O_NONBLOCK: a FIFO at the path is opened and then refused below, not waited on for a writer.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -580,6 +560,7 @@ def darwin_execute_input(
 ) -> dict[str, Any]:
     """Dispatch one validated mutating action on macOS after verifying Accessibility permission."""
 
+    from recursion_core.hostos._computer_use_host import checked_input_arguments
     from recursion_core.hostos.computer_use import ComputerUseError
 
     real = _resolve_darwin_api(api)
@@ -591,6 +572,7 @@ def darwin_execute_input(
             "host_desktop_unavailable",
             "desktop_unavailable: macOS Accessibility permission not granted",
         )
+    arguments = checked_input_arguments(action, arguments, *darwin_screen_size(real))
     if action == "move":
         real.post_move(arguments["x"], arguments["y"])
         return {"executed": True, "action": action, "platform": "darwin"}

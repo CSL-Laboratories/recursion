@@ -9,6 +9,20 @@ import threading
 _BOOT_ID_LOCK = threading.Lock()
 _LINUX_BOOT_ID: str | None = None
 _ZOMBIE_OR_DEAD_STATES = frozenset({b"Z", b"X", b"x"})
+_MAX_PID = 0x7FFFFFFF
+
+
+def is_pid(pid: object) -> bool:
+    """True for an exact ``int`` a kernel can assign: never 0, negative, ``bool``, or past ``pid_t``.
+
+    A wider value raises ``OverflowError`` in ``os`` calls, and ctypes cuts it to another process's ID.
+    """
+    return type(pid) is int and 0 < pid <= _MAX_PID
+
+
+def parse_ascii_uint(text: str) -> int | None:
+    """Parse 1 to 20 plain ASCII digits. ``int()`` also takes signs, spaces, underscores, and other scripts."""
+    return int(text) if len(text) <= 20 and text.isascii() and text.isdigit() else None
 
 
 def linux_boot_id() -> str | None:
@@ -28,7 +42,7 @@ def linux_boot_id() -> str | None:
             if val:
                 _LINUX_BOOT_ID = val
                 return val
-        except OSError:
+        except (OSError, ValueError):
             return None
     return None
 
@@ -49,6 +63,8 @@ def _parse_linux_stat_bytes(raw: bytes) -> tuple[bytes, int, int, int] | None:
 
 def _linux_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
     """Return ``(state, pgrp, starttime, session)`` from ``/proc/<pid>/stat``, or None."""
+    if not is_pid(pid):
+        return None
     try:
         with open(f"/proc/{pid}/stat", "rb") as fh:
             parsed = _parse_linux_stat_bytes(fh.read())
@@ -64,12 +80,8 @@ def parse_linux_create_time(create_time: str | None) -> tuple[str, int] | None:
     if not isinstance(create_time, str) or not create_time.startswith("linux:"):
         return None
     parts = create_time.split(":")
-    if len(parts) != 3 or not parts[1]:
-        return None
-    try:
-        return parts[1], int(parts[2])
-    except ValueError:
-        return None
+    start = parse_ascii_uint(parts[2]) if len(parts) == 3 and parts[1] else None
+    return None if start is None else (parts[1], start)
 
 
 def linux_pgroup_has_verified_descendant(
@@ -78,7 +90,7 @@ def linux_pgroup_has_verified_descendant(
 ) -> bool:
     """Verify a live member of the original session, using persisted identities when leaderless."""
     parsed = parse_linux_create_time(create_time)
-    if parsed is None:
+    if parsed is None or not is_pid(pgid):  # Kernel threads share process group 0 and session 0.
         return False
     stored_boot, leader_start = parsed
     cur_boot = linux_boot_id()
@@ -122,7 +134,7 @@ def linux_pgroup_has_verified_descendant(
 
 def linux_pgroup_session_matches(pgid: int) -> bool | None:
     """Reject a different session or a failed scan. No live member leaves the result unknown."""
-    if not sys.platform.startswith("linux") or type(pgid) is not int or pgid <= 0:
+    if not sys.platform.startswith("linux") or not is_pid(pgid):
         return None
     try:
         entries = os.listdir("/proc")
@@ -176,7 +188,7 @@ def linux_pgroup_has_live_members(pgid: int) -> bool | None:
     vanished with ENOENT/ESRCH), at least one zombie/dead member was positively observed in
     ``pgid``, and zero live members remain; otherwise returns ``None`` (fail closed).
     """
-    if not sys.platform.startswith("linux") or type(pgid) is not int or pgid <= 0:
+    if not sys.platform.startswith("linux") or not is_pid(pgid):
         return None
     if _linux_proc_mount_hides_pids() is not False:
         return None
@@ -216,9 +228,11 @@ def linux_pgroup_has_live_members(pgid: int) -> bool | None:
 __all__ = [
     "_linux_proc_stat",
     "_parse_linux_stat_bytes",
+    "is_pid",
     "linux_boot_id",
     "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",
     "linux_pgroup_session_matches",
+    "parse_ascii_uint",
     "parse_linux_create_time",
 ]

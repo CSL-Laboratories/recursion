@@ -3,6 +3,7 @@
 mod alloc_guard;
 mod py_crypto;
 mod py_jcs;
+mod py_mesh;
 mod py_ring;
 
 use csl_ffi_kani as boundary;
@@ -86,6 +87,7 @@ macro_rules! statuses {
 statuses!(
     boundary::ShmError, boundary::CodecError, boundary::Lz4Error,
     csl_ring_verus::RingError, csl_crypto_jcs::HashError,
+    csl_crypto_jcs::BaoIbltError, csl_ring_verus::RslFenceError,
     csl_crypto_jcs::SigError, csl_crypto_jcs::JcsError, csl_crypto_jcs::CborError
 );
 
@@ -112,6 +114,20 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_jcs::jcs_parse_strict, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_verify_and_hash, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::cbor_canonicalize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::expected_outboard_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::check_outboard_ratio, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_create_outboard, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_encode_range, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_verify_range, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_key_checksum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_encode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::check_iblt_speedup, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::merkle_root_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::merkle_walk_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_entry_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_fence_check, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_verify_chain, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::ed25519_verify_strict, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::mldsa65_verify, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::blake3_hash, m)?)?;

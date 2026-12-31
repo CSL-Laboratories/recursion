@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,20 +86,30 @@ def default_jobs() -> int:
 
 
 def _parse_positive_int(raw: object, label: str) -> int:
-    if isinstance(raw, bool):
-        value = 0
-    elif isinstance(raw, int):
+    """Judge raw by its exact type: a bool, a float or a subclass is never a worker count."""
+    value = 0
+    if type(raw) is int:
         value = raw
-    elif isinstance(raw, str):
-        try:
-            value = int(raw.strip())
-        except ValueError:
-            value = 0
-    else:
-        value = 0
+    elif type(raw) is str:
+        digits = raw.strip()
+        # int() alone also takes "1_0", "+4" and digits of other scripts.
+        if digits.isascii() and digits.isdigit():
+            try:
+                value = int(digits)
+            except ValueError:  # longer than the interpreter converts
+                pass
     if value < 1:
         raise SystemExit(f"gate failed: {label}={raw!r} is not a whole number of at least 1")
     return value
+
+
+def checked_timeout(timeout: object) -> float:
+    """Refuse a bound that cannot end a wait: every comparison with NaN is false."""
+    if type(timeout) is not int and type(timeout) is not float:
+        raise ValueError("timeout must be an int or a float exactly")
+    if not 0 < timeout <= threading.TIMEOUT_MAX:
+        raise ValueError("timeout must be positive, finite and at most threading.TIMEOUT_MAX")
+    return timeout
 
 
 def resolve_jobs(cli_jobs: int | str | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -202,6 +213,15 @@ def _decode_output(raw: bytes | None) -> str:
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
+def _drop_special_file(path: Path) -> None:
+    """Unlink a FIFO, link or device a child left at path: reading it could wait forever."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            os.unlink(path)
+    except OSError:  # absent, or a folder: the reader of the path reports either in words
+        pass
+
+
 def _spawn_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -213,13 +233,6 @@ def _step_scratch_base() -> str | None:
     if sys.platform == "darwin" and Path("/tmp").is_dir():
         return "/tmp"
     return None
-
-
-def _read_file_bytes(path: Path) -> bytes:
-    try:
-        return path.read_bytes()
-    except OSError:
-        return b""
 
 
 def _signal_posix_group(proc: subprocess.Popen[bytes], sig: int) -> None:
@@ -306,13 +319,15 @@ class _TrackedProc:
                     self.reaped = True
                     self.reaped_event.set()
                     return False
-                if not _taskkill_tree(self.proc.pid):
-                    if self.job is not None and _kernel32.TerminateJobObject(self.job, 1):
-                        return False
-                    try:
-                        self.proc.kill()
-                    except OSError:
-                        pass
+                killed = False
+                try:
+                    killed = _taskkill_tree(self.proc.pid)
+                finally:  # an interrupted taskkill still ends the tree
+                    if not killed and not (self.job is not None and _kernel32.TerminateJobObject(self.job, 1)):
+                        try:
+                            self.proc.kill()
+                        except OSError:
+                            pass
                 return False
             self.abort_in_progress = True
             self.abort_done_event.clear()
@@ -374,23 +389,60 @@ class _TrackedProc:
                 interval = min(interval * 1.5, 0.05)
 
 
+def _spawn_tracked(args: list[str], **kwargs: Any) -> _TrackedProc:
+    """Start args in its own group; a child that cannot be tracked is ended, not leaked."""
+    proc = subprocess.Popen(args, **kwargs, **_spawn_kwargs())
+    try:
+        return _TrackedProc(proc)
+    except BaseException:
+        proc.kill()
+        proc.wait(timeout=REAP_TIMEOUT_SECONDS)
+        raise
+
+
+def _wait_or_kill(tracked: _TrackedProc, timeout: float) -> bool:
+    """Whether the child ended in time; on a timeout or any exception its whole tree is ended."""
+    ended = False
+    try:
+        ended = tracked.wait_and_reap(time.monotonic() + timeout)
+    finally:
+        if not ended:
+            tracked.kill_tree()
+            tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+    return ended
+
+
+def run_captured_tree(
+    args: list[str], *, timeout: float, cwd: Path | None = None, stdin: bytes = b""
+) -> subprocess.CompletedProcess[bytes]:
+    """subprocess.run(capture_output=True) whose timeout ends descendants too.
+
+    Files stand in for pipes, so a descendant that inherits them cannot hold the caller.
+    """
+    timeout = checked_timeout(timeout)
+    with tempfile.TemporaryFile() as in_f, tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        in_f.write(stdin)
+        in_f.seek(0)
+        tracked = _spawn_tracked(args, cwd=cwd, stdin=in_f, stdout=out_f, stderr=err_f)
+        if not _wait_or_kill(tracked, timeout):
+            raise subprocess.TimeoutExpired(args, timeout)
+        out_f.seek(0)
+        err_f.seek(0)
+        return subprocess.CompletedProcess(args, tracked.proc.returncode, out_f.read(), err_f.read())
+
+
 def run_bounded_tree(
     display: str, args: list[str], cwd: Path, timeout: int, env: Mapping[str, str] | None
 ) -> subprocess.CompletedProcess[bytes]:
     """Stream a serial step's output and stop its process tree on timeout or interruption."""
+    timeout = checked_timeout(timeout)
     # Preserve the gate's subprocess.run hook when a caller supplies a custom runner.
     if subprocess.run is not _DEFAULT_RUN:
         return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
-    proc = subprocess.Popen(args, cwd=cwd, env=env, **_spawn_kwargs())
-    tracked = _TrackedProc(proc)
-    try:
-        if not tracked.wait_and_reap(time.monotonic() + timeout):
-            raise timeout_error(display, timeout)
-    except BaseException:
-        tracked.kill_tree()
-        tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
-        raise
-    return subprocess.CompletedProcess(args, proc.returncode)
+    tracked = _spawn_tracked(args, cwd=cwd, env=env)
+    if not _wait_or_kill(tracked, timeout):
+        raise timeout_error(display, timeout)
+    return subprocess.CompletedProcess(args, tracked.proc.returncode)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
@@ -430,16 +482,27 @@ class ProcTracker:
         if not victims:
             return
         pending: list[_TrackedProc] = []
-        try:
-            for tracked in victims:
+        failure: BaseException | None = None
+        # An interrupt while one victim is stopped must not spare the others.
+        for tracked in victims:
+            try:
                 if tracked.begin_posix_abort_locked():
                     pending.append(tracked)
                     tracked.send_posix_term_locked()
-            if pending and TERM_GRACE_SECONDS > 0:
+            except BaseException as exc:
+                failure = failure or exc
+        try:
+            if pending and failure is None and TERM_GRACE_SECONDS > 0:
                 time.sleep(TERM_GRACE_SECONDS)
-        finally:
-            for tracked in pending:
+        except BaseException as exc:
+            failure = exc
+        for tracked in pending:
+            try:
                 tracked.finish_posix_abort_locked()
+            except BaseException as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
 
 def execute_test_subprocess(
@@ -457,6 +520,7 @@ def execute_test_subprocess(
 ) -> StepOutcome:
     """Run one test step in an isolated tempdir, capturing output via temp files."""
     assert isinstance(step.target, str)
+    timeout = checked_timeout(timeout)
     rel = step.target
     cmd, display, header = test_command(
         rel, root, count=step.count, has_script_entry=has_script_entry, unittest_runner=unittest_runner
@@ -481,47 +545,38 @@ def execute_test_subprocess(
             return StepOutcome(step, header)
         out_path = scratch_path / "stdout.bin"
         err_path = scratch_path / "stderr.bin"
-        with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
-            proc = subprocess.Popen(
-                argv,
-                cwd=root,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                **_spawn_kwargs(),
+        # The read ends are opened before the child runs: it can swap these names for a FIFO or a link.
+        with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f, \
+                open(out_path, "rb") as out_r, open(err_path, "rb") as err_r:
+            tracked = _spawn_tracked(
+                argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f
             )
-        tracked = _TrackedProc(proc)
-        registered = False
-        try:
-            if tracker is not None:
-                if not tracker.register(step_index, tracked):
-                    tracked.kill_tree()
-                    tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
-                    return StepOutcome(step, header)
-                registered = True
-            if not tracked.wait_and_reap(time.monotonic() + timeout):
-                tracked.kill_tree()
-                tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
-                return StepOutcome(
-                    step,
-                    header,
-                    stdout=_decode_output(_read_file_bytes(out_path)),
-                    stderr=_decode_output(_read_file_bytes(err_path)),
-                    error=timeout_error(display, timeout),
-                )
-        finally:
-            if not tracked.is_reaped():
-                tracked.kill_tree()
-                tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
-            if registered and tracker is not None:
-                tracker.unregister(step_index)
-        stdout = _decode_output(_read_file_bytes(out_path))
-        stderr = _decode_output(_read_file_bytes(err_path))
-        counts = read_counts(counts_path) if counts_path is not None else None
+            registered = ended = False
+            try:
+                if tracker is not None:
+                    registered = tracker.register(step_index, tracked)
+                    if not registered:
+                        return StepOutcome(step, header)
+                ended = _wait_or_kill(tracked, timeout)
+            finally:
+                try:
+                    if not tracked.is_reaped():
+                        tracked.kill_tree()
+                        tracked.wait_and_reap(time.monotonic() + REAP_TIMEOUT_SECONDS)
+                finally:
+                    if registered and tracker is not None:
+                        tracker.unregister(step_index)
+            stdout, stderr = _decode_output(out_r.read()), _decode_output(err_r.read())
+        if not ended:
+            return StepOutcome(step, header, stdout=stdout, stderr=stderr, error=timeout_error(display, timeout))
+        returncode = tracked.proc.returncode
+        counts = None
+        if counts_path is not None:
+            _drop_special_file(counts_path)  # no timeout covers this read: the child has ended
+            counts = read_counts(counts_path)
         error: BaseException | None = None
-        if proc.returncode:
-            error = test_exit_error(rel, display, proc.returncode, count=step.count, counts=counts)
+        if returncode:
+            error = test_exit_error(rel, display, returncode, count=step.count, counts=counts)
         return StepOutcome(step, header, stdout=stdout, stderr=stderr, counts=counts, error=error)
 
 
@@ -534,6 +589,9 @@ def build_steps(
 ) -> list[StepSpec]:
     """Convert contract + extra suite programs into ordered StepSpecs with serial tags."""
     steps: list[StepSpec] = []
+    for program in (*contract, *extra):
+        if isinstance(program, str) or not program:  # a str would be split into characters
+            raise TypeError(f"a step program must be a nonempty tuple of arguments, not {program!r}")
     for program in contract:
         if len(program) == 1:
             rel = program[0]
@@ -546,17 +604,25 @@ def build_steps(
     return steps
 
 
+def _write_text(stream: Any, text: str) -> None:
+    """Write child output; what the stream's encoding lacks is escaped, never an exception."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
+    stream.flush()
+
+
 def emit_outcome(outcome: StepOutcome, gate: Any, counts_out: dict[str, Any]) -> None:
     """Emit one completed step in planned order and feed its result into GateRun."""
     if outcome.step.count and outcome.counts is not None:
         counts_out[outcome.step.key] = outcome.counts
-    print(outcome.header, flush=True)
+    _write_text(sys.stdout, outcome.header + "\n")
     if outcome.stdout:
-        sys.stdout.write(outcome.stdout)
-        sys.stdout.flush()
+        _write_text(sys.stdout, outcome.stdout)
     if outcome.stderr:
-        sys.stderr.write(outcome.stderr)
-        sys.stderr.flush()
+        _write_text(sys.stderr, outcome.stderr)
 
     def _finish() -> None:
         if outcome.error is not None:
@@ -617,10 +683,10 @@ def _run_parallel_batch(
                 next_emit += 1
                 emit_outcome(outcome, gate, counts_out)
     finally:
-        tracker.abort_after(-1)
-        for fut in in_flight:
-            fut.cancel()
-        executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            tracker.abort_after(-1)
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 def run_steps(
@@ -633,7 +699,8 @@ def run_steps(
     run_parallel: Callable[[StepSpec, ProcTracker, int], StepOutcome],
 ) -> None:
     """Execute ordered steps: jobs==1 runs strictly serially; jobs>1 batches non-serial steps."""
-    if jobs <= 1:
+    jobs = _parse_positive_int(jobs, "jobs")  # a NaN count would never schedule a step
+    if jobs == 1:
         for step in steps:
             run_serial(step)
         return

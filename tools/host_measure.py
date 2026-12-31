@@ -15,6 +15,7 @@ import platform
 import queue
 import reprlib
 import select
+import stat
 import statistics
 import subprocess
 import sys
@@ -47,6 +48,12 @@ READY_LINE_MAX_FLOOR_BYTES = 1
 READY_LINE_MAX_CEILING_BYTES = 1024 * 1024
 
 
+# The most bytes read of a status file (the kernel's own is a few KiB) and the most digits taken
+# for a kB figure of it (first values, guesses, far above any real one).
+STATUS_MAX_BYTES = 1024 * 1024
+STATUS_MAX_DIGITS = 18
+
+
 def platform_supported(platform_name: str | None = None) -> bool:
     """True only on Linux, where /proc/<pid>/status and pollable pipes exist."""
     name = sys.platform if platform_name is None else platform_name
@@ -75,10 +82,12 @@ def parse_status(text: str) -> tuple[int, int]:
         key, separator, raw = line.partition(":")
         fields = raw.split()
         if separator and key in ("VmRSS", "VmHWM") and len(fields) == 2 and fields[1] == "kB":
-            try:
-                values[key] = int(fields[0])
-            except ValueError:
-                pass
+            # int() alone would also take a sign, "1_0" and digits of other scripts.
+            digits = fields[0]
+            if digits.isascii() and digits.isdigit() and len(digits) <= STATUS_MAX_DIGITS:
+                if key in values:
+                    raise ValueError(f"status repeats {key}")
+                values[key] = int(digits)
     missing = [key for key in ("VmRSS", "VmHWM") if key not in values]
     if missing:
         raise ValueError("status lacks valid kB lines: " + ", ".join(missing))
@@ -87,9 +96,19 @@ def parse_status(text: str) -> tuple[int, int]:
 
 def read_memory(pid: int, proc_root: str | Path = "/proc") -> tuple[int, int]:
     """Read resident and peak resident memory for pid beneath proc_root."""
+    if type(pid) is not int or pid < 1:
+        raise ValueError("pid must be a positive int exactly, so it names one folder of proc_root")
     path = Path(proc_root) / str(pid) / "status"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        return parse_status(path.read_text(encoding="utf-8"))
+        # A FIFO or a device in its place would hold the run, and the host with it.
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise OSError("not a regular file")
+        with open(os.open(path, flags), "rb") as handle:
+            raw = handle.read(STATUS_MAX_BYTES + 1)
+        if len(raw) > STATUS_MAX_BYTES:
+            raise OSError(f"longer than {STATUS_MAX_BYTES} bytes")
+        return parse_status(raw.decode("utf-8", "replace"))
     except OSError as exc:
         raise ValueError(f"cannot read status file {path}: {exc}") from exc
 
@@ -116,6 +135,13 @@ def stop_host(process: subprocess.Popen[bytes]) -> None:
         except OSError:
             pass
         process.wait()
+    except BaseException:  # an interrupt of the grace period still ends the host
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+        raise
 
 
 def drain_output(stream, chunk_bytes: int, should_stop=lambda: False, counted: int = 0) -> int:
@@ -457,7 +483,7 @@ def measure_once(
     started = time.monotonic()
     try:
         process = start_host(command)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a NUL in the command
         reason = f"cannot start child: {exc}"
         return None, None, None, reason
     ready_lines: queue.Queue = queue.Queue(maxsize=1)
@@ -485,6 +511,10 @@ def measure_once(
         stop_host(process)
         process.stdout.close()
         return None, None, None, f"cannot read ready line: {exc}"
+    except BaseException:
+        stop_host(process)
+        process.stdout.close()
+        raise
 
     def read_ready() -> None:
         pending = bytearray()  # the ready line while it is gathered, never a byte after it
@@ -555,15 +585,17 @@ def measure_once(
             return start_ms, None, None, str(exc)
         return start_ms, rss_kib, peak_kib, None
     finally:
-        stop_host(process)
-        stop.set()
-        if reader.is_alive():
-            reader.join(timeout=reader_join_s)
-        if not reader.is_alive():
-            try:
-                process.stdout.close()
-            except Exception:
-                pass
+        try:
+            stop_host(process)
+        finally:  # an interrupted stop still ends the reader and shuts the read end
+            stop.set()
+            if reader.is_alive():
+                reader.join(timeout=reader_join_s)
+            if not reader.is_alive():
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pass
 
 
 def measure_runs(
@@ -590,6 +622,13 @@ def measure_runs(
     ]
 
 
+def _is_sample(value) -> bool:
+    """Whether value is a measurement: an exact int or float, finite, not negative, fit for a mean."""
+    if type(value) is not int and type(value) is not float:
+        return False
+    return 0 <= value <= sys.float_info.max / 2
+
+
 def result_rows(results: list[tuple], command: list[str]) -> list[dict[str, str]]:
     """Summarize measurements without inventing values for missing samples."""
     context = (
@@ -598,7 +637,7 @@ def result_rows(results: list[tuple], command: list[str]) -> list[dict[str, str]
     )
 
     def row(name: str, index: int) -> dict[str, str]:
-        values = [result[index] for result in results if result[index] is not None]
+        values = [result[index] for result in results if _is_sample(result[index])]
         if values:
             status = "ok"
             if index == 0:
@@ -612,7 +651,8 @@ def result_rows(results: list[tuple], command: list[str]) -> list[dict[str, str]
         else:
             status = "unavailable"
             reasons = "; ".join(dict.fromkeys(
-                result[3] for result in results if result[index] is None and result[3]
+                result[3] or "a sample is not a finite number of at least 0"
+                for result in results if result[3] or result[index] is not None
             ))
             detail = "reason=" + (reasons or "no successful measurement")
         return {"name": name, "status": status, "detail": f"{detail}; {context}"}
@@ -634,6 +674,8 @@ def main(argv: list[str] | None = None, *, proc_root: str | Path = "/proc") -> i
         parser.error("--idle-s must be finite and non-negative")
     if not math.isfinite(args.ready_timeout_s) or args.ready_timeout_s <= 0:
         parser.error("--ready-timeout-s must be finite and positive")
+    if args.ready_timeout_s > threading.TIMEOUT_MAX:
+        parser.error(f"--ready-timeout-s must be at most {threading.TIMEOUT_MAX:.15g}")
     if not READY_LINE_MAX_FLOOR_BYTES <= args.ready_line_max_bytes <= READY_LINE_MAX_CEILING_BYTES:
         parser.error(
             f"--ready-line-max-bytes must be from {READY_LINE_MAX_FLOOR_BYTES} to "

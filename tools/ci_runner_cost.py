@@ -21,6 +21,38 @@ REPOSITORIES = {
 }
 
 
+MAX_LEDGER_BYTES = 64 * 1024 * 1024
+
+
+def read_ledger(path: Path) -> bytes:
+    """Read a regular file; a link, FIFO or device is refused before it is opened."""
+    if path.is_symlink() or not path.is_file():
+        raise OSError(f"{path} is not a regular file")
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_LEDGER_BYTES + 1)
+    if len(raw) > MAX_LEDGER_BYTES:
+        raise ValueError(f"ledger is larger than {MAX_LEDGER_BYTES} bytes")
+    return raw
+
+
+def strict_json(raw: bytes) -> object:
+    """json.loads that refuses a repeated key (the last would hide the others), NaN and infinities."""
+    def pairs(items):
+        out = dict(items)
+        if len(out) != len(items):
+            raise ValueError("a JSON object repeats a key")
+        return out
+
+    def constant(token):
+        raise ValueError(f"{token} is not a JSON number")
+
+    def number(token):
+        value = float(token)
+        return constant(token) if abs(value) == float("inf") else value
+
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant, parse_float=number)
+
+
 def timestamp(value: str) -> datetime:
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if result.tzinfo is None:
@@ -30,32 +62,32 @@ def timestamp(value: str) -> datetime:
 
 def estimate(records: list[dict]) -> dict:
     """Keep all events/outcomes; reject contradictory duplicate job evidence."""
-    if not isinstance(records, list) or not records:
+    if type(records) is not list or not records:
         raise ValueError("expected a nonempty list of job records")
     seen = {}
     rows = []
     subtotal = Decimal(0)
     unknown = 0
     for record in records:
-        if not isinstance(record, dict):
+        if type(record) is not dict:
             raise TypeError("job record must be an object")
         repo = record["repository"]
-        if repo not in REPOSITORIES:
+        if type(repo) is not str or repo not in REPOSITORIES:
             raise ValueError("repository is outside the public CSL core estimate")
         for field in ("run_id", "run_attempt", "job_id"):
             if type(record[field]) is not int or record[field] < 1:
                 raise ValueError(f"{field} must be a positive integer")
         for field in ("event", "workflow", "name"):
-            if not isinstance(record[field], str) or not record[field].strip():
+            if type(record[field]) is not str or not record[field].strip():
                 raise ValueError(f"missing {field}")
-        if not re.fullmatch(r"[0-9a-f]{40}", record["head_sha"]):
+        if type(record["head_sha"]) is not str or not re.fullmatch(r"[0-9a-f]{40}", record["head_sha"]):
             raise ValueError("invalid head SHA")
         labels = record["labels"]
-        if not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
+        if type(labels) is not list or any(type(x) is not str for x in labels):
             raise ValueError("labels must be a list of strings")
         conclusion = record["conclusion"]
         if conclusion is not None and (
-            not isinstance(conclusion, str) or conclusion not in {
+            type(conclusion) is not str or conclusion not in {
                 "success", "failure", "neutral", "cancelled", "skipped",
                 "timed_out", "action_required", "stale", "startup_failure",
             }
@@ -64,13 +96,13 @@ def estimate(records: list[dict]) -> dict:
         for field in ("started_at", "completed_at"):
             value = record[field]
             if value is not None:
-                if not isinstance(value, str):
+                if type(value) is not str:
                     raise ValueError(f"{field} must be a timestamp or null")
                 timestamp(value)
         runner_id = record["runner_id"]
         if runner_id is not None and (type(runner_id) is not int or runner_id < 0):
             raise ValueError("runner_id must be a nonnegative integer or null")
-        if not isinstance(record["steps"], list):
+        if type(record["steps"]) is not list:
             raise TypeError("steps must be the exported job step list")
         # job_id is globally unique within the repository, including reruns.
         key = (repo, record["job_id"])
@@ -128,13 +160,14 @@ def main() -> int:
     parser.add_argument("ledger", type=Path)
     args = parser.parse_args()
     try:
-        raw = args.ledger.read_bytes()
-        result = estimate(json.loads(raw))
+        raw = read_ledger(args.ledger)
+        result = estimate(strict_json(raw))
         result["input_sha256"] = hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        text = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         print(f"Invalid cost evidence: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(result, indent=2))
+    print(text)
     return 1 if result["unknown_jobs"] else 0
 
 

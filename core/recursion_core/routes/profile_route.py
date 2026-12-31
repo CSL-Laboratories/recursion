@@ -37,6 +37,7 @@ class ProfileRouteAdapter(RouteAdapter):
 
     def run(self, request: dict, deadline_at: float) -> dict:
         rid, route = request["request_id"], request["route"]
+        profile = dict(route["profile"])  # read once: what is checked below is what the guard gets and launches
         home = route.get("home")
         conn = route["connection"]
         env = {name: self._parent_env[name] for name in SAFE_ENV if name in self._parent_env and name != "HOME"}
@@ -49,15 +50,15 @@ class ProfileRouteAdapter(RouteAdapter):
             name = conn["credential_env"]
             allowed = {n for p in ENGINES[self.engine].providers.values() for n in p.credential_env}
             if name not in allowed:
-                return c.result(rid, c.LAUNCH_REFUSED, detail=f"credential_env {name} not allowed for {self.engine}")
-            if route["profile"].get("credential_env") != name:
+                return c.result(rid, c.LAUNCH_REFUSED, detail=f"credential_env {name:.64} not allowed for {self.engine}")
+            if profile.get("credential_env") != name:
                 return c.result(rid, c.LAUNCH_REFUSED, detail="credential_env differs from the profile's")
             try:
                 value = self._credentials(conn["id"], name)
             except KeyError:
                 value = ""
             if not isinstance(value, str) or not value:
-                return c.result(rid, c.LAUNCH_REFUSED, detail=f"no credential for {conn['id']}")
+                return c.result(rid, c.LAUNCH_REFUSED, detail=f"no credential for {conn['id']:.128}")
             env[name] = value
         try:
             argv = self._argv(request)
@@ -70,7 +71,7 @@ class ProfileRouteAdapter(RouteAdapter):
                 wrapper = self._wrapper if self._wrapper is not None else route.get("wrapper")
                 # Pi and Hermes refuse without the wrapper pin CSL-786 measures. OpenCode leaves it unset.
                 _decision, process = guard_then_spawn(
-                    mcp_inj.wrap_post_guard_launcher(self._launcher), argv, self.engine, dict(route["profile"]), env,
+                    mcp_inj.wrap_post_guard_launcher(self._launcher), argv, self.engine, profile, env,
                     route_home=home if isinstance(home, str) else "", parent_env=self._parent_env,
                     operator_home=self._operator_home, wrapper=wrapper,
                 )

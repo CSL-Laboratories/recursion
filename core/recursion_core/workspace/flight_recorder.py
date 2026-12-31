@@ -1,12 +1,8 @@
 """Causal flight recorder over CoW VFS overlays and TBW1 turn logs.
 
-Captures lazy O(|ReadSet| + |WriteSet|) pre/post boundary state plus observed
-directory-listing boundaries from immutable ``vfs.overlay`` heads alongside
-explicit ambient boundaries. All turn bytes (including ``tool_args``, captured
-blobs, and touched-set maps) are accounted live against ``max_ram_bytes`` before
-any branch mutation. Promoted runs persist lossless binary-safe blobs, boundary
-maps, and ambient constraints to a local TBW1 ``TurnLog`` under a hard < 0.01
-DWPD physical-byte ceiling backed by a crash-atomic write-ahead UTC-day ledger.
+Capture touched files, directory listings and ambient constraints under a live
+RAM cap before branch mutation. Promote lossless bundles to a local TurnLog
+under a hard < 0.01 DWPD ceiling with a crash-atomic UTC-day ledger.
 
 Python standard library only; zero external network calls (local ZDR boundary).
 """
@@ -25,7 +21,7 @@ from recursion_core.events import hooks as events_hooks
 from recursion_core.events.turnlog import TurnLog
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
-from recursion_core.vfs.capture import BlobRef, make_blob
+from recursion_core.vfs.capture import BlobRef, make_blob, tree_digest as _tree_digest
 from recursion_core.vfs.overlay import Branch, Head, Mount, VfsError, View, _HeadCell
 from recursion_core.workspace import _dwpd_retry as dwpd_retry
 from recursion_core.workspace import _persistence as persist
@@ -76,17 +72,18 @@ class RecordedSession:
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
         self._total_workspace_files = (len(self._t0_view.base.names) if self._t0_view.head.root is None
                                        else sum(1 for _ in self._t0_view.items()))
-        self._read_set, self._write_set = set(), set()
         self._read_pre, self._write_pre, self._write_post = {}, {}, {}
+        self._read_set, self._write_set = self._read_pre.keys(), self._write_pre.keys()
         self._dir_listings, self._content_blobs = {}, {}
         self._steps, self._assistant_claims, self._cot_chunks = [], [], []
         self._had_error = self._finished = False
+        self._last_read = None
         self._prov_blob_shas = frozenset(sha for sha, _ in evidence_provenance.known_blobs) if evidence_provenance else frozenset()
         self._prov_known_absent = frozenset(evidence_provenance.known_absent) if evidence_provenance else frozenset()
         self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict())) + (evidence_provenance.approx_bytes() if evidence_provenance is not None else 0)
         self._steps_ram = self._blobs_ram = self._prose_ram = self._live_ram = 0
-        self._maps_ram: int | None = 12  # empty read/write sets, pre/post maps, and dir listings
-        self._pending_maps_ram: int = 12
+        self._maps_ram = self._pending_maps_ram = boundary_maps_ram_bytes(
+            self._read_set, self._write_set, self._read_pre, self._write_pre, self._write_post, self._dir_listings)
         self._last_evicted: tuple[_RamSlot, ...] = ()
         self._lock = threading.RLock()
         if not self._recorder._stopped:
@@ -119,26 +116,30 @@ class RecordedSession:
         track_evicted: bool = False,
     ) -> int:
         self._require_open_locked()
-        if add_read_pre or add_write_pre or add_write_post or add_dir_listings:
-            p_rp = {**self._read_pre, **add_read_pre} if add_read_pre else self._read_pre
-            p_wp = {**self._write_pre, **add_write_pre} if add_write_pre else self._write_pre
-            p_wpo = {**self._write_post, **add_write_post} if add_write_post else self._write_post
-            p_rs = (self._read_set | set(add_read_pre)) if add_read_pre else self._read_set
-            p_ws = (self._write_set | set(add_write_pre or ()) | set(add_write_post or ())) if (add_write_pre or add_write_post) else self._write_set
-            p_dl = {**self._dir_listings, **add_dir_listings} if add_dir_listings else self._dir_listings
-            maps_bytes = boundary_maps_ram_bytes(p_rs, p_ws, p_rp, p_wp, p_wpo, p_dl)
-        else:
-            if self._maps_ram is None:
-                self._maps_ram = boundary_maps_ram_bytes(
-                    self._read_set, self._write_set, self._read_pre, self._write_pre,
-                    self._write_post, self._dir_listings,
-                )
-            maps_bytes = self._maps_ram
+        maps_bytes = self._maps_ram
+        # Canonical paths need no JSON escapes. Each new pre key also enters its set.
+        # Count 4 bytes for null, 66 for a quoted SHA-256, and a comma after the first member.
+        if add_read_pre or add_write_pre:
+            for additions, current in ((add_read_pre, self._read_pre), (add_write_pre, self._write_pre)):
+                if additions:
+                    maps_bytes -= 0 if current else 2
+                    for path, sha in additions.items():
+                        maps_bytes += 2 * (len(path) + 3) + 1 + (4 if sha is None else 66)
+        if add_write_post:
+            maps_bytes -= 0 if self._write_post else 1
+            for path, sha in add_write_post.items():
+                maps_bytes += 4 if sha is None else 66
+                if path in self._write_post:
+                    maps_bytes -= 4 if self._write_post[path] is None else 66
+                else:
+                    maps_bytes += len(path) + 4
+        if add_dir_listings:
+            maps_bytes += len(_canonical_json(add_dir_listings)) - 2 + bool(self._dir_listings)
         projected = (self._ambient_ram + self._steps_ram + extra_step_bytes + self._blobs_ram
-                     + self._new_blobs_bytes_locked(extra_blobs) + self._prose_ram + extra_prose_bytes + maps_bytes)
-        evicted = self._recorder._reserve_active_ram(
-            self._session_key, self.run_id, projected, atomic_budget=track_evicted,
-        )
+                     + self._prose_ram + extra_prose_bytes + maps_bytes)
+        if extra_blobs:
+            projected += self._new_blobs_bytes_locked(extra_blobs)
+        evicted = self._recorder._reserve_active_ram(self._session_key, self.run_id, projected, atomic_budget=track_evicted)
         self._last_evicted = evicted if track_evicted else ()
         self._pending_maps_ram = maps_bytes
         self._live_ram = projected
@@ -155,6 +156,7 @@ class RecordedSession:
     def _commit_step_locked(self, step: ToolStep, *, step_bytes: int | None = None) -> ToolStep:
         self._had_error = self._had_error or (step.exit_code != 0)
         self._steps.append(step)
+        self._maps_ram = self._pending_maps_ram
         self._steps_ram += step.approx_bytes() if step_bytes is None else step_bytes
         return step
 
@@ -162,39 +164,54 @@ class RecordedSession:
                     span_id: str = "span-root", parent_span_id: str | None = None,
                     pre_sha: str | None = None, post_sha: str | None = None) -> ToolStep:
         idx = len(self._steps) + 1
-        return ToolStep(
-            idx, sanitize_turn_id(self.run_id, f"s{idx}"), tool, path,
-            _clone_json_value(args), output, exit_code, span_id, parent_span_id, pre_sha, post_sha,
-        )
+        return ToolStep(idx, sanitize_turn_id(self.run_id, f"s{idx}"), tool, path, args, output, exit_code,
+                        span_id, parent_span_id, pre_sha, post_sha)
+
+    @staticmethod
+    def _step_bytes(step: ToolStep, args_bytes: int) -> int:
+        """ToolStep.approx_bytes for arguments of known canonical JSON length."""
+        output = step.output
+        return (args_bytes + (len(output) if output.isascii() else len(output.encode("utf-8")))
+                + len(step.tool) + len(step.turn_id) + len(step.path or "")
+                + len(step.span_id) + len(step.parent_span_id or "") + 128)
+
+    def _canonical_path(self, path: str) -> str:
+        if self._steps and type(path) is str and path == self._steps[-1].path:
+            return self._steps[-1].path
+        return vfs_names.canonical(path)
 
     def read_file(self, path: str, *, span_id: str = "span-root", parent_span_id: str | None = None) -> bytes:
         with self._lock:
-            canon = vfs_names.canonical(path)
-            if (self._partial_dir_listings is not None and self.branch.view().lookup(canon) is None
-                    and self._write_post.get(canon, "UNTOUCHED") is not None and _wt.is_dir_listed_file(canon, self._partial_dir_listings)):
-                raise VfsError("uncaptured_content", f"{canon} content was not captured in partial boundary")
-            data = vfs_ops.cat(self.branch, canon)
-            is_bin, encoded = _encode_file_payload(data)
-            t0_blob, cur_blob = self._t0_view.lookup(canon), make_blob(data)
+            view = self.branch.view()
+            if (self._partial_dir_listings is not None and view.lookup(self._canonical_path(path)) is None
+                    and self._write_post.get(path, "UNTOUCHED") is not None and _wt.is_dir_listed_file(path, self._partial_dir_listings)):
+                raise VfsError("uncaptured_content", f"{path} content was not captured in partial boundary")
+            data = vfs_ops.cat(view, path)
+            cur_blob = view.lookup(path)
+            cached = self._last_read
+            if cached is None or cached[0] is not cur_blob:
+                cached = (cur_blob, _encode_file_payload(data))
+            is_bin, encoded = cached[1]
+            t0_blob = cur_blob if view.head is self.t0_head else self._t0_view.lookup(path)
             pre_sha = t0_blob.sha256 if t0_blob is not None else None
-            step = self._build_step(tool="vfs.cat", path=canon, args={"path": canon, "is_binary": is_bin},
+            step = self._build_step(tool="vfs.cat", path=path, args={"path": path, "is_binary": is_bin},
                                     output=encoded, span_id=span_id, parent_span_id=parent_span_id,
                                     pre_sha=pre_sha, post_sha=cur_blob.sha256)
-            step_bytes = step.approx_bytes()
-            add_r = None if canon in self._read_pre else {canon: pre_sha}
-            self._reserve_projected_locked(extra_step_bytes=step_bytes, extra_blobs=(t0_blob, cur_blob),
-                                           add_read_pre=add_r)
-            self._store_blob_locked(t0_blob)
-            self._store_blob_locked(cur_blob)
-            self._read_pre.setdefault(canon, pre_sha)
-            self._read_set.add(canon)
-            self._maps_ram = self._pending_maps_ram
+            step_bytes = self._step_bytes(step, len('{"is_binary":false,"path":""}') + len(path) - is_bin)
+            add_r = None if path in self._read_pre else {path: pre_sha}
+            blobs = (t0_blob, cur_blob) if add_r or cur_blob is not t0_blob else ()
+            self._reserve_projected_locked(extra_step_bytes=step_bytes, extra_blobs=blobs, add_read_pre=add_r)
+            if add_r:
+                self._read_pre[path] = self._store_blob_locked(t0_blob)
+            if cur_blob is not t0_blob:
+                self._store_blob_locked(cur_blob)
             self._commit_step_locked(step, step_bytes=step_bytes)
+            self._last_read = cached
             return data
 
     def list_dir(self, path: str = "/", *, span_id: str = "span-root", parent_span_id: str | None = None) -> tuple:
         with self._lock:
-            canon = vfs_names.canonical(path)
+            canon = self._canonical_path(path)
             if self._partial_workspace and canon != vfs_names.ROOT and (
                 self.branch.view().lookup(canon) is not None
                 or (self._partial_dir_listings is not None and self._write_post.get(canon, "UNTOUCHED") is not None
@@ -212,23 +229,22 @@ class RecordedSession:
                     canon, self._partial_dir_listings, self._t0_view, self._prov_known_absent,
                 ):
                     raise VfsError("uncaptured_listing", f"{canon} listing was not captured in partial boundary")
-                entries = vfs_ops.ls(self.branch, canon)
+                view = self.branch.view()
+                entries = vfs_ops.ls(view, canon)
                 if canon not in self._dir_listings:
                     try:
-                        t0_entries = tuple((str(n), str(k)) for n, k in vfs_ops.ls(self._t0_view, canon))
+                        t0_entries = entries if view.head is self.t0_head else vfs_ops.ls(self._t0_view, canon)
                     except VfsError:
                         t0_entries = ()
                     add_dl = {canon: t0_entries}
                 else:
                     add_dl = None
-            step = self._build_step(tool="vfs.ls", path=canon, args={"path": canon},
-                                    output=_canonical_json([[n, k] for n, k in entries]),
+            step = self._build_step(tool="vfs.ls", path=canon, args={"path": canon}, output=_canonical_json(entries),
                                     span_id=span_id, parent_span_id=parent_span_id)
-            step_bytes = step.approx_bytes()
+            step_bytes = self._step_bytes(step, len('{"path":""}') + len(canon))
             self._reserve_projected_locked(extra_step_bytes=step_bytes, add_dir_listings=add_dl)
             if add_dl is not None:
                 self._dir_listings.update(add_dl)
-                self._maps_ram = self._pending_maps_ram
             self._commit_step_locked(step, step_bytes=step_bytes)
             return entries
 
@@ -242,23 +258,25 @@ class RecordedSession:
             result = vfs_ops.search(cur_view, pattern, prefix=canon_prefix)
             paths = (_wt.scanned_search_paths(cur_view, canon_prefix) if not self._partial_workspace
                      else sorted({m.name for m in result.matches}))
-            t0_blobs = [(name, self._t0_view.lookup(name)) for name in paths]
-            add_r = {n: (b.sha256 if b is not None else None) for n, b in t0_blobs if n not in self._read_pre}
             out = _canonical_json([{"name": m.name, "line": m.line, "text": m.text} for m in result.matches])
             step = self._build_step(tool="vfs.search", path=canon_prefix, args={"pattern": pattern, "prefix": canon_prefix},
                                     output=out, span_id=span_id, parent_span_id=parent_span_id)
-            step_bytes = step.approx_bytes()
-            self._reserve_projected_locked(extra_step_bytes=step_bytes,
-                                           extra_blobs=tuple(b for _, b in t0_blobs), add_read_pre=add_r or None)
-            self._store_reads_locked(t0_blobs)
-            self._maps_ram = self._pending_maps_ram
-            self._commit_step_locked(step, step_bytes=step_bytes)
+            self._record_reads_locked(step, paths, step.approx_bytes())
             return result
+
+    def _record_reads_locked(self, step: ToolStep, paths: tuple | list, step_bytes: int) -> ToolStep:
+        if paths:
+            pairs = [(p, self._t0_view.lookup(p)) for p in paths if p not in self._read_pre]
+            add_r = {p: (b.sha256 if b is not None else None) for p, b in pairs}
+            self._reserve_projected_locked(extra_step_bytes=step_bytes, extra_blobs=tuple(b for _, b in pairs), add_read_pre=add_r)
+            self._store_reads_locked(pairs)
+        else:
+            self._reserve_projected_locked(extra_step_bytes=step_bytes)
+        return self._commit_step_locked(step, step_bytes=step_bytes)
 
     def _store_reads_locked(self, pairs: list[tuple[str, BlobRef | None]]) -> None:
         for name, blob in pairs:
             self._read_pre.setdefault(name, self._store_blob_locked(blob))
-            self._read_set.add(name)
 
     def _capture_head_locked(self, expected_gen: int, base_head: Head, changes: dict) -> None:
         cur = self.branch.head
@@ -272,26 +290,25 @@ class RecordedSession:
     def _commit_single(self, path: str, raw: bytes | None, *, span_id: str, parent_span_id: str | None) -> int:
         with self._lock:
             self._require_open_locked()
-            canon = vfs_names.canonical(path)
+            canon = self._canonical_path(path)
             cur_view = View(self.mount.base, self._recorded_head)
             t0_blob = self._t0_view.lookup(canon)
             pre_sha = t0_blob.sha256 if t0_blob is not None else None
             rel_gen = (cur_view.generation + 1) - self.pre_generation
             if raw is None:
                 step_tool, step_args, post_blob, post_sha = "vfs.delete", {"path": canon}, None, None
-                probe_out = _canonical_json({"deleted": canon, "delta_generation": rel_gen})
+                summary = {"deleted": canon, "delta_generation": rel_gen}
             else:
                 if self._partial_workspace and self._partial_dir_listings is not None:
                     _wt.check_partial_write_conflicts(canon, self._partial_dir_listings, self._write_post)
-                post_blob = make_blob(raw)
+                post_blob = t0_blob if t0_blob is not None and raw is t0_blob.data else make_blob(raw)
                 post_sha = post_blob.sha256
                 is_bin, encoded = _encode_file_payload(raw)
                 step_tool = "vfs.write"
                 step_args = ({"path": canon, "is_binary": True, "content_b64": encoded} if is_bin
                              else {"path": canon, "is_binary": False, "content_utf8": encoded})
-                probe_out = _canonical_json({"written": canon, "bytes": len(raw), "sha256": post_sha,
-                                             "delta_generation": rel_gen})
-            probe = self._build_step(tool=step_tool, path=canon, args=step_args, output=probe_out,
+                summary = {"written": canon, "bytes": len(raw), "sha256": post_sha, "delta_generation": rel_gen}
+            probe = self._build_step(tool=step_tool, path=canon, args=step_args, output=_canonical_json(summary),
                                      span_id=span_id, parent_span_id=parent_span_id, pre_sha=pre_sha, post_sha=post_sha)
             probe_bytes = probe.approx_bytes()
             add_wp = None if canon in self._write_pre else {canon: pre_sha}
@@ -300,35 +317,26 @@ class RecordedSession:
                             if raw is None and not self._partial_workspace else None)
             prev_ram, prev_pending = self._live_ram, self._pending_maps_ram
             with self._recorder._lock:
-                self._last_evicted = ()
                 self._reserve_projected_locked(extra_step_bytes=probe_bytes, extra_blobs=(t0_blob, post_blob),
                                                add_write_pre=add_wp, add_write_post=add_wpo,
                                                add_dir_listings=emptied_dirs or None, track_evicted=True)
                 try:
-                    gen = self.branch.commit({canon: raw}, cur_view.generation)
+                    changes = {canon: raw}
+                    gen = self.branch.commit(changes, cur_view.generation)
                 except BaseException:
                     evicted, self._last_evicted = self._last_evicted, ()
                     self._live_ram, self._pending_maps_ram = prev_ram, prev_pending
                     self._recorder._restore_active_ram(self._session_key, prev_ram, evicted)
                     raise
                 self._last_evicted = ()
-                self._capture_head_locked(gen, cur_view.head, {canon: raw})
+                self._capture_head_locked(gen, cur_view.head, changes)
                 if emptied_dirs:
                     self._dir_listings.update(emptied_dirs)
                 self._store_blob_locked(t0_blob)
                 self._store_blob_locked(post_blob)
                 self._write_pre.setdefault(canon, pre_sha)
                 self._write_post[canon] = post_sha
-                self._write_set.add(canon)
-                self._maps_ram = self._pending_maps_ram
-                actual_rel = gen - self.pre_generation
-                if actual_rel == rel_gen:
-                    self._commit_step_locked(probe, step_bytes=probe_bytes)
-                else:
-                    actual_out = _canonical_json({"deleted": canon, "delta_generation": actual_rel} if raw is None
-                                                 else {"written": canon, "bytes": len(raw), "sha256": post_sha,
-                                                       "delta_generation": actual_rel})
-                    self._commit_step_locked(probe._replace(output=actual_out))
+                self._commit_step_locked(probe, step_bytes=probe_bytes)
                 return gen
 
     def write_file(self, path: str, content: bytes | str, *, span_id: str = "span-root",
@@ -348,15 +356,14 @@ class RecordedSession:
             t0_blobs = [(t, self._t0_view.lookup(t)) for t in touched]
             primary = touched[0] if len(touched) == 1 else None
             rel_gen = (cur_view.generation + 1) - self.pre_generation
-            summary_preview = [
-                [t, "delete" if b is None else ("add" if cur_view.lookup(t) is None else "modify")]
-                for t, b in post_preview
-            ]
+            summary_preview = sorted((t, "delete" if b is None else "add" if cur_view.lookup(t) is None else "modify")
+                                     for t, b in post_preview)
             probe = self._build_step(
                 tool="vfs.apply_patch", path=primary, args={"patch": patch_text},
                 output=_canonical_json({"delta_generation": rel_gen, "files": summary_preview}),
                 span_id=span_id, parent_span_id=parent_span_id,
             )
+            probe_bytes = probe.approx_bytes()
             add_r = {t: (b.sha256 if b is not None else None) for t, b in t0_blobs if t not in self._read_pre}
             add_wp = {t: (b.sha256 if b is not None else None) for t, b in t0_blobs if t not in self._write_pre}
             add_wpost = {t: (b.sha256 if b is not None else None) for t, b in post_preview}
@@ -369,8 +376,7 @@ class RecordedSession:
                             if del_paths and not self._partial_workspace else None)
             prev_ram, prev_pending = self._live_ram, self._pending_maps_ram
             with self._recorder._lock:
-                self._last_evicted = ()
-                self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,
+                self._reserve_projected_locked(extra_step_bytes=probe_bytes, extra_blobs=all_blobs,
                                                add_read_pre=add_r or None, add_write_pre=add_wp or None,
                                                add_write_post=add_wpost or None, add_dir_listings=emptied_dirs or None,
                                                track_evicted=True)
@@ -389,45 +395,31 @@ class RecordedSession:
                     sha = self._store_blob_locked(blob)
                     self._read_pre.setdefault(t, sha)
                     self._write_pre.setdefault(t, sha)
-                    self._read_set.add(t)
-                    self._write_set.add(t)
-                post_shas = {t: self._store_blob_locked(blob) for t, blob in post_preview}
-                self._write_post.update(post_shas)
-                self._maps_ram = None
-                actual = probe._replace(
-                    output=_canonical_json({"delta_generation": result.generation - self.pre_generation,
-                                            "files": [list(item) for item in result.files]}),
-                    pre_blob_sha256=self._write_pre.get(primary) if primary else None,
-                    post_blob_sha256=post_shas.get(primary) if primary else None,
-                )
-                self._commit_step_locked(actual)
+                for t, blob in post_preview:
+                    self._write_post[t] = self._store_blob_locked(blob)
+                actual = (probe._replace(pre_blob_sha256=self._write_pre[primary], post_blob_sha256=self._write_post[primary])
+                          if primary else probe)
+                self._commit_step_locked(actual, step_bytes=probe_bytes)
                 return result
 
     def record_tool_output(self, tool: str, output: str, *, path: str | None = None, args: dict | None = None,
                            exit_code: int = 0, span_id: str = "span-root", parent_span_id: str | None = None) -> ToolStep:
         """Record an arbitrary tool or nested subagent span verbatim (zero truncation)."""
         with self._lock:
-            canon = vfs_names.canonical(path) if path is not None else None
-            step_args = dict(args) if args is not None else {}
+            canon = self._canonical_path(path) if path is not None else None
+            step_args = {} if args is None else _clone_json_value(args if type(args) is dict else dict(args))
             step = self._build_step(tool=str(tool), path=canon, args=step_args, output=str(output),
                                     exit_code=int(exit_code), span_id=str(span_id), parent_span_id=parent_span_id)
-            step_bytes = step.approx_bytes()
+            step_bytes = step.approx_bytes() if step_args else self._step_bytes(step, 2)
             reqs = (_wt.failed_vfs_prerequisite_paths(self._t0_view, step.tool, canon, step.args,
                                                       cur_view=self.branch.view(), output=step.output)
                     if step.exit_code != 0 and not self._partial_workspace else ())
-            req_blobs = [(p, self._t0_view.lookup(p)) for p in reqs if p not in self._read_pre]
-            add_r = {p: (b.sha256 if b is not None else None) for p, b in req_blobs}
-            self._reserve_projected_locked(extra_step_bytes=step_bytes,
-                                           extra_blobs=tuple(b for _, b in req_blobs), add_read_pre=add_r or None)
-            if req_blobs:
-                self._store_reads_locked(req_blobs)
-                self._maps_ram = self._pending_maps_ram
-            return self._commit_step_locked(step, step_bytes=step_bytes)
+            return self._record_reads_locked(step, reqs, step_bytes)
 
     def _record_prose(self, target: list[str], text: str) -> None:
         with self._lock:
             s = str(text)
-            n = len(s.encode("utf-8"))
+            n = len(s) if s.isascii() else len(s.encode("utf-8"))
             self._reserve_projected_locked(extra_prose_bytes=n)
             self._prose_ram += n
             target.append(s)
@@ -455,17 +447,25 @@ class RecordedSession:
                 self._prose_ram += extra_prose
             self._finished = True
             post_head = self._recorded_head
-            post_view = View(self.mount.base, post_head)
-            write_post = {p: self._write_post[p] for p in sorted(self._write_set)}
-            dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
-            pre_map, post_map = {**self._read_pre, **self._write_pre}, {**self._read_pre, **write_post}
-            prov_for_hash = self._evidence_provenance if self._partial_workspace else None
-            b_pre = persist.compute_touched_tree_digest(pre_map, self._content_blobs, dl_tuple, provenance=prov_for_hash)
-            b_post = (b_pre if post_map == pre_map else
-                      persist.compute_touched_tree_digest(post_map, self._content_blobs, dl_tuple, provenance=prov_for_hash))
+            post_view = self._t0_view if post_head is self.t0_head else View(self.mount.base, post_head)
+            read_set, write_set = tuple(sorted(self._read_set)), tuple(sorted(self._write_set))
+            write_post = {p: self._write_post[p] for p in write_set}
+            dl_tuple = tuple(sorted(self._dir_listings.items()))
+            provenance = self._evidence_provenance if self._partial_workspace else None
+            touched = sorted(self._read_set | self._write_set) if read_set and write_set else read_set or write_set
+
+            def digest(view, writes):
+                if provenance is not None:
+                    return persist.compute_touched_tree_digest({**self._read_pre, **writes}, self._content_blobs,
+                                                               dl_tuple, provenance=provenance)
+                return _tree_digest(((p, b) for p in touched if (b := view.lookup(p)) is not None), already_sorted=True)
+
+            b_pre = digest(self._t0_view, self._write_pre)
+            b_post = b_pre if self._write_pre == write_post else digest(post_view, write_post)
+            post_hash = self.pre_state_hash if post_head is self.t0_head else post_view.tree_digest()
             boundary = BoundarySnapshot(
-                self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
-                self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),
+                self.pre_state_hash, post_hash, b_pre, b_post, self.pre_generation, post_head.generation,
+                self._total_workspace_files, read_set, write_set,
                 dict(self._read_pre), dict(self._write_pre), write_post, dict(self._content_blobs), dl_tuple,
             )
             outcome = "fail" if failed else ("fail_to_recover" if (recovered or self._had_error) else "pass")
@@ -545,10 +545,10 @@ class CausalFlightRecorder:
         with self._lock:
             if self._stopped:
                 raise RecorderStoppedError("recorder has been shut down")
-            other_active = sum(v for k, v in self._active_ram_bytes.items() if k != session_key)
-            if atomic_budget and other_active + needed_bytes > self._max_ram_bytes:
-                raise RamBudgetExceeded(f"session {run_id!r} needs {needed_bytes} bytes > max_ram_bytes {self._max_ram_bytes}")
-            evicted = self._evict_ram_slots_locked(other_active + needed_bytes)
+            other_active = sum(self._active_ram_bytes.values()) - self._active_ram_bytes.get(session_key, 0)
+            evicted = ()
+            if self._ring and (not atomic_budget or other_active + needed_bytes <= self._max_ram_bytes):
+                evicted = self._evict_ram_slots_locked(other_active + needed_bytes)
             if self._ram_bytes_used + other_active + needed_bytes > self._max_ram_bytes:
                 raise RamBudgetExceeded(f"session {run_id!r} needs {needed_bytes} bytes > max_ram_bytes {self._max_ram_bytes}")
             self._active_ram_bytes[session_key] = needed_bytes

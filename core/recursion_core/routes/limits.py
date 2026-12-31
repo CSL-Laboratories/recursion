@@ -35,8 +35,13 @@ LIMIT_CODES = (c.PLAN_LIMIT, c.BREAKER_OPEN, c.PROBE_IN_FLIGHT)
 _ROUTE_KEYS = {"engine", "model", "connection", "profile", "home", "bare", "api_key_helper", "billing_ack"}
 
 
-def validate_limits(limits: object, *, allowed_engines: Collection[str] | None = None) -> dict:
-    """Return a normalised copy or raise ``RouteError(REQUEST_INVALID)``."""
+def validate_limits(limits: object, *, allowed_engines: Collection[str] | None = None,
+                    snapshot: bool = False) -> dict:
+    """Normalise limits or raise ``RouteError(REQUEST_INVALID)``.
+
+    Nested fallback data may be shared until the caller takes ownership.
+    The routing loader deep-copies it. RouteService requests a snapshot here.
+    """
 
     if allowed_engines is not None and (isinstance(allowed_engines, (str, bytes, bytearray, memoryview))
                                         or not isinstance(allowed_engines, Collection)):
@@ -60,13 +65,11 @@ def validate_limits(limits: object, *, allowed_engines: Collection[str] | None =
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback")
     if on_limit == "fallback" and not fallback:
         raise c.RouteError(c.REQUEST_INVALID, "route.limits.fallback is empty: nothing the user chose to switch to")
-    routes = [_fallback_route(entry, allowed_engines) for entry in fallback]
+    routes = [_fallback_route(entry, allowed_engines, snapshot=snapshot) for entry in fallback]
     return {"on_limit": on_limit, "fallback": routes}
 
 
-def _fallback_route(entry: object, allowed_engines: Collection[str] | None) -> dict:
-    # Service defaults can survive many requests. Keep no caller-owned
-    # profile or connection data, using the service's bounded container copy.
+def _fallback_route(entry: object, allowed_engines: Collection[str] | None, *, snapshot: bool) -> dict:
     from recursion_core.routes.service import _clone_result
 
     try:
@@ -80,7 +83,9 @@ def _fallback_route(entry: object, allowed_engines: Collection[str] | None) -> d
         validated = c.validate_request(probe, allowed_engines=allowed_engines)["route"]
         if isinstance(validated.get("profile"), Mapping):
             validated["profile"] = dict(validated["profile"])
-        return _clone_result(validated)
+        # Always check for cycles and excessive depth, even for validation alone.
+        detached = _clone_result(validated)
+        return detached if snapshot else validated
     except c.RouteError:
         raise
     except (LookupError, TypeError, ValueError, RuntimeError, OverflowError):

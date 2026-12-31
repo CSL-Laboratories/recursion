@@ -29,6 +29,7 @@ MAX_REGIONS = 8
 _SPAN = 16  # characters of a row compared one by one; a longer shared start is compared as whole strings
 CHROME, TRANSCRIPT, PINS, OVERLAYS = "chrome", "transcript", "pins", "overlays"
 PAINTERS = (CHROME, TRANSCRIPT, PINS, OVERLAYS)  # the order commands are painted in
+_RANK = {layer: i for i, layer in enumerate(PAINTERS)}
 _PIN_STYLES = frozenset({"REFUSED", "UNAVAILABLE", "UNCERTAIN", "STALE", "UNRECONCILED", "error"})
 
 
@@ -133,8 +134,9 @@ def _same_prefix(old: str, new: str) -> int:
 
 
 def _by_painter(commands: list[Command]) -> tuple[Command, ...]:
-    rank = {layer: i for i, layer in enumerate(PAINTERS)}
-    return tuple(sorted(commands, key=lambda c: (rank[c.layer], -1 if c.row is None else c.row)))
+    # Both callers emit in row order, which a stable sort preserves within each layer.
+    commands.sort(key=lambda c: _RANK[c.layer])
+    return tuple(commands)
 
 
 def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, *, full: bool = False) -> Plan:
@@ -144,13 +146,16 @@ def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, 
 
     if type(width) is not int or type(height) is not int or width < 0 or height < 0:
         raise ValueError("width and height are not whole numbers of cells, 0 or more")
-    rows = checked_rows(frame)[:height]
+    rows = checked_rows(frame)
+    if len(rows) > height:
+        rows = rows[:height]
     previous = None if previous is None else checked_rows(previous)
     if full or previous is None or not width or len(previous) != len(rows) or len(rows) != height:
-        commands = [Command("clear", None, 0, "", None, CHROME)]
-        commands += [Command("text", r, 0, text, style, layer_of(style)) for r, (text, style) in enumerate(rows)]
-        cleared, rest = commands[0], _by_painter(commands[1:])
-        return Plan(width, height, ((0, len(rows)),) if rows else (), (cleared, *rest))
+        cleared = Command("clear", None, 0, "", None, CHROME)
+        commands = [Command("text", r, 0, text, style, layer_of(style)) for r, (text, style) in enumerate(rows)]
+        return Plan(width, height, ((0, len(rows)),) if rows else (), (cleared, *_by_painter(commands)))
+    if rows == previous:
+        return Plan(width, height, (), ())
     changed = [r for r in range(len(rows)) if rows[r] != previous[r]]
     regions = merge_regions(changed)
     commands = []
@@ -164,10 +169,13 @@ def plan(previous: list[Row] | None, frame: list[Row], width: int, height: int, 
             elif not text:
                 commands.append(Command("clear", r, 0, "", None, layer))
             else:
-                uncertain = has_uncertain_width(old_text) or has_uncertain_width(text)
-                full_non_ascii = not text.isascii() and _columns(text) >= width
-                k = 0 if uncertain or full_non_ascii or style != old_style else _same_prefix(old_text, text)
-                col = _columns(text[:k])
+                k = col = 0
+                if style == old_style and not has_uncertain_width(old_text):
+                    if text.isascii():
+                        col = k = _same_prefix(old_text, text)
+                    elif not has_uncertain_width(text) and _columns(text) < width:
+                        k = _same_prefix(old_text, text)
+                        col = _columns(text[:k])
                 commands.append(Command("text", r, col, text[k:], style, layer))
     return Plan(width, height, tuple(regions), _by_painter(commands))
 

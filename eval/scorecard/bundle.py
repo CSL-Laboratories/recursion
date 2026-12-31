@@ -26,6 +26,7 @@ from pathlib import Path
 
 from eval.competition import receipt as receipt_mod
 from eval.competition.receipt import canonical_json, fraction_text
+from eval.competition.safeio import safe_relative
 from eval.scorecard import register, stats
 
 MANIFEST_SCHEMA = "recursion-scorecard-manifest/1"
@@ -116,6 +117,10 @@ def manifest_for(entries: dict, plan: dict, receipts, key: bytes, key_id: str) -
 
 
 def zip_bytes(entries: dict) -> bytes:
+    for name, data in entries.items():
+        safe_relative(name)  # no archive this module writes may name a path outside its folder
+        if type(data) is not bytes:
+            raise TypeError("bundle entries must be bytes")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
         for name in sorted(entries):

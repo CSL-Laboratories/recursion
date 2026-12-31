@@ -123,10 +123,19 @@ def start_composition_locks(
     if hasattr(server, "acquire_lock"):
         server.acquire_lock()
     hostos_svc = hostos_hooks.find_service(hooks)
-    if hostos_svc is None:
-        hostos_svc = hostos_hooks.HostPersistenceService(hooks=hooks)
-    hostos_svc.acquire_for_composition(context)
-    return hostos_svc
+    if hostos_svc is not None:
+        hostos_svc.acquire_for_composition(context)
+        return hostos_svc
+    hostos_svc = hostos_hooks.HostPersistenceService(hooks=hooks)
+    try:
+        hostos_svc.acquire_for_composition(context)
+        return hostos_svc
+    except BaseException as cause:  # no rollback finds a service that is not registered: its lock would stay held
+        try:
+            hostos_svc.release_for_composition()
+        except BaseException as exc:  # noqa: BLE001 - kept as a note on why the start failed
+            _note(cause, "host lock release", exc)
+        raise
 
 
 def start_composition_runtime(
@@ -246,6 +255,7 @@ def teardown_composition(
     """Shut down a composition while keeping all locks held until every store is closed.
 
     Every step runs even when an earlier one raises. The first failure is raised, later ones are notes on it.
+    Each method is looked up inside its own step: a part that lacks one must not leave the locks held.
     """
 
     resolved_hostos = hostos_svc if hostos_svc is not None else hostos_hooks.find_service(hooks)
@@ -263,16 +273,16 @@ def teardown_composition(
                 _note(failure, label, exc)
 
     if hooks is not None:
-        attempt("hooks begin_close", hooks.begin_close)
+        attempt("hooks begin_close", lambda: hooks.begin_close())
     attempt("engine MCP server close", _close_server_keeping_lock, mcp_server, owed)
     attempt("server close", _close_server_keeping_lock, server, owed)
     if hooks is not None:
-        attempt("hooks finish_close", hooks.finish_close, context)
+        attempt("hooks finish_close", lambda: hooks.finish_close(context))
     if door is not None:
-        attempt("door close", door.close)
+        attempt("door close", lambda: door.close())
     attempt("store close", _close_stores, plugins, breaker)
     if resolved_hostos is not None:
-        attempt("host lock release", resolved_hostos.release_for_composition)
+        attempt("host lock release", lambda: resolved_hostos.release_for_composition())
     for release_fn in owed:
         attempt("socket lock release", release_fn)
     if failure is not None:

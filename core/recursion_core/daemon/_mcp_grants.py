@@ -84,8 +84,9 @@ class RunCallerGrantStore:
 
     def revoke(self, run_id: str) -> bool:
         """Revoke the active grant for ``run_id``; returns True if a grant was present."""
-        if type(run_id) is not str:
+        if not isinstance(run_id, str):
             return False
+        run_id = str.__str__(run_id)  # the text held: a grant must not outlive its run for how the id is typed
         with self._lock:
             digest = self._run_to_digest.pop(run_id, None)
             if digest is None:

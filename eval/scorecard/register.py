@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import os
 import re
 from fractions import Fraction
@@ -32,8 +33,10 @@ RECEIPT_KEYS = ("schema", "marker", "arm", "policy", "suite", "task_id", "task_d
                 "attempt_index", "attempt_kind", "rerun_reason", "turn_cap", "time_ms", "attribution", "run_id",
                 "seed", "status", "error", "passed", "agent_claim", "turns_used", "elapsed_ms", "cost_micros")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
-_FRACTION = re.compile(r"[0-9]+/[1-9][0-9]*")
+_FRACTION = re.compile(r"[0-9]{1,64}/[1-9][0-9]{0,63}")  # bounded: int() refuses very long digit strings
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_MAX_DEPTH = 32
+_MAX_INT_BITS = 256
 
 
 class PlanError(ValueError):
@@ -44,6 +47,35 @@ class AuditError(ValueError):
     """The receipts do not match the plan; the message is the reason code."""
 
 
+def plain_copy(value, depth: int = 0):
+    """A private copy of a JSON value. ValueError unless every part has an exact JSON type, a finite number
+    and a str key: a subclass can show a check one content and its later reader another."""
+    kind = type(value)
+    if value is None or kind is bool or kind is str:
+        return value
+    if kind is int and value.bit_length() <= _MAX_INT_BITS or kind is float and math.isfinite(value):
+        return value
+    if depth < _MAX_DEPTH:
+        if kind is list:
+            return [plain_copy(item, depth + 1) for item in value]
+        if kind is dict and all(type(name) is str for name in value):
+            return {name: plain_copy(item, depth + 1) for name, item in value.items()}
+    raise ValueError("not_plain_json")
+
+
+def _is_plain(value) -> bool:
+    try:
+        plain_copy(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _key_usable(key, key_id) -> bool:
+    """HMAC takes an empty key, and anyone can sign with that."""
+    return type(key) is bytes and key != b"" and type(key_id) is str and key_id != ""
+
+
 def _body(doc: dict) -> bytes:
     body = {key: value for key, value in doc.items() if key != "signature"}
     body["signature"] = {k: doc["signature"][k] for k in ("alg", "key_id")}
@@ -51,14 +83,17 @@ def _body(doc: dict) -> bytes:
 
 
 def sign(doc: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> dict:
-    doc = {**doc, "signature": {"alg": SIGNATURE_ALG, "key_id": key_id}}
+    """A signed private copy of ``doc``: a later change to the caller's document cannot reach it."""
+    if type(doc) is not dict or not _key_usable(key, key_id):
+        raise ValueError("unsignable")
+    doc = {**plain_copy(doc), "signature": {"alg": SIGNATURE_ALG, "key_id": key_id}}
     mac = hmac.new(key, _body(doc), hashlib.sha256).hexdigest()
     return {**{k: v for k, v in doc.items() if k != "signature"},
             "signature": {"alg": SIGNATURE_ALG, "key_id": key_id, "value": mac}}
 
 
 def signature_ok(doc: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> bool:
-    if not isinstance(doc, dict):
+    if type(doc) is not dict or not _key_usable(key, key_id) or not _is_plain(doc):
         return False
     signature = doc.get("signature")
     if not isinstance(signature, dict) or sorted(signature) != ["alg", "key_id", "value"]:
@@ -91,7 +126,8 @@ def _valid_attempt(entry: dict) -> bool:
 
 def validate_plan(plan) -> dict:
     """The plan if it fits the strict schema; PlanError naming the first misfit otherwise."""
-    _need(isinstance(plan, dict), "plan_not_object")
+    _need(type(plan) is dict, "plan_not_object")
+    _need(_is_plain(plan), "plan_not_plain_json")
     body = {key: value for key, value in plan.items() if key != "signature"}
     _need(sorted(body) == sorted(PLAN_KEYS), "plan_keys")
     _need(plan["schema"] == PLAN_SCHEMA, "plan_schema")
@@ -155,6 +191,7 @@ def validate_plan(plan) -> dict:
 
 def _task_row(entry) -> dict:
     if isinstance(entry, dict):
+        _need(set(entry) == {"suite", "task_id", "task_digest", "recipe_digest"}, "task_keys")
         return dict(entry)
     if all(hasattr(entry, attr) for attr in ("suite", "id", "digest", "recipe_digest")):
         return {"suite": entry.suite, "task_id": entry.id, "task_digest": entry.digest(),
@@ -178,6 +215,8 @@ def make_plan(plan_id: str, arms, tasks, k: int, *, reruns=(), comparisons=None,
     for pair in comparisons:
         _need(isinstance(pair, (list, tuple)), "comparison")
         pairs.append(list(pair))
+    reruns = list(reruns)
+    _need(all(isinstance(entry, dict) for entry in reruns), "rerun_keys")
     task_rows = [_task_row(entry) for entry in tasks]
     primaries = [{"arm": arm, "suite": t["suite"], "task_id": t["task_id"], "attempt_index": index}
                  for arm in arms for t in task_rows for index in range(k)]
@@ -195,6 +234,7 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
     data = canonical_json(signed) + b"\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(os.fspath(path), flags, 0o644)
+    directory = None
     try:
         view = memoryview(data)
         while view:
@@ -203,6 +243,10 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
                 raise OSError("plan write made no progress")
             view = view[written:]
         os.fsync(fd)
+        # Windows cannot open directories for fsync; the file itself is flushed above.
+        if os.name != "nt":
+            directory = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+            os.fsync(directory)
     except BaseException:
         # Close before unlinking on Windows. Never remove a different file at the same name.
         try:
@@ -217,20 +261,17 @@ def write_plan(path, plan: dict, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> di
         raise
     else:
         os.close(fd)
-    # Windows cannot open directories for fsync; the file itself is flushed above.
-    if os.name != "nt":
-        directory = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
+    finally:
+        if directory is not None:
             os.close(directory)
     return signed
 
 
 def load_signed_plan(data: bytes, key: bytes, key_id: str = EXAMPLE_KEY_ID) -> dict:
+    _need(type(data) is bytes, "plan_json")
     try:
         plan = record.loads(data.decode("ascii"))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         raise PlanError("plan_json") from None
     if not isinstance(plan, dict) or not signature_ok(plan, key, key_id):
         raise PlanError("plan_signature")
@@ -242,7 +283,8 @@ def primary_outcomes(plan: dict, receipts) -> dict:
     planned = {attempt_key(entry) for entry in plan["primary_attempts"]}
     outcomes = {}
     for row in receipts:
-        if not isinstance(row, dict) or not _valid_attempt(row) or type(row.get("passed")) is not bool:
+        if (type(row) is not dict or not _is_plain(row) or not _valid_attempt(row)
+                or type(row.get("passed")) is not bool):
             raise AuditError("receipt_semantics")
         if row.get("attempt_kind") == "rerun":
             continue
@@ -264,7 +306,7 @@ def audit(plan: dict, receipts) -> None:
     validate_plan(plan)
     receipts = list(receipts)
     for receipt in receipts:
-        if not isinstance(receipt, dict) or sorted(receipt) != sorted(RECEIPT_KEYS):
+        if type(receipt) is not dict or set(receipt) != set(RECEIPT_KEYS):
             raise AuditError("receipt_keys")
     primary_outcomes(plan, receipts)
     allowed = {attempt_key(entry): entry["reason"] for entry in plan["reruns"]}
@@ -288,6 +330,9 @@ def audit(plan: dict, receipts) -> None:
             validate_receipt(receipt)
         except (ValueError, TypeError) as err:
             raise AuditError("receipt_semantics") from err
+        # The supervisor charges a timeout its whole budget; a shorter one would improve the arm's p99.
+        if receipt["status"] == "timeout" and receipt["elapsed_ms"] < receipt["time_ms"]:
+            raise AuditError("receipt_semantics")
         identity = (receipt["suite"], receipt["task_id"])
         pair = (receipt["task_digest"], receipt["recipe_digest"])
         if expected_digests.get(identity) != pair:

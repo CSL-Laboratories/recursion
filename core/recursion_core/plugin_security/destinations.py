@@ -44,6 +44,7 @@ changed between Python versions.
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Mapping
 
 from .errors import Refused
 from .manifest import _HOST, ReservedEffects
@@ -263,8 +264,9 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise TypeError("destination is a string and allow_private_addresses a bool")
     if not isinstance(reserved, ReservedEffects):
         raise TypeError("reserved must be a ReservedEffects")
-    # A mapping would be read as its keys alone: {"api.example.com": False} is no grant.
-    if isinstance(granted, (str, bytes, dict)) or isinstance(addresses, (str, bytes, dict)):
+    # A mapping (a dict, a read-only view of one) would be read as its keys alone: {"api.example.com": False} is
+    # no grant.
+    if isinstance(granted, (str, bytes, Mapping)) or isinstance(addresses, (str, bytes, Mapping)):
         raise TypeError("granted and addresses are lists of strings")
     if type(granted) is not tuple:
         granted = tuple(granted)

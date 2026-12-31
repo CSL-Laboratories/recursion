@@ -1,21 +1,4 @@
-"""Two-plane compaction hysteresis controller, L0 verbatim constraint ledger, and display sync guard.
-
-Three strictly offline, stdlib-only safeguards for the core loop:
-
-1. **TTL-aware compaction hysteresis** (``CompactionWatermarks``, ``decide``, ``advance``,
-   ``CompactionController``): sizes compaction cadence to ``inter_turn_gap_s`` against ``profile.cache_ttl_s``,
-   deferring soft-watermark compaction while the prefix cache is still warm, enforcing cooldown turns and
-   attempt ceilings, and requiring strict token decrease with byte-identical tiers 0 and 1.
-2. **L0 verbatim negative-constraint ledger** (``ConstraintBinding``, ``NumericBound``, ``ConstraintPin``,
-   ``seal_pin``, ``verify_out_of_band_pin``, ``ConstraintLedger``, ``render_pinned_block``): seals verbatim
-   constraints out-of-band with keyed HMAC-SHA256 provenance and full ``(subject, action, scope)`` binding,
-   rejecting forged updates from tool outputs or lossy summaries while rendering deterministic Tier 1 rules.
-3. **Active-stream display synchronization** (``DisplaySyncState``): separates current live context size from
-   historical peak and projects only the authoritative active stream revision, preventing stale or auxiliary
-   high-water display latching across compactions.
-
-Standard library only; zero network or filesystem I/O; thread-safe under free-threaded Python.
-"""
+"""Offline compaction hysteresis, sealed L0 constraints and active-stream display sync."""
 
 from __future__ import annotations
 
@@ -27,23 +10,14 @@ import re
 import threading
 from typing import NamedTuple
 
+from recursion_core.routes._compaction_guard_types import (
+    AUTHORITATIVE_SOURCES, NUMERIC_COMPARATORS,
+    CompactionRefused, CompactionWatermarks,
+    ConstraintBinding, ConstraintPin, NumericBound, _WatermarksTuple,
+    _ACTION_RE, _DECIMAL_RE, _HEX32_RE, _HEX64_RE, _MAX_SEQUENCE, _SCOPE_RE, _SUBJECT_RE, _UNIT_RE,
+    _frame_parts, _has_forbidden_characters, _require_non_negative_int,
+)
 from recursion_core.routes.serving_profile import Profile, Prompt, require_routing_key
-
-AUTHORITATIVE_SOURCES = frozenset({"system_l0", "policy_manifest", "approval_record", "operator_signed"})
-NUMERIC_COMPARATORS = frozenset({">", ">="})
-
-_SUBJECT_RE = re.compile(r"\A[a-z][a-z0-9_.:/-]{0,63}\Z")
-_ACTION_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,63}\Z")
-_SCOPE_RE = re.compile(r"\A[a-z0-9][a-z0-9_.:/-]{0,127}\Z")
-_DECIMAL_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,18})(?:\.[0-9]{1,6})?\Z")
-_UNIT_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_/-]{0,31}\Z")
-_HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
-_MAX_SEQUENCE = 2**63 - 1
-_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-
-
-class CompactionRefused(ValueError):
-    """A compaction transition, constraint pin, or display update violated its invariant."""
 
 
 class CompactionAction(str, Enum):
@@ -57,54 +31,6 @@ class CompactionAction(str, Enum):
     @property
     def should_compact(self) -> bool:
         return self in (CompactionAction.COMPACT_IDLE, CompactionAction.COMPACT_HARD)
-
-
-class _WatermarksTuple(NamedTuple):
-    low_water: int
-    soft_water: int
-    high_water: int
-    hard_water: int
-    cooldown_turns: int = 0
-    min_gain_tokens: int = 1
-    max_attempts: int = 3
-
-
-class CompactionWatermarks(_WatermarksTuple):
-    """Validated monotonic compaction thresholds: 0 < low < soft < high < hard."""
-
-    __slots__ = ()
-
-    def __new__(
-        cls,
-        low_water: int,
-        soft_water: int,
-        high_water: int,
-        hard_water: int,
-        cooldown_turns: int = 0,
-        min_gain_tokens: int = 1,
-        max_attempts: int = 3,
-    ) -> CompactionWatermarks:
-        vals = (low_water, soft_water, high_water, hard_water, cooldown_turns, min_gain_tokens, max_attempts)
-        if any(type(v) is not int for v in vals):
-            raise ValueError("watermark parameters must be exact integers")
-        if not (0 < low_water < soft_water < high_water < hard_water):
-            raise ValueError("watermarks must satisfy 0 < low_water < soft_water < high_water < hard_water")
-        if cooldown_turns < 0:
-            raise ValueError("cooldown_turns must be non-negative")
-        if min_gain_tokens < 1:
-            raise ValueError("min_gain_tokens must be at least 1")
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
-        return super().__new__(
-            cls,
-            low_water,
-            soft_water,
-            high_water,
-            hard_water,
-            cooldown_turns,
-            min_gain_tokens,
-            max_attempts,
-        )
 
 
 class CompactionDecision(NamedTuple):
@@ -126,12 +52,6 @@ class CompactionTransition(NamedTuple):
     revision: int
 
 
-def _require_non_negative_int(value: object, label: str) -> int:
-    if type(value) is not int or value < 0:
-        raise ValueError(f"{label} must be a non-negative integer")
-    return value
-
-
 def decide(
     profile: Profile,
     watermarks: CompactionWatermarks,
@@ -150,58 +70,37 @@ def decide(
     tokens = _require_non_negative_int(live_tokens, "live_tokens")
     gap_s = _require_non_negative_int(inter_turn_gap_s, "inter_turn_gap_s")
     attempts = _require_non_negative_int(consecutive_attempts, "consecutive_attempts")
-    if turns_since_compaction is None:
-        cooldown_remaining = 0
-    else:
+    cooldown_remaining = 0
+    if turns_since_compaction is not None:
         since = _require_non_negative_int(turns_since_compaction, "turns_since_compaction")
-        cooldown_remaining = max(0, watermarks.cooldown_turns - since)
+        cooldown = watermarks.cooldown_turns
+        if since < cooldown:
+            cooldown_remaining = cooldown - since
 
     cache_warm = gap_s <= profile.cache_ttl_s
 
     if tokens >= watermarks.hard_water:
         if attempts >= watermarks.max_attempts:
-            return CompactionDecision(
-                CompactionAction.CONTEXT_FULL, tokens, gap_s, cache_warm, cooldown_remaining,
-                attempts, "hard watermark reached after max compaction attempts",
-            )
-        return CompactionDecision(
-            CompactionAction.COMPACT_HARD, tokens, gap_s, cache_warm, cooldown_remaining,
-            attempts, "hard watermark reached",
-        )
-    if tokens <= watermarks.low_water:
-        return CompactionDecision(
-            CompactionAction.KEEP, tokens, gap_s, cache_warm, cooldown_remaining,
-            0, "at or below low watermark",
-        )
-    if tokens < watermarks.soft_water:
-        return CompactionDecision(
-            CompactionAction.KEEP, tokens, gap_s, cache_warm, cooldown_remaining,
-            attempts, "below soft watermark",
-        )
-    if not cache_warm:
+            action, reason = CompactionAction.CONTEXT_FULL, "hard watermark reached after max compaction attempts"
+        else:
+            action, reason = CompactionAction.COMPACT_HARD, "hard watermark reached"
+    elif tokens <= watermarks.low_water:
+        attempts = 0
+        action, reason = CompactionAction.KEEP, "at or below low watermark"
+    elif tokens < watermarks.soft_water:
+        action, reason = CompactionAction.KEEP, "below soft watermark"
+    elif not cache_warm:
         if cooldown_remaining > 0:
-            return CompactionDecision(
-                CompactionAction.DEFER, tokens, gap_s, cache_warm, cooldown_remaining,
-                attempts, "cache cold but cooldown active",
-            )
-        if attempts >= watermarks.max_attempts:
-            return CompactionDecision(
-                CompactionAction.DEFER, tokens, gap_s, cache_warm, cooldown_remaining,
-                attempts, "max idle compaction attempts reached",
-            )
-        return CompactionDecision(
-            CompactionAction.COMPACT_IDLE, tokens, gap_s, cache_warm, cooldown_remaining,
-            attempts, "cache cold above soft watermark",
-        )
-    if tokens >= watermarks.high_water:
-        return CompactionDecision(
-            CompactionAction.PREPARE, tokens, gap_s, cache_warm, cooldown_remaining,
-            attempts, "cache warm at high watermark",
-        )
-    return CompactionDecision(
-        CompactionAction.DEFER, tokens, gap_s, cache_warm, cooldown_remaining,
-        attempts, "cache warm above soft watermark",
-    )
+            action, reason = CompactionAction.DEFER, "cache cold but cooldown active"
+        elif attempts >= watermarks.max_attempts:
+            action, reason = CompactionAction.DEFER, "max idle compaction attempts reached"
+        else:
+            action, reason = CompactionAction.COMPACT_IDLE, "cache cold above soft watermark"
+    elif tokens >= watermarks.high_water:
+        action, reason = CompactionAction.PREPARE, "cache warm at high watermark"
+    else:
+        action, reason = CompactionAction.DEFER, "cache warm above soft watermark"
+    return CompactionDecision(action, tokens, gap_s, cache_warm, cooldown_remaining, attempts, reason)
 
 
 def _measure_prompt(token_counter: Callable[[Prompt], int], prompt: Prompt) -> int:
@@ -221,8 +120,9 @@ def _require_pinned_rules(prompt: Prompt, required_pinned_rules: Sequence[str] |
     if isinstance(required_pinned_rules, (str, bytes)):
         raise CompactionRefused("required_pinned_rules must be a sequence of strings")
     want_rules = list(required_pinned_rules)
-    if any(type(line) is not str for line in want_rules):
-        raise CompactionRefused("each required pinned rule must be text")
+    for line in want_rules:
+        if type(line) is not str:
+            raise CompactionRefused("each required pinned rule must be text")
     try:
         tier1_obj = json.loads(prompt.tiers[1].decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -259,10 +159,7 @@ def advance(
 
     before = _measure_prompt(token_counter, candidate)
     decision = decide(
-        profile,
-        watermarks,
-        before,
-        inter_turn_gap_s,
+        profile, watermarks, before, inter_turn_gap_s,
         turns_since_compaction=turns_since_compaction,
         consecutive_attempts=consecutive_attempts,
     )
@@ -282,7 +179,7 @@ def advance(
     after = _measure_prompt(token_counter, compacted)
     if (
         after >= before
-        or (before - after) < watermarks.min_gain_tokens
+        or before - after < watermarks.min_gain_tokens
         or after >= watermarks.hard_water
         or after > cap
     ):
@@ -294,11 +191,7 @@ class CompactionController:
     """Thread-safe hysteresis and strict-descent controller for one session."""
 
     def __init__(
-        self,
-        profile: Profile,
-        watermarks: CompactionWatermarks,
-        *,
-        capacity_tokens: int | None = None,
+        self, profile: Profile, watermarks: CompactionWatermarks, *, capacity_tokens: int | None = None,
     ) -> None:
         if not isinstance(profile, Profile) or type(profile.cache_ttl_s) is not int or profile.cache_ttl_s < 1:
             raise ValueError("profile with positive integer cache_ttl_s is required")
@@ -339,18 +232,16 @@ class CompactionController:
     ) -> CompactionTransition:
         with self._lock:
             next_revision = self._revision + 1
-            attempted: list[bool] = []
+            attempted = False
 
             def tracked(prompt: Prompt) -> Prompt:
-                attempted.append(True)
+                nonlocal attempted
+                attempted = True
                 return compact_fn(prompt)
 
             try:
                 transition = advance(
-                    self.profile,
-                    self.watermarks,
-                    previous,
-                    candidate,
+                    self.profile, self.watermarks, previous, candidate,
                     inter_turn_gap_s=inter_turn_gap_s,
                     token_counter=token_counter,
                     compact_fn=tracked if callable(compact_fn) else compact_fn,
@@ -371,38 +262,13 @@ class CompactionController:
             self._peak_tokens = max(self._peak_tokens, transition.before_tokens, transition.after_tokens)
             if transition.compacted:
                 self._turns_since_compaction = 0
-                if transition.after_tokens <= self.watermarks.low_water:
-                    self._consecutive_attempts = 0
-                else:
-                    self._consecutive_attempts += 1
-            else:
-                if self._turns_since_compaction is not None:
-                    self._turns_since_compaction += 1
-                if transition.after_tokens <= self.watermarks.low_water:
-                    self._consecutive_attempts = 0
+            elif self._turns_since_compaction is not None:
+                self._turns_since_compaction += 1
+            if transition.after_tokens <= self.watermarks.low_water:
+                self._consecutive_attempts = 0
+            elif transition.compacted:
+                self._consecutive_attempts += 1
             return transition
-
-
-class ConstraintBinding(NamedTuple):
-    subject: str
-    action: str
-    scope: str
-
-
-class NumericBound(NamedTuple):
-    comparator: str
-    amount: str
-    unit: str
-
-
-class ConstraintPin(NamedTuple):
-    pin_id: str
-    sequence: int
-    source: str
-    binding: ConstraintBinding
-    verbatim: str
-    bound: NumericBound | None
-    provenance_mac: str
 
 
 def _validate_binding(binding: object) -> ConstraintBinding:
@@ -441,15 +307,12 @@ def _validate_bound(bound: object) -> NumericBound | None:
 
 
 def _validate_verbatim(verbatim: object) -> str:
-    import unicodedata
     if type(verbatim) is not str or not verbatim.strip():
         raise CompactionRefused("verbatim constraint text must be non-empty")
-    if (
-        len(verbatim.splitlines()) != 1
-        or "|" in verbatim
-        or any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in verbatim)
-    ):
+    if _has_forbidden_characters(verbatim):
         raise CompactionRefused("verbatim constraint text must be one line without pipe or control characters")
+    if verbatim.isascii():
+        return verbatim
     try:
         verbatim.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -457,16 +320,8 @@ def _validate_verbatim(verbatim: object) -> str:
     return verbatim
 
 
-def _frame_parts(parts: Sequence[bytes]) -> bytes:
-    return b"".join(len(part).to_bytes(4, "big") + part for part in parts)
-
-
 def _pin_parts(
-    sequence: int,
-    source: str,
-    binding: ConstraintBinding,
-    verbatim: str,
-    bound: NumericBound | None,
+    sequence: int, source: str, binding: ConstraintBinding, verbatim: str, bound: NumericBound | None,
 ) -> tuple[bytes, ...]:
     bound_bytes = (
         b"" if bound is None
@@ -494,13 +349,8 @@ def _compute_pin_mac(authority_key: bytes, pin_id: str, parts: tuple[bytes, ...]
 
 
 def seal_pin(
-    authority_key: bytes,
-    *,
-    sequence: int,
-    source: str,
-    binding: ConstraintBinding,
-    verbatim: str,
-    bound: NumericBound | None = None,
+    authority_key: bytes, *, sequence: int, source: str, binding: ConstraintBinding,
+    verbatim: str, bound: NumericBound | None = None,
 ) -> ConstraintPin:
     """Seal one L0 verbatim negative constraint with out-of-band HMAC-SHA256 provenance."""
 
@@ -587,7 +437,7 @@ class ConstraintLedger:
         self._lock = threading.Lock()
         self._pins: list[ConstraintPin] = []
         self._pin_ids: set[str] = set()
-        self._keys: set[tuple[ConstraintBinding, NumericBound | None]] = set()
+        self._bounds: dict[ConstraintBinding, tuple[NumericBound | None] | dict[NumericBound | None, None]] = {}
         self._next_sequence = 1
 
     def add_pin(self, pin: ConstraintPin) -> ConstraintPin:
@@ -598,40 +448,36 @@ class ConstraintLedger:
                 raise CompactionRefused("constraint pin sequence must strictly increase")
             if pin.pin_id in self._pin_ids:
                 raise CompactionRefused("duplicate constraint pin_id")
-            slot = (pin.binding, pin.bound)
-            if slot in self._keys:
-                raise CompactionRefused("duplicate constraint binding")
-            self._pins.append(pin)
-            self._pin_ids.add(pin.pin_id)
-            self._keys.add(slot)
-            self._next_sequence = pin.sequence + 1
-            return pin
+            return self._append(pin)
+
+    def _append(self, pin: ConstraintPin) -> ConstraintPin:
+        # A single bound is already an immutable snapshot. Only shared bindings
+        # need an ordered index for constant-time duplicate checks.
+        bounds = self._bounds.get(pin.binding)
+        if bounds is None:
+            self._bounds[pin.binding] = (pin.bound,)
+        elif pin.bound in bounds:
+            raise CompactionRefused("duplicate constraint binding")
+        elif isinstance(bounds, tuple):
+            self._bounds[pin.binding] = {bounds[0]: None, pin.bound: None}
+        else:
+            bounds[pin.bound] = None
+        self._pins.append(pin)
+        self._pin_ids.add(pin.pin_id)
+        self._next_sequence = pin.sequence + 1
+        return pin
 
     def seal_and_add(
-        self,
-        *,
-        source: str,
-        binding: ConstraintBinding,
-        verbatim: str,
-        bound: NumericBound | None = None,
+        self, *, source: str, binding: ConstraintBinding, verbatim: str, bound: NumericBound | None = None,
     ) -> ConstraintPin:
         with self._lock:
             pin = seal_pin(
-                self._authority_key,
-                sequence=self._next_sequence,
-                source=source,
-                binding=binding,
-                verbatim=verbatim,
-                bound=bound,
+                self._authority_key, sequence=self._next_sequence, source=source,
+                binding=binding, verbatim=verbatim, bound=bound,
             )
-            slot = (pin.binding, pin.bound)
-            if pin.pin_id in self._pin_ids or slot in self._keys:
+            if pin.pin_id in self._pin_ids:
                 raise CompactionRefused("duplicate constraint binding")
-            self._pins.append(pin)
-            self._pin_ids.add(pin.pin_id)
-            self._keys.add(slot)
-            self._next_sequence += 1
-            return pin
+            return self._append(pin)
 
     def pins(self) -> tuple[ConstraintPin, ...]:
         with self._lock:
@@ -676,24 +522,22 @@ class ConstraintLedger:
 
         valid_binding = _validate_binding(binding)
         with self._lock:
-            snapshot = tuple(self._pins)
-        for pin in snapshot:
-            if pin.binding != valid_binding:
-                continue
-            if pin.bound is None:
+            bounds = tuple(self._bounds.get(valid_binding, ()))
+        for bound in bounds:
+            if bound is None:
                 return True
             if (
                 type(amount) is not str
                 or type(unit) is not str
                 or not _DECIMAL_RE.fullmatch(amount)
-                or unit != pin.bound.unit
+                or unit != bound.unit
             ):
                 return True
             from decimal import Decimal
-            actual, limit = Decimal(amount), Decimal(pin.bound.amount)
-            if pin.bound.comparator == ">" and actual > limit:
+            actual, limit = Decimal(amount), Decimal(bound.amount)
+            if bound.comparator == ">" and actual > limit:
                 return True
-            if pin.bound.comparator == ">=" and actual >= limit:
+            if bound.comparator == ">=" and actual >= limit:
                 return True
         return False
 

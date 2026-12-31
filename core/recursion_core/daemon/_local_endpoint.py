@@ -201,8 +201,7 @@ def parse_endpoint_payload(raw: bytes) -> dict[str, Any]:
 
 
 def _read_bounded_fd(fd: int) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
+    chunks, total = [], 0
     while total <= MAX_ENDPOINT_FILE_BYTES:
         chunk = os.read(fd, MAX_ENDPOINT_FILE_BYTES + 1 - total)
         if not chunk:
@@ -224,6 +223,15 @@ def _write_all_fd(fd: int, payload: bytes, *, sync: bool = True) -> None:
 
 
 # -- Win32 handle-walk DACL helpers (lazy import; never loads DLLs on POSIX) --------------------------
+
+def _release_all(real: Any, *handles: object) -> None:
+    """Release each held handle in turn. One release that raises does not strand the handles after it."""
+    if handles:
+        try:
+            if handles[0] is not None:
+                real.release_handle(handles[0])
+        finally:
+            _release_all(real, *handles[1:])
 
 
 def win32_allowed_owners(real: Any, user_sid: str, *, is_native: bool) -> frozenset[str]:
@@ -432,9 +440,7 @@ def win32_read_verified_endpoint(
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_unreadable:{type(exc).__name__}") from None
     finally:
-        if file_h is not None:
-            real.release_handle(file_h)
-        real.release_handle(dir_h)
+        _release_all(real, file_h, dir_h)
 
 
 def win32_write_endpoint(
@@ -451,8 +457,7 @@ def win32_write_endpoint(
     from recursion_core.win32 import paths as wpaths
 
     tmp_path, final_path = os.path.join(directory, tmp_name), os.path.join(directory, leaf)
-    fh: int | None = None
-    created_tmp = False
+    fh, created_tmp = None, False
     try:
         sd = wapi._sddl_to_sd(sddl)
         try:
@@ -484,12 +489,12 @@ def win32_write_endpoint(
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_write_failed:{type(exc).__name__}") from None
     finally:
-        if fh is not None:
-            real.release_handle(fh)
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        real.release_handle(dir_h)
+        try:
+            _release_all(real, fh, dir_h)
+        finally:
+            if created_tmp:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
 
 def win32_unlink_owned_file(
@@ -553,9 +558,7 @@ def win32_unlink_owned_file(
     except (wpaths.Win32Refused, OSError):
         return False
     finally:
-        if file_h is not None:
-            real.release_handle(file_h)
-        real.release_handle(dir_h)
+        _release_all(real, file_h, dir_h)
 
 
 def win32_acquire_endpoint_lock(
@@ -565,8 +568,7 @@ def win32_acquire_endpoint_lock(
 
     lock_leaf = validate_single_name(lock_leaf)
     real, dir_h, sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
-    opened: object | None = None
-    held: object | None = None
+    opened = held = None
     try:
         try:
             allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
@@ -600,12 +602,7 @@ def win32_acquire_endpoint_lock(
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_lock_failed:{type(exc).__name__}") from None
     finally:
-        try:
-            if held is not None:  # never returned: a lock nobody can release would refuse every later start
-                real.release_handle(held)
-        finally:
-            if opened is not None:
-                real.release_handle(opened)
+        _release_all(real, held, opened)  # held, if any, was never returned: it would refuse every later start
 
 
 # -- POSIX owner-only helpers for loopback_auth and Unix endpoint verification ------------------------
@@ -733,6 +730,8 @@ def posix_acquire_endpoint_lock(directory: str, lock_leaf: str) -> int:
             now = os.lstat(lock_leaf, dir_fd=dir_fd)  # replaced before it was locked: the next server locks another
             if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
                 raise InsecureSocketPath("endpoint_lock_not_ours")
+            folder, dir_fd = dir_fd, -1
+            os.close(folder)  # while fd is still ours to close: a lock nobody was given would refuse every later start
             return fd
         except BaseException:
             os.close(fd)
@@ -740,7 +739,8 @@ def posix_acquire_endpoint_lock(directory: str, lock_leaf: str) -> int:
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_lock_failed:{type(exc).__name__}") from None
     finally:
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _check_unix_endpoint(path: str) -> dict[str, Any]:

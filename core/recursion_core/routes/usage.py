@@ -25,6 +25,12 @@ from recursion_core.routes import contract as c
 
 SPANS = ("call", "turn", "session_total")  # event.v1's ``usage.span`` values
 COUNTS = ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_write_tokens")
+_SPANS_SET = frozenset(SPANS)
+_COUNTS_SET = frozenset(COUNTS)
+_FIGURE_KEYS = frozenset(("value", "quality", "provenance"))
+_UNKNOWN_TUPLE = (None, "unknown", "unavailable")
+_QUALITIES = ("known", "lower_bound")
+_PROVENANCES = ("observed", "modelled", "inferred")
 # The largest whole count every JSON reader keeps exact: a property of the wire format, not a setting.
 MAX_EXACT = 2 ** 53 - 1
 # Why a usage event carries no figure. Fixed codes: no engine text reaches an event.
@@ -35,12 +41,16 @@ NOT_READ = frozenset({
 
 
 def unknown() -> dict:
-    return {"value": None, "quality": "unknown", "provenance": "unavailable"}
+    value, quality, provenance = _UNKNOWN_TUPLE
+    return {"value": value, "quality": quality, "provenance": provenance}
 
 
 def measure(value: int | float, quality: str, provenance: str) -> dict:
-    if quality not in ("known", "lower_bound") or provenance not in ("observed", "modelled", "inferred"):
+    if quality not in _QUALITIES or provenance not in _PROVENANCES:
         raise ValueError((quality, provenance))
+    valid = 0 <= value <= MAX_EXACT if type(value) is int else c.finite_number(value) and value >= 0
+    if not valid:
+        raise ValueError("a measured figure is a finite number from 0 up")
     return {"value": value, "quality": quality, "provenance": provenance}
 
 
@@ -51,19 +61,67 @@ def whole(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= MAX_EXACT else None
 
 
+def _figure(name: str, figure: object) -> dict:
+    """A copy of ``figure`` when it is what ``unknown`` or ``measure`` gives (a count is whole), else ValueError."""
+
+    if type(figure) is not dict:
+        if not isinstance(figure, Mapping):
+            raise ValueError(f"{name} is not a measured figure")
+        figure = dict(figure)
+    if figure.keys() != _FIGURE_KEYS:
+        raise ValueError(f"{name} is not a measured figure")
+    value, quality, provenance = figure["value"], figure["quality"], figure["provenance"]
+    if value is None and (value, quality, provenance) == _UNKNOWN_TUPLE:
+        return figure.copy()
+    if name in _COUNTS_SET and whole(value) is None:
+        raise ValueError(f"{name} is not a measured figure")
+    return measure(value, quality, provenance)
+
+
+def _valid_span(span: str) -> bool:
+    return span in _SPANS_SET if type(span) is str else span in SPANS
+
+
+def _fleet_figure(value: int | float | None, exact: bool = True, provenance: str = "observed") -> dict:
+    if value is None:
+        return unknown()
+    return {"value": value, "quality": "known" if value and exact else "lower_bound", "provenance": provenance}
+
+
+def _fleet_event(engine: str, connection_id: str, model: str | None, span: str, inputs: int | None,
+                 output: int | None, output_exact: bool, reasoning: int | None, read: int | None, written: int | None,
+                 cost: int | float | None) -> dict | None:
+    """Only for fleet scalars already checked by whole() or the finite cost check. No figure is caller-owned."""
+    if not _valid_span(span):
+        raise ValueError(span)
+    if inputs is None and output is None and read is None and written is None and cost is None:
+        return None
+    report = {
+        "connection_id": connection_id, "model": model or None, "bucket": None, "span": span,
+        "input_tokens": _fleet_figure(inputs), "output_tokens": _fleet_figure(output, output_exact),
+        "reasoning_tokens": _fleet_figure(reasoning), "cache_read_tokens": _fleet_figure(read),
+        "cache_write_tokens": _fleet_figure(written), "cost_usd": _fleet_figure(cost, provenance="modelled"),
+    }
+    source = f"{engine}.usage"
+    if type(connection_id) is not str or (model is not None and type(model) is not str) or type(span) is not str:
+        return event(source, {span: report})
+    return {"kind": "usage", "source": source, "data": {"spans": {span: report}}}
+
+
 def payload(connection_id: str, model: str | None, span: str, counts: Mapping[str, dict] | None = None,
             cost_usd: dict | None = None) -> dict:
     """One event.v1 ``usage`` payload; a count or the cost not given is ``unknown``."""
 
-    if span not in SPANS:
+    if not _valid_span(span):
         raise ValueError(span)
-    counts = dict(counts or {})
-    if set(counts) - set(COUNTS):
-        raise ValueError(sorted(set(counts) - set(COUNTS)))
+    if type(counts) is not dict:
+        counts = dict(counts) if counts else {}
+    if counts and not counts.keys() <= _COUNTS_SET:
+        raise ValueError(sorted(key for key in counts if key not in _COUNTS_SET))
     out = {"connection_id": connection_id, "model": model or None, "bucket": None, "span": span}
     for name in COUNTS:
-        out[name] = dict(counts[name]) if name in counts else unknown()
-    out["cost_usd"] = dict(cost_usd) if cost_usd is not None else unknown()
+        out[name] = _figure(name, counts[name]) if name in counts else unknown()
+    out["cost_usd"] = _figure("cost_usd", cost_usd) if cost_usd is not None else unknown()
     return out
 
 
@@ -71,9 +129,23 @@ def event(source: str, spans: Mapping[str, dict], *, not_read: str | None = None
     """The one route event of a report: ``spans`` maps each span to its payload, and each payload's own
     span must be its key."""
 
-    if not spans or any(span not in SPANS or p.get("span") != span for span, p in spans.items()):
+    if not spans:
         raise ValueError("each payload sits under its own span")
-    data: dict = {"spans": {span: dict(p) for span, p in spans.items()}}
+    for span, p in spans.items():
+        if not _valid_span(span) or (type(p) is not dict and not isinstance(p, Mapping)) or p.get("span") != span:
+            raise ValueError("each payload sits under its own span")
+    # Each figure is copied too: a caller that changes its payload later does not change the event.
+    copied = {}
+    for span, p in spans.items():
+        parts = {}
+        for name, part in p.items():
+            if type(part) is dict:
+                part = part.copy()
+            elif part is not None and type(part) is not str and isinstance(part, Mapping):
+                part = dict(part)
+            parts[name] = part
+        copied[span] = parts
+    data: dict = {"spans": copied}
     if not_read is not None:
         if not_read not in NOT_READ:
             raise ValueError(not_read)

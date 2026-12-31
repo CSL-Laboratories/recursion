@@ -9,7 +9,7 @@ Also hosts the handle-relative, reparse-refusing run-dir open helpers (re-export
 
 from __future__ import annotations
 
-import collections, os, sys, threading, time, uuid
+import collections, math, os, sys, threading, time, uuid
 from pathlib import Path
 
 TYPE_CHECKING = False
@@ -21,6 +21,21 @@ from recursion_core.daemon._crossos_store import _win32_close_handle, _win32_del
 
 _FASTPATH_MODULE = "recursion_core.daemon._inproc_fastpath"
 _DEBT_PRUNE_AT = 64  # refill-debt entries kept before stale ones are pruned on acquire
+_MAX_SLOTS = 64  # each ready slot holds two handles and a folder on disk
+_MAX_PACING_S = 60.0
+
+
+def _slot_count(name: str, value: Any) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an int")
+    return min(max(0, value), _MAX_SLOTS)
+
+
+def _pacing_s(name: str, value: Any) -> float:
+    """``value`` seconds in ``0.._MAX_PACING_S``: an endless wait raises in the refill thread, and NaN never ends."""
+    if not (type(value) is int or type(value) is float) or not -math.inf < value < math.inf:
+        raise ValueError(f"{name} must be a finite number")
+    return float(min(max(0, value), _MAX_PACING_S))
 
 
 def _win32_plain_dir(real: Any, handle: Any) -> bool:
@@ -123,10 +138,11 @@ class _Win32RunSlotPool:
 
     def __init__(self, dir_creator: Any, size: int = 3, *, low_water: int = 1, quiet_window_s: float = 0.004,
                  publish_defer_s: float = 0.02, debt_defer_s: float = 0.02, defer_debt_at_low_water: bool = False) -> None:
-        self._creator, self._size, self._cond = dir_creator, max(0, int(size)), threading.Condition(threading.Lock())
-        self._low_water = max(0, int(low_water))
-        self._quiet_window_s, self._publish_defer_s = max(0.0, float(quiet_window_s)), max(0.0, float(publish_defer_s))
-        self._debt_defer_s = max(0.0, float(debt_defer_s))
+        self._creator, self._size, self._cond = dir_creator, _slot_count("size", size), threading.Condition(threading.Lock())
+        self._low_water = _slot_count("low_water", low_water)
+        self._quiet_window_s = _pacing_s("quiet_window_s", quiet_window_s)
+        self._publish_defer_s = _pacing_s("publish_defer_s", publish_defer_s)
+        self._debt_defer_s = _pacing_s("debt_defer_s", debt_defer_s)
         self._defer_debt_at_low_water = bool(defer_debt_at_low_water)
         self._ready: collections.deque[tuple[str, Path, Any, Any]] = collections.deque()
         self._claimed: dict[str, tuple[Path, Any, Any]] = {}
@@ -213,31 +229,37 @@ class _Win32RunSlotPool:
         run_id = f"run-{uuid.uuid4().hex}"
         try: res = self._creator(run_id)
         except Exception: return None  # noqa: BLE001 - transient create failure backs off
-        if not res or not res[1] or res[2] is None:
-            if res and res[2] is not None: _hook("_win32_close_handle")(_unwrap_slot_handle(res[2]))
+        if not res: return None
+        raw_dir, fresh, dir_h = res[0], res[1], res[2]
+        if not fresh or dir_h is None:  # only a folder this mint made is removed
+            self._cleanup_slot(raw_dir if fresh else None, dir_h, None)
             return None
-        run_dir, dir_h = Path(res[0]), res[2]
-        # Publication may have started while the directory was being created.
-        with self._cond:
-            self._publish_waiters += 1
-            try:
-                while not self._closed and self._publishing > 0:
-                    rem = (self._publish_started + self._publish_defer_s) - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    self._cond.wait(rem)
-            finally:
-                self._publish_waiters -= 1
-            closed = self._closed
-        if closed:
-            self._cleanup_slot(run_dir, dir_h, None)
-            return None
-        try: tmp_h = _hook("_win32_create_slot_tmp")(dir_h)
-        except Exception: tmp_h = None  # noqa: BLE001
-        if tmp_h is None:
-            self._cleanup_slot(run_dir, dir_h, None)
-            return None
-        return run_id, run_dir, dir_h, tmp_h
+        slot = tmp_h = None
+        try:
+            # Publication may have started while the directory was being created.
+            with self._cond:
+                self._publish_waiters += 1
+                try:
+                    while not self._closed and self._publishing > 0:
+                        rem = (self._publish_started + self._publish_defer_s) - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._cond.wait(rem)
+                finally:
+                    self._publish_waiters -= 1
+                closed = self._closed
+            if not closed:
+                try:
+                    run_dir = Path(raw_dir)
+                    tmp_h = _hook("_win32_create_slot_tmp")(dir_h)
+                except Exception: tmp_h = None  # noqa: BLE001
+                if tmp_h is not None: slot = run_id, run_dir, dir_h, tmp_h
+        except BaseException:
+            try: self._cleanup_slot(raw_dir, dir_h, tmp_h)
+            except BaseException: pass  # noqa: BLE001 - the first failure is the one raised
+            raise
+        if slot is None: self._cleanup_slot(raw_dir, dir_h, None)
+        return slot
 
     def _refill_loop(self) -> None:
         try:
@@ -246,22 +268,27 @@ class _Win32RunSlotPool:
         except Exception:
             pass
         delay = 0.0
-        while True:
-            with self._cond:
-                if delay and not self._closed: self._cond.wait(delay)
-                while not self._closed:
-                    wait = self._mint_wait_locked(time.monotonic())
-                    if wait is None: self._cond.wait()
-                    elif wait > 0.0: self._cond.wait(wait)
-                    else: break
-                if self._closed: return
-            slot = self._mint()  # one slot, outside _cond; pacing is re-evaluated before the next
-            with self._cond:
-                closed = self._closed
-                if slot is not None and not closed: self._ready.append(slot)
-            if slot is not None and closed: self._cleanup_slot(*slot[1:])
-            if closed: return
-            delay = 0.0 if slot is not None else min(2.0, max(0.05, delay * 2))
+        try:
+            while True:
+                with self._cond:
+                    if delay and not self._closed: self._cond.wait(delay)
+                    while not self._closed:
+                        wait = self._mint_wait_locked(time.monotonic())
+                        if wait is None: self._cond.wait()
+                        elif wait > 0.0: self._cond.wait(wait)
+                        else: break
+                    if self._closed: return
+                slot = self._mint()  # one slot, outside _cond; pacing is re-evaluated before the next
+                with self._cond:
+                    closed = self._closed
+                    if slot is not None and not closed: self._ready.append(slot)
+                if slot is not None and closed: self._cleanup_slot(*slot[1:])
+                if closed: return
+                delay = 0.0 if slot is not None else min(2.0, max(0.05, delay * 2))
+        finally:
+            with self._cond:  # ended by an error: the next activate() starts another thread
+                if not self._closed and self._thread is threading.current_thread():
+                    self._activated, self._thread = False, None
 
     # -- claims ---------------------------------------------------------------------------------------------
     def acquire(self) -> tuple[str, Any, Any] | None:
@@ -321,7 +348,12 @@ class _Win32RunSlotPool:
         with self._cond:
             self._closed, worker = True, self._thread
             self._cond.notify_all()
-        if worker is not None and worker is not threading.current_thread(): worker.join(max(0.0, float(timeout_s)))
+        first_error: BaseException | None = None
+        try:
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(min(max(0.0, float(timeout_s)), threading.TIMEOUT_MAX))
+        except BaseException as exc:  # an interrupted wait still releases every slot below
+            first_error = exc
         with self._cond:
             if worker is not None and not worker.is_alive() and self._thread is worker: self._thread = None
             if self._thread is None: self._creator = None
@@ -329,7 +361,6 @@ class _Win32RunSlotPool:
             self._ready.clear()
             self._claimed.clear()
             self._in_flight.clear()
-        first_error: BaseException | None = None
         for slot in slots:
             try:
                 self._cleanup_slot(*slot)

@@ -19,8 +19,9 @@ from recursion_core.daemon._crossos_store import (  # noqa: F401 - close/delete 
     _get_win32_fs, _win32_close_handle, _win32_delete_and_close, _win32_write_all,
 )
 from recursion_core.daemon._flight_bridge import _hold_publishing_run  # imports no control_adapter: no cycle
+from recursion_core.daemon._run_context import bounded_wait_s
 from recursion_core.daemon._win32_run_slots import (  # noqa: F401 - re-exported slot pool and run-dir handle helpers
-    _Win32RunSlotPool, _win32_create_slot_tmp, _win32_open_child_dir, _win32_open_dir_no_reparse,
+    _pacing_s, _Win32RunSlotPool, _win32_create_slot_tmp, _win32_open_child_dir, _win32_open_dir_no_reparse,
     _win32_open_run_dir_under, _win32_plain_dir,
 )
 from recursion_core.daemon.control_adapter import OUTPUT_TAIL_BYTES, OUTPUT_TAIL_LINES, DaemonControl
@@ -46,7 +47,7 @@ def compute_output_tail(tail_bytes, total_bytes, *, live=False, aligned_start=Tr
     if start and not aligned:  # mid-line: drop the partial first line; a line start is kept
         window = window[window.find(b"\n") + 1:] if b"\n" in window else b""
     whole = window if not live else window[:window.rfind(b"\n") + 1]
-    lines = [line.decode("utf-8", "replace") for line in whole.splitlines()[-max_lines:]]
+    lines = [line.decode("utf-8", "replace") for line in whole.splitlines()[-max_lines:]] if max_lines > 0 else []
     return {"bytes": total, "lines": lines, "complete": not live}
 
 
@@ -112,7 +113,11 @@ class _DeferredStdoutBuffer:
             if writer._dir_ev is not None: writer._consume_dir_locked()  # may drop writer._lock; re-checked below
             run_dir = writer._run_dir_path
             spill = self.take_pending() if not writer._closed and run_dir is not None else b""
-            if spill: flusher.enqueue(run_dir, spill)
+            if spill:
+                try: flusher.enqueue(run_dir, spill)
+                except BaseException:  # interrupted with the bytes in hand: never a complete tail without them
+                    flusher.record_failure(run_dir, retired=False)
+                    raise
         return ok
 
     def close_locked(self, writer: Any) -> None:
@@ -123,7 +128,11 @@ class _DeferredStdoutBuffer:
             from recursion_core.daemon._in_process_launcher import _ensure_in_process_run_dir
             run_dir = _ensure_in_process_run_dir(writer._state_dir, run_id)
         if flusher is not None and run_dir is not None:
-            flusher.finalize_run(run_dir, pending, cache=cache, run_id=run_id, total=total, lines=lines)
+            try: flusher.finalize_run(run_dir, pending, cache=cache, run_id=run_id, total=total, lines=lines)
+            except BaseException:
+                if pending: flusher.record_failure(run_dir)
+                if cache is not None and run_id: cache.invalidate(run_id)
+                raise
             return
         if pending and flusher is not None:  # bytes with nowhere to land: drain() reports them lost
             flusher.record_failure(run_id or "<missing-run-dir>")
@@ -212,14 +221,15 @@ class _CoalescedStdoutFlusher:
                  max_queued_bytes: int = 16 * 1024 * 1024, max_pending_runs: int = 512,
                  backpressure_timeout_s: float = 0.5, max_dirs_per_cycle: int = 4, publish_busy: Any = None,
                  publish_yield_s: float = 0.002) -> None:
-        self._quiet_s, self._max_wait_s = float(quiet_s), max(float(quiet_s), float(max_wait_s))
-        self._batch_size, self._idle_exit_s = max(1, int(batch_size)), float(idle_exit_s)
+        self._quiet_s = _pacing_s("quiet_s", quiet_s)
+        self._max_wait_s = max(self._quiet_s, _pacing_s("max_wait_s", max_wait_s))
+        self._batch_size, self._idle_exit_s = max(1, int(batch_size)), _pacing_s("idle_exit_s", idle_exit_s)
         self._max_queued_bytes, self._max_pending_runs = max(1, int(max_queued_bytes)), max(1, int(max_pending_runs))
-        self._backpressure_timeout_s = max(0.0, float(backpressure_timeout_s))
+        self._backpressure_timeout_s = _pacing_s("backpressure_timeout_s", backpressure_timeout_s)
         # A background cycle writes at most max_dirs_per_cycle run dirs (drain()/backpressure write all) and
         # yields briefly while publish_busy() reports hot path activity, never past the max_wait_s budget.
         self._max_dirs_per_cycle, self._publish_busy = max(1, int(max_dirs_per_cycle)), publish_busy
-        self._publish_yield_s = max(0.0, float(publish_yield_s))
+        self._publish_yield_s = _pacing_s("publish_yield_s", publish_yield_s)
         self._yield_step = self._publish_yield_s
         self._dir_opener, self._on_flushed = dir_opener, on_flushed
         self._write_lock, self._cond = threading.Lock(), threading.Condition(threading.Lock())
@@ -317,6 +327,12 @@ class _CoalescedStdoutFlusher:
                 done = [(key, ok and not self._is_failed_locked(key), batch[key][2])  # once its last bytes land
                         for key, ok in results if not ok or key not in self._pending]
             self._notify_flushed(done)
+        except BaseException:  # interrupted: a run whose write did not finish is lost, not flushed
+            lost = [key for key in batch if key not in {landed for landed, _ok in results}]
+            with self._cond:
+                for key in lost: self._mark_failed_locked(key, retired=bool(batch[key][3]))
+            self._notify_flushed([(key, False, batch[key][2]) for key in lost])
+            raise
         finally:
             with self._cond:  # _done_seq moves only after on_flushed: drain() also covers the cache
                 for key, ok in results:  # finalized mid-write: retired only once on_flushed invalidated its tail
@@ -367,7 +383,7 @@ class _CoalescedStdoutFlusher:
         self._first_ts = next(iter(self._pending.values()))[4] if self._pending else 0.0
 
     def _ensure_worker_locked(self) -> bool:
-        if self._thread is None:
+        if self._thread is None or not self._thread.is_alive():
             worker = threading.Thread(target=self._run, name="inproc-stdout-flush", daemon=True)
             try: worker.start()
             except RuntimeError: return False
@@ -382,6 +398,15 @@ class _CoalescedStdoutFlusher:
                     or now >= self._next_deadline_locked())
 
     def _run(self) -> None:
+        try: self._serve()
+        finally:
+            with self._cond:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    if self._pending: self._ensure_worker_locked()  # ended by an error: the rest is still written
+                self._cond.notify_all()
+
+    def _serve(self) -> None:
         try:
             from ._win32_qos import apply_win32_worker_qos
             apply_win32_worker_qos(elevate_priority=False)
@@ -514,7 +539,7 @@ class _CoalescedStdoutFlusher:
         with self._cond:
             if self._is_failed_locked(key): return False
             if key not in self._pending and key not in self._in_flight_keys: return True
-        if not self._write_lock.acquire(timeout=max(0.0, float(timeout_s))): return False  # waits out an in-flight write
+        if not self._write_lock.acquire(timeout=bounded_wait_s(timeout_s)): return False  # waits out an in-flight write
         try:
             with self._cond:
                 entry = self._pending.pop(key, None)
@@ -533,7 +558,7 @@ class _CoalescedStdoutFlusher:
     def drain(self, timeout_s: float = 5.0) -> bool:
         """Block until everything enqueued before the call is on disk; False on timeout (an inline write that
         lands past the deadline included) or when a write failed that no earlier ``drain()`` reported."""
-        deadline, timed_out = time.monotonic() + max(0.0, float(timeout_s)), False
+        deadline, timed_out = time.monotonic() + bounded_wait_s(timeout_s), False
         with self._cond:
             target, start_fail = self._enq_seq, min(self._fail_seq, self._acked_fail_seq)
             already_done = self._done_seq >= target
@@ -568,7 +593,7 @@ class _CoalescedStdoutFlusher:
         """Stop the worker and flush pending appends under one deadline (join, write lock, every write). Past it,
         nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed. Queued bytes
         are only ever written by a (daemon) worker: the closing thread never starts a disk write itself."""
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        deadline = time.monotonic() + bounded_wait_s(timeout_s)
         with self._cond:
             self._closed = True
             if self._thread is not None and not self._thread.is_alive(): self._thread = None  # exited prematurely

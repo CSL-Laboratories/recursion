@@ -19,7 +19,7 @@ Standard library only; one lock per simulator and cache model, so threads may sh
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 import threading
 from typing import NamedTuple
 
@@ -119,6 +119,24 @@ class _Edge:
         self.children: dict[bytes, _Edge] = {}
 
 
+def _drop_expired(tree: dict, now_s: int, ttl_s: int) -> None:
+    """Remove every path past its lifetime. A child is never younger than its parent, and a chain of blocks can be
+    longer than the recursion limit, so this walks with a stack."""
+
+    stack = [tree]
+    while stack:
+        level = stack.pop()
+        for key in [key for key, node in level.items() if now_s - node.touched > ttl_s]:
+            del level[key]
+        stack.extend(node.children for node in level.values() if node.children)
+
+
+def _check_prompt(prompt: object) -> None:
+    if (not isinstance(prompt, Prompt) or type(prompt.tiers) is not tuple or len(prompt.tiers) != 4
+            or any(type(tier) is not bytes for tier in prompt.tiers)):
+        raise ValueError("prompt must be a Prompt of four byte tiers")
+
+
 class CacheModel:
     """Offline single-session provider cache simulator with synthetic caller-supplied clock.
 
@@ -142,6 +160,7 @@ class CacheModel:
         self.profile = profile
         self._lock = threading.Lock()
         self._last_now_s = -1
+        self._swept_s = 0  # when expired paths were last removed
         self._writes: dict[Frames, int] = {}
         self._handle: tuple[Frames, int] | None = None
         self._blocks: dict[Page, _Block] = {}
@@ -193,6 +212,11 @@ class CacheModel:
             if now_s < self._last_now_s:
                 raise ValueError("now_s must be non-decreasing")
             self._last_now_s = now_s
+            if now_s - self._swept_s > p.cache_ttl_s:  # once a lifetime: what expired can serve no later access
+                self._swept_s = now_s
+                self._writes = {key: at for key, at in self._writes.items() if now_s - at <= p.cache_ttl_s}
+                _drop_expired(self._blocks, now_s, p.cache_ttl_s)
+                _drop_expired(self._radix, now_s, p.cache_ttl_s)
             mode = p.cache_mode
             if mode == "explicit_lookback":
                 return self._explicit_lookback(frames, breakpoints, now_s)
@@ -326,6 +350,8 @@ class CacheModel:
 
 class PrefixCacheSimulator:
     def __init__(self, profile: Profile, *, cache_model: CacheModel | None = None) -> None:
+        if not isinstance(profile, Profile) or type(profile.block_bytes) is not int or profile.block_bytes < 1:
+            raise ValueError("a Profile with a positive whole block_bytes is required")
         if cache_model is not None:
             if not isinstance(cache_model, CacheModel) or cache_model.profile != profile:
                 raise ValueError("cache_model must be a CacheModel for the same profile")
@@ -346,6 +372,9 @@ class PrefixCacheSimulator:
         self.model_total_tokens = 0
 
     def observe(self, prompt: Prompt, *, compacted: bool = False, now_s: int | None = None) -> None:
+        _check_prompt(prompt)  # before anything is counted: a refused turn leaves the replay as it was
+        if type(compacted) is not bool:
+            raise ValueError("compacted is True or False")
         with self._lock:
             if self._cache_model is not None:
                 if type(now_s) is not int or now_s < 0:

@@ -92,6 +92,8 @@ class RegistryList:
         return listed
 
     def named(self, name: str) -> Registry | None:
+        if type(name) is not str:  # a subclass answers == itself, and would name whichever stands first
+            return None
         return next((item for item in self.registries() if item.name == name), None)
 
     def add(self, registry: Registry) -> None:
@@ -103,6 +105,8 @@ class RegistryList:
 
     def remove(self, name: str) -> None:
         """Take a registry of the person's off the list. Its installed plugins stay installed."""
+        if type(name) is not str or _NAME.fullmatch(name) is None:  # a subclass answers != itself, for every row
+            raise _refused("registry_not_listed", "No registry is listed by a name of that form.")
         kept = [item for item in self.own if item.name != name]
         if len(kept) == len(self.own):
             if any(item.name == name for item in self.shipped):
@@ -174,10 +178,9 @@ def _address_read(address: str, *, folder: bool) -> bool:
     if folder:
         return "://" not in address and not address.startswith("-") and _HELPER.match(address) is None
     try:
-        registry_address(address)
+        return registry_address(address)[1].isprintable()  # "%00" and "%0a" too, as what they decode to
     except SourceRefused:
         return False
-    return True
 
 
 def _entries(value: object, *, shipped: bool = False) -> list:
@@ -217,9 +220,10 @@ def _shape_of(value: object) -> int:
         raise _refused("registry_list_damaged", "The registry list has no shape number. Correct it in your "
                        "settings, or remove it to start an empty list.")
     if value["shape"] > READ_SHAPE:
+        shown = value["shape"] if value["shape"] < 10**9 else "1000000000 or later"  # never thousands of digits
         raise _refused("registry_list_shape_newer",
-                       f"The registry list was written in shape {value['shape']}; this recursion reads shape "
-                       f"{READ_SHAPE} and older. Use a recursion that reads shape {value['shape']}, or the list "
+                       f"The registry list was written in shape {shown}; this recursion reads shape "
+                       f"{READ_SHAPE} and older. Use a recursion that reads shape {shown}, or the list "
                        "stays as it is and this install names its registry with --registry.")
     return value["shape"]
 
@@ -235,7 +239,7 @@ def shipped_registries(raw: bytes | None = None) -> list:
 
 def load(store, *, shipped: list | None = None) -> RegistryList:
     """Read the list from ``store``; ``shipped`` stands in for the release's data file."""
-    shipped = shipped_registries() if shipped is None else shipped
+    shipped = shipped_registries() if shipped is None else list(shipped)  # never the caller's own list
     raw = store.read()
     if raw is None:
         return RegistryList([], {}, shipped)
@@ -292,9 +296,15 @@ def save(store, value: RegistryList) -> None:
         stored.pop("shipped", None)
         return stored
 
-    text = {"shape": READ_SHAPE, "registries": [entry(item) for item in value.own],
-            "pins": dict(sorted(value.pins.items())), "shipped_seen": [entry(item) for item in value.shipped]}
-    raw = (json.dumps(text, indent=2, sort_keys=True) + "\n").encode("ascii")
+    # JSON writes a key that is no text as one (None as "null", which has a registry name's form).
+    if any(type(name) is not str for name in value.pins):
+        raise _refused("registry_list_damaged", "A pin in the registry list is not under a registry's name.")
+    try:
+        text = {"shape": READ_SHAPE, "registries": [entry(item) for item in value.own],
+                "pins": dict(value.pins), "shipped_seen": [entry(item) for item in value.shipped]}
+        raw = (json.dumps(text, indent=2, sort_keys=True) + "\n").encode("ascii")
+    except (TypeError, ValueError, RecursionError):
+        raise _refused("registry_list_damaged", "The registry list holds a value that is no text.") from None
     _read(raw, value.shipped)
     store.write(raw)
 

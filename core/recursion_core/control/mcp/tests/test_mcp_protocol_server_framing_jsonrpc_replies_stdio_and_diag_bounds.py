@@ -262,7 +262,7 @@ class AnswerTest(BoundedCase):
             api = API([1])
             session, written = self.session(api)
             self.finish(session, call(2))
-            self.assertEqual((want, 1), (written[0]["result"]["structuredContent"], len(api.calls)))
+            self.assertEqual(({**want, "detail": "answer_not_object"}, 1), (written[0]["result"]["structuredContent"], len(api.calls)))
 
     def test_a_descriptor_json_cannot_hold_refuses_the_list_and_serving_goes_on(self) -> None:
         for name, value in (("nan", NAN), ("cycle", cycle()), ("object", object()), ("deep", nested())):

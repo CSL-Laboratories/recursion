@@ -22,12 +22,17 @@ the phone door of this lane's later slices keep, so that they are tested before 
   revocation, never admitted and missed.
 * A record the book hands out is a frozen snapshot: changing it is refused, and the book's own state
   changes only under its lock (a revocation replaces the record).
-* A wrong argument (no grant, a device id that is not a non-empty ``str``, a subclass of ``str`` included,
+* A wrong argument (no grant, a device id that is not 1 to 64 letters, digits, ``_`` or ``-``, a subclass of
+  ``str`` included, a scope that only equals one the device holds,
   an expiry that is not a finite number, a connection id that is not exactly a ``str`` or an ``int``) is a
   typed refusal, never a ``TypeError`` or an ``OverflowError`` (an int no float holds is not a finite number).
 * A clock that gives no finite time never loosens anything: no device is added and no release is timed
   (``bad_clock``), a device is taken as expired, a revoked device's connection stays held, and a revocation
-  still takes effect.
+  still takes effect, also when the clock raises. A time before the pairing is of a clock that started again:
+  the device is expired on it (``pairing.pairing_lapsed``).
+* The book is bounded: at most ``MAX_DEVICES`` devices, the revoked ones counted since their ids are never used
+  again, and at most ``MAX_DEVICE_CONNECTIONS`` live connections of one device, so that no device fills the
+  book for another. Past either the answer is ``pairing_busy`` and the book stays as it was.
 
 How long a device stays paired is capped by the settled values in ``pairing.py`` (record
 20261115-csl238-harness-dr-09-phone-pairing-01): at most 30 days from pairing, and 7 days from
@@ -48,7 +53,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from recursion_core.remote.pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGrant, PairingRefused, device_label,
-                                           device_scopes, finite_number, pairing_lapsed, read_clock)
+                                           device_scopes, finite_number, is_device_id, pairing_lapsed, read_clock,
+                                           time_or_none)
+from recursion_core.remote.rights import shown_word
 
 
 # How long the book keeps the record of a revoked device's connection after the door's disconnect of it,
@@ -57,6 +64,9 @@ from recursion_core.remote.pairing import (MANAGE, PAIRING_MAX_AGE_S, PairingGra
 # named: it becomes the row remote.device.revoked_connection_keep_s of the person's settings file when that
 # file is in this tree, an argument of DeviceBook still winning.
 REVOKED_CONNECTION_KEEP_S: float | None = None
+# The most the book holds. A device's connections are bounded on their own, so one device never uses up another's.
+MAX_DEVICES = 4096
+MAX_DEVICE_CONNECTIONS = 4096
 ConnectionId = str | int  # what the door names a live connection by; the exact types only (_key)
 
 
@@ -110,6 +120,12 @@ def _key(conn_id: object) -> bool:
     return type(conn_id) is str or type(conn_id) is int
 
 
+def _owned_by(owner: str | None, expected: object | None) -> bool:
+    """Whether ``owner`` is the device the caller expects (``None``: no one named). Only an exact ``str`` names
+    one: another object's own ``__eq__`` would answer for it."""
+    return expected is None or (type(expected) is str and owner == expected)
+
+
 @dataclass
 class DeviceBook:
     """Paired devices and their live connections, in memory, under one lock. ``clock`` is monotonic.
@@ -139,10 +155,11 @@ class DeviceBook:
 
     def add(self, grant: PairingGrant, *, expires_at: float) -> DeviceRecord:
         """Record a redeemed offer as a device and return its frozen record. A known id (revoked too) is refused."""
-        if not isinstance(grant, PairingGrant):
+        # Exactly a PairingGrant: a subclass could give one device id to the check and another to the book.
+        if type(grant) is not PairingGrant:
             raise PairingRefused("grant_invalid", "a device is added from a PairingGrant")
-        if type(grant.device_id) is not str or not grant.device_id:
-            raise PairingRefused("grant_invalid", "a device id is a non-empty string")
+        if not is_device_id(grant.device_id):
+            raise PairingRefused("grant_invalid", "a device id is 1 to 64 letters, digits, '_' or '-'")
         if not finite_number(expires_at):
             raise PairingRefused("expiry_invalid", "a device's expiry is a finite number on the book's clock")
         scopes = device_scopes(grant.scopes)
@@ -153,6 +170,8 @@ class DeviceBook:
                 raise PairingRefused("device_exists", "a device id is never reused")
             if not expires_at > now:
                 raise PairingRefused("expiry_invalid", "a device's expiry must be in the future")
+            if len(self._devices) >= MAX_DEVICES:
+                raise PairingRefused("pairing_busy", "device book full")
             # A caller may ask for longer. The pairing still lasts at most the settled cap.
             capped = min(float(expires_at), now + PAIRING_MAX_AGE_S)
             record = DeviceRecord(grant.device_id, label, scopes, now, capped)
@@ -203,6 +222,9 @@ class DeviceBook:
                     return Admission(False, "connection_exists")
                 if self._held(conn_id):
                     return Admission(False, "connection_exists", REVOKED_CONNECTION_HELD)
+                if (len(self._connections) >= MAX_DEVICE_CONNECTIONS
+                        and sum(owner == device_id for owner in self._connections.values()) >= MAX_DEVICE_CONNECTIONS):
+                    return Admission(False, "pairing_busy", "the device holds too many live connections")
                 self._connections[conn_id] = device_id  # type: ignore[assignment]
                 self._note(record, now)
             return decision
@@ -218,7 +240,7 @@ class DeviceBook:
             device_id = self._connections.get(conn_id)
             if device_id is None:
                 return Admission(False, "connection_unknown")
-            if expected_device_id is not None and device_id != expected_device_id:
+            if not _owned_by(device_id, expected_device_id):
                 return Admission(False, "connection_mismatch")
             return self._accepted(device_id, scope)
 
@@ -227,11 +249,11 @@ class DeviceBook:
         if not _key(conn_id):
             return
         with self._lock:
-            if expected_device_id is None or self._connections.get(conn_id) == expected_device_id:
+            if _owned_by(self._connections.get(conn_id), expected_device_id):
                 self._connections.pop(conn_id, None)
             revoked = self._revoked.get(conn_id)
             if (revoked is not None and revoked.released_at is None
-                    and (expected_device_id is None or revoked.device_id == expected_device_id)):
+                    and _owned_by(revoked.device_id, expected_device_id)):
                 keep = self.revoked_connection_keep_s
                 if keep == 0:
                     del self._revoked[conn_id]
@@ -249,13 +271,12 @@ class DeviceBook:
             record = self._devices.get(device_id) if type(device_id) is str else None
             if record is None:
                 raise PairingRefused("device_unknown")
-            now = self.clock() if record.revoked_at is None else None
+            now = time_or_none(self.clock) if record.revoked_at is None else None
             if record.revoked_at is None:
                 revoked_at = now
-                if not finite_number(now):
+                if now is None:
                     # A broken clock never stops a revocation: it is dated at the last time known of the device.
                     revoked_at = record.paired_at if record.last_accepted_at is None else record.last_accepted_at
-                    now = None
                 self._devices[device_id] = dataclasses.replace(record, revoked_at=revoked_at)
             closing = tuple(conn for conn, owner in self._connections.items() if owner == device_id)
             for conn in closing:
@@ -321,8 +342,10 @@ class DeviceBook:
         if (not finite_number(now) or now >= record.expires_at
                 or pairing_lapsed(record.paired_at, record.last_accepted_at, now)):
             return Admission(False, "device_expired"), None, None
+        if type(scope) is not str:  # a subclass could equal a scope it does not spell
+            return Admission(False, "scope_refused", f"unknown scope {shown_word(scope)}"), None, None
         if scope == MANAGE:
             return Admission(False, "scope_refused", "pairing never grants manage"), None, None
         if scope not in record.scopes:
-            return Admission(False, "scope_refused", f"the device was not granted {scope!r}"), None, None
+            return Admission(False, "scope_refused", f"the device was not granted {shown_word(scope)}"), None, None
         return ADMITTED, record, now

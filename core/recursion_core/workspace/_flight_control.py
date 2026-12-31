@@ -32,12 +32,12 @@ from recursion_core.workspace._flight_schema import (
     FLIGHT_ENVELOPE_SCHEMA, FLIGHT_METHODS, FLIGHT_SUBDIR, HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES,
     MAX_FLIGHT_BUDGET_BYTES, MAX_IN_MEMORY_BUNDLES, MAX_LIST_LIMIT, MAX_PROSE_BYTES, MAX_TRACKED_RUNS,
     MIN_FLIGHT_BUDGET_BYTES, MIN_TBW1_DISK_BUDGET_BYTES, MUTATING_FLIGHT_METHODS, WORKSPACES_SUBDIR,
-    _bundle_cache_ram_bytes, _extract_run_id, _is_link_or_reparse, _redact_ambient, _run_terminal_state,
-    validate_bundle_id, validate_contained_workspace_dir,
+    _bundle_cache_ram_bytes, _extract_run_id, _redact_ambient, _run_terminal_state,
+    _workspace_roots, validate_bundle_id, validate_contained_workspace_dir,
 )
 from recursion_core.workspace._flight_store import FlightBundleStore, _serialize_bundle_envelope
 from recursion_core.workspace._types import (
-    DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json, utf8_safe,
+    DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json,
 )
 
 log = lazy_logger(__name__)
@@ -73,7 +73,7 @@ class DaemonFlightController:
         self._service, self._budget_bytes, self._max_cache_ram_bytes = service, budget_bytes, resolved_cache_ram
         raw_tbw1 = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, budget_bytes // 4)
         self._tbw1_budget_bytes = raw_tbw1 if raw_tbw1 >= MIN_TBW1_DISK_BUDGET_BYTES else 0
-        self._extra_roots = tuple(Path(os.path.abspath(os.fspath(r))) for r in workspace_roots)
+        self._extra_roots = _workspace_roots(workspace_roots)
         self._lock, self._store_lock, self._tbw1_lock = threading.RLock(), threading.RLock(), threading.Lock()
         self._store: FlightBundleStore = FlightBundleStore(
             None, budget_bytes=budget_bytes, max_summary_cache_bytes=resolved_cache_ram,
@@ -131,11 +131,10 @@ class DaemonFlightController:
         store.start_hmac_prefetch()
 
     def attach(self, context: Any) -> None:
-        control = getattr(context, "control", None) if context is not None else None
-        starter = getattr(control, "starter", None) if control is not None else None
+        control = getattr(context, "control", None)
+        starter = getattr(control, "starter", None)
         with self._lock:
-            self._control = control
-            self._starter = starter
+            self._control, self._starter = control, starter
         if control is not None:
             reg = getattr(control, "register_control_method", None)
             if callable(reg):
@@ -151,8 +150,12 @@ class DaemonFlightController:
                 add_res(self.on_run_result)
 
     def start(self, context: Any) -> None:
-        self.prepare(context)
-        self.attach(context)
+        try:
+            self.prepare(context)
+            self.attach(context)
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self, context: Any = None) -> None:
         del context
@@ -172,13 +175,13 @@ class DaemonFlightController:
             (control, "remove_flight_pre_start_observer", self.on_run_pre_start, "detach remove_flight_pre_start_observer"),
             (control, "remove_flight_observer", self.on_run_event, "detach remove_flight_observer"),
         ):
-            fn = getattr(target, attr, None) if target is not None else None
+            fn = getattr(target, attr, None)
             if callable(fn):
                 try:
                     fn(arg)
                 except Exception:  # noqa: BLE001
                     log.debug("failed to %s", msg, exc_info=True)
-        unreg = getattr(control, "unregister_control_method", None) if control is not None else None
+        unreg = getattr(control, "unregister_control_method", None)
         if callable(unreg):
             for method in sorted(FLIGHT_METHODS):
                 try:
@@ -194,12 +197,8 @@ class DaemonFlightController:
         if (base := self._tbw1_base_path_locked()) is None: return 0
         total = persist.physical_turnlog_bytes(base)
         sidecar = persist.dwpd_sidecar_path(base)
-        try:
-            if not _is_link_or_reparse(sidecar) and stat.S_ISREG(os.lstat(sidecar).st_mode):
-                total += max(0, int(os.lstat(sidecar).st_size))
-        except OSError:
-            pass
-        return total
+        info = self._store._lstat_reg(sidecar)
+        return total if info is None else total + max(0, info.st_size)
 
     def _do_rotate_tbw1_locked(self, base: Path, used: int) -> None:
         day_ord = int(time.time() // 86400)
@@ -211,7 +210,7 @@ class DaemonFlightController:
             spent_today = used
         for candidate in (base, Path(f"{os.fspath(base)}-wal"), Path(f"{os.fspath(base)}-shm"), Path(f"{os.fspath(base)}.lock")):
             try:
-                if os.path.lexists(candidate) and not _is_link_or_reparse(candidate):
+                if self._store._lstat_reg(candidate) is not None:
                     os.unlink(candidate)
             except OSError:
                 continue
@@ -227,9 +226,11 @@ class DaemonFlightController:
 
     def _rotate_tbw1_if_needed(self, *, reserve_bytes: int = 0) -> None:
         """Enforce cumulative on-disk TBW1 and combined flight ceilings while preserving daily DWPD spend."""
+        if type(reserve_bytes) is not int or reserve_bytes < 0:
+            raise ValueError("reserve_bytes must be a non-negative int")
         if self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES:
             return
-        need = max(0, int(reserve_bytes))
+        need = reserve_bytes
         with self._store_lock, self._lock:
             base = self._tbw1_base_path_locked()
             if base is None:
@@ -300,11 +301,12 @@ class DaemonFlightController:
         meta: dict[str, Any], *, disk_backed: bool, entry_bytes: int | None = None,
         max_ram_bytes: int | None = None,
     ) -> bool:
-        prior = self._bundles.pop(bundle_id, None)
-        if prior is not None: self._cache_ram_bytes = max(0, self._cache_ram_bytes - prior[3])
         if entry_bytes is None: entry_bytes = _bundle_cache_ram_bytes(bundle)
         cap = self._max_cache_ram_bytes if max_ram_bytes is None else max_ram_bytes
-        if entry_bytes > cap: return disk_backed
+        if entry_bytes > cap:
+            if disk_backed: self._evict_from_cache_locked(bundle_id)
+            return disk_backed
+        self._evict_from_cache_locked(bundle_id)
         while self._bundles and (
             len(self._bundles) >= MAX_IN_MEMORY_BUNDLES
             or (self._cache_ram_bytes + entry_bytes) > cap
@@ -336,6 +338,8 @@ class DaemonFlightController:
                 return True, "superseded", {"bundle_id": bundle_id, "size_bytes": 0}
             store = self._store
         entry_bytes = _bundle_cache_ram_bytes(bundle)
+        if rubric_dict is not None:
+            entry_bytes += len(canonical_json(rubric_dict))
         with self._store_lock:
             use_disk = store.flight_dir is not None and store._is_valid_dir(store._state_dir)
             seq = store.next_seq()
@@ -481,6 +485,8 @@ class DaemonFlightController:
                     _tok, evicted = self._pre_start_snapshots.popitem(last=False)
                     self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted[3])
             try:
+                if token in tokens:
+                    tokens.remove(token)
                 tokens.append(token)
             except BaseException:
                 with self._lock:
@@ -609,9 +615,7 @@ class DaemonFlightController:
             term_state, failed = "result_publish_failed", True
             safe_result, claim, cot = None, "", ""
         else:
-            res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
-            claim, cot = utf8_safe(claim, MAX_PROSE_BYTES), utf8_safe(cot, MAX_PROSE_BYTES)
-            safe_result = safe_result and {k: utf8_safe(v) if type(v) is str else v for k, v in safe_result.items()}
+            res_failed, safe_result, claim, cot = result
             failed = failed or res_failed
         record["state"] = term_state or ("failed" if failed else "ended")
         record.update(result=safe_result, claim=claim, cot_trace=cot)
@@ -628,15 +632,10 @@ class DaemonFlightController:
 
     def on_run_event(self, method: str, params: Any, answer: Any) -> None:
         """Fail-safe observer registered on ``DaemonControl`` for ``run.start/status/stop``."""
-        if not isinstance(answer, Mapping):
-            return
-        if not self._service.enter_flight_op():
+        if not isinstance(answer, Mapping) or not self._service.enter_flight_op():
             return
         try:
-            run_id = _extract_run_id(params, answer)
-            if run_id is None:
-                return
-            valid_id, err = validate_bundle_id(run_id, "run_id")
+            valid_id, err = validate_bundle_id(_extract_run_id(params, answer), "run_id")
             if err is not None or valid_id is None:
                 return
             if method == "run.start":
@@ -726,7 +725,7 @@ class DaemonFlightController:
                     is_stop = (method == "run.stop" or term_state in ("stopped", "stop_pending")
                                or (isinstance(observed, Mapping) and bool(observed.get("stop_requested"))))
                     failed = self._apply_result_to_record(
-                        valid_id, record, failure if failure is not None else run.get("result"),
+                        valid_id, record, failure or ws_capture.safe_extract_result_metadata(run.get("result"), max_prose_bytes=MAX_PROSE_BYTES),
                         method=method, term_state=term_state, failed=failed, is_stop=is_stop,
                     )
                     self._attach_t1_diff(record)
@@ -741,20 +740,19 @@ class DaemonFlightController:
 
     def on_run_result(self, run_id: str, result: Any) -> None:
         """Fail-safe callback invoked when ``RouteStarter`` records a background run result."""
-        if type(run_id) is not str:
-            return
-        if not self._service.enter_flight_op():
+        if type(run_id) is not str or not self._service.enter_flight_op():
             return
         try:
             valid_id, err = validate_bundle_id(run_id, "run_id")
             if err is not None or valid_id is None:
                 return
-            record = self._take_live_run(valid_id, result)
+            metadata = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
+            record = self._take_live_run(valid_id, metadata if result is not None else None)
             if record is None:
                 return
             finalized_local = True
             try:
-                failed = self._apply_result_to_record(valid_id, record, result)
+                failed = self._apply_result_to_record(valid_id, record, metadata)
                 if not failed and record.get("engine") == "recursion_loop" and record.get("t0_snapshot") is None:
                     if self._prelim.submit(valid_id, record, False, finalized=True):
                         finalized_local = False

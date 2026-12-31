@@ -1,8 +1,4 @@
-"""Bounds and teardown contracts for the CoW substrate, its backends, names, capture, overlay and escalation.
-
-Every backend here runs on temporary folders with recorded commands, so one file covers all three platforms on any
-host. Nothing is mounted and no network or provider is used.
-"""
+"""VFS bounds and teardown on temporary folders with recorded commands. Nothing is mounted."""
 from __future__ import annotations
 
 import csv
@@ -19,6 +15,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -98,9 +95,7 @@ class Commands:
 
 
 def raising(error):
-    def action(*args, **kwargs):
-        raise error
-    return action
+    return mock.Mock(side_effect=error)
 
 
 def landing(effect, error):
@@ -111,14 +106,8 @@ def landing(effect, error):
 
 
 def first_removal_fails(error):
-    real, failures = shutil.rmtree, [error]
-
-    def rmtree(path, *args, **kwargs):
-        if failures:
-            raise failures.pop()
-        return real(path, *args, **kwargs)
-
-    return mock.patch.object(shutil, "rmtree", rmtree)
+    attempts = chain([error], repeat(mock.DEFAULT))
+    return mock.patch.object(shutil, "rmtree", wraps=shutil.rmtree, side_effect=attempts)
 
 
 class Folder(unittest.TestCase):
@@ -254,8 +243,10 @@ class DescriptorTests(Folder):
         _, kernel, seen = self.open(stat.S_IFREG, os.PathLike.register(Turning)())
         self.assertEqual((seen, kernel.opened[-1][0]), (["one"], "one"))
 
-    @unittest.skipUnless(os.name == "posix", "requires FIFOs and descriptor-relative open")
-    def test_a_real_fifo_is_refused_without_waiting_for_a_writer(self):
+    def test_confined_open_refuses_a_real_fifo_or_an_unsupported_host(self):
+        if os.name != "posix":
+            self.refused("E_COW_BACKEND_UNAVAILABLE", cow.open_confined_fd, self.src, "file")
+            return
         os.mkfifo(self.src / "pipe", 0o600)
         keep = os.open(self.src / "pipe", os.O_RDWR | os.O_NONBLOCK)  # so a blocking open would return too
         self.addCleanup(os.close, keep)
@@ -408,7 +399,7 @@ class PoolTests(Folder):
                     self.refused(GONE, call, self.src, value)
         self.assertEqual(self.left(), [])
 
-    def test_a_slot_that_lands_after_close_is_released(self):
+    def late_backends(self):
         def clone(src, dest):
             pool.close()
             return shutil.copytree(src, dest)
@@ -418,10 +409,22 @@ class PoolTests(Folder):
             shutil.copyfile(src, dest)
 
         pool, refs = self.templates(clone), self.refs(duplicate_fn=duplicate)
-        for backend in (pool, refs):
+        return pool, refs
+
+    def test_a_slot_that_lands_after_close_is_released(self):
+        for backend in self.late_backends():
             with self.subTest(tier=backend.tier.value):
                 self.refused(GONE, backend.warm, self.src, 5000)
                 self.assertEqual((self.left(), backend.probe(self.src).warm_slots), ([], 0))
+
+    def test_close_retries_a_failed_late_release(self):
+        for backend in self.late_backends():
+            with self.subTest(tier=backend.tier.value):
+                with first_removal_fails(OSError(errno.EBUSY, "busy")), self.assertRaises(OSError):
+                    backend.warm(self.src, 5000)
+                self.assertEqual((len(self.left()), backend.probe(self.src).warm_slots), (1, 0))
+                backend.close()
+                self.assertEqual(self.left(), [])
 
     def test_close_releases_every_slot_and_keeps_a_failed_one_for_a_retry(self):
         for make in (self.templates, self.refs):
@@ -491,6 +494,11 @@ class PoolTests(Folder):
 class MountTeardownTests(Folder):
     """A command can fail, or be interrupted, after its effect landed; and a release can be tried twice."""
 
+    def umount(self, argv):
+        if not self.mounted:
+            raise cow.CowRefused(GONE, "not mounted")
+        self.mounted = False
+
     def overlay(self, **actions):
         self.mounted = False
 
@@ -498,12 +506,7 @@ class MountTeardownTests(Folder):
             self.mounted = True
             (self.store / Path(argv[-1]).parent.name / "work" / "work").mkdir()
 
-        def umount(argv):
-            if not self.mounted:
-                raise cow.CowRefused(GONE, "not mounted")
-            self.mounted = False
-
-        run = Commands(**({"umount": umount, "mount": mount} | actions))
+        run = Commands(**({"umount": self.umount, "mount": mount} | actions))
         backend = linux.LinuxOverlayUserxattrBackend(runner=run, temp_root=self.store)
         backend.probe = lambda src=None: SimpleNamespace(available=True, reason_code=None)
         self.enter(mock.patch.object(linux.os.path, "ismount", lambda path: self.mounted),
@@ -571,11 +574,8 @@ class MountTeardownTests(Folder):
     def wsl(self, **actions):
         guest = "/tmp/recursion.ABCDEFGHIJ"
         host = self.store / guest.lstrip("/")
+        host.mkdir(parents=True)
         self.mounted = False
-
-        def mktemp(argv):
-            host.mkdir(parents=True)
-            return guest
 
         def mkdir(argv):
             for path in argv[2:]:
@@ -585,12 +585,7 @@ class MountTeardownTests(Folder):
             self.mounted = True
             (host / "work" / "work").mkdir()  # the kernel makes this one
 
-        def umount(argv):
-            if not self.mounted:
-                raise cow.CowRefused(GONE, "not mounted")
-            self.mounted = False
-
-        run = Commands(**({"mktemp": mktemp, "mkdir": mkdir, "umount": umount, "mount": mount} | actions))
+        run = Commands(**({"mktemp": lambda _: guest, "mkdir": mkdir, "umount": self.umount, "mount": mount} | actions))
         backend = win.WinWsl2VhdxOverlayBackend(runner=run)
         backend.probe = lambda src=None: SimpleNamespace(available=True, reason_code=None)
         backend._guest = lambda src: ("Distro", "/home/tree")
@@ -608,6 +603,19 @@ class MountTeardownTests(Folder):
                     self.assertIs(caught.exception, error)
                     self.assertEqual((self.mounted, host.exists()), (False, False))
                 shutil.rmtree(self.store / "tmp")
+
+    def test_a_busy_guest_mount_is_never_walked(self):
+        busy = raising(cow.CowRefused(GONE, "busy"))
+        backend, run, mount, host = self.wsl(umount=busy, rmdir=busy)
+        error = KeyboardInterrupt()
+        run.actions["mount"] = landing(mount, error)
+        with mock.patch.object(shutil, "rmtree") as remove, self.assertRaises(KeyboardInterrupt) as caught:
+            backend.provision(self.src, 1)
+        remove.assert_not_called()
+        self.assertIs(caught.exception, error)
+        self.assertEqual((run.count("umount"), self.mounted, host.exists()), (1, True, True))
+        self.assertEqual(run.calls[-1], ("Distro", "/bin/rmdir", "/tmp/" + host.name + "/merged"))
+        self.assertIn(host.name + "/merged", error.__notes__[0])
 
     def test_a_guest_release_can_be_retried_after_its_unmount(self):
         backend, run, _, host = self.wsl()

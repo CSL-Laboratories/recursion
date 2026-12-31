@@ -125,7 +125,7 @@ def check_file_count(n_files):
 
 
 class WarmPool:
-    """Warm slots by ``(src, n_files)``. A closed pool stores nothing: a late slot is released."""
+    """Warm slots by ``(src, n_files)``. A closed pool retains only failed releases for retry."""
 
     def __init__(self):
         self._slots, self._lock, self._closed = defaultdict(deque), threading.Lock(), False
@@ -135,8 +135,16 @@ class WarmPool:
             if not self._closed:
                 self._slots[slot.src, slot.n_files].append(slot)
                 return
-        slot.release()
+        self._release(slot)
         raise CowRefused("E_COW_TIER_UNAVAILABLE", "the pool is closed")
+
+    def _release(self, slot):
+        try:
+            slot.release()
+        except BaseException:
+            with self._lock:
+                self._slots[slot.src, slot.n_files].append(slot)
+            raise
 
     def take(self, src, n_files):
         with self._lock:
@@ -156,10 +164,8 @@ class WarmPool:
         failure = None
         for slot in slots:
             try:
-                slot.release()
+                self._release(slot)
             except BaseException as exc:
-                with self._lock:
-                    self._slots[slot.src, slot.n_files].append(slot)
                 if failure is None or isinstance(failure, Exception) and not isinstance(exc, Exception):
                     failure = exc
         if failure is not None:

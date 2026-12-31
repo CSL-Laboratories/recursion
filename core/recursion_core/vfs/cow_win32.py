@@ -128,15 +128,23 @@ class WinWsl2VhdxOverlayBackend:
             mounting = True
             self._run(distro, "/bin/mount", "-i", "-t", "overlay", "overlay", "-o", opts, merged)
         except BaseException as exc:
-            if mounting:  # a timeout or an interrupt can follow a mount that landed
-                try:
-                    self._run(distro, "/bin/umount", merged)
-                except (CowRefused, OSError):
-                    pass  # it never landed; an overlay left mounted never writes to its lower tree
-            abandon_tree(local, exc)
+            try:
+                if mounting:  # a timeout or an interrupt can follow a mount that landed
+                    self._detach_failed_mount(distro, merged)
+            except BaseException:
+                exc.add_note(f"could not confirm overlay detached at {distro}:{merged}")
+            else:
+                abandon_tree(local, exc)
             raise
         return CowHandle(self.tier, src, local / "merged", Isolation.ADVERSARIAL, n_files,
                          meta={"distro": distro, "merged": merged}, _backend=self)
+
+    def _detach_failed_mount(self, distro, merged):
+        try:
+            self._run(distro, "/bin/umount", merged)
+        except (CowRefused, OSError):
+            # If mount never landed, rmdir removes the empty target. A live mount returns EBUSY.
+            self._run(distro, "/bin/rmdir", merged)
 
     def release(self, h):
         if not h._detached:  # a retry after a failed removal must not unmount again

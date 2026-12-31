@@ -11,6 +11,7 @@ from collections import UserString
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+from operator import call
 import os
 import re
 import sys
@@ -21,8 +22,8 @@ import weakref
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_options import (
-    MAX_SOCKET_PATH_LEN, McpInjectionError, _has_bad_chars, bad_windows_parts, is_windows_unc, loads_unique,
-    validate_socket_path,
+    MAX_SOCKET_PATH_LEN, McpInjectionError, ReadOnlyEnv, _has_bad_chars, bad_windows_parts, is_windows_unc,
+    loads_unique, reduce_by_fields, validate_socket_path,
 )
 
 _FS_NAMES = frozenset((
@@ -126,9 +127,10 @@ class McpLaunchRequest:
     extensions_enabled: bool = True
     extra_env: Mapping[str, str] = field(default_factory=dict)
     caller_grant: str | None = field(default=None, repr=False)
+    __reduce__ = reduce_by_fields
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "extra_env", dict(self.extra_env))  # a copy, and one dataclasses.asdict() can copy
+        object.__setattr__(self, "extra_env", ReadOnlyEnv(self.extra_env))
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +143,7 @@ class McpServerSpec:
     env: Mapping[str, str]
     socket_path: str
     lineage_file: str | None = None
+    __reduce__ = reduce_by_fields
 
     def __post_init__(self) -> None:
         """Hold its own exact copies: the carriers write these fields into argv, JSON and TOML as they are."""
@@ -154,7 +157,7 @@ class McpServerSpec:
                 raise McpInjectionError("mcp_env_key_invalid")
             _validate_env_value(value, label="mcp_env_value_invalid")
         object.__setattr__(self, "args", tuple(args))
-        object.__setattr__(self, "env", MappingProxyType(env))
+        object.__setattr__(self, "env", ReadOnlyEnv(env))
 
     def to_claude_config(self) -> dict[str, Any]:
         return {"mcpServers": {self.name: {"command": self.command, "args": list(self.args), "env": dict(self.env)}}}
@@ -173,9 +176,7 @@ class McpServerSpec:
         return self.to_claude_config()
 
     def config_for_engine(self, engine: str) -> dict[str, Any]:
-        if engine == "opencode":
-            return self.to_opencode_config()
-        return self.to_claude_config() if engine == "claude_code" else self.to_generic_config()
+        return self.to_opencode_config() if engine == "opencode" else self.to_claude_config()
 
     def command_json(self) -> str:
         return json.dumps({"command": self.command, "args": list(self.args)},
@@ -419,8 +420,7 @@ def build_mcp_server_spec(
         env[ENV_MCP_LINEAGE_FILE] = checked_lineage
     args = ("-m", MCP_MODULE, "--socket", checked_socket)
     return McpServerSpec(
-        name=MCP_SERVER_NAME, command=exe, args=args, env=MappingProxyType(env),
-        socket_path=checked_socket, lineage_file=checked_lineage,
+        name=MCP_SERVER_NAME, command=exe, args=args, env=env, socket_path=checked_socket, lineage_file=checked_lineage,
     )
 
 
@@ -495,9 +495,7 @@ def _toml_str(value: str) -> str:
 
 
 def _toml_str_list(values: Sequence[str]) -> str:
-    from recursion_core.control.codex_config import toml_string
-
-    return "[" + ",".join(toml_string(v) for v in values) + "]"
+    return "[" + ",".join(map(_toml_str, values)) + "]"
 
 
 def _argv_list(argv: object) -> list[str]:
@@ -659,17 +657,17 @@ def prepare_engine_mcp(
             return _mcp_fs.render_grok_mcp_toml(built)
         return (json.dumps(built.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("ascii")
 
-    if resolved.caller_grant is not None:
-        run_dir, config_path, _ = _mcp_fs.write_ephemeral_bundle(
-            base_dir, filename, _render, lineage_grant=resolved.caller_grant,
-        )
-    else:
-        run_dir, config_path = _mcp_fs.write_ephemeral_config(base_dir, filename, _render(None))
+    paths: list[Any] = []
     try:
+        if resolved.caller_grant is None:
+            paths.extend(_mcp_fs.write_ephemeral_config(base_dir, filename, _render(None)))
+        else:
+            paths.extend(_mcp_fs.write_ephemeral_bundle(base_dir, filename, _render, lineage_grant=resolved.caller_grant))
         return EphemeralMcpConfig(
-            engine=engine, active=True, spec=spec_box[-1], run_dir=run_dir, config_path=config_path)
+            engine=engine, active=True, spec=spec_box[-1], run_dir=paths[0], config_path=paths[1])
     except BaseException:  # no object holds the files yet, so nothing else would remove them
-        _mcp_fs.cleanup_ephemeral_paths(run_dir, config_path)
+        if paths:
+            _mcp_fs.cleanup_ephemeral_paths(paths[0], paths[1])
         raise
 
 
@@ -693,28 +691,33 @@ def build_direct_loop_mcp_bridge(
     if type(extensions_enabled) is not bool:
         raise McpInjectionError("mcp_extensions_invalid")
     checked_socket = validate_socket_path(socket_path) if socket_path is not None else None
-    owned_api = api is None
-    if api is None:
-        if checked_socket is None:
-            raise McpInjectionError("mcp_socket_missing")
-        from recursion_core.control.mcp import socket_check
-        from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
-        env = dict(environ or {})
-        env[ENV_CONTROL_SOCKET] = env[LOCAL_ENDPOINT_ENV] = checked_socket
-        sock_types = (socket_check.CheckedSocketAPI, CheckedLocalControlAPI)
-        try:
-            api = check_local(env)
-        except socket_check.SocketCheckFailed as exc:
-            raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
-    else:
-        sc_mod = sys.modules.get("recursion_core.control.mcp.socket_check")
-        lc_mod = sys.modules.get("recursion_core.control.mcp._local_client")
-        sock_types = tuple(t for t in (
-            getattr(sc_mod, "CheckedSocketAPI", None),
-            getattr(lc_mod, "CheckedLocalControlAPI", None),
-            getattr(sys.modules.get("recursion_core.daemon._local_transport"), "CheckedLocalControlAPI", None),
-        ) if isinstance(t, type))
+    owned: list[Any] = []  # the connection opened here, until it is closed
+
+    def close_owned() -> None:  # off the list and closed in one C call: closed once, whoever asks first
+        any(map(call, map(getattr, map(owned.pop, (-1,) * len(owned)), ("close",), (int,))))
+
     try:
+        if api is None:
+            if checked_socket is None:
+                raise McpInjectionError("mcp_socket_missing")
+            from recursion_core.control.mcp import socket_check
+            from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
+            env = dict(environ or {})
+            env[ENV_CONTROL_SOCKET] = env[LOCAL_ENDPOINT_ENV] = checked_socket
+            sock_types = (socket_check.CheckedSocketAPI, CheckedLocalControlAPI)
+            try:
+                owned.append(check_local(env))
+            except socket_check.SocketCheckFailed as exc:
+                raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
+            api = owned[0]
+        else:
+            sc_mod = sys.modules.get("recursion_core.control.mcp.socket_check")
+            lc_mod = sys.modules.get("recursion_core.control.mcp._local_client")
+            sock_types = tuple(t for t in (
+                getattr(sc_mod, "CheckedSocketAPI", None),
+                getattr(lc_mod, "CheckedLocalControlAPI", None),
+                getattr(sys.modules.get("recursion_core.daemon._local_transport"), "CheckedLocalControlAPI", None),
+            ) if isinstance(t, type))
         is_socket = isinstance(api, sock_types)
         if not callable(getattr(api, "call", None)):
             raise McpInjectionError("mcp_api_invalid")
@@ -743,12 +746,11 @@ def build_direct_loop_mcp_bridge(
                 return fallback_executor(name, args)
             return {"error": f"unknown_tool:{name}"}
 
-        if owned_api and isinstance(api, CheckedLocalControlAPI):
-            weakref.finalize(execute, api.close)
+        if owned and isinstance(api, CheckedLocalControlAPI):
+            weakref.finalize(execute, close_owned)
         return DirectLoopMcpBridge(tools=openai_defs, tool_names=tool_names, tool_executor=execute, socket_path=checked_socket)
     except BaseException:
-        if owned_api and isinstance(api, CheckedLocalControlAPI):  # opened here, and no bridge will close it
-            api.close()
+        close_owned()  # no bridge will, and a finalizer registered above then finds nothing left to close
         raise
 
 

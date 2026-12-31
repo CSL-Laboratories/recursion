@@ -1,23 +1,24 @@
 """MCP run directories, carriers and options, OpenCode clocks and argv, hook clocks, serving tiers, wrapper routes.
 
 Each test outside ``UnchangedContractTests`` pins one defect the modules had. Nothing here starts a process, opens a
-socket or needs a package outside the standard library. The POSIX branch of ``_mcp_fs`` runs on every host against
-``MemoryPosix``, a small file system in memory with links, modes and descriptors; where the host is the real platform,
-the same rule is checked on real files as well.
+socket or needs a package outside the standard library. Both platform branches of ``_mcp_fs`` run on every host: the
+POSIX one against ``MemoryPosix``, a small file system in memory with links, modes and descriptors, and the Windows one
+against ``DiskWindows``; where the host is the real platform, the same rule is checked on real files as well.
 """
 
 from __future__ import annotations
 
 import collections
+import copy
 import dataclasses
 import errno
 import functools
+import gc
 import json
 import os
-import posixpath
+import pickle
 import shutil
 import stat
-import sys
 import tempfile
 import types
 import unittest
@@ -30,13 +31,15 @@ from recursion_core.routes import contract as c
 from recursion_core.routes import driver_hooks, launch, wrapper_route
 from recursion_core.routes import serving_profile as sp
 from recursion_core.routes.engines import opencode as oc
+from recursion_core.routes.tests.fake_mcp_fs import (
+    SID, DiskWindows, MemoryPosix, Node, folder, interrupts, link, regular,
+)
 from recursion_core.subscription_routes import AntigravityPin, PackagePin, WrapperInstall
+from recursion_core.win32.paths import Win32Refused
 
 SOCK = "/run/user/1000/recursion/control.sock"
 RUN_NAME = "recursion-mcp-" + "0123456789ab" * 2
 HEX = "a" * 64
-SID = "S-1-5-21-1-2-3-1001"
-UID = 1000
 
 
 class DashBlind(str):
@@ -44,177 +47,6 @@ class DashBlind(str):
 
     def startswith(self, *_args) -> bool:
         return False
-
-
-class Node:
-    def __init__(self, kind: int, mode: int, *, uid: int = UID, target: str = "", data: bytes = b"") -> None:
-        self.kind, self.mode, self.uid, self.target, self.data = kind, mode, uid, target, data
-        self.children: dict[str, Node] = {}
-
-
-def folder(mode: int = 0o700, uid: int = UID, **children: Node) -> Node:
-    node = Node(stat.S_IFDIR, mode, uid=uid)
-    node.children.update(children)
-    return node
-
-
-def regular(data: bytes = b"", mode: int = 0o600) -> Node:
-    return Node(stat.S_IFREG, mode, data=data)
-
-
-def link(target: str) -> Node:
-    return Node(stat.S_IFLNK, 0o777, target=target)
-
-
-class MemoryPosix:
-    """The part of ``os`` the POSIX branch reads, over nodes in memory, for one user who is not root.
-
-    As on Linux: a link named last is followed when the path ends in ``/`` or ``/.``, whatever ``O_NOFOLLOW`` says; a
-    folder is listed with its read bit and changed with its write bit; a NUL in a path is a ``ValueError``.
-    ``interrupt`` names a call that leaves a signal ``pending`` once it has done its work; ``Case.signals`` delivers it.
-    ``open`` and ``mkdir`` are partials, so a call to them is a call to C, as it is for the real ones.
-    """
-
-    path = posixpath
-    O_RDONLY, O_WRONLY, O_CREAT, O_EXCL = 0, 1, 0x40, 0x80
-    O_NONBLOCK, O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC = 0x800, 0x10000, 0x20000, 0x80000
-
-    def __init__(self, **base: Node) -> None:
-        self.base = folder(**base)
-        self.root = folder(0o755, 0, base=self.base)
-        self.fds: dict[int, list] = {}
-        self.count, self.chunk, self.interrupt, self.pending = 100, 1 << 20, "", False
-        self.open, self.mkdir = functools.partial(self.do_open), functools.partial(self.do_mkdir)
-
-    @property
-    def supports_fd(self) -> tuple:
-        return (self.listdir,)
-
-    def done(self, call: str) -> None:
-        if self.interrupt == call:
-            self.interrupt, self.pending = "", True
-
-    def geteuid(self) -> int:
-        return UID
-
-    def walk(self, path: str, dir_fd: int | None, follow: bool = False) -> tuple[Node, str, Node | None]:
-        """``(parent, name, node)``; the node is None when only the last name is missing."""
-        if "\0" in path:
-            raise ValueError("embedded null byte")
-        parts = [part for part in path.split("/") if part]
-        if ".." in parts:
-            raise AssertionError(path)
-        follow = follow or path.endswith("/") or parts[-1] == "."
-        names = [part for part in parts if part != "."]
-        node = self.root if path.startswith("/") else self.fds[dir_fd][0]
-        parent, name = node, ""
-        for index, name in enumerate(names):
-            parent = node
-            if parent.kind != stat.S_IFDIR:
-                raise NotADirectoryError(path)
-            if not parent.mode & 0o100 and parent.uid:
-                raise PermissionError(path)
-            last = index == len(names) - 1
-            found = parent.children.get(name)
-            if found is None:
-                if last:
-                    return parent, name, None
-                raise FileNotFoundError(path)
-            node = found
-            if node.kind == stat.S_IFLNK and (follow or not last):
-                _parent, _name, target = self.walk(node.target, None, True)
-                if target is None:
-                    raise FileNotFoundError(path)
-                node = target
-        return parent, name, node
-
-    def existing(self, path: str, dir_fd: int | None, follow: bool = False) -> tuple[Node, str, Node]:
-        parent, name, node = self.walk(path, dir_fd, follow)
-        if node is None:
-            raise FileNotFoundError(path)
-        return parent, name, node
-
-    def add(self, path: str, dir_fd: int | None, new: Node) -> Node:
-        parent, name, node = self.walk(path, dir_fd)
-        if node is not None:
-            raise FileExistsError(path)
-        if not parent.mode & 0o200:
-            raise PermissionError(path)
-        parent.children[name] = new
-        return new
-
-    def info(self, node: Node):
-        return types.SimpleNamespace(st_mode=node.kind | node.mode, st_uid=node.uid, st_nlink=1,
-                                     st_size=len(node.data))
-
-    def lstat(self, path: str, *, dir_fd: int | None = None):
-        return self.info(self.existing(path, dir_fd)[2])
-
-    def fstat(self, fd: int):
-        return self.info(self.fds[fd][0])
-
-    def do_open(self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-        if flags & self.O_CREAT:
-            node = self.add(path, dir_fd, regular(mode=mode))
-        else:
-            node = self.existing(path, dir_fd, not flags & self.O_NOFOLLOW)[2]
-            if node.kind == stat.S_IFLNK:
-                raise OSError(errno.ELOOP, path)
-            if flags & self.O_DIRECTORY and node.kind != stat.S_IFDIR:
-                raise NotADirectoryError(path)
-            if not node.mode & 0o400:
-                raise PermissionError(path)
-        self.count += 1
-        self.fds[self.count] = [node, 0]
-        self.done("open:" + posixpath.basename(path))
-        return self.count
-
-    def close(self, fd: int) -> None:
-        del self.fds[fd]
-
-    def read(self, fd: int, size: int) -> bytes:
-        node, start = self.fds[fd]
-        out = node.data[start:start + min(size, self.chunk)]
-        self.fds[fd][1] += len(out)
-        return out
-
-    def write(self, fd: int, data) -> int:
-        self.fds[fd][0].data += bytes(data)
-        return len(data)
-
-    def listdir(self, fd: int) -> list[str]:
-        return list(self.fds[fd][0].children)
-
-    def do_mkdir(self, path: str, mode: int, *, dir_fd: int | None = None) -> None:
-        self.add(path, dir_fd, folder(mode))
-        self.done("mkdir")
-
-    def fchmod(self, fd: int, mode: int) -> None:
-        self.fds[fd][0].mode = stat.S_IMODE(mode)
-
-    def chmod(self, path: str, mode: int, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> None:
-        node = self.existing(path, dir_fd, follow_symlinks)[2]
-        if node.kind == stat.S_IFLNK:  # CPython's answer when the C library reports ENOTSUP for a link
-            raise ValueError("chmod: cannot use dir_fd and follow_symlinks together")
-        if node.uid != UID:
-            raise PermissionError(path)
-        node.mode = mode
-
-    def remove(self, path: str, dir_fd: int | None, is_dir: bool) -> None:
-        parent, name, node = self.existing(path, dir_fd)
-        if (node.kind == stat.S_IFDIR) is not is_dir:
-            raise OSError(errno.ENOTDIR if is_dir else errno.EISDIR, path)
-        if node.children:
-            raise OSError(errno.ENOTEMPTY, path)
-        if not parent.mode & 0o200:
-            raise PermissionError(path)
-        del parent.children[name]
-
-    def rmdir(self, path: str, *, dir_fd: int | None = None) -> None:
-        self.remove(path, dir_fd, True)
-
-    def unlink(self, path: str, *, dir_fd: int | None = None) -> None:
-        self.remove(path, dir_fd, False)
 
 
 class Case(unittest.TestCase):
@@ -238,27 +70,22 @@ class Case(unittest.TestCase):
         self.enterContext(mock.patch.object(fs, "os", fake))
         return fake
 
-    def signals(self, sources: list) -> None:
-        """Raise the ``pending`` interrupt of any of ``sources`` where CPython runs a signal handler.
+    def windows(self, base: str) -> DiskWindows:
+        """The Windows branch over the existing folder ``base``."""
+        real, paths, root = DiskWindows(), "recursion_core.win32.paths.", os.path.dirname(base)
+        self.platform(posix=False)
+        self.enterContext(mock.patch(paths + "backend", return_value=real))
+        self.enterContext(mock.patch(paths + "normalize_windows_path", lambda path: path))
+        self.enterContext(mock.patch(paths + "split_root", lambda path: (root, path[len(root):].split(os.sep)[1:])))
+        self.enterContext(mock.patch("recursion_core.win32._api", real, create=True))
+        return real
 
-        That is as a call from ``_mcp_fs`` into C comes back, before its answer is stored: ``fd = os.open(...)`` has
-        opened a descriptor by then and ``fd`` is not set. An interrupt raised inside the fake would hide that.
-        """
-        mon, home = sys.monitoring, fs._write_all.__code__.co_filename
-        tool = next(number for number in (3, 4) if mon.get_tool(number) is None)
-
-        def returned(code, _offset, _call, _first) -> None:
-            for source in sources if code.co_filename == home else ():
-                if source.pending:
-                    source.pending = False
-                    raise KeyboardInterrupt
-
-        mon.use_tool_id(tool, "routes-tier2")
-        self.addCleanup(mon.free_tool_id, tool)
-        mon.register_callback(tool, mon.events.C_RETURN, returned)
-        self.addCleanup(mon.register_callback, tool, mon.events.C_RETURN, None)
-        mon.set_events(tool, mon.events.CALL)  # C_RETURN comes with CALL and cannot be asked for alone
-        self.addCleanup(mon.set_events, tool, 0)
+    def struck(self, call, *modules, least: int):
+        """``interrupts``, and a failure when there were so few that the modules cannot have been watched."""
+        count = 0
+        for count, where in enumerate(interrupts(call, *modules), 1):
+            yield where
+        self.assertGreaterEqual(count, least)
 
 
 # ------------------------------------------------------------------------------------------ removal of a run directory
@@ -337,62 +164,138 @@ class InterruptTests(Case):
 
     REQUEST = {"mcp_socket": SOCK, "mcp_config_dir": "/base", "_mcp_caller_grant": HEX}
 
-    def test_a_folder_or_file_made_as_the_interrupt_came_is_removed(self) -> None:
-        """No descriptor is left either: the two folders and the two files are each interrupted as they open."""
-        fakes: list[MemoryPosix] = []
-        self.signals(fakes)
-        self.enterContext(mock.patch.object(fs.secrets, "token_hex", return_value=RUN_NAME.rpartition("-")[2]))
-        for call in ("open:base", "mkdir", "open:" + RUN_NAME, "open:lineage.grant", "open:codex-mcp.json"):
-            with self.subTest(call=call):
-                fake = self.memory()
-                fake.interrupt = call
-                fakes.append(fake)
-                with self.assertRaises(KeyboardInterrupt):
-                    inject.prepare_engine_mcp("codex", self.REQUEST, {})
-                self.assertEqual(("", False, {}, {}), (fake.interrupt, fake.pending, fake.base.children, fake.fds))
+    def test_an_interrupt_anywhere_in_a_write_leaves_nothing(self) -> None:
+        """Files and descriptors were left by one in the notes for the rollback, or as the finished run was closed."""
+        self.memory()
+        for request in (self.REQUEST, {**self.REQUEST, "_mcp_caller_grant": None}):
+            made: list = []
 
-    def test_a_windows_descriptor_opened_as_the_interrupt_came_is_closed(self) -> None:
-        """Left open it also kept the file, and the grant in it, from being removed."""
-        base, real, opened, really_open = self.tmpdir(), mock.Mock(), [], os.open
-        source = types.SimpleNamespace(pending=False)
-        with open(os.path.join(base, "a.json"), "wb"):
-            pass
+            def write(made=made, request=request) -> None:
+                made[:] = [MemoryPosix()]
+                fs.os = made[0]  # until the next run: a finalizer may come after this one
+                made.append(inject.prepare_engine_mcp("codex", request, {}))
+
+            for where in self.struck(write, fs, inject, least=300):
+                (fake,) = made
+                self.assertEqual(({}, {}), (fake.base.children, fake.fds), where)
+            fake, held = made
+            self.assertEqual((1, {}), (len(fake.base.children), fake.fds))
+            held.cleanup()
+            self.assertEqual({}, fake.base.children)
+
+    def test_an_interrupt_in_the_rollback_of_a_refused_write_leaves_only_their_file(self) -> None:
+        state: list = []
+
+        def write() -> None:
+            fake, theirs = MemoryPosix(), regular(b"theirs")
+            state[:] = [fake, theirs, False]
+
+            def render(_lineage_path: str) -> bytes:
+                next(iter(fake.base.children.values())).children["a.json"] = theirs
+                state[2] = True
+                return b"{}"
+
+            with mock.patch.object(fs, "os", fake):
+                self.refused("mcp_config_write_failed", fs.write_ephemeral_bundle, "/base", "a.json", render,
+                             lineage_grant=HEX)
+
+        self.platform(posix=True)
+        for where in self.struck(write, fs, least=200):
+            fake, theirs, there = state
+            left = [run.children for run in fake.base.children.values()]
+            self.assertEqual(([{"a.json": theirs}] * there, {}), (left, fake.fds), where)
+        self.assertTrue(state[2])
+
+    def test_an_interrupt_anywhere_in_a_removal_leaves_no_descriptor(self) -> None:
+        """The run's folder was opened before the block that closes it began; a second removal does finish."""
+        self.platform(posix=True)
+        for mode, sub in ((0o700, 0o700), (0, 0), (0o500, 0o300)):
+            fakes: list[MemoryPosix] = []
+
+            def remove(fakes=fakes, mode=mode, sub=sub) -> None:
+                run = folder(mode, f=regular(), sub=folder(sub, g=regular()))
+                fakes[:] = [MemoryPosix(plain=folder(**{"a.json": regular()}), **{RUN_NAME: run})]
+                with mock.patch.object(fs, "os", fakes[0]):
+                    fs.cleanup_ephemeral_paths(f"/base/{RUN_NAME}", None)
+                    fs.cleanup_ephemeral_paths("/base/plain", "/base/plain/a.json")
+
+            for where in self.struck(remove, fs, least=100):
+                self.assertEqual({}, fakes[0].fds, where)
+                with mock.patch.object(fs, "os", fakes[0]):
+                    fs.cleanup_ephemeral_paths(f"/base/{RUN_NAME}", None)
+                self.assertNotIn(RUN_NAME, fakes[0].base.children, where)
+            self.assertEqual(({}, {}), (fakes[0].base.children, fakes[0].fds))
+
+    def test_an_interrupt_anywhere_in_a_read_leaves_no_descriptor(self) -> None:
+        fake = self.memory(**{RUN_NAME: folder(**{"a.json": regular(b"{}")})})
+        for where in self.struck(lambda: fs.read_verified_ephemeral_file(f"/base/{RUN_NAME}/a.json"), fs, least=60):
+            self.assertEqual({}, fake.fds, where)
+        self.assertEqual({}, fake.fds)
+
+    def test_an_interrupt_anywhere_on_windows_leaves_nothing(self) -> None:
+        """No file, no handle and no descriptor: an open one also kept the file, and the grant in it."""
+        base, opened, really_open, state = self.tmpdir(), [], os.open, []
+        real = self.windows(base)
 
         def opening(*args, **kwargs) -> int:
             opened.append(really_open(*args, **kwargs))
-            source.pending = True
             return opened[-1]
 
-        real.links.return_value = 1
-        self.signals([source])
-        with mock.patch.object(fs.os, "open", functools.partial(opening)), self.assertRaises(KeyboardInterrupt):
-            fs._write_win32_file(real, mock.Mock(), "dir", SID, "sddl", base, "a.json", b"{}")
-        with self.assertRaises(OSError):
-            os.fstat(opened[0])
-        real.release_handle.assert_called_once_with(real.open_lock.return_value)
+        def write() -> None:
+            opened.clear()
+            state[:] = fs.write_ephemeral_bundle(base, "a.json", lambda _path: b"{}", lineage_grant=HEX)
+
+        with mock.patch.object(fs.os, "open", functools.partial(opening)):
+            for where in self.struck(write, fs, least=200):
+                self.assertEqual(({}, []), (real.held, os.listdir(base)), where)
+                for fd in opened:
+                    self.assertRaises(OSError, os.fstat, fd)
+        run_dir, path, _lineage = state
+        self.assertEqual((2, {}, ["a.json", "lineage.grant"]), (len(opened), real.held, sorted(os.listdir(run_dir))))
+        for where in self.struck(lambda: fs.read_verified_ephemeral_file(path), fs, least=60):
+            self.assertEqual({}, real.held, where)
+        self.assertEqual((b"{}", {}), (fs.read_verified_ephemeral_file(path), real.held))
+
+    def test_a_folder_the_run_did_not_make_is_never_removed(self) -> None:
+        """Its name was noted before the folder was made, so a call that failed first removed the one already there."""
+        errors = (KeyboardInterrupt, MemoryError, PermissionError, OSError)
+        self.enterContext(mock.patch.object(fs.secrets, "token_hex", return_value=RUN_NAME.rpartition("-")[2]))
+        for error in (*errors, Win32Refused("path_refused")):
+            for files in ([], ["keep"]):
+                with self.subTest(error=error, files=files, host="windows"):
+                    base = self.tmpdir()
+                    real, run = self.windows(base), os.path.join(base, RUN_NAME)
+                    os.makedirs(os.path.join(run, *files))
+                    real.create_dir = mock.Mock(side_effect=error)
+                    with self.assertRaises(error if error in errors[:2] else c.RouteError):
+                        fs.write_ephemeral_config(base, "a.json", b"{}")
+                    self.assertEqual((1, files, {}), (real.create_dir.call_count, os.listdir(run), real.held))
+        for error in errors:
+            for files in ({}, {"keep": regular()}):
+                with self.subTest(error=error, files=list(files), host="posix"):
+                    theirs = folder(**files)
+                    fake = self.memory(**{RUN_NAME: theirs})
+                    fake.mkdir = mock.Mock(side_effect=error)
+                    with self.assertRaises(error if error in errors[:2] else c.RouteError):
+                        fs.write_ephemeral_config("/base", "a.json", b"{}")
+                    self.assertEqual(({RUN_NAME: theirs}, files, {}), (fake.base.children, theirs.children, fake.fds))
 
     def test_a_windows_folder_made_as_the_interrupt_came_is_removed(self) -> None:
-        base = self.tmpdir()
-        made: list[str] = []
+        """The backend is Python, so one can come inside it, once the folder is there. With a file in it, it is kept."""
+        for files in ([], ["keep"]):
+            with self.subTest(files=files):
+                base, made = self.tmpdir(), []
+                real = self.windows(base)
 
-        def create_dir(_parent: object, name: str, _sddl: str) -> None:
-            os.mkdir(os.path.join(base, name))
-            made.append(name)
-            raise KeyboardInterrupt
+                def create_dir(_parent: int, name: str, _sddl: str, base=base, files=files, made=made) -> None:
+                    made.append(name)
+                    os.makedirs(os.path.join(base, name, *files))
+                    raise KeyboardInterrupt
 
-        real = mock.Mock()
-        real.current_user_sid.return_value = SID
-        real.probe_attributes.return_value = types.SimpleNamespace(is_reparse=False, is_dir=True)
-        real.create_dir.side_effect = create_dir
-        self.platform(posix=False)
-        paths = "recursion_core.win32.paths."
-        with mock.patch(paths + "backend", return_value=real), \
-                mock.patch(paths + "normalize_windows_path", return_value=base), \
-                mock.patch(paths + "split_root", return_value=("root", [])):
-            with self.assertRaises(KeyboardInterrupt):
-                fs.write_ephemeral_config(base, "a.json", b"{}")
-        self.assertEqual((1, []), (len(made), os.listdir(base)))
-        real.release_handle.assert_called_once_with(real.open_root.return_value)
+                real.create_dir = create_dir
+                with self.assertRaises(KeyboardInterrupt):
+                    fs.write_ephemeral_config(base, "a.json", b"{}")
+                self.assertEqual((1, made if files else [], {}), (len(made), os.listdir(base), real.held))
 
     def test_the_files_of_a_config_nobody_holds_are_removed(self) -> None:
         for error in (KeyboardInterrupt, MemoryError):
@@ -422,7 +325,8 @@ class InterruptTests(Case):
                         mock.patch.object(owner, step, side_effect=error):
                     with self.assertRaises(error):
                         inject.build_direct_loop_mcp_bridge(socket_path=SOCK)
-                    self.assertTrue(api.closed)
+                    gc.collect()  # a finalizer registered before the failure has run by now
+                    self.assertEqual(1, api.closed)
                     if step == "finalize":  # it is for a connection opened here only
                         inject.build_direct_loop_mcp_bridge(api=given)
                     else:
@@ -433,6 +337,28 @@ class InterruptTests(Case):
         with mock.patch.object(_local_client, "check_local", return_value=api):
             self.refused("mcp_api_invalid", inject.build_direct_loop_mcp_bridge, socket_path=SOCK)
         self.assertEqual(1, api.closed)
+        tried: list[Api] = []
+        built: list = []
+
+        def connect(_env: dict) -> Api:
+            built.append(Api(lambda *_: {}))
+            tried.append(built[-1])
+            return built[-1]
+
+        def build() -> None:
+            built.clear()
+            built.append(inject.build_direct_loop_mcp_bridge(socket_path=SOCK))
+
+        with mock.patch.object(_local_client, "check_local", connect):
+            for where in self.struck(build, inject, least=30):
+                gc.collect()
+                self.assertEqual([1] * len(built), [api.closed for api in built], where)
+        api, bridge = built
+        self.assertEqual(0, api.closed, "the bridge has it open")
+        del bridge
+        built.clear()
+        gc.collect()
+        self.assertEqual({1}, {api.closed for api in tried})
 
 
 # ------------------------------------------------------------------------------------------ reads and writes
@@ -518,6 +444,23 @@ class FileTests(Case):
                 bundle("/base", put)
                 (run,) = fake.base.children.values()
                 self.assertEqual(({"a.json": theirs}, b"theirs", {}), (run.children, theirs.data, fake.fds))
+
+    def test_a_write_that_fails_as_it_is_closed_is_a_refusal(self) -> None:
+        """A full or remote disk may say so only then. The other descriptors are closed all the same."""
+        for failing in range(4):  # the two files, then the run's folder and its base
+            with self.subTest(failing=failing):
+                fake, calls = self.memory(), []
+
+                def close(fd: int, fake=fake, calls=calls, failing=failing) -> None:
+                    calls.append(fd)
+                    fake.do_close(fd)
+                    if len(calls) == failing + 1:
+                        raise OSError(errno.ENOSPC, "late")
+
+                fake.close = close
+                self.refused("mcp_config_write_failed", fs.write_ephemeral_bundle, "/base", "a.json",
+                             lambda _path: b"{}", lineage_grant=HEX)
+                self.assertEqual(({}, {}), (fake.base.children, fake.fds))
 
     def test_nothing_is_written_to_a_file_with_a_second_name(self) -> None:
         """The refusal came after the write, so the other name kept the grant that cleanup then removed here."""
@@ -611,10 +554,27 @@ class CarrierTests(Case):
         self.assertEqual(("-m", "x"), spec.args)
         self.assertEqual({"mcpServers": {"recursion": {
             "command": "/usr/bin/python3", "args": ["-m", "x"], "env": {"LANG": "C"}}}}, spec.to_claude_config())
-        with self.assertRaises(TypeError):
-            spec.env["LD_PRELOAD"] = "/tmp/evil.so"
         with self.assertRaises(dataclasses.FrozenInstanceError):
             request.extra_env = env
+
+    def test_nothing_writes_to_the_environment_of_a_spec_or_a_request(self) -> None:
+        """The request held a plain dict, so ``request.extra_env["LANG"] = ...`` changed it. A copy is as closed."""
+        request = inject.McpLaunchRequest(socket_path=SOCK, extra_env={"LANG": "C"}, caller_grant=HEX)
+        for held, name in ((request, "extra_env"), (self.spec(), "env")):
+            for how in (lambda item: item, copy.copy, copy.deepcopy, dataclasses.replace,
+                        lambda item: pickle.loads(pickle.dumps(item))):
+                got = how(held)
+                env = getattr(got, name)
+                with self.subTest(name=name, how=how):
+                    for key in ("LANG", "LD_PRELOAD"):
+                        with self.assertRaises(TypeError):
+                            env[key] = "changed"
+                    with self.assertRaises(TypeError):
+                        del env["LANG"]
+                    for write in ("update", "pop", "popitem", "clear", "setdefault", "__ior__"):
+                        self.assertFalse(hasattr(env, write), write)
+                    self.assertEqual((held, {"LANG": "C"}, "{'LANG': 'C'}"), (got, env, repr(env)))
+                    self.assertEqual({"LANG": "C"}, json.loads(json.dumps(dataclasses.asdict(got)))[name])
 
     def test_a_request_can_be_copied_to_a_dict(self) -> None:
         """``asdict`` deep-copies a field it does not know, and a ``mappingproxy`` cannot be copied."""

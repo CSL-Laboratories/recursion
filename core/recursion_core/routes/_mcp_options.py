@@ -1,5 +1,7 @@
 """Socket validation and direct-loop MCP admission without importing bridge dependencies."""
 
+from collections.abc import Mapping
+import dataclasses
 import json
 import math
 import re
@@ -17,6 +19,35 @@ class McpInjectionError(c.RouteError):
 
     def __init__(self, detail: str, *, code: str = c.LAUNCH_REFUSED) -> None:
         super().__init__(code, detail)
+
+
+class ReadOnlyEnv(Mapping):
+    """A copy of a mapping that nothing can write to. ``dataclasses.asdict()`` and ``deepcopy`` give a plain dict of it."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items) -> None:
+        self._items = dict(items)
+
+    def __getitem__(self, key):
+        return self._items[key]
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __repr__(self) -> str:
+        return repr(self._items)
+
+    def __deepcopy__(self, _memo) -> dict:
+        return dict(self._items)
+
+
+def reduce_by_fields(self) -> tuple:
+    """``__reduce__`` for a frozen dataclass: a copy runs ``__post_init__``, so its mapping is read-only as well."""
+    return type(self), tuple(getattr(self, item.name) for item in dataclasses.fields(self))
 
 
 def _has_bad_chars(value: str) -> bool:

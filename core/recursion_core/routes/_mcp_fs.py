@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from functools import partial
+from itertools import filterfalse
+from operator import is_
 import os
 import re
 import secrets
@@ -22,7 +24,6 @@ import sys
 import tomllib
 from typing import Any
 
-from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_options import McpInjectionError as _err, _has_bad_chars, loads_unique
 
 __all__ = [
@@ -91,30 +92,78 @@ def _check_posix_base_stat(st: Any) -> None:
         raise _err("mcp_config_dir_world_writable")
 
 
-def _open_into(held: list[int], path: str, flags: int, dir_fd: int | None = None) -> int:
-    """Open and append to ``held`` in one C call, so an interrupt as the open returns cannot lose the descriptor.
+class _Held(list):
+    """The descriptors or handles a block has open, closed last first by ``with _Held() as held, held:``.
 
-    ``fd = os.open(...)`` can: the interrupt comes before the assignment. ``held`` has it exactly when the open worked.
+    An interrupt comes between two bytecodes, so what ``open`` returns and its place here are one C call. It can also
+    come before ``__exit__`` has begun, so ``held`` is entered twice: the outer exit finds what the inner one left.
     """
-    held.extend(map(partial(os.open, mode=0o600, dir_fd=dir_fd), (path,), (flags,)))
-    return held[-1]
+
+    def __init__(self, release: Callable[[Any], object] | None = None) -> None:
+        self.close, self.quiet = release or os.close, release is not None  # a late write error is a descriptor's only
+
+    def take(self, call: Callable[..., Any], *args: Any, made: list | None = None, name: str = "") -> Any:
+        """Hold what ``call(*args)`` returns. ``made`` gets ``name`` in the same C call, exactly when that worked."""
+        (made if made is not None else []).extend(zip((name,), map(self.append, map(call, *zip(args)))))
+        return self[-1]
+
+    def open(self, path: str, flags: int, dir_fd: int | None = None, made: list | None = None) -> int:
+        return self.take(partial(os.open, dir_fd=dir_fd), path, flags, 0o600, made=made, name=path)
+
+    def __enter__(self) -> _Held:
+        return self
+
+    def __exit__(self, kind: object = None, *_exc: object) -> None:
+        if self:
+            try:  # off the list and closed in one C call: never closed twice, never forgotten
+                any(map(self.close, filterfalse(partial(is_, None), map(self.pop, (-1,) * len(self)))))
+            except OSError:
+                if kind is None and not self.quiet:
+                    raise
+            finally:
+                self.__exit__(True)  # the others, after an error
 
 
-def _posix_rollback(fds: list[int], sub_name: str, created_files: list[str]) -> None:
-    """Remove what this run made. ``fds`` holds the base directory, then the run directory once it is open."""
-    for fname in reversed(created_files):
+def _write_run(held: _Held, fill: Callable[[], tuple], undo: Callable[[], None]) -> tuple[str, str, str | None]:
+    """``fill()``, then close what it holds. Unless the caller gets the paths, ``undo()`` removes the run.
+
+    ``undo`` runs twice, as an interrupt can end the first one before it is done.
+    """
+    try:
         try:
-            os.unlink(fname, dir_fd=fds[1])
-        except OSError:
-            pass
-    if sub_name:
-        try:
-            os.rmdir(sub_name, dir_fd=fds[0])
-        except OSError:
-            pass
+            paths = fill()
+            held.__exit__()
+            return paths
+        except BaseException:
+            undo()
+            raise
+    except BaseException as exc:
+        undo()
+        if isinstance(exc, OSError):
+            raise _err("mcp_config_write_failed") from None
+        raise
 
 
-def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[str]) -> None:
+def _remove_at(remove: Callable[..., None], name: str, dir_fd: int) -> None:
+    try:
+        remove(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _posix_rollback(fds: _Held, made: list, base_dir: str) -> None:
+    """Remove what this run made: ``made`` has the run directory, then its files, and never a name that was taken."""
+    if made and not fds:  # every file was written and closed, and the caller did not get the paths
+        cleanup_ephemeral_paths(os.path.join(base_dir, made[0][0]), None)
+    elif made:
+        for fname, _ in reversed(made[1:]):
+            _remove_at(os.unlink, fname, fds[1])
+        _remove_at(os.rmdir, made[0][0], fds[0])
+    made.clear()
+    fds.__exit__(True)
+
+
+def _write_posix_file(sub_fd: int, name: str, data: bytes, made: list) -> None:
     name = _validate_ephemeral_filename(name)
     file_flags = (
         os.O_WRONLY
@@ -123,18 +172,54 @@ def _write_posix_file(sub_fd: int, name: str, data: bytes, created_files: list[s
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    held: list[int] = []
-    try:
-        file_fd = _open_into(held, name, file_flags, sub_fd)
+    with _Held() as held, held:
+        file_fd = held.open(name, file_flags, sub_fd, made)
         os.fchmod(file_fd, 0o600)
         file_st = os.fstat(file_fd)
         if not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != os.geteuid() or (file_st.st_mode & 0o077) != 0:
             raise _err("mcp_config_file_mode_failed")
         _write_all(file_fd, data)
-    finally:
-        if held:  # O_EXCL made this file here; a file that already had the name is never listed for removal
-            created_files += [name]
-            os.close(held[0])
+
+
+def _dir_flags() -> int:
+    return os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _fill_posix_run(
+    fds: _Held, made: list, base_dir: str, file_name: str, render_payload: Callable[[str | None], bytes],
+    lineage_grant: str | None,
+) -> tuple[str, str, str | None]:
+    try:
+        base_fd = fds.open(base_dir, _dir_flags())
+    except OSError:
+        raise _err("mcp_config_dir_open_failed") from None
+    _check_posix_base_stat(os.fstat(base_fd))
+    for _ in range(_MAX_CREATE_ATTEMPTS):
+        sub_name = f"recursion-mcp-{secrets.token_hex(12)}"
+        try:  # one C call, as in ``_Held.take``: ``made`` has the name exactly when mkdir made the directory
+            made.extend(zip((sub_name,), map(partial(os.mkdir, dir_fd=base_fd), (sub_name,), (0o700,))))
+            break
+        except FileExistsError:
+            continue
+    if not made:
+        raise _err("mcp_config_dir_create_failed")
+    sub_fd = fds.open(sub_name, _dir_flags(), base_fd)
+    sub_st = os.fstat(sub_fd)
+    if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_uid != os.geteuid():
+        raise _err("mcp_config_dir_untrusted")
+    os.fchmod(sub_fd, 0o700)
+    if (os.fstat(sub_fd).st_mode & 0o077) != 0:
+        raise _err("mcp_config_dir_mode_failed")
+    run_dir = os.path.join(base_dir, sub_name)
+    lineage_path: str | None = None
+    if lineage_grant is not None:
+        from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
+
+        _write_posix_file(sub_fd, LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"), made)
+        lineage_path = os.path.join(run_dir, LINEAGE_GRANT_FILENAME)
+    payload = render_payload(lineage_path)
+    _write_posix_file(sub_fd, file_name, payload, made)
+    return run_dir, os.path.join(run_dir, file_name), lineage_path
 
 
 def _write_posix_ephemeral_bundle(
@@ -157,64 +242,9 @@ def _write_posix_ephemeral_bundle(
     except OSError:
         raise _err("mcp_config_dir_unreadable") from None
     _check_posix_base_stat(base_st)
-    open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fds: list[int] = []
-    sub_name = ""
-    created_files: list[str] = []
-    try:
-        try:
-            base_fd = _open_into(fds, base_dir, open_dir_flags)
-        except OSError:
-            raise _err("mcp_config_dir_open_failed") from None
-        _check_posix_base_stat(os.fstat(base_fd))
-        for _ in range(_MAX_CREATE_ATTEMPTS):
-            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"  # set first: an interrupt in mkdir still removes it
-            try:
-                os.mkdir(sub_name, 0o700, dir_fd=base_fd)
-                break
-            except FileExistsError:
-                sub_name = ""
-        if not sub_name:
-            raise _err("mcp_config_dir_create_failed")
-        sub_fd = _open_into(fds, sub_name, open_dir_flags, base_fd)
-        sub_st = os.fstat(sub_fd)
-        if not stat.S_ISDIR(sub_st.st_mode) or sub_st.st_uid != os.geteuid():
-            raise _err("mcp_config_dir_untrusted")
-        os.fchmod(sub_fd, 0o700)
-        if (os.fstat(sub_fd).st_mode & 0o077) != 0:
-            raise _err("mcp_config_dir_mode_failed")
-        run_dir = os.path.join(base_dir, sub_name)
-        lineage_path: str | None = None
-        if lineage_grant is not None:
-            from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
-
-            _write_posix_file(sub_fd, LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"), created_files)
-            lineage_path = os.path.join(run_dir, LINEAGE_GRANT_FILENAME)
-        payload = render_payload(lineage_path)
-        _write_posix_file(sub_fd, file_name, payload, created_files)
-        return run_dir, os.path.join(run_dir, file_name), lineage_path
-    except BaseException as exc:
-        _posix_rollback(fds, sub_name, created_files)
-        if isinstance(exc, c.RouteError):
-            raise
-        if isinstance(exc, OSError):
-            raise _err("mcp_config_write_failed") from None
-        raise
-    finally:
-        for fd in reversed(fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _win32_release_all(real: Any, *handles: Any) -> None:
-    for handle in handles:
-        if handle is not None:
-            try:
-                real.release_handle(handle)
-            except OSError:
-                pass
+    fds, made = _Held(), []
+    return _write_run(fds, partial(_fill_posix_run, fds, made, base_dir, file_name, render_payload, lineage_grant),
+                      partial(_posix_rollback, fds, made, base_dir))
 
 
 def _write_win32_file(
@@ -222,31 +252,82 @@ def _write_win32_file(
 ) -> str:
     name = _validate_ephemeral_filename(name)
     full_path = os.path.join(run_dir, name)
-    file_handle = real.open_lock(sub_handle, name, sddl)
-    try:
+    with _Held(real.release_handle) as handles, handles:
+        file_handle = handles.take(real.open_lock, sub_handle, name, sddl)
         win32_paths.check_owned(real, file_handle, sid, sddl)
         if real.links(file_handle) != 1:  # before the write too: another name would keep the bytes
             raise _err("mcp_config_file_hardlinked")
         # No O_TRUNC: the path is resolved again here, so nothing changes before it proves to be the checked file.
         write_flags = os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-        held: list[int] = []
-        try:
-            fd = _open_into(held, full_path, write_flags)
+        with _Held() as held, held:
+            fd = held.open(full_path, write_flags)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or real.file_info_with_id(file_handle)[3] != (st.st_dev, st.st_ino):
                 raise _err("mcp_config_file_untrusted")
             _write_all(fd, data)
             if os.fstat(fd).st_size != len(data):
                 raise _err("mcp_config_write_failed")
-        finally:
-            if held:
-                os.close(held[0])
         win32_paths.check_owned(real, file_handle, sid, sddl)
         if real.links(file_handle) != 1:
             raise _err("mcp_config_file_hardlinked")
         return full_path
-    finally:
-        _win32_release_all(real, file_handle)
+
+
+def _win32_rollback(handles: _Held, made: list) -> None:
+    handles.__exit__(True)  # first: an open handle keeps the name of a deleted folder
+    if made:
+        cleanup_ephemeral_paths(made[0][0], None)
+        made.clear()
+
+
+def _open_win32_dirs(real: Any, handles: _Held, root: str, parts: list[str]) -> Any:
+    """The last of ``parts``, each opened from the one before it and none through a reparse point."""
+    handle = handles.take(real.open_root, root)
+    for part in (None, *parts):
+        if part is not None and (handle := handles.take(real.open_dir, handle, part)) is None:
+            raise _err("mcp_config_dir_missing")
+        seen = real.probe_attributes(handle)
+        if seen.is_reparse:
+            raise _err("mcp_config_dir_reparse_point")
+        if not seen.is_dir:
+            raise _err("mcp_config_dir_not_directory")
+    return handle
+
+
+def _fill_win32_run(
+    real: Any, win32_paths: Any, handles: _Held, made: list, base_dir: str, sid: str, sddl: str, file_name: str,
+    render_payload: Callable[[str | None], bytes], lineage_grant: str | None,
+) -> tuple[str, str, str | None]:
+    base_handle = _open_win32_dirs(real, handles, *win32_paths.split_root(base_dir))
+    for _ in range(_MAX_CREATE_ATTEMPTS):
+        sub_name = f"recursion-mcp-{secrets.token_hex(12)}"
+        run_dir = os.path.join(base_dir, sub_name)
+        absent = not os.path.lexists(run_dir)
+        try:
+            sub_handle = handles.take(real.create_dir, base_handle, sub_name, sddl, made=made, name=run_dir)
+            break
+        except FileExistsError:
+            continue
+        except (OSError, win32_paths.Win32Refused):  # Windows made nothing
+            raise
+        except BaseException:  # ended inside the call, which does not say if it made the folder
+            if absent and not made:  # only an empty folder goes, and never one that was there before the call
+                _remove_nt(os.rmdir, run_dir)
+            raise
+    if not made:
+        raise _err("mcp_config_dir_create_failed")
+    win32_paths.check_owned(real, sub_handle, sid, sddl)
+    lineage_path: str | None = None
+    if lineage_grant is not None:
+        from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
+
+        lineage_path = _write_win32_file(
+            real, win32_paths, sub_handle, sid, sddl, run_dir,
+            LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"),
+        )
+    payload = render_payload(lineage_path)
+    config_path = _write_win32_file(real, win32_paths, sub_handle, sid, sddl, run_dir, file_name, payload)
+    return run_dir, config_path, lineage_path
 
 
 def _write_win32_ephemeral_bundle(
@@ -267,65 +348,13 @@ def _write_win32_ephemeral_bundle(
         sddl = win32_paths.protected_sddl(sid)
     except win32_paths.Win32Refused as exc:
         raise _err(f"mcp_config_dir_{exc.reason}") from None
-
-    root, parts = win32_paths.split_root(norm_base)
-    base_handle: Any = None
-    sub_handle: Any = None
-    run_dir = ""
-    config_path = ""
+    handles, made = _Held(real.release_handle), []
     try:
-        base_handle = real.open_root(root)
-        seen = real.probe_attributes(base_handle)
-        if seen.is_reparse:
-            raise _err("mcp_config_dir_reparse_point")
-        if not seen.is_dir:
-            raise _err("mcp_config_dir_not_directory")
-        for part in parts:
-            nxt = real.open_dir(base_handle, part)
-            real.release_handle(base_handle)
-            base_handle = nxt
-            if base_handle is None:
-                raise _err("mcp_config_dir_missing")
-            seen = real.probe_attributes(base_handle)
-            if seen.is_reparse:
-                raise _err("mcp_config_dir_reparse_point")
-            if not seen.is_dir:
-                raise _err("mcp_config_dir_not_directory")
-        for _ in range(_MAX_CREATE_ATTEMPTS):
-            sub_name = f"recursion-mcp-{secrets.token_hex(12)}"
-            run_dir = os.path.join(norm_base, sub_name)  # set first: an interrupt as the call returns still removes it
-            try:
-                sub_handle = real.create_dir(base_handle, sub_name, sddl)
-                break
-            except FileExistsError:
-                run_dir = ""
-        if sub_handle is None:
-            raise _err("mcp_config_dir_create_failed")
-        win32_paths.check_owned(real, sub_handle, sid, sddl)
-        lineage_path: str | None = None
-        if lineage_grant is not None:
-            from recursion_core.daemon._mcp_grants import LINEAGE_GRANT_FILENAME
-
-            lineage_path = _write_win32_file(
-                real, win32_paths, sub_handle, sid, sddl, run_dir,
-                LINEAGE_GRANT_FILENAME, (lineage_grant + "\n").encode("ascii"),
-            )
-        payload = render_payload(lineage_path)
-        config_path = _write_win32_file(real, win32_paths, sub_handle, sid, sddl, run_dir, file_name, payload)
-        return run_dir, config_path, lineage_path
-    except BaseException as exc:
-        _win32_release_all(real, sub_handle, base_handle)
-        sub_handle = base_handle = None
-        cleanup_ephemeral_paths(run_dir or None, config_path or None)
-        if isinstance(exc, c.RouteError):
-            raise
-        if isinstance(exc, win32_paths.Win32Refused):
-            raise _err(f"mcp_config_{exc.reason}") from None
-        if isinstance(exc, OSError):
-            raise _err("mcp_config_write_failed") from None
-        raise
-    finally:
-        _win32_release_all(real, sub_handle, base_handle)
+        return _write_run(handles, partial(
+            _fill_win32_run, real, win32_paths, handles, made, norm_base, sid, sddl, file_name, render_payload,
+            lineage_grant), partial(_win32_rollback, handles, made))
+    except win32_paths.Win32Refused as exc:
+        raise _err(f"mcp_config_{exc.reason}") from None
 
 
 def write_ephemeral_bundle(
@@ -355,8 +384,7 @@ def write_ephemeral_bundle(
 
 def write_ephemeral_config(base_dir: str, file_name: str, payload: bytes) -> tuple[str, str]:
     """Write ``payload`` into an isolated owner-only per-run directory under ``base_dir``."""
-    run_dir, config_path, _ = write_ephemeral_bundle(base_dir, file_name, lambda _lp: payload)
-    return run_dir, config_path
+    return write_ephemeral_bundle(base_dir, file_name, lambda _lp: payload)[:2]
 
 
 def _is_reparse_nt(path: str) -> bool:
@@ -393,62 +421,47 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
         root, parts = win32_paths.split_root(norm)
         if len(parts) < 2:
             raise _err("mcp_config_path_invalid")
-        h: Any = None
-        leaf: Any = None
         try:
-            h = real.open_root(root)
-            for idx, part in enumerate(parts[:-1]):
-                nxt = real.open_dir(h, part)
-                real.release_handle(h)
-                h = nxt
-                if h is None:
-                    raise _err("mcp_config_missing")
-                seen = real.probe_attributes(h)
-                if seen.is_reparse or not seen.is_dir:
-                    raise _err("mcp_config_untrusted")
-                if idx == len(parts) - 2:
-                    desc = real.describe(h)
-                    if desc.is_reparse or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
+            with _Held(real.release_handle) as handles, handles:
+                h = handles.take(real.open_root, root)
+                for part in parts[:-1]:
+                    h = handles.take(real.open_dir, h, part)
+                    if h is None:
+                        raise _err("mcp_config_missing")
+                    seen = real.probe_attributes(h)
+                    if seen.is_reparse or not seen.is_dir:
                         raise _err("mcp_config_untrusted")
-            # An existing file only, by its name in the folder just checked; the bytes come from this same handle.
-            _status, leaf = wapi._nt_open(
-                h, parts[-1], wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
-                wapi.FILE_OPEN,
-                wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-            )
-            if leaf is None:
-                raise _err("mcp_config_untrusted")
-            desc = real.describe(leaf)
-            if desc.is_reparse or desc.is_dir or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
-                raise _err("mcp_config_untrusted")
-            if real.links(leaf) != 1:
-                raise _err("mcp_config_untrusted")
-            return real.read_handle_bounded(leaf, _MAX_VERIFY_BYTES, strict_limit=True)
-        except c.RouteError:
-            raise
+                desc = real.describe(h)
+                if desc.is_reparse or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
+                    raise _err("mcp_config_untrusted")
+                # An existing file only, by its name in the folder just checked; the bytes come from this same handle.
+                access = wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE
+                options = wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT
+                leaf = handles.take(lambda name: wapi._nt_open(h, name, access, wapi.FILE_OPEN, options)[1], parts[-1])
+                if leaf is None:
+                    raise _err("mcp_config_untrusted")
+                desc = real.describe(leaf)
+                if desc.is_reparse or desc.is_dir or (desc.owner or "").upper() != sid.upper() or not win32_paths.user_only_dacl(desc.dacl, sid):
+                    raise _err("mcp_config_untrusted")
+                if real.links(leaf) != 1:
+                    raise _err("mcp_config_untrusted")
+                return real.read_handle_bounded(leaf, _MAX_VERIFY_BYTES, strict_limit=True)
         except (win32_paths.Win32Refused, OSError):
             raise _err("mcp_config_untrusted") from None
-        finally:
-            _win32_release_all(real, leaf, h)
 
     if not _is_native_posix():
         raise _err("mcp_config_platform_unsupported")
     if _has_bad_chars(config_path) or not os.path.isabs(config_path) or ".." in config_path.split("/"):
         raise _err("mcp_config_path_invalid")
     run_dir = os.path.normpath(run_dir)  # O_NOFOLLOW follows a link spelled "link/."
-    open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        dir_fd = os.open(run_dir, open_dir_flags)
-    except OSError:
-        raise _err("mcp_config_untrusted") from None
-    try:
-        dir_st = os.fstat(dir_fd)
-        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid() or (dir_st.st_mode & 0o077) != 0:
-            raise _err("mcp_config_untrusted")
-        # O_NONBLOCK: opening a FIFO put in the file's place returns at once instead of waiting for a writer.
-        file_flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        file_fd = os.open(file_name, file_flags, dir_fd=dir_fd)
-        try:
+        with _Held() as fds, fds:
+            dir_st = os.fstat(fds.open(run_dir, _dir_flags()))
+            if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.geteuid() or (dir_st.st_mode & 0o077) != 0:
+                raise _err("mcp_config_untrusted")
+            # O_NONBLOCK: opening a FIFO put in the file's place returns at once instead of waiting for a writer.
+            file_flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            file_fd = fds.open(file_name, file_flags, fds[0])
             st = os.fstat(file_fd)
             if (
                 not stat.S_ISREG(st.st_mode)
@@ -461,17 +474,11 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
             data = b""
             while len(data) <= _MAX_VERIFY_BYTES and (more := os.read(file_fd, _MAX_VERIFY_BYTES + 1 - len(data))):
                 data += more
-        finally:
-            os.close(file_fd)
-        if len(data) > _MAX_VERIFY_BYTES:
-            raise _err("mcp_config_untrusted")
-        return data
-    except c.RouteError:
-        raise
+            if len(data) > _MAX_VERIFY_BYTES:
+                raise _err("mcp_config_untrusted")
+            return data
     except OSError:
         raise _err("mcp_config_untrusted") from None
-    finally:
-        os.close(dir_fd)
 
 
 def _is_ephemeral_dir_path(run_dir: str) -> bool:
@@ -481,26 +488,21 @@ def _is_ephemeral_dir_path(run_dir: str) -> bool:
     return bool(name and _EPHEMERAL_DIR_NAME.fullmatch(name))
 
 
-def _open_run_dir(path: str, uid: int, *, dir_fd: int | None = None) -> int:
+def _open_run_dir(held: _Held, path: str, uid: int, *, dir_fd: int | None = None) -> int:
     """Open a run's directory for removal, with the owner access the run may have taken away. Never follows a link."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags, dir_fd=dir_fd)
+        fd = held.open(path, _dir_flags(), dir_fd)
     except PermissionError:
         try:
             os.chmod(path, 0o700, dir_fd=dir_fd, follow_symlinks=False)
         except (ValueError, NotImplementedError):  # a link, or a host without this call
             raise PermissionError("mode") from None
-        fd = os.open(path, flags, dir_fd=dir_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
-            raise PermissionError("owner")
-        if (st.st_mode & 0o700) != 0o700:
-            os.fchmod(fd, 0o700)
-    except BaseException:
-        os.close(fd)
-        raise
+        fd = held.open(path, _dir_flags(), dir_fd)
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        raise PermissionError("owner")
+    if (st.st_mode & 0o700) != 0o700:
+        os.fchmod(fd, 0o700)
     return fd
 
 
@@ -520,22 +522,13 @@ def _rmtree_posix_fd(dir_fd: int, *, uid: int, depth: int = 0) -> None:
             if est.st_uid != uid or depth >= _MAX_CLEANUP_DEPTH:
                 continue
             try:
-                child_fd = _open_run_dir(name, uid, dir_fd=dir_fd)
-            except OSError:
-                continue
-            try:
-                _rmtree_posix_fd(child_fd, uid=uid, depth=depth + 1)
-            finally:
-                os.close(child_fd)
-            try:
+                with _Held() as held, held:
+                    _rmtree_posix_fd(_open_run_dir(held, name, uid, dir_fd=dir_fd), uid=uid, depth=depth + 1)
                 os.rmdir(name, dir_fd=dir_fd)
             except OSError:
                 pass
         else:
-            try:
-                os.unlink(name, dir_fd=dir_fd)
-            except OSError:
-                pass
+            _remove_at(os.unlink, name, dir_fd)
 
 
 def _remove_nt(remove: Callable[[str], None], path: str) -> None:
@@ -597,33 +590,18 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
             if _is_ephemeral_dir_path(run_dir):
                 uid = os.geteuid()
                 try:
-                    dir_fd = _open_run_dir(run_dir, uid)
-                except OSError:
-                    return
-                try:
-                    _rmtree_posix_fd(dir_fd, uid=uid)
-                finally:
-                    os.close(dir_fd)
-                try:
+                    with _Held() as held, held:
+                        _rmtree_posix_fd(_open_run_dir(held, run_dir, uid), uid=uid)
                     os.rmdir(run_dir)
                 except OSError:
                     pass
                 return
-            open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
-                dir_fd = os.open(run_dir, open_dir_flags)
-            except OSError:
-                return
-            try:
-                st = os.fstat(dir_fd)
-                if config_path and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
-                    try:
-                        os.unlink(os.path.basename(config_path), dir_fd=dir_fd)
-                    except OSError:
-                        pass
-            finally:
-                os.close(dir_fd)
-            try:
+                with _Held() as held, held:
+                    dir_fd = held.open(run_dir, _dir_flags())
+                    st = os.fstat(dir_fd)
+                    if config_path and stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                        _remove_at(os.unlink, os.path.basename(config_path), dir_fd)
                 os.rmdir(run_dir)
             except OSError:
                 pass

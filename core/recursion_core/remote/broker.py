@@ -48,13 +48,13 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from recursion_core.plugin_host.polyglot_abi import U64, Refused, is_reserved
 
 from .hand_frames import FrameRefused, decode_snapshot, holds_exactly
 from .pairing import DEVICE_SCOPES
-from .rights import RightsRefused, key_rights
+from .rights import RightsRefused, key_rights, listed_words
 
 GRANT_DOMAIN = b"outbound_hand.v1/grant"
 REVOCATION_DOMAIN = b"outbound_hand.v1/revocation"
@@ -90,7 +90,8 @@ class BrokerRefused(Exception):
 
 @dataclass(frozen=True)
 class Grant:
-    """One signed grant. ``as_dict()`` is its closed wire object; ``check`` takes either form."""
+    """One signed grant. ``as_dict()`` is its closed wire object; ``check`` takes either form. The MAC makes the
+    grant one that can be used, so the ``repr``, which a log or a traceback would keep, leaves it out."""
 
     v: int
     hand: str
@@ -102,7 +103,7 @@ class Grant:
     issued_at_ms: int
     expires_at_ms: int
     nonce: str
-    mac: str
+    mac: str = field(repr=False)
 
     def as_dict(self) -> dict:
         return {name: getattr(self, name) for name in (*SIGNED_FIELDS, "mac")}
@@ -221,14 +222,10 @@ class CapabilityBroker:
 
     def __init__(self, capabilities: Iterable[str] = DEVICE_SCOPES, *, key: bytes | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
-        if isinstance(capabilities, (str, bytes)):
-            raise BrokerRefused("unknown_capability", "capabilities are a list of words, not one string")
-        if isinstance(capabilities, Mapping):
-            raise BrokerRefused("unknown_capability", "capabilities are a list of words, not a mapping")
         try:
-            words = tuple(capabilities)
-        except TypeError:
-            raise BrokerRefused("unknown_capability", "capabilities are a list of words") from None
+            words = listed_words(capabilities)
+        except RightsRefused as exc:
+            raise BrokerRefused("unknown_capability", str(exc)) from None
         for word in words:
             if type(word) is str and self._refused_remote(word):
                 raise BrokerRefused("reserved_capability", f"{word} is never granted to a remote principal")

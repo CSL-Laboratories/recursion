@@ -383,6 +383,24 @@ def _closed_output(out, exc: OSError) -> bool:
 
 
 def main(argv=None) -> int:
+    def build_parser():
+        parser = _Parser(prog=_prog(), description=_DESCRIPTION, allow_abbrev=False)
+        parser.add_argument("--version", action="store_true",
+                            help="print the installed csl-recursion version and exit")
+        commands = parser.add_subparsers(dest="command", metavar="command")
+        for name, help_text in _SETUP_SPECS:
+            commands.add_parser(name, help=help_text, description=help_text)
+        commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
+                            add_help=False)
+        commands.add_parser("tui", help="open the terminal UI against the running daemon; options after it go to the TUI",
+                            add_help=False)
+        handlers = {}
+        for name, help_text, configure, handle in SUBCOMMANDS:
+            sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
+            configure(sub)
+            handlers[name] = handle
+        return parser, commands, handlers
+
     try:
         argv = _arguments(sys.argv[1:] if argv is None else argv)
     except ValueError as exc:
@@ -395,7 +413,7 @@ def main(argv=None) -> int:
             if out is None or getattr(out, "closed", False) is True:
                 return EXIT_REFUSED
             try:
-                status = _dispatch(argv, human)
+                status = _dispatch(argv, human, build_parser)
             except OSError as exc:
                 if not _closed_output(out, exc):
                     raise
@@ -422,7 +440,7 @@ def main(argv=None) -> int:
         return EXIT_REFUSED
 
 
-def _dispatch(argv: list[str], human: bool) -> int:
+def _dispatch(argv: list[str], human: bool, build_parser) -> int:
     if human:
         argv = argv[1:]
         if argv[:1] in (["serve"], ["tui"], ["local-serve"]):  # each hands the terminal or the process to another program
@@ -457,21 +475,7 @@ def _dispatch(argv: list[str], human: bool) -> int:
         known = _SETUP_COMMANDS | {row[0] for row in SUBCOMMANDS} | {"serve", "tui"}
         if first in known and (argv[:1] == ["--"] or first not in _CROSSOS_COMMANDS):
             return _refuse_platform(human)
-    parser = _Parser(prog=_prog(), description=_DESCRIPTION, allow_abbrev=False)
-    parser.add_argument("--version", action="store_true",
-                        help="print the installed csl-recursion version and exit")
-    commands = parser.add_subparsers(dest="command", metavar="command")
-    for name, help_text in _SETUP_SPECS:
-        commands.add_parser(name, help=help_text, description=help_text)
-    commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
-                        add_help=False)
-    commands.add_parser("tui", help="open the terminal UI against the running daemon; options after it go to the TUI",
-                        add_help=False)
-    handlers = {}
-    for name, help_text, configure, handle in SUBCOMMANDS:
-        sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
-        configure(sub)
-        handlers[name] = handle
+    parser, commands, handlers = build_parser()
     if not _linux():
         first = next((tok for tok in argv if tok != "--"), None)
         if first in commands.choices and (argv[:1] == ["--"] or first not in _CROSSOS_COMMANDS):

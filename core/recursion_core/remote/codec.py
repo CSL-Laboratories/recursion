@@ -174,12 +174,15 @@ def read_exact(stream: BinaryIO, n: int) -> bytes | None:
     """Read exactly ``n`` bytes from a blocking byte stream; ``None`` on end of stream before the first.
 
     A pipe may hand back fewer bytes than asked for; this keeps reading. End of stream inside the
-    ``n`` bytes is ``FrameError("frame_truncated")``.
+    ``n`` bytes is ``FrameError("frame_truncated")``. ``None`` from the stream is no end of it: a pipe left
+    non-blocking (sshd's own can be) has no bytes yet. It is ``BlockingIOError``, never a clean end.
     """
     chunks: list[bytes] = []
     got = 0
     while got < n:
         chunk = stream.read(n - got)
+        if chunk is None:
+            raise BlockingIOError("the stream is not a blocking one")
         if not chunk:
             if got == 0:
                 return None
@@ -187,6 +190,13 @@ def read_exact(stream: BinaryIO, n: int) -> bytes | None:
         chunks.append(chunk)
         got += len(chunk)
     return b"".join(chunks)
+
+
+def _byte_limit(max_bytes: object) -> int:
+    """``max_bytes``, exactly a positive ``int``: no length is over NaN, so a frame of any size would pass it."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive whole number")
+    return max_bytes
 
 
 def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Message | None:
@@ -207,6 +217,7 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
     frame made from a body the socket refuses. A lone-surrogate escape under an overwritten key is
     refused the same way, although the socket's own reader keeps only the later value.
     """
+    _byte_limit(max_bytes)
     header = read_exact(stream, HEADER.size)
     if header is None:
         return None
@@ -229,7 +240,7 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
 
 def write_message(stream: BinaryIO, message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> None:
     """Write one frame and flush. Encoding fails before a byte is written (``FrameError``)."""
-    data = memoryview(encode_frame(message, max_bytes=max_bytes))
+    data = memoryview(encode_frame(message, max_bytes=_byte_limit(max_bytes)))
     while data:
         written = stream.write(data)
         if written is None or written <= 0:

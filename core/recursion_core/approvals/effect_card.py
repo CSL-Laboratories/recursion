@@ -26,6 +26,7 @@ CARD_SIGN_PREFIX = b"csl.effect-card.v1\x00"
 APPROVAL_SIGN_PREFIX = b"csl.effect-approval.v1\x00"
 HEM05_FAST_MS, HEM05_TRIGGER = 10000, 3
 HEM05_WINDOW_S, HEM05_COOLDOWN_S = 300, 60
+_HEM05_MAX_ROWS = 4096
 U64_MAX = (1 << 64) - 1
 _SCHEMA = "E_CARD_SCHEMA_VIOLATION"
 _BAD_SIG = "E_CARD_BAD_SIGNATURE"
@@ -487,9 +488,13 @@ def _state(row, now):
         raise DurableIOError("corrupt fatigue ledger", "E_DIO_CHAIN_BREAK")
     return "READY" if row.get("until") is None else ("COOLDOWN" if now < row["until"] else "REREAD")
 
-def _remember_visible(visible, key, value):
+def _remember_visible(visible, key, value, *, approved=None):
     visible[key] = value; visible.move_to_end(key)
-    if len(visible) > 4096: visible.popitem(last=False)
+    if len(visible) > _HEM05_MAX_ROWS:
+        if approved:
+            victim, _ = approved.popitem(last=False)
+            del visible[victim]
+        else: visible.popitem(last=False)
 
 def _matches_suffix(params_digest, typed_digest_suffix):
     return (type(typed_digest_suffix) is str and len(params_digest) >= 6 and len(typed_digest_suffix) == 6
@@ -571,7 +576,6 @@ _ROOT_CTX_MAP = {
     "params": "data", "params_rows": "data", "path": "data", "paths": "data", "file_path": "data", "file_paths": "data",
 }
 _ELEM_CTX_MAP = {"assumptions": "assumption", "options": "option", "gain_cost": "gain_cost_item", "data": "data"}
-_HEM05_MAX_ROWS = 4096
 NARRATION_LABEL = "agent narration (unverified)"
 
 
@@ -703,6 +707,8 @@ class SupervisoryHem05Gate:
     def __init__(self, *, on_plane_b=None):
         self._lock, self._on_plane_b = threading.RLock(), on_plane_b
         self._rows, self._last_now_ms, self._visible = OrderedDict(), OrderedDict(), OrderedDict()
+        # Keep start times for repeat approvals, evicting approved cards before pending ones.
+        self._approved_visible = OrderedDict()
         self._idle_keys, self._armed_keys, self._unthrottled_now = OrderedDict(), OrderedDict(), OrderedDict()
 
     def _is_throttled(self, principal_id: str) -> bool:
@@ -756,7 +762,8 @@ class SupervisoryHem05Gate:
 
     def record_visible(self, principal_id, params_digest, *, card_digest="", now_ms=None):
         with self._sample(principal_id, card_digest, params_digest, now_ms) as (key, now):
-            _remember_visible(self._visible, key, (params_digest, now))
+            self._approved_visible.pop(key, None)
+            _remember_visible(self._visible, key, (params_digest, now), approved=self._approved_visible)
 
     def decide(self, principal_id: str, params_digest: str, decision: str, *, dwell_ms: int, now_ms: int,
                reread_scrolled: bool = False, typed_digest_suffix: str = "", reread_suffix: str | None = None,
@@ -786,4 +793,6 @@ class SupervisoryHem05Gate:
             until = now + HEM05_COOLDOWN_S * 1000 if len(fast) >= HEM05_TRIGGER else None
             self._store_row(principal_id, fast, until)
             _remember_visible(self._visible, key, (params_digest, now))
+            self._approved_visible[key] = None
+            self._approved_visible.move_to_end(key)
             return dict(decision=decision, state="ARMED" if until is None else "COOLDOWN", throttled=until is not None)

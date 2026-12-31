@@ -26,12 +26,13 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
+from recursion_core.control import _lean
 from recursion_core.control_transport import (FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
                                               TransportRefused, UnixControlClient)
 from recursion_core.control_transport.framing import HEADER, decode_body, encode_frame
 from recursion_core.hostos import RuntimeDirRefused, select
 
-SOCKET_DIR = "recursion"  # $XDG_RUNTIME_DIR/recursion/control.sock
+SOCKET_DIR = _lean.SOCKET_DIR
 UNAVAILABLE = "control_api_unavailable"
 # A Stop waits for the #916 procedure (about 2 s of SIGINT grace, then SIGKILL) and its confirmation;
 # a start waits for the unit to launch. The reply deadline has to cover both.
@@ -44,25 +45,27 @@ def _joined(base, name: str) -> str:
     names are dropped, so repeated and trailing slashes go, and a leading ``//`` (exactly two) is kept, as
     pathlib keeps it. On Windows the platform's own join, normalised: either separator, a drive and a share
     are taken as ``ntpath`` takes them."""
-    base = os.fspath(base)
     if os.name == "nt":
-        return os.path.normpath(os.path.join(base, name))
-    root = "//" if base.startswith("//") and not base.startswith("///") else "/" if base.startswith("/") else ""
-    return root + "/".join([*(part for part in base.split("/") if part and part != "."), name])
+        return os.path.normpath(os.path.join(os.fspath(base), name))
+    return _lean.joined(base, name)
 
 
 def socket_directory(environ=None) -> str:
+    """Use the lean resolver for both daemon binding and client connections."""
     environ = os.environ if environ is None else environ
     if os.name == "nt" or not hasattr(os, "getuid"):
         raise PlatformNotSupported(
             "platform_unsupported: the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)"
         )
-    runtime = select().runtime_dir(environ, create=False)  # check only: the daemon makes it
-    return _joined(runtime, SOCKET_DIR)
+
+    def check(_host, path):
+        return select().runtime_dir({"XDG_RUNTIME_DIR": path}, create=False)
+
+    return _lean.socket_directory(_lean.Host(environ), check=check)
 
 
 def socket_path(environ=None) -> str:
-    return _joined(socket_directory(environ), "control.sock")
+    return _joined(socket_directory(environ), _lean.SOCKET_NAME)
 
 
 def state_directory(environ=None) -> str:

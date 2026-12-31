@@ -35,6 +35,10 @@ from fractions import Fraction
 
 from ..shown_address import shown_address
 from ..tui.sanitize import sanitize
+from ._surface_render_plan_damage import (
+    _bands, _bbox, _best_merge, _changed_rects, _clamp, _inside, _merge_overlaps, _overlap, _painted,
+)
+from ._surface_render_plan_layout import _layout, _layout_chart, _layout_table, _ordered_rows, _reading
 from .surface_ir import AdmissionError, SurfaceAuthority, admit_document, document_digest
 
 __all__ = [
@@ -115,7 +119,6 @@ class Viewport:
             raise RenderPlanRefused("INVALID_VIEWPORT")
 
 
-# ---------------------------------------------------------------------------------------------
 # Canonical bytes and digests.
 
 def _canonical(value) -> bytes:
@@ -123,8 +126,8 @@ def _canonical(value) -> bytes:
                       separators=(",", ":")).encode("ascii")
 
 
-def _digest_of(body: dict) -> str:
-    return hashlib.sha256(_canonical(body)).hexdigest()
+def _digest_of(body: dict | bytes) -> str:
+    return hashlib.sha256(body if type(body) is bytes else _canonical(body)).hexdigest()
 
 
 def _op_cost(cmd: dict) -> int:
@@ -174,7 +177,6 @@ class DamagePatch:
     curr_digest: str
 
 
-# ---------------------------------------------------------------------------------------------
 # Text and geometry helpers.
 
 def text_span(value) -> str:
@@ -186,6 +188,8 @@ def text_span(value) -> str:
     if type(value) is not str:
         raise RenderPlanRefused("INVALID_TEXT")
     text = sanitize(value)
+    if text.isascii() and text.isprintable() and "<" not in text and ">" not in text:
+        return text.replace("\\", "\\\\")
     out = []
     for ch in text:
         if ch == "\\":
@@ -195,50 +199,6 @@ def text_span(value) -> str:
         else:
             out.append(ch)
     return "".join(out)
-
-
-def _clamp(rect, bounds) -> list:
-    """``rect`` cut to ``bounds``; an empty result keeps a corner inside ``bounds``, width 0."""
-    x, y, w, h = rect
-    bx, by, bw, bh = bounds
-    x0 = min(max(x, bx), bx + bw)
-    y0 = min(max(y, by), by + bh)
-    x1 = max(min(x + w, bx + bw), x0)
-    y1 = max(min(y + h, by + bh), y0)
-    return [x0, y0, x1 - x0, y1 - y0]
-
-
-def _inside(rect, bounds) -> bool:
-    x, y, w, h = rect
-    bx, by, bw, bh = bounds
-    return bx <= x and by <= y and x + w <= bx + bw and y + h <= by + bh
-
-
-def _overlap(a, b) -> bool:
-    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
-
-
-def _bbox(a, b) -> tuple:
-    x0, y0 = min(a[0], b[0]), min(a[1], b[1])
-    x1, y1 = max(a[0] + a[2], b[0] + b[2]), max(a[1] + a[3], b[1] + b[3])
-    return (x0, y0, x1 - x0, y1 - y0)
-
-
-def _reading(value) -> str:
-    if value is None:
-        return "Unknown"
-    if type(value) is bool:
-        return "yes" if value else "no"
-    if type(value) is str:
-        return value
-    return repr(value)
-
-
-def _ordered_rows(w):
-    index = [c["id"] for c in w["columns"]].index(w["sort_key"])
-    known = [r for r in w["rows"] if r["cells"][index] is not None]
-    unknown = [r for r in w["rows"] if r["cells"][index] is None]
-    return sorted(known, key=lambda r: r["cells"][index], reverse=w["direction"] == "desc") + unknown
 
 
 class _Metrics:
@@ -254,7 +214,6 @@ class _Metrics:
         self.preview, self.inset = px(_PREVIEW), px(3)
 
 
-# ---------------------------------------------------------------------------------------------
 # Card layout. A card is a list of primitives with rects relative to its top-left corner.
 
 class _Card:
@@ -279,11 +238,11 @@ class _Card:
     def wrapped(self, text):
         span = text_span(text)
         per = min(MAX_RUN_CHARS, max(1, self.inner // self.m.char))
-        lines = [span[i:i + per] for i in range(0, len(span), per)] or [""]
-        if len(lines) > MAX_WRAP_LINES:
-            lines = lines[:MAX_WRAP_LINES]
-            lines[-1] = lines[-1][:max(0, per - 3)] + "..."
-        for line in lines:
+        limit = per * MAX_WRAP_LINES
+        for i in range(0, min(limit, len(span) or 1), per):
+            line = span[i:i + per]
+            if i + per == limit and len(span) > limit:
+                line = line[:max(0, per - 3)] + "..."
             self._raw_run(line)
             self.y += self.m.line
 
@@ -299,105 +258,12 @@ class _Card:
         self.y += self.m.line
 
 
-def _layout(w, width, m, theme):
-    card = _Card(w, width, m, theme)
-    card.run(w["title"], size=m.head, height=m.title)
-    card.y += m.title
-    kind = w["type"]
-    if kind == "ComparisonTable":
-        _layout_table(card, w)
-    elif kind == "DataChart":
-        _layout_chart(card, w)
-    elif kind == "CitationCard":
-        card.wrapped("claim: " + w["claim"])
-        card.line("source status (widget claim): " + w["badge"])
-        card.wrapped("source: " + shown_address(w["url"], schemes=("https",), plain_path=True))
-        card.wrapped(f"published {w['published_at']} retrieved {w['retrieved_at']}")
-        if w["quote"] is not None:
-            card.wrapped("quote: " + w["quote"])
-    elif kind == "MediaPreviewCard":
-        card.line(f"{w['media_kind']} {w['artifact_id']} {w['width_px']}x{w['height_px']}")
-        box_w = min(card.inner, m.preview)
-        box_h = max(1, min(m.preview, box_w * w["height_px"] // w["width_px"]))
-        if box_w:
-            card.items.append(("fill_rect", [m.pad, card.y, box_w, box_h], "ui", {}))
-        card.y += box_h + m.inset
-        card.wrapped("alt: " + w["alt_text"])
-        if w["caption"] is not None:
-            card.wrapped("caption: " + w["caption"])
-        card.line("sha256 " + w["sha256"][:16])
-    else:
-        added, removed = w["added_lines"], w["removed_lines"]
-        total = added + removed
-        added_w = card.inner * added // total if total else 0
-        if card.inner:
-            card.items.append(("diff_row", [m.pad, card.y, card.inner, max(1, m.line - m.inset)], "text",
-                               {"added": added, "removed": removed, "added_w": added_w,
-                                "alt_color": "ui"}))
-        card.y += m.line
-        card.line(f"diff +{added} -{removed} ({w['reversibility']})")
-        for c in w["controls"]:
-            card.line(c["label"] + " = " + _reading(c["value"]))
-        for b in w["actions"]:
-            # An inert label: the approval affordance is the host's S0 chrome, never this plan's.
-            card.line("action: " + b["label"])
-    height = card.y + m.pad
-    items = [("stroke_rect", [0, 0, width, height], "ui", {"line": m.stroke})] + card.items
-    return height, items
-
-
-def _layout_table(card, w):
-    m = card.m
-    cols = w["columns"]
-    col_w = card.inner // len(cols)
-    for j, col in enumerate(cols):
-        card.run(col["label"], x=m.pad + j * col_w, width=max(0, col_w - m.inset))
-    card.y += m.line
-    for row in _ordered_rows(w):
-        for j, cell in enumerate(row["cells"]):
-            card.run(_reading(cell), x=m.pad + j * col_w, width=max(0, col_w - m.inset))
-        card.y += m.line
-        shown = shown_address(row["provenance"], schemes=("https",), plain_path=True)
-        card.line(f"row {row['id']} provenance: {shown}")
-
-
-def _layout_chart(card, w):
-    m = card.m
-    if w["axis_break_shown"]:
-        card.line("(axis does not start at zero)")
-    label_w = card.inner // 2
-    avail = card.inner - label_w
-    values = [p["value"] for p in w["points"] if p["value"] is not None]
-    top = max((Fraction(v) for v in values), default=Fraction(0))
-    lo = min((Fraction(v) for v in values), default=Fraction(0))
-    if w["baseline_zero"]:
-        top = max(top, Fraction(0))
-        lo = min(lo, Fraction(0))
-    first = card.y
-    bars = []
-    for p in w["points"]:
-        card.run(f"{p['label']}: {_reading(p['value'])} {w['unit']}", width=label_w)
-        v = p["value"]
-        if v is not None and avail > 0:
-            if w["style"] == "bar":
-                length = int(Fraction(v) / top * avail) if top else 0
-                bars.append([m.pad + label_w, card.y + m.inset, length, max(1, m.line - 2 * m.inset)])
-            else:
-                span = max(0, avail - m.mark)
-                offset = int((Fraction(v) - lo) / (top - lo) * span) if top != lo else 0
-                bars.append([m.pad + label_w + offset, card.y + m.inset, m.mark, m.mark])
-        card.y += m.line
-    if avail > 0:
-        card.items.append(("bar_series", [m.pad + label_w, first, avail, card.y - first], "ui",
-                           {"bars": bars, "style": w["style"]}))
-
-
-# ---------------------------------------------------------------------------------------------
 # Emission.
 
 class _Emitter:
     def __init__(self, theme):
         self.theme = theme
+        self._colors = {k: v.lower() for k, v in theme.items() if type(v) is str}
         self.commands = []
         self.text_runs = 0
 
@@ -409,7 +275,7 @@ class _Emitter:
                 raise RenderPlanRefused("TOO_MANY_TEXT_RUNS")
             self.text_runs += 1
         cmd = {"kind": kind, "layer": layer, "z": LAYER_ORDER[layer], "widget": widget,
-               "rect": rect, "scissor": scissor, "color": self.theme[color].lower()}
+               "rect": rect, "scissor": scissor, "color": self._colors[color]}
         cmd.update(extra)
         self.commands.append(cmd)
 
@@ -425,14 +291,15 @@ class _Emitter:
                 rect = _clamp(raw, scissor)
                 if not rect[2] or not rect[3]:
                     continue
-            extra = dict(extra)
             if kind == "bar_series":
+                extra = dict(extra)
                 moved = ([b[0] + ox, b[1] + oy, b[2], b[3]] for b in extra["bars"])
                 extra["bars"] = [c for c in (_clamp(b, rect) for b in moved) if c[2] and c[3]]
                 if not extra["bars"]:
                     continue
             elif kind == "diff_row":
-                extra["alt_color"] = self.theme[extra["alt_color"]].lower()
+                extra = dict(extra)
+                extra["alt_color"] = self._colors[extra["alt_color"]]
             self.add(kind, layer, widget, rect, list(scissor), color, extra)
 
 
@@ -444,46 +311,15 @@ def _paint_key(cmd):
     return cmd["z"]
 
 
-def _check_authority(authority, stop_epoch) -> None:
-    if authority is None:
-        return
-    live = authority.stop_epoch
-    if live:
-        raise RenderPlanRefused("STOPPED")
-    if stop_epoch != live:
-        raise RenderPlanRefused("STALE_EPOCH")
-
-
-def compile_surface_plan(doc, viewport, *, target="webgpu", stop_epoch=0, authority=None,
-                         pinned_ids=frozenset(), scroll_y=0) -> RenderPlan:
-    """Admit ``doc`` and lower it into a bounded render plan for ``viewport``, or refuse."""
-    if type(viewport) is not Viewport:
-        raise RenderPlanRefused("INVALID_VIEWPORT")
-    if type(target) is not str or target not in TARGETS:
-        raise RenderPlanRefused("UNKNOWN_TARGET")
-    if not _exact_int(stop_epoch, 0, MAX_SCROLL) or not _exact_int(scroll_y, 0, MAX_SCROLL):
-        raise RenderPlanRefused("INVALID_ARGUMENT")
-    if type(pinned_ids) is not frozenset or any(type(p) is not str for p in pinned_ids):
-        raise RenderPlanRefused("INVALID_ARGUMENT")
-    if authority is not None and type(authority) is not SurfaceAuthority:
-        raise RenderPlanRefused("INVALID_ARGUMENT")
-    _check_authority(authority, stop_epoch)
-    try:
-        snapshot = admit_document(doc)
-    except AdmissionError:
-        raise RenderPlanRefused("INVALID_DOCUMENT") from None
-    widgets = snapshot["widgets"]
-    if not pinned_ids <= {w["id"] for w in widgets}:
-        raise RenderPlanRefused("INVALID_ARGUMENT")
-    theme = snapshot["theme"]
+def _emit(widgets, theme, viewport, pinned_ids, scroll_y):
     m = _Metrics(viewport.dpr_milli)
     vw, vh = viewport.width, viewport.height
     full = [0, 0, vw, vh]
     card_w = max(0, vw - 2 * m.pad)
-    laid = [(w, *_layout(w, card_w, m, theme)) for w in widgets]
-
-    pinned = [item for item in laid if item[0]["id"] in pinned_ids]
-    flowing = [item for item in laid if item[0]["id"] not in pinned_ids]
+    pinned, flowing = [], []
+    for w in widgets:
+        cards = pinned if w["id"] in pinned_ids else flowing
+        cards.append((w, *_layout(w, card_w, m, theme)))
     pin_total = sum(h + m.gap for _, h, _ in pinned) + (m.gap if pinned else 0)
     pin_h = min(pin_total, vh // 2)
     pin_region = _clamp([0, 0, vw, pin_h], full)
@@ -515,20 +351,56 @@ def compile_surface_plan(doc, viewport, *, target="webgpu", stop_epoch=0, author
         rect = _clamp([vw - m.bar, ty, m.bar, thumb], flow_region)
         if rect[2] and rect[3]:
             out.add("fill_rect", "overlays", "", rect, list(flow_region), "ui", {})
+    return out, scroll
 
+
+def _check_authority(authority, stop_epoch) -> None:
+    if authority is None:
+        return
+    live = authority.stop_epoch
+    if live:
+        raise RenderPlanRefused("STOPPED")
+    if stop_epoch != live:
+        raise RenderPlanRefused("STALE_EPOCH")
+
+
+def compile_surface_plan(doc, viewport, *, target="webgpu", stop_epoch=0, authority=None,
+                         pinned_ids=frozenset(), scroll_y=0) -> RenderPlan:
+    """Admit ``doc`` and lower it into a bounded render plan for ``viewport``, or refuse."""
+    if type(viewport) is not Viewport:
+        raise RenderPlanRefused("INVALID_VIEWPORT")
+    if type(target) is not str or target not in TARGETS:
+        raise RenderPlanRefused("UNKNOWN_TARGET")
+    if not _exact_int(stop_epoch, 0, MAX_SCROLL) or not _exact_int(scroll_y, 0, MAX_SCROLL):
+        raise RenderPlanRefused("INVALID_ARGUMENT")
+    if type(pinned_ids) is not frozenset or any(type(p) is not str for p in pinned_ids):
+        raise RenderPlanRefused("INVALID_ARGUMENT")
+    if authority is not None and type(authority) is not SurfaceAuthority:
+        raise RenderPlanRefused("INVALID_ARGUMENT")
+    _check_authority(authority, stop_epoch)
+    try:
+        snapshot = admit_document(doc)
+    except AdmissionError:
+        raise RenderPlanRefused("INVALID_DOCUMENT") from None
+    widgets = snapshot["widgets"]
+    if pinned_ids and not pinned_ids <= {w["id"] for w in widgets}:
+        raise RenderPlanRefused("INVALID_ARGUMENT")
+    out, scroll = _emit(widgets, snapshot["theme"], viewport, pinned_ids, scroll_y)
     commands = sorted(out.commands, key=_paint_key)
     ops = sum(_op_cost(c) for c in commands)
     body = {
         "schema": SCHEMA, "target": target,
-        "viewport": {"width": vw, "height": vh, "dpr_milli": viewport.dpr_milli},
+        "viewport": {"width": viewport.width, "height": viewport.height, "dpr_milli": viewport.dpr_milli},
         "stop_epoch": stop_epoch, "scroll_y": scroll, "doc_digest": document_digest(snapshot),
         "pinned": sorted(pinned_ids), "layers": list(LAYERS), "commands": commands,
         "counts": {"commands": len(commands), "text_runs": out.text_runs},
         "estimated_ops": ops, "fits_120hz_budget": ops <= OPS_BUDGET_120HZ,
     }
-    digest = _digest_of(body)
-    body["plan_digest"] = digest
-    wire = _canonical(body)
+    # In sorted v1 JSON, plan_digest belongs immediately before schema. The literal
+    # delimiter cannot occur inside a string (embedded quotes are escaped).
+    encoded = _canonical(body)
+    digest = _digest_of(encoded)
+    wire = encoded.replace(b',"schema":', b',"plan_digest":"' + digest.encode("ascii") + b'","schema":', 1)
     if len(wire) > MAX_PLAN_BYTES:
         raise RenderPlanRefused("PLAN_TOO_LARGE")
     _check_authority(authority, stop_epoch)
@@ -536,7 +408,6 @@ def compile_surface_plan(doc, viewport, *, target="webgpu", stop_epoch=0, author
                       ops, ops <= OPS_BUDGET_120HZ)
 
 
-# ---------------------------------------------------------------------------------------------
 # Wire form.
 
 def encode_render_plan(plan) -> bytes:
@@ -668,7 +539,6 @@ def decode_render_plan(raw) -> dict:
     return plan
 
 
-# ---------------------------------------------------------------------------------------------
 # Damage.
 
 def _full_reason(prev, curr):
@@ -685,58 +555,17 @@ def _full_reason(prev, curr):
     return None
 
 
-def _merge_overlaps(rects) -> list:
-    rects = list(rects)
-    merged = True
-    while merged:
-        merged = False
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                if _overlap(rects[i], rects[j]):
-                    joined = _bbox(rects[i], rects[j])
-                    rects = [r for k, r in enumerate(rects) if k not in (i, j)] + [joined]
-                    merged = True
-                    break
-            if merged:
-                break
-    return rects
-
-
-def _bands(rects, max_regions, height) -> list:
-    step = -(-height // max_regions)
-    out = []
-    for top in range(0, height, step):
-        band = (0, top, MAX_VIEWPORT_PX, min(step, height - top))
-        box = None
-        for r in rects:
-            if _overlap(r, band):
-                cut = tuple(_clamp(r, band))
-                box = cut if box is None else _bbox(box, cut)
-        if box is not None:
-            out.append(box)
-    return out
-
-
 def _coalesce(rects, max_regions, height) -> list:
     rects = [tuple(r) for r in rects if r[2] and r[3]]
     if len(rects) > PAIRWISE_MAX:
         return sorted(_bands(rects, max_regions, height))
     rects = _merge_overlaps(rects)
     while len(rects) > max_regions:
-        best = None
-        for i in range(len(rects)):
-            for j in range(i + 1, len(rects)):
-                box = _bbox(rects[i], rects[j])
-                cost = box[2] * box[3] - rects[i][2] * rects[i][3] - rects[j][2] * rects[j][3]
-                if best is None or cost < best[0]:
-                    best = (cost, i, j, box)
-        _, i, j, box = best
-        rects = _merge_overlaps([r for k, r in enumerate(rects) if k not in (i, j)] + [box])
+        i, j, box = _best_merge(rects, _bbox)
+        del rects[j], rects[i]
+        rects.append(box)
+        rects = _merge_overlaps(rects)
     return sorted(rects)
-
-
-def _painted(cmd) -> tuple:
-    return tuple(cmd["rect"])
 
 
 def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamagePatch:
@@ -755,29 +584,10 @@ def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamageP
     reason = _full_reason(prev, curr)
     if reason is not None:
         return patch(True, reason, [(0, 0, width, height)])
-    old = [(_canonical(c), c) for c in prev.commands]
-    new = [(_canonical(c), c) for c in curr.commands]
-    budget = {}
-    for key, _ in new:
-        budget[key] = budget.get(key, 0) + 1
-    common_old, dirty = [], []
-    for key, cmd in old:
-        if budget.get(key, 0):
-            budget[key] -= 1
-            common_old.append(key)
-        else:
-            dirty.append(_painted(cmd))
-    budget = {}
-    for key, _ in old:
-        budget[key] = budget.get(key, 0) + 1
-    common_new = []
-    for key, cmd in new:
-        if budget.get(key, 0):
-            budget[key] -= 1
-            common_new.append(key)
-        else:
-            dirty.append(_painted(cmd))
-    if common_old != common_new:
+    if prev.wire == curr.wire:
+        return patch(False, "none", ())
+    dirty = _changed_rects(prev.commands, curr.commands)
+    if dirty is None:
         # The unchanged commands paint in another order; only a full repaint is exact.
         return patch(True, "order", [(0, 0, width, height)])
     if not dirty:
@@ -787,7 +597,6 @@ def diff_render_plans(prev, curr, *, max_regions=MAX_SCISSOR_REGIONS) -> DamageP
     return patch(False, "damage", _coalesce(clamped, max_regions, height))
 
 
-# ---------------------------------------------------------------------------------------------
 # The raster oracle: one byte per device pixel, a value derived from each command.
 
 def _shade(cmd, salt=b"") -> int:
@@ -854,7 +663,7 @@ def apply_damage_patch(prev_grid, prev_plan, curr_plan, patch) -> bytearray:
     grid = bytearray(prev_grid)
     commands = curr_plan.commands
     for region in patch.regions:
-        _fill(grid, width, list(region), 0)
+        _fill(grid, width, region, 0)
         for cmd in commands:
-            _paint(grid, width, cmd, list(region))
+            _paint(grid, width, cmd, region)
     return grid

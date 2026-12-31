@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import threading
 from typing import Callable
 
 __all__ = ["ACTIONS", "COMMANDS", "PAGE_CONTROL", "READS", "ControlClient", "ControlError", "o7_command"]
@@ -37,6 +38,8 @@ COMMANDS = READS + ACTIONS
 _RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _METHOD = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}")
 PAGE_CONTROL = "/v1/control"
+MAX_RESPONSE_BYTES = 16 << 20
+MAX_ERROR_CHARS = 512
 
 Transport = Callable[[str, str, "bytes | None"], "tuple[int, bytes]"]
 
@@ -52,7 +55,8 @@ class ControlError(Exception):
 
 def o7_command(command: str, surface: str, confirmed: bool, request_id: str | None = None) -> dict:
     """Build the O7 command both surfaces send. Interventions need explicit confirmation."""
-    if command not in COMMANDS:
+    # A str exactly: a subclass could compare equal to a contract command and be sent as another one.
+    if type(command) is not str or command not in COMMANDS:
         raise ControlError("command_not_in_operator_contract")
     action = command in ACTIONS
     if action and confirmed is not True:
@@ -69,6 +73,7 @@ class ControlClient:
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
         self._attached = False
+        self._attach_lock = threading.Lock()
 
     def attach(self, wrap: Callable[[Transport], Transport]) -> None:
         """Compose the transport once, at composition and before serving: ``wrap(transport)``.
@@ -76,17 +81,30 @@ class ControlClient:
         The composition root calls this (``gui.hooks.bind_page``) to add the page-method path. A
         second call is refused, so nothing re-wraps the transport while requests are served.
         """
-        if self._attached:
-            raise ControlError("transport_already_attached")
-        wrapped = wrap(self._transport)
-        if not callable(wrapped):
-            raise ControlError("transport_invalid")
-        self._transport, self._attached = wrapped, True
+        with self._attach_lock:
+            if self._attached:
+                raise ControlError("transport_already_attached")
+            self._attached = True  # claimed before ``wrap`` runs, which is never called under the lock
+        try:
+            wrapped = wrap(self._transport)
+            if not callable(wrapped):
+                raise ControlError("transport_invalid")
+        except BaseException:
+            self._attached = False
+            raise
+        self._transport = wrapped
 
     def _call(self, method: str, path: str, payload: object = None) -> object:
-        body = None if payload is None else json.dumps(payload, sort_keys=True).encode()
+        try:
+            body = None if payload is None else json.dumps(payload, sort_keys=True, allow_nan=False).encode()
+        except (TypeError, ValueError, RuntimeError):  # not JSON, too deep, or changed while it was read
+            raise ControlError("params_invalid") from None
         try:
             status, raw = self._transport(method, path, body)
+            if type(status) is not int:
+                raise TypeError("a status is an int")
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ControlError("control_api_response_invalid")
             data = json.loads(raw)
         except ControlError:
             raise
@@ -94,11 +112,12 @@ class ControlClient:
             raise ControlError("control_api_unavailable") from None
         if status != 200:
             code = data.get("error") if type(data) is dict else None
+            code = code[:MAX_ERROR_CHARS] if type(code) is str else None
             # A typed refusal: the request arrived and the control API answered, with its own
             # error string, a status it gives before dispatching anything (4xx, 503). Any other
             # status (502 and 504 follow a dispatch) is not a statement that nothing ran.
-            typed = type(code) is str and type(status) is int and (400 <= status < 500 or status == 503)
-            raise ControlError("control_api_%d:%s" % (status, code if type(code) is str else "error"),
+            typed = code is not None and (400 <= status < 500 or status == 503)
+            raise ControlError("control_api_%d:%s" % (status, "error" if code is None else code),
                                refused=code if typed else None)
         return data
 

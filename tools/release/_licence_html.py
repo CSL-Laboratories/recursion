@@ -201,9 +201,10 @@ def _one_tag(
             if j + 1 < n and text[j + 1] == ">":
                 spans.extend(values)
                 return j + 2
-            if not markdown:
-                spans.extend(values)
-            return j + 1
+            if markdown:
+                return j + 1
+            j += 1  # an HTML tokenizer drops a stray slash and reads on in the same tag
+            continue
         name = j
         while j < n and text[j] not in " \t\n\r\f=/>":
             j += 1
@@ -256,7 +257,19 @@ def _one_tag(
     return i + 1 if complete else j
 
 
-def _attribute_spans(text: str, markdown: bool) -> list[tuple[int, int]]:
+def _past_hidden(text: str, i: int, markdown: bool) -> int:
+    """Where to read on after a comment (raw HTML) or script-like element that starts at `i`, or `i`."""
+    n = len(text)
+    if not markdown and text.startswith(("<!", "<?"), i):
+        end, step = (text.find("-->", i + 2), 3) if text.startswith("<!--", i) else (text.find(">", i + 2), 1)
+        return end + step if end >= 0 else n
+    if (tag := SCRIPT.match(text, i)) is None:
+        return i
+    ends = _end_tag(tag.group(1)).finditer(text, i)
+    return next((one.end() for one in ends if not markdown or not _escaped(text, one.start())), n)
+
+
+def _attribute_spans(text: str, markdown: bool, *, skip_hidden: bool = False) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     i, n = 0, len(text)
     while i < n:
@@ -267,6 +280,8 @@ def _attribute_spans(text: str, markdown: bool) -> list[tuple[int, int]]:
             i += 1
             continue
         nxt = _one_tag(text, i, spans, markdown)
+        if skip_hidden:  # what looks like a tag in a comment or a script is none
+            nxt = max(nxt, past) if (past := _past_hidden(text, i, markdown)) > i else nxt
         i = nxt if nxt > i else i + 1
     return spans
 
@@ -286,7 +301,7 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _ignore_spans(text: str, markdown: bool) -> list[tuple[int, int]]:
-    spans = _attribute_spans(text, markdown)
+    spans = _attribute_spans(text, markdown, skip_hidden=True)
     return _merge_spans(spans + _link_spans(text) if markdown else spans)
 
 
@@ -311,7 +326,10 @@ def _escaped(text: str, at: int) -> bool:
 
 
 def _html(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Hide HTML comments, bogus comments (Types 3-5), script, style, and template elements."""
+    """Hide HTML comments, bogus comments (Types 3-5), script, style, and template elements.
+
+    A link reference definition is held to open such an element (which fails closed) but never to end one.
+    """
     found: list[tuple[str, str]] = []
     close: re.Pattern[str] | None = None
     held: list[str] = []
@@ -337,15 +355,15 @@ def _html(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
                     close = None
                 at = stop
                 continue
-            if kind not in ("shown", "raw"):
+            if kind not in ("shown", "raw", "reference"):
                 found.append((kind, piece[at:]))
                 break
             if spans is None:
-                spans = _ignore_spans(piece, kind == "shown")
+                spans = [(a + at, b + at) for a, b in _ignore_spans(piece[at:], kind != "raw")]
             if tag is None or (tag and tag.start() < at):
                 starts = SCRIPT.finditer(piece, at)
                 tag = next((one for one in starts if not _in_spans(spans, one.start())
-                            and (kind != "shown" or not _escaped(piece, one.start()))), False)
+                            and (kind == "raw" or not _escaped(piece, one.start()))), False)
             if kind == "raw" and (hidden is None or (hidden and hidden.start() < at)):
                 hidden = next((one for one in _RAW_HIDDEN.finditer(piece, at)
                                if not _in_spans(spans, one.start())), False)
@@ -376,7 +394,29 @@ def _html(pieces: list[tuple[str, str]]) -> list[tuple[str, str]]:
 def _visible_from_pieces(pieces: list[tuple[str, str]], *, include_indented: bool = False) -> str:
     """Render visible text from already-parsed pieces (optionally excluding indented code)."""
     allowed = SEEN if include_indented else ("shown", "code", "raw")
-    return "".join(p if k in allowed else "" if k == "gone" else re.sub(r"[^\n]", " ", p) for k, p in pieces)
+    parts: list[str] = []
+    open_value = False
+    for kind, piece in pieces:
+        if kind == "gone":
+            continue
+        if open_value or kind not in allowed:
+            parts.append(_blank(piece))
+        elif kind in ("shown", "raw") and ("<" in piece or "](" in piece):
+            # A reader does not see attribute values, link destinations or link titles as text.
+            done = 0
+            for start, end in _merge_spans(_ignore_spans(piece, kind == "shown")):
+                parts += [piece[done:start], _blank(piece[start:end])]
+                done = end
+                # A value whose quote raw HTML leaves open takes in the rest of the page.
+                open_value = kind == "raw" and end == len(piece)
+            parts.append(piece[done:])
+        else:
+            parts.append(piece)
+    return "".join(parts)
+
+
+def _blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
 
 
 def _quoted_start(text: str, close: int) -> int | None:

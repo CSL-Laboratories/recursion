@@ -70,6 +70,16 @@ ITEM = re.compile(r" {0,3}(?:([-+*])|([0-9]{1,9})[.)])( {1,4}|\t)(?=\S)")
 EMPTY_ITEM = re.compile(r" {0,3}([-+*]|[0-9]{1,9}[.)])[ \t]*$")
 BREAK = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+[ \t]*)$")
 SETEXT = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
+# Link reference definition: container markers before it, its label, and the end of its last line.
+_REF_LEAD = re.compile(r"[ \t]*(?:(?:>|(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t]))[ \t]*)*")
+_REF_LABEL = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]:", re.S)
+_REF_NEXT = re.compile(r"[ \t]*(?:\n[ \t]*(?:>[ \t]*)*)?")
+_REF_EOL = re.compile(r"[ \t]*(?:\n|\Z)")
+# Tags that part the text before them from the text after them; any other tag leaves the two joined.
+_PARTING = BLOCK_TAGS | frozenset(
+    "audio br button canvas embed img input object pre select sub sup svg textarea video".split()
+)
+_JOINT = re.compile(r"\\[!-/:-@\[-`{-~]|\]|</?([A-Za-z][A-Za-z0-9-]*)")
 INLINE = re.compile(r"\\[!-/:-@\[-`{-~]|`+|<!--|<\?|<!\[CDATA\[|<![A-Za-z]+[ \t\n]|<(?=[A-Za-z])")
 
 
@@ -117,6 +127,74 @@ def _inline(text: str) -> list[tuple[str, str]]:
                 pieces += [("shown", text[done:mark.start()]), ("code", text[mark.start():end])]
                 done = at = end
     return pieces + [("shown", text[done:])]
+
+
+def _reference_end(text: str, at: int) -> int | None:
+    """End of the CommonMark link reference definition at `at` (which renders as nothing), or None."""
+    label = _REF_LABEL.match(text, _REF_LEAD.match(text, at).end())
+    if label is None or not label.group(1).strip():
+        return None
+    i, n, depth = _REF_NEXT.match(text, label.end()).end(), len(text), 0
+    start, angle = i, text.startswith("<", i)
+    i += angle
+    while i < n and (text[i] not in "<>\n" if angle else text[i] > " "):
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in PUNCT:
+            i += 2
+            continue
+        if not angle:
+            depth += (text[i] == "(") - (text[i] == ")")
+            if depth < 0:
+                return None
+        i += 1
+    if angle:
+        if not text.startswith(">", i):
+            return None
+        i += 1
+    if i == start or depth:
+        return None
+    title = _REF_NEXT.match(text, i).end()
+    if title > i and text.startswith(("\"", "'", "("), title):
+        closed = _link_title_end(text, title)
+        if closed is not None and (line := _REF_EOL.match(text, closed)):
+            return line.end()
+    line = _REF_EOL.match(text, i)
+    return line.end() if line else None
+
+
+def _paragraph(text: str) -> list[tuple[str, str]]:
+    """Cut a paragraph, its leading link reference definitions as one ("reference", ...) piece."""
+    at = 0
+    while at < len(text) and (end := _reference_end(text, at)) is not None:
+        at = end
+    return ([("reference", text[:at])] if at else []) + _inline(text[at:])
+
+
+def _joined(text: str, markdown: bool) -> str:
+    """Text as a reader sees it run together: inline tags and the `](...)` of links taken out."""
+    tails = {start - 2: end + 1 for start, end in _link_spans(text)} if markdown else {}
+    last_gt = text.rfind(">")
+    parts: list[str] = []
+    done = at = 0
+    while mark := _JOINT.search(text, at):
+        start, at = mark.start(), mark.end()
+        if text[start] == "\\":
+            at = at if markdown else start + 1
+            continue
+        if text[start] == "]":
+            end, gap = tails.get(start, -1), ""
+        elif start > last_gt:
+            break
+        else:
+            end = _one_tag(text, start, [], markdown, complete=True)
+            if end <= start + 1 or text[end - 1] != ">":
+                if markdown:
+                    continue
+                break  # an unterminated tag takes in the rest of raw HTML
+            gap = " " if mark.group(1).lower() in _PARTING else ""
+        if end > start:
+            parts += [text[done:start], gap]
+            done = at = end
+    return "".join(parts) + text[done:]
 
 
 def _closes(line: str, fence: str) -> bool:
@@ -249,7 +327,7 @@ def _blocks(text: str) -> list[tuple[str, str]]:
     item_cols: list[int] = []
 
     def end_paragraph() -> None:
-        pieces.extend(_inline("".join(paragraph)))
+        pieces.extend(_paragraph("".join(paragraph)))
         paragraph.clear()
 
     def pop_items(col: int) -> None:
@@ -432,6 +510,8 @@ def _blocks(text: str) -> list[tuple[str, str]]:
 
 
 def _pieces(text: str) -> list[tuple[str, str]]:
+    if text.startswith("\ufeff"):  # a byte order mark is no text: what follows it starts its line
+        return [("gone", "\ufeff"), *_html(_blocks(text[1:]))]
     return _html(_blocks(text))
 
 

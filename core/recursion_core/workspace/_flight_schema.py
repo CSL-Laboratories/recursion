@@ -20,6 +20,7 @@ from recursion_core.workspace._types import (
     DEFAULT_MAX_RAM_BYTES,
     AmbientBoundary,
     FlightBundle,
+    utf8_safe,
 )
 
 # Resolve postponed annotations through the same lazy exports as external callers.
@@ -150,6 +151,12 @@ _STEP_KEYS = frozenset({"tool", "path", "args", "output", "exit_code", "span_id"
 _AMBIENT_KEYS = frozenset({"permissions", "feature_flags", "env_boundary", "target_constraints"})
 _RUBRIC_KEYS = frozenset({"rubric_id", "checks"})
 _CHECK_KEYS = frozenset({"check_id", "kind", "path", "key_path", "expected", "weight"})
+_MAX_INT_BITS = 2048  # Python always prints an int this short, whatever its digit limit
+
+
+def _shown_key(key: Any) -> str:
+    """Name a refused key in an error detail: bounded, always UTF-8, and never by the object's own ``__format__``."""
+    return utf8_safe(key[:128] if type(key) is str else type(key).__name__[:128], 128)
 
 
 def _valid_utf8_str(value: Any, *, allow_empty: bool = False, max_bytes: int | None = None) -> bool:
@@ -181,7 +188,7 @@ def _validate_params_mapping(
         if type(k) is not str:
             return None, {"code": "request_invalid", "detail": "params"}
         if k not in allowed_keys:
-            return None, {"code": "request_invalid", "detail": f"unknown_field:{k}"}
+            return None, {"code": "request_invalid", "detail": f"unknown_field:{_shown_key(k)}"}
         out[k] = v
     return out, None
 
@@ -192,7 +199,7 @@ def validate_bundle_id(value: Any, field_name: str = "bundle_id") -> tuple[str |
         return None, {"code": "request_invalid", "detail": field_name}
     if ".." in value or "/" in value or "\\" in value or "\x00" in value:
         return None, {"code": "request_invalid", "detail": f"invalid_{field_name}"}
-    if not _BUNDLE_ID_RE.fullmatch(value):
+    if not _BUNDLE_ID_RE.fullmatch(value) or vfs_names.is_device(value):  # Windows opens NUL.json as the device
         return None, {"code": "request_invalid", "detail": f"invalid_{field_name}"}
     return value, None
 
@@ -332,19 +339,22 @@ def validate_contained_workspace_dir(
 def _check_json_finite(obj: Any, depth: int = 0) -> bool:
     if depth > 32:
         return False
-    if obj is None or type(obj) in (bool, int):
+    kind = type(obj)  # exact types, compared by identity: a subclass or a metaclass ``==`` can lie
+    if obj is None or kind is bool:
         return True
-    if type(obj) is float:
+    if kind is int:
+        return obj.bit_length() <= _MAX_INT_BITS
+    if kind is float:
         return math.isfinite(obj)
-    if type(obj) is str:
+    if kind is str:
         try:
             obj.encode("utf-8")
         except UnicodeEncodeError:
             return False
         return True
-    if isinstance(obj, list):
+    if kind is list:
         return all(_check_json_finite(item, depth + 1) for item in obj)
-    if isinstance(obj, dict):
+    if kind is dict:
         return all(
             type(k) is str and _check_json_finite(k, depth + 1) and _check_json_finite(v, depth + 1)
             for k, v in obj.items()
@@ -357,22 +367,24 @@ def _parse_rubric(raw: Any) -> tuple[_schema.split_rubric.SplitRubric | None, di
 
     if not isinstance(raw, Mapping):
         return None, {"code": "request_invalid", "detail": "rubric"}
+    raw = dict(raw)  # one read of each mapping, here and below: what is checked is what is used
     for key in raw:
         if type(key) is not str or key not in _RUBRIC_KEYS:
-            return None, {"code": "request_invalid", "detail": f"rubric_unknown_field:{key}"}
+            return None, {"code": "request_invalid", "detail": f"rubric_unknown_field:{_shown_key(key)}"}
     rubric_id = raw.get("rubric_id", "split_rubric.v1")
     if not _valid_utf8_str(rubric_id, allow_empty=False, max_bytes=128):
         return None, {"code": "request_invalid", "detail": "rubric_id"}
     raw_checks = raw.get("checks")
-    if not isinstance(raw_checks, list) or not (1 <= len(raw_checks) <= MAX_RUBRIC_CHECKS):
+    if type(raw_checks) is not list or not (1 <= len(raw_checks) <= MAX_RUBRIC_CHECKS):
         return None, {"code": "request_invalid", "detail": "rubric_checks"}
     checks: list[split_rubric.RubricCheck] = []
     for idx, item in enumerate(raw_checks):
         if not isinstance(item, Mapping):
             return None, {"code": "request_invalid", "detail": f"rubric_check:{idx}"}
+        item = dict(item)
         for ck in item:
             if type(ck) is not str or ck not in _CHECK_KEYS:
-                return None, {"code": "request_invalid", "detail": f"rubric_check_unknown_field:{ck}"}
+                return None, {"code": "request_invalid", "detail": f"rubric_check_unknown_field:{_shown_key(ck)}"}
         check_id = item.get("check_id")
         kind = item.get("kind")
         if not _valid_utf8_str(check_id, allow_empty=False, max_bytes=128):
@@ -391,12 +403,7 @@ def _parse_rubric(raw: Any) -> tuple[_schema.split_rubric.SplitRubric | None, di
         if key_path is not None and not _valid_utf8_str(key_path, allow_empty=False, max_bytes=256):
             return None, {"code": "request_invalid", "detail": f"rubric_check_key_path:{idx}"}
         weight = item.get("weight", 1.0)
-        if (
-            isinstance(weight, bool)
-            or not isinstance(weight, (int, float))
-            or not math.isfinite(float(weight))
-            or float(weight) <= 0.0
-        ):
+        if not split_rubric.valid_weight(weight):
             return None, {"code": "request_invalid", "detail": f"rubric_check_weight:{idx}"}
         expected = item.get("expected")
         if not _check_json_finite(expected):
@@ -433,15 +440,16 @@ def _parse_actions(
 ) -> tuple[tuple[_schema.replay.TrajectoryAction, ...] | None, dict[str, Any] | None]:
     from recursion_core.workspace import replay
 
-    if not isinstance(raw, list) or len(raw) > MAX_STEPS:
+    if type(raw) is not list or len(raw) > MAX_STEPS:
         return None, {"code": "request_invalid", "detail": field_name}
     actions: list[replay.TrajectoryAction] = []
     for idx, item in enumerate(raw):
         if not isinstance(item, Mapping):
             return None, {"code": "request_invalid", "detail": f"{field_name}:{idx}"}
+        item = dict(item)
         for k in item:
             if type(k) is not str or k not in _STEP_KEYS:
-                return None, {"code": "request_invalid", "detail": f"{field_name}_unknown_field:{k}"}
+                return None, {"code": "request_invalid", "detail": f"{field_name}_unknown_field:{_shown_key(k)}"}
         tool = item.get("tool")
         if not _valid_utf8_str(tool, allow_empty=False, max_bytes=64):
             return None, {"code": "request_invalid", "detail": f"{field_name}_tool:{idx}"}
@@ -454,11 +462,8 @@ def _parse_actions(
             except ValueError:
                 return None, {"code": "request_invalid", "detail": f"{field_name}_path:{idx}"}
         raw_args = item.get("args")
-        if raw_args is None:
-            args: dict[str, Any] = {}
-        elif isinstance(raw_args, Mapping) and _check_json_finite(dict(raw_args)):
-            args = dict(raw_args)
-        else:
+        args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        if (raw_args is not None and not isinstance(raw_args, Mapping)) or not _check_json_finite(args):
             return None, {"code": "request_invalid", "detail": f"{field_name}_args:{idx}"}
         if tool == "vfs.write":
             target = path or args.get("path")
@@ -540,38 +545,39 @@ def _parse_ambient(raw: Any) -> tuple[AmbientBoundary | None, dict[str, Any] | N
         return AmbientBoundary.create(), None
     if not isinstance(raw, Mapping):
         return None, {"code": "request_invalid", "detail": "ambient"}
+    raw = dict(raw)
     for k in raw:
         if type(k) is not str or k not in _AMBIENT_KEYS:
-            return None, {"code": "request_invalid", "detail": f"ambient_unknown_field:{k}"}
+            return None, {"code": "request_invalid", "detail": f"ambient_unknown_field:{_shown_key(k)}"}
     perms = raw.get("permissions", ())
-    if not isinstance(perms, (list, tuple)) or len(perms) > 64:
+    if (type(perms) is not list and type(perms) is not tuple) or len(perms) > 64:
         return None, {"code": "request_invalid", "detail": "ambient_permissions"}
     for p in perms:
         if not _valid_utf8_str(p, allow_empty=False, max_bytes=128):
             return None, {"code": "request_invalid", "detail": "ambient_permissions"}
     flags = raw.get("feature_flags", {})
-    if not isinstance(flags, Mapping) or len(flags) > 64:
+    if not isinstance(flags, Mapping) or len(flags := dict(flags)) > 64:
         return None, {"code": "request_invalid", "detail": "ambient_feature_flags"}
     for fk, fv in flags.items():
         if not _valid_utf8_str(fk, allow_empty=False, max_bytes=128) or type(fv) is not bool:
             return None, {"code": "request_invalid", "detail": "ambient_feature_flags"}
     env = raw.get("env_boundary", {})
-    if not isinstance(env, Mapping) or len(env) > 64:
+    if not isinstance(env, Mapping) or len(env := dict(env)) > 64:
         return None, {"code": "request_invalid", "detail": "ambient_env_boundary"}
     for ek, ev in env.items():
         if not _valid_utf8_str(ek, allow_empty=False, max_bytes=128) or not _valid_utf8_str(ev, allow_empty=True, max_bytes=4096):
             return None, {"code": "request_invalid", "detail": "ambient_env_boundary"}
     cons = raw.get("target_constraints", {})
-    if not isinstance(cons, Mapping) or len(cons) > 64:
+    if not isinstance(cons, Mapping) or len(cons := dict(cons)) > 64:
         return None, {"code": "request_invalid", "detail": "ambient_target_constraints"}
     for ck, cv in cons.items():
         if not _valid_utf8_str(ck, allow_empty=False, max_bytes=128) or not _valid_utf8_str(cv, allow_empty=True, max_bytes=4096):
             return None, {"code": "request_invalid", "detail": "ambient_target_constraints"}
     return AmbientBoundary.create(
         permissions=tuple(perms),
-        feature_flags=dict(flags),
-        env_boundary=dict(env),
-        target_constraints=dict(cons),
+        feature_flags=flags,
+        env_boundary=env,
+        target_constraints=cons,
     ), None
 
 
@@ -652,7 +658,7 @@ def _parse_base_files(raw: Any, max_total_bytes: int) -> tuple[dict[str, bytes] 
                 raw_bytes = val.encode("utf-8")
             except UnicodeEncodeError:
                 return None, {"code": "request_invalid", "detail": "base_files_encoding"}
-        elif isinstance(val, Mapping) and set(val.keys()) == {"b64"} and type(val["b64"]) is str:
+        elif isinstance(val, Mapping) and set(val := dict(val)) == {"b64"} and type(val["b64"]) is str:
             try:
                 raw_bytes = base64.b64decode(val["b64"].encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):
@@ -712,6 +718,11 @@ def _extract_run_id(params: Any, answer: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _word(value: Any) -> str | None:
+    """A state word, or None: a state that is a list or a dict cannot be looked up in a set."""
+    return value if type(value) is str and len(value) <= 128 else None
+
+
 def _run_terminal_state(method: str, answer: Mapping[str, Any]) -> tuple[str | None, bool]:
     code = answer.get("code")
     run = answer.get("run")
@@ -724,8 +735,8 @@ def _run_terminal_state(method: str, answer: Mapping[str, Any]) -> tuple[str | N
     if method == "run.stop" and code == "stopped":
         return "stopped", False
     if isinstance(run, Mapping):
-        state = run.get("state")
-        obs_state = observed.get("state") if isinstance(observed, Mapping) else None
+        state = _word(run.get("state"))
+        obs_state = _word(observed.get("state")) if isinstance(observed, Mapping) else None
         result = run.get("result")
         result_error = isinstance(result, Mapping) and result.get("status") == "error"
         if state in _FAILED_STATES or obs_state == "lost_reboot" or result_error:

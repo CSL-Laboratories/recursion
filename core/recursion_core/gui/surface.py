@@ -60,6 +60,8 @@ _CSS_HASH = base64.b64encode(hashlib.sha256(_CSS.encode()).digest()).decode()
 _CSP = ("default-src 'none'; style-src 'sha256-%s'; form-action 'self'; frame-ancestors 'none'; "
         "base-uri 'none'" % _CSS_HASH)
 _MAX_BODY = 4096
+MAX_VIEW_CHARS = 4 << 20  # indenting a deep answer can make it some sixty times longer than it came
+MAX_ROUTE_ROWS = 2048
 # O7 operator-response.schema.json: the visibility object is closed to these four keys and values
 # (the downstream plugin draft #318, docs/replacement/outcomes/O7). The GUI renders only these fixed strings.
 _VISIBILITY = (
@@ -149,8 +151,11 @@ def _withhold(value: object, depth: int) -> object:
     if depth > _MAX_DEPTH and isinstance(value, (Mapping, list, tuple)):
         return "[withheld: nested too deeply to show]"
     if isinstance(value, Mapping):
-        out = {k: _withhold(v, depth + 1) for k, v in value.items() if isinstance(k, str)}
-        if "venue_data" in value and value.get("venue_data_switch") != "on":
+        # Read once, with each key as plain text: what is checked below is what is shown.
+        entries = {str.__str__(k): v for k, v in value.items() if isinstance(k, str)}
+        out = {k: _withhold(v, depth + 1) for k, v in entries.items()}
+        switch = entries.get("venue_data_switch")
+        if "venue_data" in entries and not (type(switch) is str and switch == "on"):
             out["venue_data"] = "[withheld: venue data switch is off]"
         return out
     if isinstance(value, (list, tuple)):
@@ -182,6 +187,15 @@ def _withheld_note(venue: str) -> str:
     return '<p role="note">Withheld: data not labelled <code>%s</code>.</p>' % escape(venue)
 
 
+def _names(value, what: str) -> frozenset:
+    """A set of exact strings. One string would otherwise be read as the set of its characters."""
+    if not isinstance(value, str):
+        names = frozenset(value)
+        if all(type(name) is str for name in names):
+            return names
+    raise TypeError("%s must be a collection of strings" % what)
+
+
 class Application:
     def __init__(self, client: ControlClient, door: Callable[[dict], bool], hosts: frozenset,
                  origins: frozenset, required: dict | None = None, panels=(), workspace=None) -> None:
@@ -190,8 +204,8 @@ class Application:
         self._required = required
         self._panels = panel_registry(panels)
         self._door = door
-        self._hosts = frozenset(hosts)
-        self._origins = frozenset(origins)
+        self._hosts = _names(hosts, "hosts")
+        self._origins = _names(origins, "origins")
 
     # -- door ---------------------------------------------------------------------------
     def _refusal(self, env: dict, method) -> str | None:
@@ -290,7 +304,9 @@ class Application:
                     '<p role="status">Route inventory unavailable: %s. Route coverage is unknown; '
                     "no route is reported present or missing until the control API answers.</p></section>"
                     % escape(exc.code))
-        rows = [assess(r) for r in records] + coverage_gaps(records, self._required)
+        rows = [assess(r) for r in records[:MAX_ROUTE_ROWS]] + coverage_gaps(records, self._required)
+        unshown = ("" if len(records) <= MAX_ROUTE_ROWS else
+                   '<p role="note">%d more route records are not shown.</p>' % (len(records) - MAX_ROUTE_ROWS))
         body = "".join(
             "<tr><th scope=\"row\">%s</th><td>%s</td><td>%s</td><td>%s</td><td><span class=\"badge\">%s</span>"
             " %s</td><td>%s</td><td>%s</td><td class=\"registry-label\">%s</td></tr>" % (
@@ -307,8 +323,8 @@ class Application:
                 '<thead><tr><th scope="col">Route</th><th scope="col">Class</th><th scope="col">Covers</th>'
                 '<th scope="col">Sign-in</th><th scope="col">Maturity</th><th scope="col">Failed bars</th>'
                 '<th scope="col">Blocker</th><th scope="col">Registry label</th></tr></thead>'
-                '<tbody>%s</tbody></table></section>'
-                % (escape(", ".join(BARS)), body))
+                '<tbody>%s</tbody></table>%s</section>'
+                % (escape(", ".join(BARS)), body, unshown))
 
     def _home(self, env: dict) -> tuple[str, str]:
         reads = "".join('<li><a href="/read?command=%s">%s</a></li>' % (quote(c), escape(_LABELS[c]))
@@ -339,7 +355,7 @@ class Application:
     @staticmethod
     def _query(env: dict) -> dict:
         try:
-            form = parse_qs(env.get("QUERY_STRING", ""), strict_parsing=True)
+            form = parse_qs(env.get("QUERY_STRING", ""), keep_blank_values=True, strict_parsing=True)
         except ValueError:
             raise _BadRequest("query") from None
         return form
@@ -362,17 +378,25 @@ class Application:
                 # "run_id=run-1234567890" cut after "run-12" would name another run.
                 raise ValueError("short body")
             raw = data.decode("utf-8")
-            form = parse_qs(raw, strict_parsing=True)
+            # Blank values are kept to be refused: dropped, "run_id=&run_id=x" would read as one run id.
+            form = parse_qs(raw, keep_blank_values=True, strict_parsing=True)
         except (KeyError, UnicodeError, ValueError):
             raise _BadRequest("form") from None
-        if set(form) != fields or any(len(v) != 1 for v in form.values()):
+        if set(form) != fields or any(len(v) != 1 or not v[0] for v in form.values()):
             raise _BadRequest("fields")
         return {k: v[0] for k, v in form.items()}
 
     @staticmethod
     def _response_view(data: object) -> str:
-        shown = withhold_venue_data(data)
-        return "<pre>%s</pre>" % escape(json.dumps(shown, indent=2, sort_keys=True))
+        parts, room, note = [], MAX_VIEW_CHARS, ""
+        for part in json.JSONEncoder(indent=2, sort_keys=True).iterencode(withhold_venue_data(data)):
+            parts.append(part[:room])
+            if len(part) > room:
+                note = ('<p role="note">Cut: only the first %d characters of this answer are shown.</p>'
+                        % MAX_VIEW_CHARS)
+                break
+            room -= len(part)
+        return "<pre>%s</pre>%s" % (escape("".join(parts)), note)
 
     def _o7_view(self, command: str, data: dict, shown: object = None) -> str:
         status = data.get("status_code") if type(data.get("status_code")) is str else "not reported"

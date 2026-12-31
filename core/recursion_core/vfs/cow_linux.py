@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import tempfile
 from functools import cache
@@ -11,6 +10,7 @@ from pathlib import Path
 from .cow_substrate import (
     CowHandle, CowRefused, CowTier, Isolation, ProbeResult, is_drvfs_path, verify_sentinel,
 )
+from .guard import abandon_tree, remove_tree
 
 _FS_MAGIC = {
     0x9123683E: "btrfs",
@@ -60,7 +60,8 @@ def filesystem(src: Path, *, statfs_fn=None) -> str:
 def _run(argv):
     import subprocess
     try:
-        return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=30).stdout
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", check=True,
+                              timeout=30).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise CowRefused("E_COW_TIER_UNAVAILABLE", argv[0]) from exc
 
@@ -112,16 +113,23 @@ class LinuxOverlayUserxattrBackend:
                 folder.mkdir(mode=0o700)
             opts = f"userxattr,lowerdir={lower},upperdir={upper},workdir={work}"
             self._run(["/bin/mount", "-i", "-t", "overlay", "overlay", "-o", opts, str(merged)])
-        except BaseException:
+        except BaseException as exc:
+            if os.path.ismount(merged):  # a timeout or an interrupt can follow a mount that landed
+                try:
+                    self._run(["/bin/umount", "-i", str(merged)])
+                except (CowRefused, OSError):
+                    exc.add_note(f"overlay still mounted at {merged}")
             if not os.path.ismount(merged):
-                shutil.rmtree(root)
+                abandon_tree(root, exc)
             raise
         return CowHandle(self.tier, src, merged, Isolation.ADVERSARIAL, n_files,
                          meta={"root": root, "lower": lower, "upper": upper, "work": work}, _backend=self)
 
     def release(self, h):
-        self._run(["/bin/umount", "-i", str(h.workspace)])
-        shutil.rmtree(h.meta["root"])
+        if not h._detached:  # a retry after a failed removal must not unmount again
+            self._run(["/bin/umount", "-i", str(h.workspace)])
+            h._detached = True
+        remove_tree(h.meta["root"])
 
 
 class LinuxBtrfsSnapshotBackend:
@@ -157,12 +165,20 @@ class LinuxBtrfsSnapshotBackend:
         workspace = root / "snapshot"
         try:
             self._run(["/usr/bin/btrfs", "subvolume", "snapshot", str(self._base(src)), str(workspace)])
-        except BaseException:
-            if not workspace.exists():
-                root.rmdir()
+        except BaseException as exc:
+            try:
+                self._delete(workspace)
+            except (CowRefused, OSError):
+                exc.add_note(f"snapshot left at {workspace}")
             raise
         return CowHandle(self.tier, src, workspace, Isolation.ADVERSARIAL, n_files, _backend=self)
 
+    def _delete(self, workspace):
+        """Delete what is left of a snapshot and its folder, so that a failed release can be retried."""
+        if os.path.lexists(workspace):
+            self._run(["/usr/bin/btrfs", "subvolume", "delete", str(workspace)])
+        if os.path.lexists(workspace.parent):
+            workspace.parent.rmdir()
+
     def release(self, h):
-        self._run(["/usr/bin/btrfs", "subvolume", "delete", str(h.workspace)])
-        h.workspace.parent.rmdir()
+        self._delete(h.workspace)

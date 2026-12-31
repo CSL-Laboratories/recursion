@@ -4,16 +4,15 @@ from __future__ import annotations
 import errno
 import os
 import platform
-import shutil
 import sys
 import tempfile
-import threading
-from collections import defaultdict, deque
 from pathlib import Path
 
 from .cow_substrate import (
-    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD, verify_sentinel,
+    CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD, WarmPool,
+    check_file_count, verify_sentinel,
 )
+from .guard import abandon_tree, remove_tree
 
 MACOS_GUEST_SLA_MAX = 2
 GUEST_DENIALS = frozenset({"socket(AF_VSOCK)", "io_uring_setup"})
@@ -56,6 +55,7 @@ class DarwinClonefileBackend:
                            reason_code=None if ok else "E_COW_TIER_UNAVAILABLE")
 
     def _make(self, src, n_files):
+        check_file_count(n_files)
         if not self._probe_volume(src):
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
         root = Path(tempfile.mkdtemp(dir=self._root))
@@ -65,7 +65,7 @@ class DarwinClonefileBackend:
                 raise CowRefused("E_COW_ESCAPE")
             self._clone(src, dest)
         except BaseException as exc:
-            shutil.rmtree(root)
+            abandon_tree(root, exc)
             if isinstance(exc, OSError):
                 code = "E_COW_CROSS_VOLUME" if exc.errno == errno.EXDEV else "E_COW_TIER_UNAVAILABLE"
                 raise CowRefused(code) from exc
@@ -76,12 +76,13 @@ class DarwinClonefileBackend:
         return not src.is_symlink() and src.is_dir() and DarwinClonefileBackend.probe(self, src).available
 
     def provision(self, src, n_files):
+        check_file_count(n_files)
         if n_files >= TIER_FILE_THRESHOLD:
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
         return self._make(src, n_files)
 
     def release(self, h):
-        shutil.rmtree(h.workspace.parent)
+        remove_tree(h.workspace.parent)
 
 
 class DarwinTemplatePoolBackend(DarwinClonefileBackend):
@@ -90,28 +91,23 @@ class DarwinTemplatePoolBackend(DarwinClonefileBackend):
 
     def __init__(self, *, refill_hook=None, **kwargs):
         super().__init__(**kwargs)
-        self._slots, self._lock = defaultdict(deque), threading.Lock()
-        self._refill = refill_hook
+        self._pool, self._refill = WarmPool(), refill_hook
 
     def warm(self, src, n_files):
+        check_file_count(n_files)
         if n_files < TIER_FILE_THRESHOLD:
             raise CowRefused("E_COW_TIER_UNAVAILABLE")
-        slot = self._make(src, n_files)
-        with self._lock:
-            self._slots[src, n_files].append(slot)
+        self._pool.put(self._make(src, n_files))
 
     def probe(self, src=None):
-        base = super().probe(src)
-        with self._lock:
-            count = sum(len(q) for (path, _), q in self._slots.items() if src in (None, path))
+        base, count = super().probe(src), self._pool.count(src)
         return ProbeResult(self.tier, base.available and count > 0, "darwin", base.fs_type, False, count)
 
     def provision(self, src, n_files):
-        with self._lock:
-            queue = self._slots.get((src, n_files))
-            if n_files < TIER_FILE_THRESHOLD or not queue:
-                raise CowRefused("E_COW_TIER_UNAVAILABLE")
-            slot = queue.popleft()
+        check_file_count(n_files)
+        slot = self._pool.take(src, n_files) if n_files >= TIER_FILE_THRESHOLD else None
+        if slot is None:
+            raise CowRefused("E_COW_TIER_UNAVAILABLE")
         if self._refill:
             try:
                 self._refill(src, n_files)
@@ -121,17 +117,14 @@ class DarwinTemplatePoolBackend(DarwinClonefileBackend):
         return slot
 
     def close(self):
-        with self._lock:
-            queues, self._slots = self._slots, defaultdict(deque)
-        for queue in queues.values():
-            for slot in queue:
-                slot.release()
+        self._pool.close()
 
 
 def _helper(argv):
     import subprocess
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+                              check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         raise CowRefused("E_COW_TIER_UNAVAILABLE", "guest helper") from exc
 
@@ -150,7 +143,8 @@ class DarwinVzLinuxPoolBackend:
     def probe(self, src=None):
         ok = (sys.platform == "darwin" and self._device == "virtio-blk"
               and GUEST_DENIALS <= self._denials and self._relay is False
-              and self._guest == "linux" and 0 <= self._mac_count <= MACOS_GUEST_SLA_MAX
+              and self._guest == "linux" and type(self._mac_count) is int
+              and 0 <= self._mac_count <= MACOS_GUEST_SLA_MAX
               and self._helper.is_absolute() and self._helper.is_file() and os.access(self._helper, os.X_OK))
         return ProbeResult(self.tier, ok, "darwin", "virtio-blk", True,
                            reason_code=None if ok else "E_COW_TIER_UNAVAILABLE")

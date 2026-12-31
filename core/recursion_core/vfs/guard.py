@@ -47,10 +47,44 @@ def same_file(path, expected) -> None:
 
 def discard(path) -> None:
     """Unlink ``path``. Windows refuses a read-only file, so that is cleared first; the caller puts it back."""
-    mode = stat.S_IMODE(os.lstat(path).st_mode)
-    if not mode & stat.S_IWRITE:
+    info = os.lstat(path)
+    mode = stat.S_IMODE(info.st_mode)
+    if not mode & stat.S_IWRITE and plain_path(info, path):  # chmod would follow a link to its target
         os.chmod(path, mode | stat.S_IWRITE)
     os.remove(path)
+
+
+def _writable(path, mode) -> None:
+    info = os.lstat(path)
+    if plain_path(info, path):
+        os.chmod(path, stat.S_IMODE(info.st_mode) | mode)
+
+
+def remove_tree(root) -> None:
+    """Remove a workspace even when its worker, now gone, left entries read-only. No link is followed."""
+    import shutil  # loaded on use: a capture imports this module and stays cheap to start
+    try:
+        os.lstat(root)
+    except FileNotFoundError:  # its worker, or an earlier release, removed it
+        return
+    try:
+        shutil.rmtree(root)
+    except PermissionError:
+        _writable(root, stat.S_IRWXU)
+        for parent, dirs, files in os.walk(root):
+            for name in dirs:
+                _writable(os.path.join(parent, name), stat.S_IRWXU)
+            for name in files if os.name == "nt" else ():  # POSIX needs only the directory
+                _writable(os.path.join(parent, name), stat.S_IWRITE)
+        shutil.rmtree(root)
+
+
+def abandon_tree(root, exc) -> None:
+    """Clean up after ``exc``. A second failure is noted on it and never takes its place."""
+    try:
+        remove_tree(root)
+    except OSError as left:
+        exc.add_note(f"workspace cleanup failed at {root}: {type(left).__name__}")
 
 
 def _child_prefix(prefix: str) -> str:

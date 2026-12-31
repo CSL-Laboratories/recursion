@@ -40,8 +40,7 @@ _FORBIDDEN = re.compile(r'[<>"|?*]')
 
 _DEVICES = frozenset(
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
-    + ["COM%d" % n for n in range(1, 10)]
-    + ["LPT%d" % n for n in range(1, 10)]
+    + [port + n for port in ("COM", "LPT") for n in "123456789\xb9\xb2\xb3"]  # Windows reads superscripts too
 )
 
 

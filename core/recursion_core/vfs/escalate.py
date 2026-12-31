@@ -31,6 +31,7 @@ parent; the parent branch is never changed.
 from __future__ import annotations
 
 import copy
+import itertools
 from types import MappingProxyType
 
 import json
@@ -48,6 +49,7 @@ ADAPTER_REMOTE = "remote_hand.v1"
 ADAPTERS = (ADAPTER_WASM, ADAPTER_OS, ADAPTER_REMOTE)
 MAX_MOUNTS = 64
 MAX_WRITES = 4096
+MAX_GENERATION = classify.MAX_INT
 MAX_RECORD_BYTES = 1 << 20
 WASI_CAPABILITIES = {
     "ls": "wasi.fs_readdir",
@@ -82,6 +84,31 @@ def _name(value, what: str) -> str:
         raise RecordRefused("bad_name", "%s: %s" % (what, exc.detail)) from None
 
 
+def _listed(values) -> str:
+    """At most eight untrusted names, each bounded and escaped, for a refusal's detail."""
+    shown = [names._shown(value) for value in itertools.islice(values, 9)]
+    return ", ".join(shown[:8] + ["..."] * (len(shown) > 8))
+
+
+def _ordered(values, code: str, what: str) -> list:
+    """The sorted, unique form of at most ``MAX_WRITES`` given values."""
+    try:
+        items = list(itertools.islice(values, MAX_WRITES + 1))
+        if len(items) <= MAX_WRITES:
+            return sorted(set(items))
+    except TypeError:
+        raise RecordRefused(code, "%s holds names" % what) from None
+    raise RecordRefused(code, "%s holds at most %d names" % (what, MAX_WRITES))
+
+
+def _copied(record):
+    """A private copy, so that nothing checked here can change before it is used."""
+    try:
+        return copy.deepcopy(record)
+    except (RecursionError, TypeError):
+        raise RecordRefused("bad_record", "a record holds plain values only") from None
+
+
 def _beneath(name: str, mount: str) -> bool:
     return mount == names.ROOT or name == mount or name.startswith(mount + "/")
 
@@ -99,9 +126,9 @@ def validate_record(record) -> dict:
     """Return ``record`` when it is exactly a ``lazy_vfs.v1`` record; raise ``RecordRefused`` otherwise."""
     if type(record) is not dict:
         raise RecordRefused("bad_record", "a record is a dict")
-    extra = sorted(str(key) for key in record if key not in FIELDS)
+    extra = [key for key in record if key not in FIELDS]
     if extra:
-        raise RecordRefused("unknown_field", "the record holds %s" % ", ".join(extra))
+        raise RecordRefused("unknown_field", "the record holds %s" % _listed(extra))
     missing = [key for key in FIELDS if key not in record]
     if missing:
         raise RecordRefused("missing_field", "the record lacks %s" % ", ".join(missing))
@@ -117,7 +144,7 @@ def validate_record(record) -> dict:
         raise RecordRefused("reason_mismatch", "the plan's reason is %s" % reason)
     if type(record["adapter"]) is not str or record["adapter"] != adapter_for(plan):
         raise RecordRefused("adapter_mismatch", "the plan's adapter is %s" % adapter_for(plan))
-    if type(record["generation"]) is not int or record["generation"] < 0:
+    if type(record["generation"]) is not int or not 0 <= record["generation"] <= MAX_GENERATION:
         raise RecordRefused("bad_generation", "generation is a non-negative int")
     _hex(record["visible_tree_digest"], "visible_tree_digest")
     mounts = record["ro_mount_hashes"]
@@ -133,7 +160,7 @@ def validate_record(record) -> dict:
         raise RecordRefused("network_refused", "the record never grants network")
     unknown = sorted(g for g in grants if g not in WASI_CAPABILITIES)
     if unknown:
-        raise RecordRefused("bad_grants", "%s are not fast-path verbs" % ", ".join(unknown))
+        raise RecordRefused("bad_grants", "%s are not fast-path verbs" % _listed(unknown))
     if grants != sorted(set(grants)):
         raise RecordRefused("bad_grants", "grants are sorted and unique")
     writes = record["expected_writes"]
@@ -156,15 +183,18 @@ def build_record(branch, plan, *, grants, expected_writes=(), ro_mounts=None) ->
         raise RecordRefused("bad_branch", "build_record takes a Branch")
     view = branch.view()
     digest = view.tree_digest()
-    mounts = {names.ROOT: digest} if ro_mounts is None else dict(ro_mounts)
+    try:
+        mounts = {names.ROOT: digest} if ro_mounts is None else dict(ro_mounts)
+    except (TypeError, ValueError):
+        raise RecordRefused("bad_mounts", "ro_mounts maps mount names to hashes") from None
     record = {
         "schema": SCHEMA,
         "plan": dict(plan) if type(plan) is dict else plan,
         "generation": view.generation,
         "visible_tree_digest": digest,
         "ro_mount_hashes": mounts,
-        "grants": sorted(set(grants)),
-        "expected_writes": sorted(set(expected_writes)),
+        "grants": _ordered(grants, "bad_grants", "grants"),
+        "expected_writes": _ordered(expected_writes, "bad_writes", "expected_writes"),
         "reason": classify.classify(plan)[1],
         "adapter": adapter_for(plan) if not classify.malformed(plan) else "",
     }
@@ -193,7 +223,7 @@ def decode_record(raw) -> dict:
         raise RecordRefused("bad_record", "a record is at most %d bytes" % MAX_RECORD_BYTES)
     try:
         record = json.loads(raw.decode("ascii"), object_pairs_hook=_no_duplicates)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise RecordRefused("bad_record", "a record is ASCII JSON") from None
     return validate_record(record)
 
@@ -206,7 +236,7 @@ class WasmAdapterContract:
     def __init__(self, record) -> None:
         from recursion_core.plugin_host import polyglot_abi
 
-        record = copy.deepcopy(record)
+        record = _copied(record)
         validate_record(record)
         if record["adapter"] != ADAPTER_WASM:
             raise RecordRefused("wrong_adapter", "this adapter takes %s records" % ADAPTER_WASM)
@@ -265,9 +295,10 @@ def import_result(mount, parent_branch, result_files, *, record=None) -> Branch:
         raise RecordRefused("bad_branch", "import_result takes a mount and one of its branches")
     if type(result_files) is not dict:
         raise RecordRefused("bad_result", "result_files maps names to bytes, or to None for a removal")
+    result_files = dict(result_files)  # the names checked below are the names that land
     view = parent_branch.view()
     if record is not None:
-        validate_record(record)
+        record = validate_record(_copied(record))
         if (record["generation"] != view.generation
                 or record["visible_tree_digest"] != view.tree_digest()):
             raise RecordRefused("stale_generation", "the parent moved on after the record was built")

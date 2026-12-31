@@ -34,6 +34,7 @@ from recursion_core.vfs import names
 from recursion_core.vfs.capture import BaseSnapshot, BlobRef, BlobTable, tree_digest
 
 MAX_BATCH = 32768
+MAX_GENERATION = 1 << 62
 
 
 class VfsError(Exception):
@@ -242,6 +243,10 @@ class _HeadCell:
 
 def _changes(changes) -> tuple:
     source = changes.items() if isinstance(changes, dict) else changes
+    try:
+        source = iter(source)
+    except TypeError:
+        raise VfsError("bad_change", "a batch is a dict or an iterable of pairs") from None
     items = tuple(itertools.islice(source, MAX_BATCH + 1))
     if len(items) > MAX_BATCH:
         raise VfsError("batch_too_large", "a batch holds at most %d changes" % MAX_BATCH)
@@ -257,7 +262,7 @@ def _changes(changes) -> tuple:
         if name in seen:
             raise VfsError("duplicate_change", "%s is named twice in one batch" % name)
         seen.add(name)
-        if data is not None and type(data) not in (bytes, bytearray, memoryview):
+        if not (data is None or type(data) is bytes or type(data) is bytearray or type(data) is memoryview):
             raise VfsError("bad_change", "%s: content is bytes or None" % name)
         out.append((name, data if data is None else bytes(data)))
     # Removals first, so a batch that renames by case alone removes the old spelling before it adds the new.
@@ -294,7 +299,7 @@ class Branch:
 
         ``changes`` maps names to new bytes, or to None to remove the name (a whiteout).
         """
-        if type(expected_generation) is not int or expected_generation < 0:
+        if type(expected_generation) is not int or not 0 <= expected_generation <= MAX_GENERATION:
             raise VfsError("bad_generation", "expected_generation is a non-negative int")
         items = _changes(changes)
         base = self.mount.base
@@ -402,6 +407,8 @@ class Mount:
             return child
 
     def branch(self, branch_id: int) -> Branch:
+        if type(branch_id) is not int or not 0 <= branch_id <= MAX_GENERATION:  # True and 1.0 hash like 1
+            raise VfsError("bad_branch", "a branch id is a bounded, non-negative int")
         with self._id_lock:
             found = self._branches.get(branch_id)
         if found is None:

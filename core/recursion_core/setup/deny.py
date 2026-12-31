@@ -80,7 +80,8 @@ def _kept(key, read):
 def denied_paths(home: str) -> tuple[str, ...]:
     """Absolute paths under ``home`` that a check must not open, in a stable order."""
 
-    if type(home) is not str or not home:
+    home = _home_text(home)
+    if not home:
         return ()
     return _kept(("paths", home), lambda: _denied_paths(home))
 
@@ -114,12 +115,13 @@ def is_denied(path, home: str) -> bool:
 
     ``path`` is read by ``_decode``, which refuses what it cannot read (``TypeError`` or
     ``ValueError``). An error that ``os.path.abspath`` or ``os.path.realpath`` raises for the
-    path reaches the caller; it is not answered as not denied. A home that is not a non-empty
-    ``str`` answers not denied.
+    path reaches the caller; it is not answered as not denied. ``home`` is read by the same step.
+    No home (None or empty) names no store and answers not denied.
     """
 
     text = _decode(path)
-    if type(home) is not str or not home:
+    home = _home_text(home)
+    if not home:
         return False
     names, given = _spellings(text)
     entries = denied_paths(home)
@@ -227,6 +229,12 @@ def _place(home: str, raw) -> str | None:
     if os.path.isabs(raw):
         return os.path.abspath(raw)
     return os.path.abspath(os.path.join(home, raw))
+
+
+def _home_text(home) -> str:
+    """The home as one exact ``str``, empty when there is none: no kind of path switches the check off."""
+
+    return "" if home is None else _decode(home)
 
 
 def _decode(path) -> str:

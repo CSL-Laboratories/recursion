@@ -384,7 +384,7 @@ class RouteService:
         # The user's default limit behaviour; a request's own route.limits overrides it. Default: ask.
         self._limits = lim.validate_limits(
             limits if limits is not None else lim.DEFAULT_LIMITS,
-            allowed_engines=self._allowed_engines,
+            allowed_engines=self._allowed_engines, snapshot=True,
         )
 
     def _finish_handle(self, req: dict, limits: dict, deadline_at: float, res: dict) -> dict:
@@ -592,7 +592,7 @@ class RouteService:
             # isfinite in validate_request also converts JSON integers to float.
             raise c.RouteError(c.REQUEST_INVALID, "deadline_s") from None
         limits = (
-            lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
+            lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines, snapshot=True)
             if "limits" in req["route"]
             else self._limits
         )

@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from fractions import Fraction
@@ -75,6 +76,19 @@ def _constant(value: str):
     raise ValueError(f"non-finite JSON constant: {value}")
 
 
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # 1e999 is a number to JSON and infinity to Python
+        raise ValueError("JSON number out of range")
+    return value
+
+
+def _is(value: object, want: str) -> bool:
+    """A plain string equal to ``want``: no other type gets to answer the comparison."""
+
+    return type(value) is str and value == want
+
+
 def _pairs(items: list) -> dict:
     result = {}
     for key, value in items:
@@ -85,7 +99,8 @@ def _pairs(items: list) -> dict:
 
 
 def _json(raw: bytes):
-    return json.loads(raw.decode("utf-8"), parse_constant=_constant, object_pairs_hook=_pairs)
+    return json.loads(raw.decode("utf-8"), parse_constant=_constant, parse_float=_finite,
+                      object_pairs_hook=_pairs)
 
 
 def _results_valid(raw: bytes) -> bool:
@@ -133,7 +148,7 @@ def _read_bytes(path: str) -> bytes | None:
     try:
         with open(path, "rb") as f:
             return f.read(MAX_BYTES + 1)
-    except OSError:
+    except (OSError, ValueError):  # a ValueError for a path no file can have (a NUL in it)
         return None
 
 
@@ -147,24 +162,31 @@ def make_sidecar(stats: dict, results: bytes) -> dict:
 
 
 def judge(sidecar: object, results: bytes) -> Verdict:
-    """The gate over a parsed sidecar and the results bytes it must bind."""
+    """The gate over a parsed sidecar and the results bytes it must bind. Only the plain types a JSON parser makes
+    are evidence: a subclass could give one answer to the checks and another to the gate. The sidecar and its frames
+    are copied first, so what is judged is what was checked."""
 
-    if not isinstance(sidecar, dict):
+    if type(sidecar) is not dict:
         return Verdict(FAIL, ("invalid: the sidecar is not a JSON object",), {})
+    if type(results) is not bytes:
+        return Verdict(FAIL, ("invalid: the results are not bytes",), {})
+    sidecar = dict(sidecar)
     frames = sidecar.get("frame_ops")
+    if type(frames) is list:
+        frames = list(frames)
     bad = []
     if not _results_valid(results):
         bad.append("invalid: results are not valid ui_e2e_receipt.v1 leg records")
-    if sidecar.get("schema") != FRAMES_SCHEMA:
+    if not _is(sidecar.get("schema"), FRAMES_SCHEMA):
         bad.append(f"invalid: schema is not {FRAMES_SCHEMA}")
-    if sidecar.get("results_schema") != RESULTS_SCHEMA:
+    if not _is(sidecar.get("results_schema"), RESULTS_SCHEMA):
         bad.append(f"invalid: results_schema is not {RESULTS_SCHEMA}")
-    if sidecar.get("results_sha256") != hashlib.sha256(results).hexdigest():
+    if not _is(sidecar.get("results_sha256"), hashlib.sha256(results).hexdigest()):
         bad.append("invalid: results_sha256 does not match the results file's bytes")
     if type(sidecar.get("period_ns")) is not int or sidecar.get("period_ns") != SLOT_NS_120HZ:
         bad.append(f"invalid: period_ns is not {SLOT_NS_120HZ} (120 Hz)")
     bad += [f"invalid: {name} is not a whole number, 0 or more" for name in _COUNTS if not _count(sidecar.get(name))]
-    if frames is not None and (not isinstance(frames, list) or not all(_count(v) for v in frames)):
+    if frames is not None and (type(frames) is not list or not all(_count(v) for v in frames)):
         bad.append("invalid: frame_ops is not a list of whole numbers, 0 or more")
     if bad:
         return Verdict(FAIL, tuple(bad), {})

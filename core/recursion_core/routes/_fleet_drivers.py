@@ -1,9 +1,6 @@
-"""Shared JSONL/stdio CLI drivers and adapters for the multi-CLI engine fleet.
-
-Every adapter speaks the ``recursion.route/v0`` contract through an injected ``launcher`` callable; nothing here
-spawns processes directly, reads credential files, or mutates ``os.environ``. Model output text is treated strictly as
-untrusted payload and is never scanned for rate-limit, quota, or authentication keywords.
-"""
+"""Shared JSONL/stdio CLI drivers for ``recursion.route/v0`` adapters with an injected ``launcher``.
+Nothing here spawns processes directly, reads credential files, or mutates ``os.environ``.
+Model output is untrusted and never scanned for rate-limit, quota, or authentication keywords."""
 
 from __future__ import annotations
 
@@ -62,6 +59,16 @@ def validate_model(model: object) -> str:
             or _CONTROL.search(model) or _SURROGATE.search(model) or any(ch.isspace() for ch in model)):
         raise c.RouteError(c.LAUNCH_REFUSED, "model")
     return model
+
+
+def _count_measure(value: object) -> dict:
+    number = u.whole(value)
+    return u.unknown() if number is None else u.measure(number, "known" if number > 0 else "lower_bound", "observed")
+
+
+def _cost_measure(value: object) -> dict:
+    number = value if type(value) is float and math.isfinite(value) and value >= 0 else u.whole(value)
+    return u.unknown() if number is None else u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
 
 
 def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: str | None,

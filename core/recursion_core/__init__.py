@@ -1,9 +1,4 @@
-"""Recursion new core package (CSL-716).
-
-``__version__`` is the version of the installed csl-recursion distribution. It is read from the package
-metadata only when it is asked for, so importing the package loads nothing more than before. Where no
-csl-recursion distribution is installed (a checkout on the path) it is ``0+unknown``.
-"""
+"""Read the installed distribution version on demand, or 0+unknown in a checkout."""
 
 DISTRIBUTION = "csl-recursion"
 UNKNOWN_VERSION = "0+unknown"
@@ -92,39 +87,50 @@ def _only_standard_path_finder(sys_mod) -> bool:
         if finder is pf and not saw_pf:
             saw_pf = True
             continue
-        return False
+        # Only the stock, stateless setuptools shim can be ignored. Do not
+        # probe descriptors on a finder before metadata discovery runs.
+        shim = sys_mod.modules.get("_distutils_hack")
+        if type(shim) is not type(sys_mod) or finder is not vars(shim).get("DISTUTILS_FINDER"):
+            return False
+        cls = type(finder)
+        if not (
+            type(cls) is type and cls is vars(shim).get("DistutilsMetaFinder")
+            and cls.__base__ is object
+            and not {"__getattr__", "__getattribute__", "find_distributions", "__slots__"}.intersection(vars(cls))
+            and object.__getstate__(finder) is None
+        ):
+            return False
     return saw_pf
 
 
-def _parse_metadata_version(raw: str, target_norm: str) -> object:
+def _parse_metadata_version(raw, target_norm):
     if not raw or raw.startswith(("\ufeff", " ", "\t", "\r", "\n")):
         return _FALLBACK
-    found_name = found_version = prev_key = None
-    for line in raw.split("\n"):
+    headers = {}
+    prev_key = None
+    for line in raw.partition("\n\n")[0].split("\n"):
         if not line:
             break
         if line[0] in (" ", "\t"):
             if prev_key in ("name", "version"):
                 return _FALLBACK
             continue
-        colon = line.find(":")
-        if colon <= 0:
-            return _FALLBACK
-        key = line[:colon]
-        if not key.isascii() or any(ch <= " " or ch == "\x7f" for ch in key):
+        key, sep, value = line.partition(":")
+        if not sep or not key or not key.isascii() or not key.isprintable() or " " in key:
             return _FALLBACK
         prev_key = key.lower()
-        if prev_key == "name" and found_name is None:
-            found_name = line[colon + 1:].lstrip(" \t")
-        elif prev_key == "version" and found_version is None:
-            found_version = line[colon + 1:].lstrip(" \t")
-    if (found_name is None or _norm_dist_name(found_name.rstrip(" \t")) != target_norm
-            or not found_version or any(ord(ch) < 0x20 or ch == "\x7f" for ch in found_version)):
+        if prev_key in ("name", "version"):
+            headers.setdefault(prev_key, value.lstrip(" \t"))
+    if _norm_dist_name(headers.get("name", "").rstrip(" \t")) != target_norm:
         return _FALLBACK
-    return found_version
+    version = headers.get("version", "")
+    for ch in version:
+        if ch < " " or ch == "\x7f":
+            return _FALLBACK
+    return version or _FALLBACK
 
 
-def _fast_dist_info_version(dist_name: str) -> object:
+def _fast_dist_info_version(dist_name):
     import os
     import sys
 
@@ -135,7 +141,7 @@ def _fast_dist_info_version(dist_name: str) -> object:
     for entry in list(paths):
         if type(entry) is not str:
             return _FALLBACK
-        root, matches = entry or ".", []
+        root, match = entry or ".", None
         try:
             if os.path.basename(root.rstrip("/\\")).lower().endswith(".egg"):
                 return _FALLBACK
@@ -146,10 +152,10 @@ def _fast_dist_info_version(dist_name: str) -> object:
                         continue
                     if _norm_dist_name(low.rpartition(".")[0].partition("-")[0]) != target_norm:
                         continue
-                    if low.endswith(".egg-info"):
+                    if match is not None or low.endswith(".egg-info"):
                         return _FALLBACK
-                    matches.append(item)
-        except (ValueError, UnicodeError):
+                    match = item
+        except ValueError:
             return _FALLBACK
         except FileNotFoundError:
             continue
@@ -157,34 +163,32 @@ def _fast_dist_info_version(dist_name: str) -> object:
             try:
                 if entry and os.path.isfile(root):
                     return _FALLBACK
-            except (OSError, ValueError, UnicodeError):
+            except (OSError, ValueError):
                 return _FALLBACK
             continue
         except OSError:
             return _FALLBACK
-        if not matches:
+        if match is None:
             continue
-        if len(matches) > 1:
-            return _FALLBACK
         try:
-            if not matches[0].is_dir():
+            if not match.is_dir():
                 return _FALLBACK
-            with open(os.path.join(matches[0].path, "METADATA"), encoding="utf-8") as handle:
+            with open(os.path.join(match.path, "METADATA"), encoding="utf-8") as handle:
                 raw = handle.read()
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError):
             return _FALLBACK
         return _parse_metadata_version(raw, target_norm)
     return UNKNOWN_VERSION
 
 
-def _installed_version() -> str:
+def _installed_version():
     import sys
 
     name = DISTRIBUTION
     if "importlib.metadata" not in sys.modules and type(name) is str and name:
         fast = _fast_dist_info_version(name)
         if fast is not _FALLBACK:
-            return fast  # type: ignore[return-value]
+            return fast
     import importlib.metadata
 
     try:

@@ -228,10 +228,6 @@ def _is_auth_error(msg: Mapping) -> bool:
     return err_tag in _AUTH_ERROR_TAGS or status == 401
 
 
-def _has_error_tag(msg: Mapping) -> bool:
-    return _error_fields(msg)[0] in _LIMIT_ERROR_TAGS | _AUTH_ERROR_TAGS | _SAFE_ERROR_TAGS
-
-
 def _surer_error(new: Mapping, old: Mapping | None) -> Mapping:
     """The error of a turn: the newest one, but an untyped one never hides a refused login."""
     return old if old is not None and _is_auth_error(old) and not _is_auth_error(new) else new
@@ -259,7 +255,7 @@ def _pi_error(message: object) -> dict | None:
     if not _is_assistant(message) or message.get("stopReason") not in ("error", "aborted"):
         return None
     names = ("error", "code", "status", "retry_after_s", "resets_at", "resetsAt", "scope", "model")
-    return {"type": "error", "message": message.get("errorMessage"), **{name: message.get(name) for name in names}}
+    return {"type": "error", "message": message.get("errorMessage"), **dict(zip(names, map(message.get, names)))}
 
 
 def _error_key(err: Mapping, latest: float = math.inf) -> tuple:
@@ -270,7 +266,7 @@ def _error_key(err: Mapping, latest: float = math.inf) -> tuple:
     and a wait so short that it may round away on a clock near ``latest`` does not hide the waits after it.
     """
     tag, status, text, src = _error_fields(err)
-    if not _is_limit_error(err):
+    if status != 429 and tag not in _LIMIT_ERROR_TAGS:
         return tuple((type(value), None if isinstance(value, (dict, list)) else value) for value in (tag, status, text))
     holders = _holders(src, err)
     epochs = [holder.get(name) for holder in holders for name in ("resets_at", "resetsAt")]
@@ -355,7 +351,7 @@ class _ErrorLog:
         self._held: dict[tuple, list] = {}  # by key and taker, the others; and how many of ``_lost`` are gone from them
         self._lost: defaultdict[tuple | None, list] = defaultdict(list)  # by taker, the messages that it gave away
         self._wait: defaultdict[tuple, list[tuple]] = defaultdict(list)  # by key, a heap of these by rank
-        self._steps = 0  # of the work on the last frame
+        self._steps = self._pause = 0  # of the work on the last frame; and up to where a survey may go
         self._errors: dict[tuple, Mapping] = {}  # an error of each taker
 
     def _keys(self, err: Mapping, message_id: str) -> tuple[tuple, ...]:
@@ -399,12 +395,10 @@ class _ErrorLog:
         if message_id in ids:
             repeated, change = True, 0
         elif message_id:
-            repeated = scope[key] > 0  # the message was streamed without its id, and this is the id
-            change = -1 if repeated else 0
+            change = -1 if (repeated := scope[key] > 0) else 0  # it was streamed without its id, and this is the id
             ids[message_id] = None
         else:
-            repeated = key in scope
-            change = 0 if repeated else 1
+            change = 0 if (repeated := key in scope) else 1
         for count in (self._unnamed, self.turn, self.unbound if scope is self.unbound else self.message):
             count[key] = max(0, count[key] + change)
         self.message[key] += 0  # stated, also if no message is open
@@ -461,10 +455,8 @@ class _ErrorLog:
                 self._file(key, one)
 
     def _nearest(self, key: tuple, check: Callable[[], None]) -> object:
-        """A message that gives ``key`` its rank. If there is none, returns None, and the rank rises to the next one.
-
-        The messages of a taker wait together, and are not looked at before ``key`` has the rank that they give it.
-        """
+        """A message that gives ``key`` its rank. If there is none, returns None, and the rank rises to the next one."""
+        # The messages of a taker wait together, and are not looked at before ``key`` has the rank that they give it.
         if key not in self._new:
             plain = key[1] if key[0] == "unnamed" else key
             self._new[key] = chain(self._ids.get(key, ()), zip(repeat(plain), range(self._unnamed[plain])))
@@ -489,26 +481,30 @@ class _ErrorLog:
         rank[key] = wait[0][0] if wait else math.inf
         return None
 
-    def _survey(self, taker: tuple, limit: int, check: Callable[[], None]) -> tuple | None:
-        """Look for the way of ``_repeat`` through all keys, the nearest first, but for no more than ``limit`` steps."""
-        ways, limit = {key: (0, taker, None) for key in taker}, limit + self._steps
+    def _survey(self, taker: tuple, check: Callable[[], None]) -> Iterator[tuple | None]:
+        """Look for the way of ``_repeat`` through all keys, the nearest first. Yields it, or None at each pause."""
+        # It goes on where it paused: until the way is found, no message moves on, so what it saw still holds.
+        ways, rank, lost = {key: (0, taker, None) for key in taker}, self._rank, self._lost
         for key in (queue := [*ways]):  # it grows on the way
             (far, each, way), wait = ways[key], self._wait[key]
-            if self._rank[key] == 0 and (one := self._nearest(key, check)) is not None:
-                self._rank.update({key: max(self._rank[key], far - ways[key][0]) for key in ways})
-                return one, each, way
-            if self._steps + len(wait) > limit:
-                return None
-            for *_, held, _group in [*wait]:
-                self._refile(key, held, check)
+            if rank[key] == 0 and (one := self._nearest(key, check)) is not None:
+                for other in queue:
+                    self.step(check)
+                    rank[other] = max(rank[other], far - ways[other][0])
+                yield one, each, way
+            while self._steps + len(wait) > self._pause:
+                yield None
+            for *_, held, group in [*wait]:
+                self.step(check)
+                if group[0] < len(lost[held]):
+                    self._refile(key, held, check)
             for *_, held, group in wait:
                 self.step(check)
                 for other in held:
-                    if other not in ways and self._rank[other] < math.inf and group[1]:
+                    if other not in ways and rank[other] < math.inf and group[1]:
                         ways[other] = far + 1, held, (next(iter(group[1])), each, way)
                         queue.append(other)
-        self._rank.update(dict.fromkeys(ways, math.inf))
-        return None
+        rank.update(dict.fromkeys(ways, math.inf))
 
     def _repeat(self, taker: tuple, check: Callable[[], None]) -> bool:
         """Give ``taker`` a message that stated one of its keys, if need be one whose taker can take another.
@@ -516,7 +512,7 @@ class _ErrorLog:
         Each step goes to a lower rank, so the way is a shortest one. Keys that lead only to each other would raise
         their ranks in turn without end: when one rises again, a survey may take as long as the search did so far.
         """
-        way, each, rose, begun, limit = None, taker, set(), self._steps, 0
+        way, each, rose, begun, limit, survey = None, taker, set(), self._steps, 0, self._survey(taker, check)
         while each != _FREE:
             key = min(each, key=self._rank.__getitem__)
             if self._rank[key] == math.inf:
@@ -526,13 +522,16 @@ class _ErrorLog:
                 continue
             _one, each, way = way or (None, taker, None)
             if key in rose and (spent := self._steps - begun) > limit:
-                limit, found = 2 * spent, self._survey(taker, spent, check)
-                way, each = (found, _FREE) if found else (way, each)
+                limit, self._pause = 2 * spent, self._steps + spent
+                way, each = (found, _FREE) if (found := next(survey, None)) else (way, each)
             rose.add(key)
         while way:
+            self.step(check)  # between two moves, each message has one taker
             one, each, way = way
             self._lost[self._taker.get(one, _FREE)].append(one)
             self._taker[one] = each
+        if self._steps - begun >= _CHECK_EVERY:
+            check()  # so that no message after a long way is read too late
         return True
 
 
@@ -702,7 +701,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 note_unread()
                 status = msg.get("status")
                 is_err = (msg.get("is_error") is True or status == "error"
-                          or isinstance(msg.get("error"), (str, Mapping)) or _has_error_tag(msg))
+                          or isinstance(msg.get("error"), (str, Mapping))
+                          or _error_fields(msg)[0] in _LIMIT_ERROR_TAGS | _AUTH_ERROR_TAGS | _SAFE_ERROR_TAGS)
                 if not is_err and status in (None, "ok", "success") and msg.get("subtype") in (None, "success"):
                     final_text = msg.get("text") if isinstance(msg.get("text"), str) else msg.get("result")
                     if isinstance(final_text, str) and not text_parts:

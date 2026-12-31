@@ -452,12 +452,17 @@ class LastFrameDeadlineTest(unittest.TestCase):
             reads.append(now[1])
         self.assertGreaterEqual(reads[1] - reads[0], size // 64)
 
-    def drive_last(self, frames: list[dict], left: float) -> float:
-        """Run a turn whose last frame is read ``left`` seconds before the deadline. Returns the time it then takes.
+    def run_last(self, frames: list[dict], left: float) -> tuple[dict, float]:
+        """Run a turn whose last frame is read ``left`` seconds before the deadline. Also returns how long it takes.
 
         Each line that the driver runs from there takes 100 ns, about what it does take, so no computer is too slow.
+        Whatever the frame lists, the deadline is looked at again after at most 64 steps, of up to 50 lines.
         """
-        lines = Lines()
+        lines, looks = Lines(), [0]
+
+        def clock() -> float:
+            looks.append(lines.ran)
+            return lines.ran * 1e-7
 
         class Process(FakeProcess):
             def read_line(self, timeout_s: float):
@@ -469,12 +474,47 @@ class LastFrameDeadlineTest(unittest.TestCase):
         before = sys.gettrace()
         try:
             res = fd.drive_jsonl_turn("pi", Process(frames), request(engine="pi", model="m"), left, [],
-                                      clock=lambda: lines.ran * 1e-7, wall_clock=lambda: 0.0)
+                                      clock=clock, wall_clock=lambda: 0.0)
         finally:
             sys.settrace(before)
+        self.assertLess(max(after - one for one, after in itertools.pairwise([*looks, lines.ran])), 64 * 50)
+        return res, lines.ran * 1e-7
+
+    def drive_last(self, frames: list[dict], left: float) -> float:
+        """The time that the last frame takes, in which its connection limit is found."""
+        res, took = self.run_last(frames, left)
         self.assertEqual(res["code"], c.PLAN_LIMIT)
         self.assertIsNone(res["limit"]["model"])
-        return lines.ran * 1e-7
+        return took
+
+    @staticmethod
+    def long_way(count: int) -> list[dict]:
+        """Before the limit, one error is listed for which all messages must move on, each to the taker of the next."""
+        def failed(number: int, message_id: str = "") -> dict:
+            return message(message_id, code="engine_error", errorMessage=str(number))
+
+        frames = []
+        for i in range(count):
+            one = failed(i, f"m{i}")
+            frames += [update(one, one), {"type": "message_end", "message": failed(i + 1, f"m{i}")}]
+        limit = message(**LIMIT, retry_after_s=90, scope="connection")
+        return [*frames, end(*map(failed, range(1, count)), failed(0), limit)]
+
+    def test_a_limit_behind_one_long_way_to_a_free_message_is_reached_in_time(self) -> None:
+        for count in (13900, 14400):
+            with self.subTest(count=count):
+                self.assertLess(self.drive_last(self.long_way(count), 0.3), 0.26)
+
+    def test_a_limit_behind_a_long_way_is_not_read_once_the_deadline_has_passed(self) -> None:
+        frames = self.long_way(3000)
+        res, _took = self.run_last(frames, 0.3)
+        read = res["limit"]["reset_at"] - 90
+        # All messages move on in the last 2 ms before the limit is read; the last 64 of them in 0.05 ms.
+        for early in (0.02, 0.002, 0.001, 0.0005, 0.0001, 0.00005, 0.00002):
+            with self.subTest(early=early):
+                res, took = self.run_last(frames, read - early)
+                self.assertEqual((res["code"], res["limit"]), (c.ENGINE_ERROR, None))
+                self.assertLess(took, read - early + 64 * 50 * 1e-7)
 
     def test_a_limit_behind_many_messages_that_share_an_error_is_reached_in_time(self) -> None:
         def failed(number: int, message_id: str = "") -> dict:
@@ -503,6 +543,18 @@ class LastFrameDeadlineTest(unittest.TestCase):
                 frames.append({"type": "message_end", "message": copies[-1]})
             with self.subTest(top):
                 self.assertLess(self.drive_last([*frames, end(*map(failed, listed), limit)], 0.3), 0.3)
+
+    def test_the_deadline_is_looked_at_while_an_error_has_many_messages_but_none_is_free(self) -> None:
+        def failed(number: int, message_id: str = "") -> dict:
+            return message(message_id, code="engine_error", errorMessage=str(number))
+
+        size, frames = 2000, []
+        for i in range(1, size + 1):
+            one = failed(0, f"m{i}")
+            frames += [update(one, one), {"type": "message_end", "message": failed(i, f"m{i}")}]
+        limit = message(**LIMIT, retry_after_s=90, scope="connection")
+        listed = [*map(failed, range(1, size + 1)), failed(0), limit]  # each message is taken by its other error
+        self.assertLess(self.drive_last([*frames, end(*listed)], 0.3), 0.1)
 
     def test_a_message_that_stated_many_errors_is_repeated_in_time(self) -> None:
         def failed(number: int, message_id: str = "") -> dict:
@@ -656,6 +708,8 @@ class LinearTest(unittest.TestCase):
         self.assertEqual(self.pair(buckets, [*listed, 1])[1], [False] * 10 + [True])
         # Two takers can be equally near, one of them found just now. Errors have no order that could settle it.
         self.assertEqual(self.pair([(0, 1), (2, 1), (2, 3)], [2, 1, 0, 1])[1], [False] * 3 + [True])
+        # The first message moved on to error 1, so the last one listed cannot take it from error 0 any more.
+        self.assertEqual(self.pair([(0, 1, 2), (0,), (0,), (2,)], [0, 2, 1, 2])[1], [False] * 3 + [True])
 
     def test_as_many_messages_are_repeated_as_a_plain_search_finds(self) -> None:
         def repeats(buckets: list[tuple], listed: list) -> int:

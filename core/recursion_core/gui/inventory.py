@@ -5,7 +5,8 @@ re-checks each record's maturity with the rubric below, and lists every route cl
 Nov 11 needs that the control API did not report, as a gap with its blocker.
 
 Rubric: a route is ``mature`` only when every bar (``BARS``) passed *and* names its
-evidence. A failing, missing or evidence-less bar makes it ``beta``. A record that
+evidence. A failing, missing or evidence-less bar makes it ``beta``, and evidence with
+no visible character is no evidence. A record that
 claims ``mature`` while the rubric says ``beta`` is shown as beta with the claim marked
 rejected; a record without a ``maturity`` field is shown as beta and flagged. A
 malformed record (not an object, a missing or non-string class, or a non-string subject field) is
@@ -30,6 +31,8 @@ GUI only displays the tag; it never refuses a route for it.
 from __future__ import annotations
 
 import re
+
+from ..tui.sanitize import printable_only, visible
 
 __all__ = ["BARS", "REQUIRED", "SIGN_IN_REJECTED", "assess", "coverage_gaps", "project"]
 
@@ -89,6 +92,11 @@ def _well_formed(record: object) -> bool:
     return all(type(record[f]) is str for f in _SUBJECT_FIELDS.get(record["class"], ()) if f in record)
 
 
+def _names_evidence(value: object) -> bool:
+    """Text with at least one character a reader can see: a zero-width space is not whitespace to ``strip``."""
+    return type(value) is str and any(not ch.isspace() and visible(ch) for ch in value)
+
+
 def assess(record: object) -> dict:
     """Return the record as the GUI shows it, with the rubric applied. Never upgrades."""
     if not _well_formed(record):
@@ -101,8 +109,7 @@ def assess(record: object) -> dict:
     failed = []
     for bar in BARS:
         entry = bars.get(bar)
-        if not (type(entry) is dict and entry.get("pass") is True and type(entry.get("evidence")) is str
-                and entry["evidence"].strip()):
+        if not (type(entry) is dict and entry.get("pass") is True and _names_evidence(entry.get("evidence"))):
             failed.append(bar)
     rubric = "beta" if failed else "mature"
     claimed = record.get("maturity")
@@ -157,8 +164,8 @@ def coverage_gaps(records: list, required: dict | None = None) -> list[dict]:
 
 def project(row: dict, surface: str) -> object:
     """The same maturity on every surface: CLI line, MCP object, GUI badge text."""
-    if surface == "cli":
-        return "%s maturity=%s blocker=%s" % (row["id"], row["maturity"], row["blocker"] or "-")
+    if surface == "cli":  # one line per route: a line break in the blocker could forge another route's line
+        return "%s maturity=%s blocker=%s" % (row["id"], row["maturity"], printable_only(row["blocker"]) or "-")
     if surface == "mcp":
         return {"id": row["id"], "maturity": row["maturity"], "failed_bars": list(row["failed_bars"]),
                 "blocker": row["blocker"]}

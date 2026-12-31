@@ -480,7 +480,7 @@ class RouteService:
         if attempted is not None:
             attempted[0] = True
         try:
-            effect = breaker.record(connection, model, tenant, res, probe)
+            effect = lim.record_outcome(breaker, connection, model, tenant, res, probe)
         except BaseException:
             recovered = "none"
             if is_cb:
@@ -642,8 +642,8 @@ class RouteService:
                             pass
                 finally:
                     _normalize_limit(early_res)
-                    early_res["breaker_effect"] = self._breaker.record(
-                        connection, model, tenant, early_res, admit["probe"]
+                    early_res["breaker_effect"] = lim.record_outcome(
+                        self._breaker, connection, model, tenant, early_res, admit["probe"]
                     )
         if early_res is not None:
             return self._finish_handle(req, limits, deadline_at, early_res), None
@@ -794,5 +794,5 @@ class RouteService:
             if res is None:
                 res = c.result(rid, c.ENGINE_ERROR, detail="adapter_failed")
             _normalize_limit(res)
-            res["breaker_effect"] = self._breaker.record(connection, model, tenant, res, admit["probe"])
+            res["breaker_effect"] = lim.record_outcome(self._breaker, connection, model, tenant, res, admit["probe"])
         return res

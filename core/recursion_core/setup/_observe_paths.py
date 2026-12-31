@@ -55,8 +55,17 @@ def real_dir(path: str, os_mod=os) -> bool:
 
 
 def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) -> None:
-    """Refuse when any existing component of ``path`` below ``base`` is a symlink or a junction."""
+    """Refuse when any existing component of ``path`` below ``base`` is a symlink or a junction.
 
+    A path with a ``..`` part or a NUL is refused as it is: ``abspath`` folds ``link/..`` by text, so the link the
+    system would follow is never looked at. A component that cannot be looked at is an error, not an absent one.
+    """
+
+    given = os_mod.path.splitdrive(path)[1]
+    if os_mod.sep != "/":
+        given = given.replace("/", os_mod.sep)
+    if "\0" in path or ".." in given.split(os_mod.sep):
+        raise OSError(errno.EINVAL, "not a plain path", path)
     norm_path = os_mod.path.abspath(path)
     if base is not None and text_under(norm_path, os_mod.path.abspath(base), os_mod):
         norm_base = os_mod.path.abspath(base)
@@ -71,5 +80,11 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
         current = os_mod.path.join(current, part)
         if is_link(current, os_mod):
             raise OSError(errno.ELOOP, "link", current)
-        if not os_mod.path.lexists(current):
+        if os_mod.path.lexists(current):
+            continue
+        try:
+            os_mod.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
             return
+        if is_link(current, os_mod):  # made since the look above
+            raise OSError(errno.ELOOP, "link", current)

@@ -10,18 +10,22 @@ Only these four are served: every one is implemented by the control API over the
 is sent to the daemon: 2025-06-18 answers invalid arguments as a protocol error (``-32602``), and a call
 that does not match what the server advertised must have no side effect. It knows only the schema
 keywords the descriptors use; a descriptor with any other keyword, or with a known keyword whose value
-is not of the form it reads (``minLength: "x"``, ``properties`` as a list), is refused when the table is
-built (``SchemaUnsupported``), so a schema is never half checked.
+is not of the form it reads (``minLength: "x"``, ``properties`` as a list, a ``maximum`` of NaN, which nothing
+is over), is refused when the table is built (``SchemaUnsupported``), so a schema is never half checked. So is a
+descriptor nested too deep to copy.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from recursion_core.control import mcp_tools
+
+from .jsonrpc import shown
 
 STOP_METHOD = "run.stop"
 
@@ -29,6 +33,10 @@ _SUPPORTED = frozenset({"type", "properties", "required", "additionalProperties"
                         "minimum", "maximum"})
 _TYPES = frozenset({"object", "string", "integer"})
 _ATOMIC_TYPES = (str, int, float, bool, type(None))
+
+
+class SchemaUnsupported(ValueError):
+    """A descriptor's input schema uses a keyword ``check_arguments`` does not implement, or is nested too deep."""
 
 
 def _clone_list(seq: list[Any]) -> list[Any]:
@@ -49,16 +57,19 @@ def _clone_list(seq: list[Any]) -> list[Any]:
 
 def _clone_dict(mapping: dict[Any, Any]) -> dict[Any, Any]:
     out: dict[Any, Any] = {}
-    for k, v in mapping.items():
-        vt = type(v)
-        if vt is str or vt is int or vt is bool or v is None or vt is float:
-            out[k] = v
-        elif vt is dict:
-            out[k] = _clone_dict(v)
-        elif vt is list:
-            out[k] = _clone_list(v)
-        else:
-            out[k] = _clone_json(v)
+    try:
+        for k, v in mapping.items():
+            vt = type(v)
+            if vt is str or vt is int or vt is bool or v is None or vt is float:
+                out[k] = v
+            elif vt is dict:
+                out[k] = _clone_dict(v)
+            elif vt is list:
+                out[k] = _clone_list(v)
+            else:
+                out[k] = _clone_json(v)
+    except RecursionError:  # a plugin's descriptor: refused like any other the server cannot serve
+        raise SchemaUnsupported("a descriptor is nested too deep") from None
     return out
 
 
@@ -75,10 +86,6 @@ def _clone_json(value: Any) -> Any:
     if t is tuple:
         return tuple(_clone_json(v) for v in value)
     return copy.deepcopy(value)
-
-
-class SchemaUnsupported(ValueError):
-    """A descriptor's input schema uses a keyword ``check_arguments`` does not implement."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +121,8 @@ def _require_supported(schema: Any, where: str) -> None:
         if key in schema and (type(schema[key]) is not int or schema[key] < 0):
             raise SchemaUnsupported(f"{where}: {key} must be a whole number of at least 0")
     for key in ("minimum", "maximum"):
-        if key in schema and (isinstance(schema[key], bool) or not isinstance(schema[key], (int, float))):
+        if key in schema and (isinstance(schema[key], bool) or not isinstance(schema[key], (int, float))
+                              or (isinstance(schema[key], float) and not math.isfinite(schema[key]))):
             raise SchemaUnsupported(f"{where}: {key} must be a number")
     if "required" in schema and (not isinstance(schema["required"], list)
                                  or any(not isinstance(n, str) for n in schema["required"])):
@@ -153,10 +161,11 @@ def tool_table() -> tuple[Tool, ...]:
 
 
 def _type_ok(kind: str, value: Any) -> bool:
+    # Exactly: a subclass brings its own ``len`` and ``in``, and could pass a check its content breaks.
     if kind == "object":
-        return isinstance(value, dict)
+        return type(value) is dict
     if kind == "string":
-        return isinstance(value, str)
+        return type(value) is str
     # "integer": a JSON integer. bool is an int in Python and is not one; 1.0 is refused, as run.list refuses it.
     return type(value) is int
 
@@ -175,7 +184,7 @@ def check_arguments(schema: Mapping, value: Any, path: str = "arguments") -> str
         if schema.get("additionalProperties") is False:
             for name in value:
                 if name not in properties:
-                    return f"{path}.{name} is not a known argument"
+                    return f"{path}.{shown(str(name))} is not a known argument"
         for name, sub in properties.items():
             if name in value:
                 problem = check_arguments(sub, value[name], f"{path}.{name}")

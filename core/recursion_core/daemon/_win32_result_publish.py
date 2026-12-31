@@ -190,9 +190,11 @@ def _build_rename_buffer(ctypes, rename_head_cls, utf16_bytes: bytes, replace_if
 def rename_temp_handle_in_place(
     handle: int, target_leaf: str = "result.json", *, replace_if_exists: bool = False,
 ) -> bool:
-    """Rename within the same directory. A null RootDirectory requires a single leaf."""
+    """Rename within the same directory. A null RootDirectory requires a single leaf.
+
+    ``target_leaf`` is exactly a ``str``: a subclass can pass the checks as one name and encode as another."""
     raw_h = unwrap_win32_handle(handle)
-    if not raw_h or not isinstance(target_leaf, str) or target_leaf in ("", ".", ".."):
+    if not raw_h or type(target_leaf) is not str or target_leaf in ("", ".", ".."):
         return False
     if any(ch in target_leaf for ch in "\\/\0:"):
         return False
@@ -207,7 +209,7 @@ def rename_temp_handle_in_place(
 
     if raw_h == wapi._INVALID:
         return False
-    if type(target_leaf) is str and target_leaf == "result.json":
+    if target_leaf == "result.json":
         # Cache only immutable bytes. Every NT request owns its writable buffer and status block.
         replace = bool(replace_if_exists)
         template = _RENAME_TEMPLATES.get(replace)

@@ -16,7 +16,7 @@ units and an opaque ``payload``. The gate never interprets the payload.
   digest from the effect presented, requires an approved, unexpired, unused approval for
   exactly that digest, and consumes it. A second use is refused (replay).
 
-The clock answers an exact ``int``; anything else, or a clock that raises, is ``clock_invalid`` and nothing is done.
+The clock answers an exact ``int`` (with a store, one a record can write as a time), else ``clock_invalid``: nothing done.
 Without a store, a deadline any ``request``, ``decide``, ``take`` or ``run_state`` found passed ends that approval for
 good, whichever approval the call was about: a clock set back later revives none.
 
@@ -354,6 +354,7 @@ class ApprovalGate:
         """The clock as an exact int: no deadline ever comes for one that reads NaN."""
         try:
             now = self._clock()
+            if self._store is not None and type(now) is int: _durable()[3](_durable()[2](now))  # a time a record holds
         except Exception:
             raise Refused("clock_invalid") from None
         if type(now) is not int:
@@ -488,7 +489,7 @@ class ApprovalGate:
             raise Refused("approval_requires_operator")
         if type(approve) is not bool:
             raise Refused("decision_invalid")
-        if type(approval_id) is not str:
+        if type(approval_id) is not str or not approval_id.isascii():  # SQLite cannot even take a surrogate
             raise Refused("approval_unknown")
         if type(digest) is not str:  # a subclass answers ``!=`` itself, and could agree with any digest
             raise Refused("approval_digest_mismatch")
@@ -523,7 +524,7 @@ class ApprovalGate:
         """Consume the approval for exactly this effect. One use only."""
         raw = check_effect(effect)
         digest = hashlib.sha256(raw).hexdigest()
-        if type(approval_id) is not str:
+        if type(approval_id) is not str or not approval_id.isascii():
             raise Refused("approval_required")
         if self._store is not None:
             return self._take_kept(approval_id, raw, digest)
@@ -551,9 +552,9 @@ class ApprovalGate:
     def is_vetoed(self, digest: str) -> bool:
         """Whether the operator vetoed this digest. The core's commit section asks it again
         after ``take``, so a veto acknowledged before the commit refuses it (R4-1). With a store,
-        the store is asked, so a veto made through any gate on it counts. A digest that is not plain text
+        the store is asked, so a veto made through any gate on it counts. A digest that is not ASCII text
         is refused, never answered ``False``: it could name a vetoed digest and hash as another."""
-        if type(digest) is not str:
+        if type(digest) is not str or not digest.isascii():
             raise Refused("approval_digest_mismatch")
         with self._held():
             if self._store is not None:
@@ -654,7 +655,10 @@ class ApprovalGate:
 
     def _covers(self, held: dict, digest: str, raw: bytes) -> bool:
         """Whether this approval was drawn for exactly the effect presented."""
-        return held["digest"] == digest and canonical(held["effect"]) == raw
+        try:
+            return held["digest"] == digest and canonical(held["effect"]) == raw
+        except Refused as refused:  # the kept effect is damaged: no gate writes one it cannot read back
+            raise Refused("record_invalid", refused.code) from None
 
     def _load(self, tx, approval_id: object, now: int) -> dict | None:
         rows, model, _, _, _ = _durable()

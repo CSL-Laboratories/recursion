@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ._signature_policy import CLASSIFY_ONLY, enforce_signature_policy, validate_signature_policy
+from .canonical import _type_name
 from .errors import Refused
 from .manifest import (
     ENTRY_FILE, RUNTIME_INPROCESS_RETIRING, Grant, Manifest, ReservedEffects, TrustStore,
@@ -100,8 +101,8 @@ class CoreHealth:
 
     def poison(self, reason: str) -> None:
         with self._lock:
-            if self._reason is None:
-                self._reason = reason
+            if self._reason is None:  # an empty reason still poisons: ``poisoned`` is read as true or false
+                self._reason = reason if type(reason) is str and reason else "unspecified"
 
     @property
     def poisoned(self) -> str | None:
@@ -138,29 +139,42 @@ _WALK_BY_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
                and os.stat in os.supports_follow_symlinks and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 
 
-def _refuse_out_of_files(exc: OSError) -> None:
-    if exc.errno in (errno.EMFILE, errno.ENFILE):
+def _refuse_out_of_files(exc: OSError | ValueError) -> None:
+    if getattr(exc, "errno", None) in (errno.EMFILE, errno.ENFILE):
         raise Refused("package_open_files_exhausted",
                       PACKAGE_OPEN_FILES_EXHAUSTED_TEXT % errno.errorcode[exc.errno]) from None
 
 
+def _real_folder(info: os.stat_result) -> bool:
+    """A folder of its own: not a Windows junction, which ``lstat`` calls a folder (a reparse tag that names another)."""
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0) & 0x20000000
+
+
+def _close_all(fds: list[int]) -> None:
+    """Close each descriptor once; one that fails to close, or an interrupt, never leaves the others open."""
+    try:
+        while fds:
+            os.close(fds.pop())
+    finally:
+        if fds:
+            _close_all(fds)
+
+
 def _package_folder_present(directory: Path) -> bool:
     try:
-        return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
-    except OSError as exc:
+        return _real_folder(os.fstat(directory) if isinstance(directory, int) else directory.lstat())
+    except (OSError, ValueError) as exc:  # ValueError: a NUL, or text no path can hold
         _refuse_out_of_files(exc)
         return False
 
 
 def _package_file_present(directory: Path, path: str) -> bool:
-    """Check a listed path for a regular file, following no symbolic link: not the package folder
-    itself and none within it.
+    """Check a listed path for a regular file, following no link: not the package folder itself and none within it.
 
-    With ``_WALK_BY_FD`` each folder is opened relative to the one before it with ``O_NOFOLLOW``
-    and held open, so a folder replaced by a link between two steps is not followed. Elsewhere
-    each step is an ``lstat`` of the path, the package folder included; a folder replaced between
-    two of them is then the caller's to rule out (the daemon loads only an operator-owned folder
-    that is not group or other writable).
+    With ``_WALK_BY_FD`` each folder is opened relative to the one before it with ``O_NOFOLLOW`` and held open, so a
+    folder replaced by a link between two steps is not followed. Elsewhere each step is an ``lstat`` of the path, the
+    package folder included; a folder replaced between two of them is then the caller's to rule out (the daemon loads
+    only an operator-owned folder that is not group or other writable).
     """
     *parents, name = path.split("/")
     if _WALK_BY_FD or isinstance(directory, int):  # a held folder: by descriptor
@@ -170,7 +184,7 @@ def _package_file_present(directory: Path, path: str) -> bool:
     try:
         for part in parents:
             directory = directory / part
-            if not stat.S_ISDIR(directory.lstat().st_mode):
+            if not _real_folder(directory.lstat()):
                 return False
         return stat.S_ISREG((directory / name).lstat().st_mode)
     except OSError as exc:
@@ -190,8 +204,7 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
         _refuse_out_of_files(exc)
         return False
     finally:
-        for fd in opened:
-            os.close(fd)
+        _close_all(opened)
 
 
 # Listing a held folder by its descriptor as well: then the content and the unlisted checks below read the
@@ -199,6 +212,7 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
 _LIST_BY_FD = _WALK_BY_FD and os.listdir in os.supports_fd
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+_OS_SEP, _PATH_JOIN = os.sep, os.path.join
 
 
 def _owned_by_operator(info: os.stat_result) -> bool:
@@ -245,16 +259,15 @@ class _FolderTree:
                 raise
             try:
                 info = os.fstat(fd)
-            except OSError:
+            except BaseException:
                 os.close(fd)
                 raise
             if self._seen.setdefault(rel, (info.st_dev, info.st_ino)) != (info.st_dev, info.st_ino):
                 os.close(fd)
                 raise Refused("package_folder_changed", PACKAGE_FOLDER_CHANGED_TEXT % _named(rel))
-            # A new folder: let go of every held one that is not above it.
-            for held in [held for held in self._fds if held and not rel.startswith(held + "/")]:
-                os.close(self._fds.pop(held))
+            # A new folder, held before any close can fail: let go of every held one that is not above it.
             self._fds[rel] = fd
+            _close_all([self._fds.pop(held) for held in list(self._fds) if held and not (rel + "/").startswith(held + "/")])
         return fd
 
     def folder_info(self, rel: str) -> os.stat_result:
@@ -272,9 +285,9 @@ class _FolderTree:
         return os.open(name, _FILE_FLAGS, dir_fd=self.folder(parent))
 
     def close(self) -> None:
-        for fd in self._fds.values():
-            os.close(fd)
-        self._fds.clear()
+        fds = list(self._fds.values())
+        self._fds.clear()  # first: a second close never closes a number another file has by then
+        _close_all(fds)
 
 
 def read_verified_posix_file(tree: _FolderTree, rel: str, max_bytes: int, *, missing_ok: bool = False) -> bytes | None:
@@ -309,10 +322,6 @@ def read_verified_posix_file(tree: _FolderTree, rel: str, max_bytes: int, *, mis
         os.close(fd)
 
 
-_OS_SEP = os.sep
-_PATH_JOIN = os.path.join
-
-
 def _entry_is_dir(entry: os.DirEntry[str]) -> bool:
     try:
         return entry.is_dir(follow_symlinks=False) and not (hasattr(entry, "is_junction") and entry.is_junction())
@@ -329,30 +338,18 @@ class _PathTree:
         self._root_str = os.fspath(root)
 
     def _path(self, rel: str) -> str:
-        if not rel:
-            return self._root_str
-        return _PATH_JOIN(self._root_str, rel.replace("/", _OS_SEP) if _OS_SEP != "/" else rel)
+        return _PATH_JOIN(self._root_str, rel.replace("/", _OS_SEP)) if rel else self._root_str
 
     def folder_info(self, rel: str) -> os.stat_result:
         info = os.lstat(self._path(rel))
-        if not stat.S_ISDIR(info.st_mode):
+        if not _real_folder(info):
             raise NotADirectoryError(rel)
         return info
 
-    def names(self, rel: str) -> list:
-        self.folder_info(rel)
-        return sorted(os.listdir(self._path(rel)))
-
     def iter_entries(self, rel: str) -> list[tuple[str, bool]]:
-        target = self._path(rel)
         self.folder_info(rel)
-        with os.scandir(target) as it:
-            entries = [(entry.name, _entry_is_dir(entry)) for entry in it]
-        entries.sort(key=lambda item: item[0])
-        return entries
-
-    def is_folder(self, rel: str) -> bool:
-        return stat.S_ISDIR(os.lstat(self._path(rel)).st_mode)
+        with os.scandir(self._path(rel)) as it:
+            return sorted(((entry.name, _entry_is_dir(entry)) for entry in it), key=lambda item: item[0])
 
     def open_file(self, rel: str) -> int:
         target = self._path(rel)
@@ -556,18 +553,16 @@ class PluginLoader:
     def revoke_key(self, kid: str) -> list[str]:
         """Revoke a developer key now (PRODUCT.md 4.4) and return the plugin ids it turned off.
 
-        Later loads treat the key as unsigned. Every active plugin whose manifest names that
-        developer key loses ``order`` at once, signed or manually granted, so a stolen key
-        cannot keep trading until the next restart. Its other grants stay (O12 open).
-        Turning order back on is the user's step: a fresh grant that names the revoked key in
-        ``order_after_revoked_key``, then a load; never this call. The first revocation is
-        generation 1, and naming the key is enough for that one. Each later call advances
-        the generation, and the new grant has to set ``order_after_revocation_generation``
-        to the value ``revoke`` stored. The revocation is stored durably (``TrustStore``), so a
-        restart keeps the key revoked, and every later load keeps order off for a grant that does
-        not cite the current generation, signed or manual, on the trusted list or not. Order is
-        turned off before the durable write, so if that write fails the running plugins are
-        already off and ``revocation_not_durable`` is raised.
+        Later loads treat the key as unsigned. Every active plugin whose manifest names that developer key loses
+        ``order`` at once, signed or manually granted, so a stolen key cannot keep trading until the next restart. Its
+        other grants stay (O12 open). Turning order back on is the user's step: a fresh grant that names the revoked
+        key in ``order_after_revoked_key``, then a load; never this call. The first revocation is generation 1, and
+        naming the key is enough for that one. Each later call advances the generation, and the new grant has to set
+        ``order_after_revocation_generation`` to the value ``revoke`` stored. The revocation is stored durably
+        (``TrustStore``), so a restart keeps the key revoked, and every later load keeps order off for a grant that
+        does not cite the current generation, signed or manual, on the trusted list or not. Order is turned off before
+        the durable write, so if that write fails the running plugins are already off and ``revocation_not_durable``
+        is raised.
         """
         if type(kid) is not str or not kid.startswith("ed25519:"):
             raise Refused("invalid_key_id")
@@ -620,8 +615,10 @@ class PluginLoader:
         return findings
 
     def _verify_admit(self, manifest_bytes, signature, artifact, registry_label, findings, package_dir, *, enforce_policy=False):
-        if isinstance(package_dir, (str, os.PathLike)):
+        if isinstance(package_dir, (str, os.PathLike)) and package_dir != "":  # "" is no folder, never the working one
             package_dir = Path(package_dir)
+        elif not (package_dir is None or type(package_dir) is int or isinstance(package_dir, _Win32PackageSnapshot)):
+            raise Refused("package_file_missing", PACKAGE_FOLDER_NOT_A_FOLDER_TEXT)  # a bool is no descriptor
         package_verified = False
         if type(artifact) is not bytes and (artifact is not None or package_dir is None):
             raise Refused("artifact_not_bytes")
@@ -673,7 +670,7 @@ class PluginLoader:
                 package_verified = True
         if artifact is None:
             raise Refused("plugin_file_missing", ENTRY_FILE)
-        label = registry_label if registry_label in ("verified", "non_verified") else "unlisted"
+        label = registry_label if type(registry_label) is str and registry_label in ("verified", "non_verified") else "unlisted"
         findings.append(_finding("verify", "registry_label", "info", label + " (a label, not a gate)"))
         for dest in manifest.network_destinations:
             if self._reserved.host_reserved(dest):
@@ -755,7 +752,7 @@ class PluginLoader:
 
     def _gil_gate(self, name: str, findings: list) -> bool:
         """Read the GIL; if it is on, poison the core and drop every active plugin."""
-        if not self._gil.gil_enabled():
+        if self._gil.gil_enabled() is False:  # any other answer is no reading of a GIL that is off
             return False
         self._health.poison("gil_enabled_after_load:" + name)
         self._active.clear()
@@ -775,23 +772,26 @@ class PluginLoader:
         except BaseException as exc:  # noqa: BLE001 - the GIL check must follow any outcome
             failure = exc
         finally:
-            for name in sorted(sys.modules.keys() - before):
-                loaded_mod = sys.modules.get(name)
-                try:
-                    mapping = object.__getattribute__(loaded_mod, "__dict__")
-                    origin = mapping.get("__file__") if isinstance(mapping, dict) else None
-                except Exception:
-                    origin = None
-                if isinstance(origin, str) and origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
-                    findings.append(_finding("active", "extension_module_loaded", "warn", name))
+            try:  # the plugin chose the keys and the values: code of theirs that runs here cannot stop the GIL check
+                for name in sorted(key for key in set(sys.modules) - before if type(key) is str):
+                    try:
+                        mapping = object.__getattribute__(sys.modules.get(name), "__dict__")
+                        origin = mapping.get("__file__") if type(mapping) is dict else None
+                    except Exception:
+                        origin = None
+                    if type(origin) is str and origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+                        findings.append(_finding("active", "extension_module_loaded", "warn", name))
+            except BaseException as exc:  # noqa: BLE001 - as above: a failed load, after the check
+                failure = exc if failure is None else failure
             gil_on = self._gil_gate(manifest.plugin_id, findings)
             self.last_findings = tuple(findings)
         if gil_on:
             raise Refused("core_poisoned_gil_enabled", manifest.plugin_id) from failure
         if failure is not None:
-            findings.append(_finding("active", "plugin_import_failed", "refuse", type(failure).__name__))
+            kind = ascii(_type_name(failure)[:100])[1:-1]  # the plugin's own text: no code of it runs, no line is forged
+            findings.append(_finding("active", "plugin_import_failed", "refuse", kind))
             self.last_findings = tuple(findings)
-            raise Refused("plugin_import_failed", type(failure).__name__) from None
+            raise Refused("plugin_import_failed", kind) from None
         findings.append(_finding("active", "active", "info", "in_process_not_contained"))
         loaded = LoadedPlugin(manifest.plugin_id, manifest.artifact_sha256, trust, kid, label,
                               perms, module, tuple(findings), dev_kid or key_id(manifest.developer_key), package_verified)

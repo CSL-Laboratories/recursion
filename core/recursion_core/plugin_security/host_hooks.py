@@ -50,11 +50,11 @@ class PluginBrokerService:
 
     @property
     def broker(self):
-        """The broker, made on first use. ``Refused`` (``broker_stopped``) while the service is not started."""
+        """The broker, made on first use. ``Refused`` (``unavailable``) while the service is not started."""
         with self._lock:
             if not self.ready:
                 from .errors import Refused
-                raise Refused("broker_stopped", "the plugin broker service is not started")
+                raise Refused("unavailable", "plugin_broker_stopped")
             if self._broker is None:
                 from recursion_core.plugin_host.broker_session import OutOfProcessPluginBroker
                 self._broker = OutOfProcessPluginBroker(**self._options)

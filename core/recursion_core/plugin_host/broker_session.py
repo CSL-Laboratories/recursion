@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import HEADER
@@ -92,7 +93,7 @@ class BrokerPolicy:
     ``effect_permissions`` maps an effect kind's family to the permission it needs, as ``CoreService`` holds it."""
     worker_ceiling: tuple = ()
     effect_permissions: Mapping = field(default_factory=dict)
-    allow_private_addresses: bool = False
+    allow_private_addresses: bool = field(default=False, repr=False)
     gil_check: str = DEFAULT_GIL_CHECK
     max_sessions: int = 32
     start_timeout_s: float = 10.0
@@ -104,7 +105,7 @@ class BrokerPolicy:
         effects = dict(self.effect_permissions)
         if not all(type(text) is str for pair in effects.items() for text in pair):
             raise TypeError("effect_permissions maps text to text")
-        object.__setattr__(self, "effect_permissions", effects)
+        object.__setattr__(self, "effect_permissions", MappingProxyType(effects))
         if (type(self.allow_private_addresses) is not bool or self.gil_check not in ("on", "off")
                 or type(self.max_sessions) is not int or self.max_sessions < 1):
             raise ValueError("allow_private_addresses is a bool, gil_check 'on' or 'off', max_sessions 1 or more")
@@ -132,7 +133,7 @@ class _PipeTransport:
 
     def __init__(self, core_folder: str) -> None:
         self.pidfd, self._process, self._ended, self._aborted = None, None, False, False
-        self._ending = threading.Lock()
+        self._ending, self._pidfd_lock = threading.Lock(), threading.Lock()
         self._folder = tempfile.mkdtemp(prefix="recursion-plugin-host-")
         try:
             # An empty environment: the host needs none, and nothing of the daemon's own reaches plugin code.
@@ -187,11 +188,17 @@ class _PipeTransport:
                 self._ended = True
         self._aborted = True  # a process that left the group can still hold the pipes: no reader waits for it
 
+    def pin_pidfd(self) -> int | None:
+        """A duplicate of the host's process descriptor, the caller's to close. None without one, or once released."""
+        with self._pidfd_lock:
+            return None if self.pidfd is None else os.dup(self.pidfd)
+
     def release(self) -> None:
-        """Close what the daemon holds. Only once no thread reads or writes here."""
-        pidfd, self.pidfd = self.pidfd, None
-        if pidfd is not None:
-            os.close(pidfd)
+        """Close what the daemon holds. Only once no thread reads or writes here; a pinned duplicate stays open."""
+        with self._pidfd_lock:
+            pidfd, self.pidfd = self.pidfd, None
+            if pidfd is not None:
+                os.close(pidfd)
         for stream in (self._process.stdin, self._process.stdout) if self._process is not None else ():
             stream.close()
         shutil.rmtree(self._folder, ignore_errors=True)
@@ -447,7 +454,7 @@ class OutOfProcessPluginBroker:
         session = BrokerSession(self, plugin_id, permissions, origin, network, credentials)
         with self._lock:
             if self._stopped:
-                raise Refused("broker_stopped")
+                raise Refused("unavailable", "plugin_broker_stopped")
             if plugin_id in self._sessions:
                 raise Refused("session_exists", plugin_id)
             if len(self._sessions) >= self.policy.max_sessions:
@@ -463,9 +470,8 @@ class OutOfProcessPluginBroker:
 
     def _require(self, session: BrokerSession, permission: str) -> None:
         with self._lock:
-            live = self._sessions.get(session.plugin_id) is session
-        if not live or session.closed:
-            raise Refused("session_closed", session.plugin_id)
+            if self._sessions.get(session.plugin_id) is not session or session.closed:
+                raise Refused("session_closed", session.plugin_id)
         if permission not in session.permissions:
             raise Refused("permission_required", permission)
 
@@ -513,11 +519,12 @@ class OutOfProcessPluginBroker:
 
     def handover_socket(self, session: BrokerSession, channel: socket.socket, sock: socket.socket,
                         payload: bytes) -> handover.HandoverResult:
-        """Hand ``sock``, whose peer ``admit_network_use`` answered, to the session's host. Every refusal closes it."""
-        if not isinstance(channel, socket.socket) or not isinstance(sock, socket.socket):
+        """Hand ``sock``, whose peer ``admit_network_use`` answered, to the session's host. Every error closes it."""
+        if not isinstance(sock, socket.socket):
             raise TypeError("channel and sock must be sockets")
-        admitted, pidfd = False, getattr(session._transport, "pidfd", None)
+        admitted, pidfd = False, None
         try:
+            pidfd = session._transport.pin_pidfd()  # first: a close on another thread releases the transport's own
             self._require(session, "network")
             with contextlib.suppress(OSError, ValueError, TypeError, IndexError, AttributeError):
                 peer = sock.getpeername()  # not connected, or not an internet socket: not admitted
@@ -526,10 +533,13 @@ class OutOfProcessPluginBroker:
                 raise Refused("destination_not_granted", "the socket's peer was not admitted for this session")
             if pidfd is None:
                 raise Refused(handover.PLATFORM_CODE, handover.NOT_SHOWN)
-        except Refused:
+            result = self.handovers.hand_over(session.plugin_id, channel, sock, payload, host_pidfd=pidfd)
+        except BaseException:
             sock.close()
             raise
-        result = self.handovers.hand_over(session.plugin_id, channel, sock, payload, host_pidfd=pidfd)
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
         if session.closed and result.handle is not None:
             self.handovers.cut(session.plugin_id, result.handle)  # the session's own cut may have come before it
             raise Refused("session_closed", session.plugin_id)

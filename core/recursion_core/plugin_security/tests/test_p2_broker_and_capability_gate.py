@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 import unittest
@@ -116,6 +117,9 @@ class HostOnAThread:
         self.inward.end()
         self.outward.end()
 
+    def pin_pidfd(self):
+        return self.pidfd
+
     def release(self):
         self.released += 1
         self.thread.join(10)
@@ -182,6 +186,13 @@ class GrantTests(BrokerCase):
             some[missing] = ("read",)
             self.assertEqual(monotonic_grant_intersection(*some), ("read",))
         self.assertEqual(BrokerPolicy().worker_ceiling, ())
+        given = {"order": "order"}
+        policy = BrokerPolicy(effect_permissions=given)
+        given["net"] = "network"
+        with self.assertRaises(TypeError):
+            policy.effect_permissions["net"] = "network"
+        self.assertEqual((policy.effect_permissions, policy.allow_private_addresses), ({"order": "order"}, False))
+        self.assertNotIn("allow_private_addresses", repr(policy))
         for at in range(3):
             for ring in ("S0", "s0", "ring:S0"):
                 some = [("read",)] * 3
@@ -340,7 +351,8 @@ class WallAndStopTests(BrokerCase):
 
     def test_stop_ends_every_host_and_cuts_its_sockets_once(self):
         service = host_hooks.PluginBrokerService()
-        self.refused("broker_stopped", lambda: service.broker)
+        early = self.refused("unavailable", lambda: service.broker)
+        self.assertEqual(early.detail, "plugin_broker_stopped")
         service.start(None)
         made = self.broker()
         service.configure(policy=made.policy, transport_factory=made._factory)
@@ -361,8 +373,8 @@ class WallAndStopTests(BrokerCase):
             session.close()
         cut.assert_called_once_with(PLUGIN)
         self.assertEqual((service.ready, self.transports[0].released, broker._sessions), (False, 1, {}))
-        self.refused("broker_stopped", self.open, broker)
-        self.refused("broker_stopped", lambda: service.broker)
+        for call in (lambda: self.open(broker), lambda: service.broker):
+            self.assertEqual(self.refused("unavailable", call).detail, "plugin_broker_stopped")
 
     def test_only_a_socket_to_an_admitted_address_is_handed_over(self):
         broker = self.broker(answer=True)
@@ -378,6 +390,67 @@ class WallAndStopTests(BrokerCase):
             with self.subTest(peer=peer), mock.patch.object(socket.socket, "getpeername", lambda _, peer=peer: peer):
                 self.refused(code, broker.handover_socket, session, channel, sock, b"x")
                 self.assertEqual(sock.fileno(), -1)
+
+    def test_a_close_during_a_hand_over_never_frees_the_descriptor_it_uses(self):
+        channel, used = socket.socket(), []
+        self.addCleanup(channel.close)
+
+        def opened():
+            broker = self.broker(answer=True)
+            session = self.open(broker)
+            broker.admit_network_use(session, "meta.example.com:8080", [PUBLIC], run_id="run-1", connection="c")
+            pipes = broker_session._PipeTransport.__new__(broker_session._PipeTransport)
+            pipes._pidfd_lock, pipes._process, pipes._folder = threading.Lock(), None, tempfile.mkdtemp()
+            pipes.pidfd, other = os.pipe()  # any descriptor does: what is tested is who closes it, and when
+            self.addCleanup(os.close, other)
+            self.addCleanup(pipes.release)
+            self.transports[0].pin_pidfd = pipes.pin_pidfd
+            return broker, session, pipes
+
+        def hand(channel):
+            with mock.patch.object(socket.socket, "getpeername", lambda _: (PUBLIC, 8080)):
+                return broker.handover_socket(session, channel, sock, b"x")
+
+        def hand_over(*_, host_pidfd):
+            own = pipes.pidfd
+            pipes.release()  # the close on another thread gets this far while the hand-over runs
+            self.assertRaises(OSError, os.fstat, own)
+            os.fstat(host_pidfd)
+            used.append(host_pidfd)
+            if fails:
+                raise ValueError("before it took the socket")
+            return broker_session.handover.HandoverResult("host_slow")
+
+        for fails in (False, True):
+            broker, session, pipes = opened()
+            sock = socket.socket()
+            self.addCleanup(sock.close)
+            with self.subTest(fails=fails), mock.patch.object(broker.handovers, "hand_over", hand_over):
+                if fails:
+                    self.assertRaises(ValueError, hand, channel)
+                else:
+                    self.assertEqual(hand(channel).outcome, "host_slow")
+                self.assertRaises(OSError, os.fstat, used[-1])
+                self.assertEqual(sock.fileno() == -1, fails)  # a slow host leaves it the caller's
+                self.assertIsNone(pipes.pin_pidfd())
+        self.assertEqual(len(used), 2)
+
+        broker, session, pipes = opened()
+
+        def closing():
+            used.append(pipes.pin_pidfd())
+            session.closed = True
+            return used[-1]
+
+        sock = socket.socket()
+        self.assertRaises(TypeError, hand, None)
+        self.assertEqual(sock.fileno(), -1)
+        with mock.patch.object(broker.handovers, "hand_over") as never:
+            self.transports[0].pin_pidfd, sock = closing, socket.socket()
+            self.refused("session_closed", hand, channel)
+            self.assertRaises(OSError, os.fstat, used[-1])
+            self.assertEqual(sock.fileno(), -1)
+            never.assert_not_called()
 
 
 class CompositionTests(unittest.TestCase):

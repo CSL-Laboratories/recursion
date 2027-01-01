@@ -61,10 +61,32 @@ class SerializationTests(unittest.TestCase):
             native.assert_called_once_with(text, profile=nd.V0)
             native.return_value = b'"truncated"'
             self.assertEqual(ef._record_json(record), expected)
-            native.side_effect = ValueError("E_JCS_SIZE")
-            self.assertEqual(ef._record_json(record), expected)
-            resolve.side_effect = nd.NativeDispatchError("E_NATIVE_UNAVAILABLE")
-            self.assertEqual(ef._record_json(record), expected)
+            for error in (ValueError("E_JCS_SIZE"), nd.NativeDispatchError("E_JCS_SIZE"), ImportError()):
+                native.side_effect = error
+                self.assertEqual(ef._record_json(record), expected)
+
+    def test_native_failures_propagate_unchanged(self):
+        from recursion_core.plugin_security import _native_dispatch as nd
+
+        with patch.dict(os.environ, RECURSION_NATIVE="auto"), patch.object(nd, "impl") as resolve:
+            for error in (nd.NativeDispatchError("E_NATIVE_SHADOW_DIVERGENCE"),
+                          nd.NativeDispatchError("E_NATIVE_UNAVAILABLE"), RuntimeError("encoder failed")):
+                with self.subTest(error=error):
+                    resolve.return_value.side_effect = error
+                    with self.assertRaises(type(error)) as caught:
+                        ef._record_json({"x": "a" * 20000})
+                    self.assertIs(caught.exception, error)
+
+    def test_missing_wheel_falls_back_only_in_auto(self):
+        from recursion_core.plugin_security import _native_dispatch as nd
+
+        record = {"x": "a" * 20000}
+        with patch.object(nd, "_probe_for", return_value=None), patch.dict(os.environ, RECURSION_NATIVE="auto"):
+            self.assertIs(nd.impl("jcs_canonicalize"), nd._canonicalize)
+            self.assertEqual(ef._record_json(record), json.dumps(record, sort_keys=True))
+            with patch.dict(os.environ, RECURSION_NATIVE="1"), self.assertRaises(nd.NativeDispatchError) as caught:
+                ef._record_json(record)
+            self.assertEqual(caught.exception.code, "E_NATIVE_REQUIRED")
 
     def test_json_hook_and_recursion_refusals(self):
         dumps = Mock(side_effect=["obs", "res", "run", "members"])

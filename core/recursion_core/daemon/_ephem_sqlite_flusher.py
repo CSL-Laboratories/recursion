@@ -117,8 +117,7 @@ def _sqlite_text(value: Any, field: str) -> str:
 
 
 def _native_string(text: str) -> str | None:
-    # JCS and ensure_ascii agree on ASCII strings except DEL. The wheel releases
-    # the GIL above 16 KiB and limits canonical output to 256 KiB.
+    # JCS matches ensure_ascii on ASCII except DEL. The wheel releases the GIL above 16 KiB.
     if not text.isascii() or os.environ.get("RECURSION_NATIVE", "").strip() == "0" or "\x7f" in text:
         return None
     # Skip likely overflow and prefixes that expand by more than 1/8 under escaping.
@@ -127,13 +126,19 @@ def _native_string(text: str) -> str | None:
         return None
     try:
         from recursion_core.plugin_security import _native_dispatch as nd
+    except (ImportError, ValueError):
+        return None
+    try:
         encode = nd.impl("jcs_canonicalize")
         if encode is not nd._canonicalize:
             raw = encode(text, profile=nd.V0)
             if type(raw) is bytes and len(raw) >= len(text) + 2 and raw.startswith(b'"') and raw.endswith(b'"'):
                 return raw.decode("ascii")
-    except (ImportError, RuntimeError, ValueError):
-        pass  # An unavailable wheel or oversized escaped string is still a valid SQLite value.
+    except (ImportError, ValueError):
+        return None
+    except nd.NativeDispatchError as exc:
+        if not exc.code.startswith("E_JCS_"):
+            raise
     return None
 
 

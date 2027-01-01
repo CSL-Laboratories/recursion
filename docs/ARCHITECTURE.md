@@ -52,9 +52,11 @@ and its optional Rust micro-kernel workspace.
   - `daemon/`, `daemon_install/`, `hostos/`, `win32/`: per-user Linux systemd
     daemon (`recursiond`), cross-OS foreground local runtime (`local-serve`),
     durable SQLite run registry, startup sweep, and Stop reconciliation.
-  - `control/`, `control_transport/`, `tui/`, `setup/`: typed JSON-RPC control
-    API, method registration hooks, `recursion-control` CLI, stdio Control MCP,
-    terminal UI, and `doctor` diagnostics.
+  - `control/`, `control_transport/`, `tui/`, `setup/`: typed,
+    length-prefixed framed JSON control API (`control_transport/framing.py`),
+    method registration hooks, and `recursion-control` CLI; the separate
+    newline-delimited stdio JSON-RPC Control MCP (`control/mcp/`); terminal UI;
+    and `doctor` diagnostics.
   - `events/`, `workspace/`, `vfs/`, `sessions/`: SQLite WAL event log (with
     automatic refusal on SQLite builds affected by the WAL reset bug) and
     deterministic causal flight recorder / wrong-node replay.
@@ -64,16 +66,16 @@ and its optional Rust micro-kernel workspace.
   - `plugin_security/`, `plugin_host/`: Ed25519 manifest signature checks
     (optional `[plugins]` extra using `cryptography`), grant enforcement,
     revocation store, and shared-memory ring helpers (`shm_ring.py`). Pure
-    Python handles JCS, masked CRC32C, bounded LZ4, and the ring with zero
-    dependencies; Ed25519 requires `cryptography`, ML-DSA-65 requires a PQC
-    backend, standalone BLAKE3 requires `blake3` or the native wheel, and
-    canonical CBOR is native-only.
+    Python implements JCS, canonical CBOR, BLAKE3, masked CRC32C, bounded LZ4,
+    and the unkeyed ring with zero dependencies, including under
+    `RECURSION_NATIVE=0`; signature checks need a backend. See
+    [the posture table](#cryptographic--native-dispatch-posture).
   - `approvals/`, `gui/`: effect cards, principal registry, 4-rung supervisory
     escalation, source-bound agent stories, JHM3 attention verdict evaluation,
     and authenticated loopback HTTP server.
   - `remote/`: SSH stdio relay (`relay.py`, `relay_store.py`), wire codec
-    (`codec.py`), device pairing (`pairing.py`), and rights enforcement
-    (`rights.py`).
+    (`codec.py`), device pairing (`pairing.py`), paired-device lifecycle
+    (`device_state.py`), and rights enforcement (`rights.py`).
   - `mesh/`, `fleet/`: post-quantum transport policy (`pq_transport.py`),
     Bao/IBLT two-store sync (`two_store_sync.py`), STORM/RSL contracts
     (`storm_rsl.py`), hardware-attested DSSE quorum checks (`hw_dsse_multisig.py`),
@@ -83,7 +85,7 @@ and its optional Rust micro-kernel workspace.
   tested in-repo and excluded from the shipped pure-Python wheel until wired
   into the live runtime. They include `core/recursion_core/cgroup_leaf/` (Linux
   same-uid cgroup v2 leaf helpers),
-  `core/recursion_core/remote/{broker,device_state,hand_frames,ssh_transport}.py`,
+  `core/recursion_core/remote/{broker,hand_frames,ssh_transport}.py`,
   `core/recursion_core/plugin_host/ring_lease.py`,
   `core/recursion_core/daemon/engine_user.py`, `daemon/host_units.py`,
   `approvals/soundgate.py`, `control/operator_reads*.py`,
@@ -101,6 +103,21 @@ and its optional Rust micro-kernel workspace.
 - **`eval/`** -- Pre-registered evaluation protocol (`eval/PROTOCOL.md`),
   SHA-256 manifest (`eval/FROZEN.sha256`), sequential SAVI scorecard, and
   benchmark adapters.
+
+## Cryptographic & Native Dispatch Posture
+
+`RECURSION_NATIVE=0` selects pure Python, `auto` (the default) uses a matching
+`csl-recursion-native` wheel when one is installed, and `1` requires it. A
+missing backend is a typed refusal, never a skipped check.
+
+| Operation | Pure Python (`RECURSION_NATIVE=0`) | With the optional native wheel | Without a backend |
+|---|---|---|---|
+| JCS, canonical CBOR, BLAKE3, masked CRC32C, bounded LZ4, unkeyed ring | Built in, zero dependencies | Accelerated | Not applicable: always available |
+| Keyed ring MAC (opt-in) | External `blake3` package | Provided by the wheel | `E_RING_MAC_UNAVAILABLE` |
+| Ed25519 dispatch operation | `cryptography` | Provided by the wheel | `signature_backend_unavailable` |
+| Plugin manifest signatures (Ed25519) | `cryptography>=43` (`[plugins]` extra) | Accelerated; `cryptography` is still required | Plugin refused |
+| ML-DSA-65 dispatch operation | `cryptography>=48` | Provided by the wheel | `pqc_backend_unavailable` |
+| P-256 DSSE signatures | Pinned keys are validated, signatures are refused | Same: the Rust verifier in `csl-crypto-jcs` is not exported by the wheel | `E_MULTISIG_BACKEND_UNAVAILABLE` |
 
 ## Trust Boundaries
 
@@ -152,5 +169,5 @@ in CI, or intentionally scoped for later beta milestones.
 | Pure-Python runtime, packaging hygiene, zero outbound network on import | -- | -- | `tools/ci_gate.py`, `tools/check_wheel_reachability.py`, `tools/check_beta_packaging.py` | Pure-Python `py3-none-any` wheel (`dependencies = []`); native Rust wheels and `wheel-exclude` staged modules (such as `cgroup_leaf/`) do not ship in `v0.1.0b1` |
 | Control sockets, wire schemas, durable Stop, child-env allowlist, plugin signature/grant loader | -- | -- | `conformance/`, `schemas/` negative/positive corpora, unit and crash-recovery tests | Linux engines run as operator user (no separate engine OS user yet); plugins run in-process without OS sandboxing; `recursion-control` does not yet support Windows loopback |
 | Causal flight recorder and wrong-node replay | -- | -- | `core/recursion_core/workspace/tests/` + live `--demo-wrong-node` CLI check | On-disk WAL replay requires a WAL-safe SQLite (`3.44.6+`, `3.50.7+`, `3.51.3+`, or `3.53.0+`; refuses `3.52.0`); affected builds fall back to an in-memory codec |
-| Supervisory rungs, stories, JHM3, approvals, mobile projection | -- | -- | `core/recursion_core/gui/tests/` and `approvals/tests/` | Default `Workspace` keeps `PrincipalRegistry` in memory without `replay_path` and leaves human `principals` unbound; `device_book` binds in-memory in a source checkout but is unbound (`None`) in the `v0.1.0b1` wheel where `remote/device_state.py` is excluded; `desktop/ui/` is an unshipped shell |
+| Supervisory rungs, stories, JHM3, approvals, mobile projection | -- | -- | `core/recursion_core/gui/tests/` and `approvals/tests/` | Default `Workspace` keeps `PrincipalRegistry` in memory without `replay_path` and leaves human `principals` unbound; `device_book` defaults to an empty in-memory `DeviceBook` in both a source checkout and the `v0.1.0b1` wheel, which ships `remote/device_state.py`; `desktop/ui/` is an unshipped shell |
 | Mesh PQ transport policy, Bao/IBLT sync, STORM/RSL, DSSE multisig | Narrow ephemeral Kani harnesses in `wave3b-w32c-mesh.yml` (`bao_bounds` and `dsse_round_trip` over a 2-byte base64url input) plus the inline RSL Verus proof above | -- | `core/recursion_core/mesh/tests/` and ephemeral `bao_iblt` / `dsse_multisig` fuzz targets in `wave3b-w32c-mesh.yml` | Offline policy and verification modules on `master`; live multi-host deployment remains operator-configured; `wave3b-w32c-mesh.yml` skips non-`wave3b/` PRs |

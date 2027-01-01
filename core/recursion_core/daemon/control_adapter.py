@@ -37,6 +37,14 @@ from recursion_core.control_transport.unix import UNNAMED_PEER
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 
 from . import RUN_ID, TERMINAL
+from ._control_adapter_routes import (
+    RouteStarter, RoutesUnreadable, StartRefused, _RecentFailures, _clear_result_temp,
+    _discard_opened_result_temp, _json_object, _no_custody, load_routes, no_custody,
+    route_connection, route_unbindable, route_unsupported,
+)
+from ._control_adapter_runtime import (
+    Composition, ControlRecordInvalid, DeviceDoor, DurableRunRegistry, compose_control, door_directory, pid_alive,
+)
 from ._flight_bridge import (PreStartObserverRegistry, ResultObserverRegistry, ServiceControlRegistry,
                              current_start_workspace, dispatch_run_api, resolve_launch_workspace)
 from ._frame_scalar import _SURROGATE
@@ -101,6 +109,9 @@ OUTPUT_TAIL_LINES = 50
 ENDED, LOST_REBOOT = 'ended', 'lost_reboot'
 WIRED_ENGINES = ('claude_code', 'codex')  # the engines compose_control builds an adapter and a launcher for
 NO_BAR_EVIDENCE = 'no bar evidence is recorded by the daemon'
+_BREAKER_CONNECTION_UNREPRESENTABLE = 'breaker_connection_unrepresentable'
+_BREAKER_MODEL_UNREPRESENTABLE = 'breaker_model_unrepresentable'
+FAILURES_MAX = 1024  # the refused starts a RouteStarter remembers
 # reconcile() doubles the delay between Stop retries up to the cap (ADV1-6).
 STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
 # Reserved run.stop connections (ADV1-4), total, local-only and per paired key.
@@ -140,8 +151,20 @@ from ._summary_cache import (  # noqa: E402 - exports share RESULT_STATUS_BYTES 
     drop_if_that_fits as _drop_if_that_fits_impl, fit_prefix as _fit_prefix_impl,
     list_result as _list_result, observe_cached_result as _observe_cached_result,
     result_sig as _result_sig, status_result as _status_result_impl,
-    text_prefix as _text_prefix, wire_size as _wire_size,
+    text_prefix as _text_prefix, wire_size as _wire_size_impl,
 )
+
+_JSON_DUMPS = json.dumps
+_WIRE_ENCODER = json.JSONEncoder(separators=(',', ':'), ensure_ascii=False, default=str)
+
+
+def _wire_size(value):
+    """Count compact JSON bytes without allocating a UTF-8 copy of an ASCII frame."""
+    if json.dumps is not _JSON_DUMPS:
+        return _wire_size_impl(value)
+    text = _WIRE_ENCODER.encode(value)
+    return len(text) if text.isascii() else len(text.encode('utf-8', 'surrogatepass'))
+
 
 def _frame_scalar(value):
     return _frame_scalar_impl(value, surrogate=_SURROGATE)
@@ -205,525 +228,6 @@ def _open_regular(path):
     except BaseException:
         os.close(fd)
         raise
-
-def _clear_result_temp(tmp):
-    """Remove a stale or planted ``result.json.tmp`` so the result can be written beside it.
-
-    A file, a FIFO or a symlink is unlinked. An empty directory is removed too: this name is never
-    a directory the daemon created, and ``unlink`` refuses one. A directory that still has entries
-    is left in place, and the caller keeps the result in memory. The result is durable only when
-    the write that follows this succeeds.
-    """
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        return
-    except OSError:
-        info = os.lstat(tmp)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise
-        os.rmdir(tmp)
-
-def _discard_opened_result_temp(tmp):
-    """Remove a result temp this write opened, after that write failed.
-
-    Leave directories and their contents intact. Cleanup is best-effort so it
-    cannot mask the publication error or interrupt.
-    """
-    try:
-        info = os.lstat(tmp)
-    except OSError:
-        return
-    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-        return
-    try:
-        os.unlink(tmp)
-    except OSError:
-        return
-
-# -- registry ------------------------------------------------------------------------------------
-class ControlRecordInvalid(ValueError):
-    """A stored control record is not a JSON object for the run it is filed under."""
-
-class DurableRunRegistry(InMemoryRunRegistry):
-    """The control API's registry, with every stored record written to the daemon registry first.
-
-    The compare-and-swap, the attested-Stop rule and the start-key index are the reviewed
-    ``InMemoryRunRegistry`` code; this class only makes ``_store`` durable and loads what an
-    earlier daemon stored. A write that cannot be made durable raises, the in-memory copy is
-    left as it was, and the control API answers ``registry_unavailable`` or ``recorded: false``.
-    A stored ``stopped`` record that fails the attestation check at load is refused with
-    ``StopUnattested``, and a row that is not a JSON object carrying the run id it is filed under
-    with ``ControlRecordInvalid`` (ADV1-7: a non-string ``run_id`` used to load and then break every
-    list and reconcile). The daemon does not start on a registry it cannot trust.
-    """
-
-    def __init__(self, store, *, processes=None):
-        self._durable = None
-        records = []
-        for run_id, text in store.control_all():
-            rec = json.loads(text)
-            if not isinstance(rec, dict) or rec.get('run_id') != run_id:
-                raise ControlRecordInvalid(f'control record filed under {run_id!r} is not a record of that run')
-            records.append(rec)
-        super().__init__(records, processes=processes)
-        self._durable = store
-
-    def _new_marker(self):
-        return f'cg-{uuid.uuid4().hex}'  # unique across restarts; a counter would repeat
-
-    def _store(self, rec):
-        if self._durable is not None:
-            self._durable.control_put(rec['run_id'], json.dumps(rec, sort_keys=True))
-        super()._store(rec)
-
-def pid_alive(manager):
-    """``pid -> bool`` for the registry: only a positive "gone" is not alive."""
-    return lambda pid: manager.pid_alive(pid) is not False
-
-
-# -- routes --------------------------------------------------------------------------------------
-class RoutesUnreadable(Exception):
-    pass
-
-def _json_object(pairs):
-    """One JSON object. A key that appears twice is refused, at whatever depth it sits."""
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise RoutesUnreadable('routes file has a repeated member')
-        obj[key] = value
-    return obj
-
-def load_routes(path, *, wired_engines=None):
-    """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
-
-    Each entry is the route part of a ``recursion.route/v0`` request (model, connection, and the
-    engine's own fields) plus ``deadline_s`` and an optional absolute ``binary``. Nothing is
-    defaulted: an engine with no entry cannot be started. A repeated key in any object is refused.
-    The file must be a regular file of ours that no one else can write. ``wired_engines`` defaults
-    to ``WIRED_ENGINES``; ``compose_control`` passes ``hooks.engines.names()``.
-    """
-    _lazy('require_launcher_platform')()  # the owner check below needs a uid
-    path = Path(path)
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return {}
-    if not _lazy('owner_only_file')(info):
-        raise RoutesUnreadable('routes file must be an operator-owned regular file, not group/other writable')
-    try:
-        data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
-    return _lazy('parse_routes_data')(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES,
-                                      error_cls=RoutesUnreadable)
-
-def route_connection(entry):
-    """The connection key of a loaded route entry, or None when the entry names none."""
-    try:
-        return _lazy('route_contract').connection_key(entry['route'])
-    except (KeyError, TypeError):
-        return None
-
-def no_custody(connection_id, env_name):
-    """No credential custody layer exists yet (A3). An API-key route therefore refuses to launch."""
-    raise KeyError(connection_id)
-
-def route_unsupported(entry):
-    """Why the daemon will not launch a loaded route entry, or None when it may.
-
-    Two kinds of route bring a credential the daemon has no custody layer to hand to the engine: an
-    API-key route whose key comes from the user's own ``apiKeyHelper`` (``key_source: api_key_helper``),
-    and a ``passthrough`` route (Bedrock, Vertex, Foundry, a gateway). The launcher's child environment
-    gives the engine a home of its own and only the policy's variables, so the helper's settings and the
-    cloud variables never reach it, while the user's sign-in does: the run would be carried by the
-    subscription and recorded and metered as the other connection. Until custody exists both are
-    refused ``launch_refused`` before anything is bound or launched. The subscription route is not
-    touched, and an API-key route with ``key_source: custody`` keeps its own refusal
-    (``no credential``).
-
-    The same holds for the routes the entry would switch to. With ``limits.on_limit: fallback`` the
-    route service launches the next ``limits.fallback`` route once the primary connection is at a
-    limit, so an entry whose fallback list names such a route is refused whole, naming the fallback
-    by its place in the list. A fallback list that is only shown to the user (``ask``, ``wait``) is
-    never launched from and does not refuse the entry.
-    """
-    route = entry.get('route') if isinstance(entry, dict) else None
-    if not isinstance(route, dict):
-        return None
-    reason = _no_custody(route)
-    if reason is not None:
-        return f'no credential custody: {reason}'
-    limits = route.get('limits')
-    if isinstance(limits, dict) and limits.get('on_limit') == 'fallback' and isinstance(limits.get('fallback'), list):
-        for place, other in enumerate(limits['fallback'], 1):
-            reason = _no_custody(other)
-            if reason is not None:
-                return f'no credential custody: fallback {place}: {reason}'
-    return None
-
-def _no_custody(route):
-    """What kind of custody-less route ``route`` is, or None."""
-    connection = route.get('connection') if isinstance(route, dict) else None
-    if not isinstance(connection, dict):
-        return None
-    if connection.get('kind') == 'passthrough':
-        return 'a passthrough route is not launched'
-    if connection.get('key_source') == 'api_key_helper':
-        return 'a key_source api_key_helper route is not launched'
-    return None
-
-def route_unbindable(entry, breaker):
-    """Why no run on a loaded route entry could be bound in the breaker store: ``(code, detail)``, or None.
-
-    A run is bound in the breaker store to its connection and its model before its engine starts,
-    and a binding the store refuses stops the launch. Two things about a route make every binding
-    fail. One is a connection id the store cannot key (``breaker_connection_unrepresentable``); a
-    limit on such a connection could not be kept across a restart either. The other is a model the
-    store cannot record (``breaker_model_unrepresentable``): one longer than 128 characters, or one
-    with a space, a control character or a non-ASCII character in it. The start is refused for either
-    before the route service is asked, and ``route.list`` names the same refusal as the route's
-    blocker. Both read this one function, so they cannot differ. A model that is missing, empty or
-    not text is not refused here: the route validator answers ``request_invalid`` for it, as before.
-
-    As in ``route_unsupported``, the routes of a ``limits.fallback`` list count only when the daemon
-    would launch from the list (``on_limit: fallback``). A list that is only shown to the user
-    (``ask``, ``wait``) never refuses the entry. Every connection id that counts is looked at before
-    any model, and a model in the list is named by its place in it.
-    """
-    route = entry.get('route') if isinstance(entry, dict) else None
-    if breaker is None or not isinstance(route, dict):
-        return None
-    limits = route.get('limits')
-    fallbacks = limits.get('fallback', ()) if isinstance(limits, dict) and limits.get('on_limit') == 'fallback' and isinstance(limits.get('fallback'), list) else ()
-    for candidate in (route, *fallbacks):
-        if isinstance(candidate, dict):
-            conn = route_connection({'route': candidate})
-            if conn is not None and not breaker.representable(conn):
-                # A limit on this connection could never be kept across a restart: refuse, do not run unfenced.
-                return 'breaker_connection_unrepresentable', 'connection id'
-    model = route.get('model')
-    if isinstance(model, str) and model and not breaker.model_representable(model):
-        return 'breaker_model_unrepresentable', 'model'
-    for place, other in enumerate(fallbacks, 1):
-        model = other.get('model') if isinstance(other, dict) else None
-        if isinstance(model, str) and model and not breaker.model_representable(model):
-            return 'breaker_model_unrepresentable', f'fallback {place}: model'
-    return None
-
-class StartRefused(Exception):
-    def __init__(self, code, detail=''):
-        super().__init__(f'{code}: {detail}' if detail else code)
-        self.code, self.detail = code, detail
-
-FAILURES_MAX = 1024  # the refused starts a RouteStarter remembers
-
-class _RecentFailures(dict):
-    """The newest ``FAILURES_MAX`` refused starts by run id, oldest first. Written under the starter's lock."""
-    def __setitem__(self, run_id, failure):
-        self.pop(run_id, None)  # a run refused again counts as the newest
-        super().__setitem__(run_id, failure)
-        if len(self) > FAILURES_MAX:
-            self.pop(next(iter(self)))
-
-class RouteStarter:
-    """``starter(params) -> {"cgroup"}`` for the control API.
-
-    The route request runs on its own thread, because the adapter drives the engine until its
-    result. The starter returns once the launcher recorded the unit's cgroup, or raises when the
-    request ended first (a refusal, a launch failure). A start that outlives ``start_timeout_s``
-    is abandoned: the launcher refuses or ends the unit if it gets there later.
-    """
-
-    supports_workspace_dir = True
-    _lineage_grants = None
-
-    def __init__(self, service, routes, daemon, state_dir, *, start_timeout_s=20.0, exit_grace_s=5.0,
-                 breaker=None, breaker_unavailable=None, engine_mcp_socket=None, control_socket=None,
-                 lineage=None, environ=None):
-        self._service, self._routes, self._daemon = service, dict(routes), daemon
-        # A failed durable breaker store refuses every start.
-        self._breaker, self._breaker_unavailable = breaker, breaker_unavailable
-        self._state = Path(state_dir)
-        self._start_timeout_s, self._exit_grace_s = start_timeout_s, exit_grace_s
-        self._engine_mcp_socket, self._control_socket = engine_mcp_socket, control_socket
-        self._lineage_provider, self._lineage, self._environ = None, lineage, (dict(environ) if environ is not None else None)
-        self._lock, self._active = threading.Lock(), {}
-        self._result_observers = ResultObserverRegistry()
-        self.failures = _RecentFailures()  # run_id -> {"code", "detail"} of a start that did not launch
-        self.results = {}    # run_id -> route result, when it could not be written to the run directory
-
-    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None, lineage_provider=None, grants=None):
-        self._lineage_provider, self._lineage_grants = lineage_provider, grants
-        self._engine_mcp_socket, self._control_socket, self._lineage = engine_mcp_socket, control_socket, lineage
-
-    def add_result_observer(self, observer): self._result_observers.add(observer)
-    def remove_result_observer(self, observer): self._result_observers.remove(observer)
-    def _notify_result(self, run_id, result): self._result_observers.notify(run_id, result)
-    def _on_result_publish_failed(self, run_id): pass
-    def _keep_unpublished_result(self, ctx): return True
-
-    def active(self, run_id):
-        with self._lock:
-            return run_id in self._active
-
-    def _route_request(self, params, clone):
-        run_id, engine = params['run_id'], params['engine']
-        if not RUN_ID.fullmatch(run_id):
-            raise self._refuse(run_id, 'request_invalid', 'run_id')
-        entry = self._routes.get(engine)
-        if entry is None:
-            raise self._refuse(run_id, 'route_not_configured', engine)
-        contract = _lazy('route_contract')
-        unsupported = route_unsupported(entry)
-        if unsupported is not None:
-            raise self._refuse(run_id, contract.LAUNCH_REFUSED, unsupported)
-        if self._breaker_unavailable is not None:
-            raise self._refuse(run_id, 'breaker_store_unavailable', self._breaker_unavailable)
-        unbindable = route_unbindable(entry, self._breaker)
-        if unbindable is not None:
-            # No run on this route could be bound in the breaker store: refuse before the route service is asked.
-            raise self._refuse(run_id, *unbindable)
-        raw_ws = current_start_workspace()
-        ws_dir = None
-        if raw_ws is not None:
-            ws_dir = resolve_launch_workspace(raw_ws, state_dir=self._state, require_unit_safe=(os.name != 'nt'))
-            if ws_dir is None:
-                raise self._refuse(run_id, contract.LAUNCH_REFUSED, 'workspace_dir_invalid')
-        request = {'contract': contract.CONTRACT_VERSION, 'request_id': run_id,
-                   'tenant': params['tenant'], 'prompt': params['prompt'],
-                   'deadline_s': entry['deadline_s'], 'route': clone(entry['route'])}
-        if ws_dir is not None:
-            request['workspace_dir'] = str(ws_dir)
-        if (self._engine_mcp_socket is None and self._control_socket is None
-                and self._lineage_provider is None and self._lineage is None):
-            return request, ws_dir
-        route = request['route']
-        # Before the endpoint exists no caller can be bound. Leave socket collisions to the full resolver.
-        if (self._lineage_grants is not None and 'recursion_core.daemon._mcp_endpoint' not in sys.modules
-                and 'prepare_route_mcp_request' not in globals() and type(route) is dict and route.get('engine') == 'recursion_loop'
-                and route.get('mcp_socket') is None and route.get('control_socket') is None
-                and not (self._environ or {}).get('RECURSION_CONTROL_SOCKET')):
-            if route.get('inject_mcp') is not False:
-                if route.get('inject_mcp') is True and self._engine_mcp_socket:
-                    route['mcp_socket'] = str(self._engine_mcp_socket)
-                request['_mcp_caller_grant'] = self._lineage_grants.issue(run_id)
-            return request, ws_dir
-        mcp_err = _lazy('prepare_route_mcp_request')(
-            request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
-            control_socket=self._control_socket, environ=self._environ,
-            lineage=self._lineage_provider() if self._lineage_provider is not None else self._lineage)
-        if mcp_err is not None:
-            raise self._refuse(run_id, *mcp_err)
-        return request, ws_dir
-
-    def _claim_run(self, ctx):
-        run_id = ctx.run_id
-        with self._lock:
-            if run_id not in self._active:
-                self._active[run_id] = ctx
-                self.failures.pop(run_id, None)
-                return
-        raise self._refuse(run_id, 'start_in_flight', '')  # _refuse also takes the lock
-
-    def __call__(self, params):
-        request, ws_dir = self._route_request(params, _clone_json_value)
-        run_id = request['request_id']
-        ctx = _lazy('RunContext')(run_id, breaker=self._breaker, working_directory=ws_dir)
-        self._claim_run(ctx)
-        try:
-            threading.Thread(target=self._drive, args=(ctx, request), name=f'recursion-run-{run_id}',
-                             daemon=True).start()
-        except BaseException as exc:
-            # Release and record failure atomically so a retry cannot inherit this attempt's error.
-            with self._lock:
-                self._active.pop(run_id, None)
-                if isinstance(exc, Exception):
-                    self.failures[run_id] = {'code': 'worker_start_failed', 'detail': type(exc).__name__}
-            if isinstance(exc, Exception):
-                raise StartRefused('worker_start_failed', type(exc).__name__) from None
-            raise
-        return self._wait_for_launch(ctx)
-
-    def _wait_for_launch(self, ctx, on_refused=None):
-        if ctx.wait_started(self._start_timeout_s):
-            return {'cgroup': ctx.cgroup}
-        with ctx.changed:
-            cgroup, result = ctx.cgroup, ctx.result
-        if cgroup is not None:
-            return {'cgroup': cgroup}
-        if result is None:
-            if not ctx.abandon():
-                with ctx.changed:
-                    cgroup = ctx.cgroup
-                return {'cgroup': cgroup}  # published as the wait ran out: the run started
-            with ctx.changed:
-                result = ctx.result
-        if on_refused is not None:
-            on_refused(ctx.run_id)
-        if result is None:
-            raise self._refuse(ctx.run_id, 'launch_timeout', '')
-        raise self._refuse(ctx.run_id, str(result.get('code') or 'engine_exited'), str(result.get('detail') or ''))
-
-    def _refuse(self, run_id, code, detail):
-        with self._lock:
-            self.failures[run_id] = {'code': code, 'detail': detail}
-        return StartRefused(code, detail)
-
-    def _drive(self, ctx, request):
-        self._drive_prepared(ctx, lambda: self._service.handle(request))
-
-    def _drive_prepared(self, ctx, complete_fn):
-        interrupt = result = None
-        try:
-            contract = _lazy('route_contract')
-            try:
-                with _lazy('bound_run')(ctx):
-                    try:
-                        result = complete_fn()
-                    except BaseException as exc:
-                        if isinstance(exc, Exception):
-                            log.error('route request for %s failed (%s)', ctx.run_id, type(exc).__name__)
-                        else:
-                            log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
-                            interrupt = exc
-                        result = contract.result(ctx.run_id, contract.ENGINE_ERROR,
-                                                 detail=f'route failure: {type(exc).__name__}')
-                self._after_route(ctx, result, interrupt)
-            except BaseException as exc:
-                # Interrupts in publication, finished or settle must still release and fence the child.
-                if interrupt is None:
-                    log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
-                    interrupt = exc
-                if result is None:
-                    result = contract.result(ctx.run_id, contract.ENGINE_ERROR,
-                                             detail=f'route failure: {type(exc).__name__}')
-                self._after_interrupt(ctx, result)
-        finally:
-            with self._lock:
-                self._active.pop(ctx.run_id, None)
-        if interrupt is not None:
-            raise interrupt
-
-    def _finalize_publish_outcome(self, ctx, result):
-        if getattr(ctx, '_publish_ok', False) or self._keep_unpublished_result(ctx):
-            if not getattr(ctx, '_result_notified', False):
-                ctx._result_notified = True
-                self._notify_result(ctx.run_id, result)
-        elif not getattr(ctx, '_publish_failed_handled', False):
-            ctx._publish_failed_handled = True
-            self._on_result_publish_failed(ctx.run_id)
-
-    def _after_route(self, ctx, result, interrupt):
-        closing = getattr(self._daemon, 'closed', False)  # shutdown: the run is left to the next daemon
-        if ctx.process is not None and not closing:
-            ctx._publish_started = True
-            ctx._publish_ok = self._record_result(ctx.run_id, result) is not False
-            if self._breaker is not None and result.get('code') is not None:
-                self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
-        ctx.finished(result)
-        if ctx.process is None:
-            return
-        if closing:
-            ctx.process.close()
-            return
-        if interrupt is not None:
-            self._settle(ctx, grace_s=0.0, reason='route_interrupted')
-        self._finalize_publish_outcome(ctx, result)
-        if interrupt is None:
-            self._settle(ctx)
-
-    def _after_interrupt(self, ctx, result):
-        """Record, release and fence after an interrupt that landed past the route callback."""
-        closing = getattr(self._daemon, 'closed', False)
-        if ctx.process is not None and not closing:
-            # An interrupted attempt may have consumed its handles or already committed the file.
-            if not getattr(ctx, '_publish_started', False):
-                try:
-                    ctx._publish_started = True
-                    ctx._publish_ok = self._record_result(ctx.run_id, result) is not False
-                except BaseException:
-                    log.error('route result for %s was not written after an interrupt', ctx.run_id)
-            if not getattr(ctx, '_publish_ok', False) and self._keep_unpublished_result(ctx):
-                with self._lock:
-                    self.results.setdefault(ctx.run_id, result)
-            try:
-                self._finalize_publish_outcome(ctx, result)
-            except BaseException:
-                log.error('result notification for %s failed after an interrupt', ctx.run_id)
-        if ctx.result is None:
-            try:
-                ctx.finished(result)
-            except BaseException:
-                log.error('route result for %s was not published after an interrupt', ctx.run_id)
-        process = ctx.process
-        if process is None:
-            return
-        try:
-            # Only a returned fence proves the child stopped. An interrupt can leave `fenced` set.
-            if closing or getattr(process, '_stop_returned', False):
-                process.close()
-            else:
-                self._settle(ctx, grace_s=0.0, reason='route_interrupted')
-        except BaseException:
-            try:
-                process.close()
-            except BaseException:
-                log.error('handles for %s stayed open after an interrupt', ctx.run_id)
-
-    def _record_result(self, run_id, result):
-        tmp, opened = None, False
-        try:
-            path = self._state / 'runs' / run_id / 'result.json'
-            tmp = path.with_name('result.json.tmp')
-            # Remove stale entries before opening so a planted FIFO cannot block the writer.
-            _clear_result_temp(tmp)
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-            opened = True
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(result, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, path)
-            opened = False
-            if hasattr(os, 'O_DIRECTORY'):
-                folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
-                try:
-                    os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
-                finally:
-                    os.close(folder)
-            return True
-        except (OSError, TypeError, ValueError) as exc:
-            log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
-            with self._lock:
-                self.results[run_id] = result
-            return False
-        finally:
-            if opened:
-                _discard_opened_result_temp(tmp)
-
-    def _settle(self, ctx, *, grace_s=None, reason='result_recorded'):
-        """After the route result: give the engine a moment to exit, then end what is left of its tree."""
-        process = ctx.process
-        try:
-            deadline = time.monotonic() + (self._exit_grace_s if grace_s is None else grace_s)
-            while time.monotonic() < deadline:
-                if getattr(self._daemon, 'closed', False):
-                    return  # the daemon is shutting down; it never stops a run on its way out
-                try:
-                    if self._daemon.reconcile(ctx.run_id).state in TERMINAL:
-                        return
-                except Exception as exc:  # noqa: BLE001
-                    log.error('observing %s after its result failed (%s)', ctx.run_id, type(exc).__name__)
-                    break
-                time.sleep(0.2)
-            process.fence(reason)
-            # Set only after `fence` returns. `stop` raising BaseException skips this, and the
-            # recovery above asks for the stop again.
-            process._stop_returned = True
-        finally:
-            process.close()
 
 
 # -- the object every surface calls -----------------------------------------------------------------
@@ -813,7 +317,9 @@ class DaemonControl:
         if answer.get('code') != 'ok' or not isinstance(runs, list):
             return answer
         budget = self._list_reply_bytes - reserved_bytes
-        used = _wire_size({k: v for k, v in answer.items() if k != 'next_after'} | {'runs': []})
+        envelope = {k: v for k, v in answer.items() if k != 'next_after'}
+        envelope['runs'] = []
+        used = _wire_size(envelope)
         for i, run in enumerate(runs):
             if isinstance(run, dict):
                 self._observe(run, full=False)
@@ -1009,9 +515,20 @@ class DaemonControl:
             return {'unavailable': type(exc).__name__}
         if start and not aligned:  # mid-line: drop the partial first line; a line start is kept
             data = data[data.find(b'\n') + 1:] if b'\n' in data else b''
-        cut = data.rfind(b'\n')
-        whole = data if not live else data[:cut + 1]  # a last line with no newline is complete once the engine is gone
-        lines = [line.decode('utf-8', 'replace') for line in whole.splitlines()[-OUTPUT_TAIL_LINES:]]
+        if live and not data.endswith(b'\n'):
+            data = data[:data.rfind(b'\n') + 1]
+        limit = OUTPUT_TAIL_LINES
+        if type(data) is bytes and 0 < limit < len(data):
+            # bytes.splitlines recognizes CR, LF and CRLF. Split from the end so discarded
+            # lines cost one prefix, even when the window contains thousands of tiny records.
+            if b'\r' in data:
+                data = data.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+            tail = data.rsplit(b'\n', limit + 1)
+            if not tail[-1]:
+                tail.pop()
+        else:
+            tail = data.splitlines()
+        lines = [line.decode('utf-8', 'replace') for line in tail[-limit:]]
         return {'bytes': size, 'lines': lines, 'complete': not live}
 
     # -- recovery ------------------------------------------------------------------------------
@@ -1092,9 +609,10 @@ class DaemonControl:
         if message.get('op') != 'control':
             return {'ok': False, 'error': {'code': 'unknown_op', 'op': message.get('op')}}
         method, params = message.get('method'), message.get('params')
-        if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
+        if not isinstance(method, str) or (params is not None and not isinstance(params, dict)):
             return {'ok': False, 'error': {'code': 'request_invalid'}}
-        if relayed_for(message) == RELAYED_FOR_UNREADABLE:
+        relay = relayed_for(message)
+        if relay == RELAYED_FOR_UNREADABLE:
             return {'ok': False, 'error': {'code': 'request_invalid', 'detail': (
                 'relayed_for must be the id of a paired key: a letter or digit, then letters, digits, dots, '
                 'underscores or hyphens, 128 in all at most; the request was not carried out; the relay that sent '
@@ -1106,7 +624,7 @@ class DaemonControl:
             return {'ok': False, 'error': {'code': 'scope_refused', 'detail': 'peer is inside a run unit'}}
         # The transport echoes the request's "id" in the reply frame; a run.list page leaves room for it.
         reserved = _wire_size(message['id']) + len(',"id":') if 'id' in message else 0
-        principal = RELAYED_PEER if relayed_for(message) is not None else control_hooks.OWNER
+        principal = RELAYED_PEER if relay is not None else control_hooks.OWNER
         return {'ok': True, 'result': self._answer(method, params, reserved, principal)}
 
     # -- GUI -----------------------------------------------------------------------------------
@@ -1204,199 +722,4 @@ def peer_is_engine(pid):
         text = Path(f'/proc/{pid}/cgroup').read_text()
     except OSError:
         return True
-    return any('recursion-run-' in part for line in text.splitlines() for part in line.split('/'))
-
-
-def door_directory(directory):
-    """Create the door's directory at 0700, or check the one that is there.
-
-    Like the transport (``ensure_private_dir``), an existing directory that is a symlink, is not
-    ours, or grants any group or other bit is refused, not repaired: the door runs before the
-    transport's check, and a chmod here would hide a wrong place from it (ADV1-13).
-    """
-    path = Path(directory)
-    if not path.exists() and not path.is_symlink():
-        return _lazy('private_dir')(path)
-    _lazy('require_launcher_platform')()
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise PermissionError(f'{path} must be an operator-owned directory')
-    if info.st_mode & 0o077:
-        raise PermissionError(f'{path} has mode {stat.S_IMODE(info.st_mode):04o}, want 0700')
-    return path
-
-
-class DeviceDoor:
-    """The GUI's device door: a per-daemon-start secret in an owner-only runtime file.
-
-    A request passes only with ``Authorization: Bearer <token>`` or the ``recursion_device`` cookie
-    carrying the exact token (constant-time compare). The token is made new at every daemon start,
-    lives only in ``$XDG_RUNTIME_DIR/recursion/gui-device-token`` (0600 in a 0700 directory) and is
-    never logged. There is no pairing page and no remote path: holding the token means being able
-    to read the operator's runtime directory on this machine.
-
-    ``publish=False`` makes the door without writing the file; ``publish()`` writes it. The composition
-    publishes only once the control socket is its own, and ``close`` removes only the file this door
-    wrote, so a composition that loses the socket lock leaves the live daemon's token file alone (ADV1-12).
-    """
-
-    def __init__(self, directory, *, publish=True):
-        door_directory(directory)
-        self.path = Path(directory) / DEVICE_TOKEN_FILE
-        self._token = binascii.b2a_base64(os.urandom(32), newline=False).rstrip(b"=").replace(b"+", b"-").replace(b"/", b"_").decode("ascii")
-        self._published = None  # (device, inode) of the token file this door wrote
-        if publish:
-            self.publish()
-
-    def publish(self):
-        tmp = self.path.with_name(DEVICE_TOKEN_FILE + '.tmp')
-        fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, self._token.encode() + b'\n')
-            info = os.fstat(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.path)
-        self._published = (info.st_dev, info.st_ino)
-
-    def __call__(self, env):
-        offered = []
-        header = env.get('HTTP_AUTHORIZATION')
-        if isinstance(header, str) and header.startswith('Bearer '):
-            offered.append(header[len('Bearer '):])
-        cookie = env.get('HTTP_COOKIE')
-        if isinstance(cookie, str):
-            for part in cookie.split(';'):
-                name, _, value = part.strip().partition('=')
-                if name == DEVICE_COOKIE:
-                    offered.append(value)
-        import hmac
-        return any(hmac.compare_digest(value.encode('utf-8', 'replace'), self._token.encode())
-                   for value in offered)
-
-    def close(self):
-        published, self._published = self._published, None
-        try:
-            info = os.lstat(self.path)
-            if published == (info.st_dev, info.st_ino):  # never a file another door wrote
-                os.unlink(self.path)
-        except OSError:
-            pass
-
-
-class Composition:
-    """What ``compose_control`` built, and how to stop it. Closing never stops a run."""
-
-    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None, hostos_svc=None,
-                 mcp_server=None):
-        self.control, self.server, self.door = control, server, door
-        self.plugins, self.breaker, self.hooks, self.context = plugins, breaker, hooks, context
-        self._hostos_svc, self.mcp_server = hostos_svc, mcp_server
-        self.engine_mcp_socket = getattr(mcp_server, 'path', None)
-        self.client = _lazy('ControlClient')(control.gui_transport)
-
-    def close(self):
-        _lazy('teardown_composition')(hooks=self.hooks, context=self.context, server=self.server,
-                                      mcp_server=self.mcp_server, door=self.door, plugins=self.plugins,
-                                      breaker=self.breaker, hostos_svc=self._hostos_svc)
-
-
-def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None, hooks=None):
-    """Build the control API over ``daemon`` and serve it on the owner-only socket.
-
-    ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
-    route file (tests). A route file that cannot be trusted leaves every start refused
-    (``route_not_configured``) and is logged; reads and Stop still work. The same holds for a
-    breaker store that exists and cannot be opened (``breaker_store_unavailable``). An installed
-    profile (the installer's unit is present for this state folder) refuses to start, one line of
-    text and no traceback, when the breaker store or the authority ledger is missing, and does not
-    create either. Any other state folder still opens a missing breaker store by creating it. A loaded route
-    the daemon has no credential custody for (``route_unsupported``) is logged here and refused
-    ``launch_refused`` at each start; the other routes are not affected.
-
-    Both ``compose_control()`` and ``compose_local_runtime()`` enforce ``REQUIRE_SIGNED``. No ``plugin_options`` can weaken ``require_signed``.
-    Operator plugins under ``$XDG_CONFIG_HOME/recursion/plugins`` and in ``plugin_dirs`` are
-    loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
-    finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
-    arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
-    ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
-    ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
-    ``hooks`` are the composition's ``control.hooks`` (tests); without them ``control.hooks.compose()`` loads every
-    installed registrant once, before any store is opened. The event store (``events.sqlite3`` in ``state_dir``)
-    is opened and the services are started before the socket serves; a store that cannot be opened is logged and
-    its methods answer ``store_absent``, while reads and Stop still work.
-    """
-    _lazy('require_launcher_platform')()  # Refuse before creating a socket, token file or state on Windows.
-    environ = dict(os.environ if environ is None else environ)
-    manager = daemon.manager
-    if not isinstance(manager, _lazy('EngineUnitManager')):
-        raise TypeError('compose_control needs an EngineUnitManager')
-    state_dir = Path(state_dir)
-    config_dir = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion'
-    registry = DurableRunRegistry(daemon.registry, processes=pid_alive(manager))
-    # Before any store is opened. SystemExit is not an Exception, so the open below does not catch it,
-    # and nothing in this function creates the missing file.
-    refusal = _installed_profile_store_refusal(state_dir, environ)
-    if refusal:
-        raise SystemExit(refusal)
-    # Every installed lane's registrant registers once and the tables freeze, before any store is opened. A registrant
-    # that fails stops the start (HookError); nothing has been opened yet.
-    hooks = control_hooks.compose() if hooks is None else hooks
-    if routes is None:
-        config = config_dir / ROUTES_FILE
-        try:
-            routes = load_routes(config, wired_engines=hooks.engines.names())
-        except RoutesUnreadable as exc:
-            log.error('no route can start: %s', exc)
-            routes = {}
-    for engine, entry in sorted(routes.items()):
-        unsupported = route_unsupported(entry)
-        if unsupported is not None:
-            log.error('route %s cannot start (%s): %s', engine, _lazy('route_contract').LAUNCH_REFUSED, unsupported)
-    stored = breaker = breaker_unavailable = None
-    route_breaker = _lazy('ConnectionBreaker')(clock)
-    refusal_type = _lazy('Refused')
-    try:
-        lease = _lazy('store_probe_lease_s')(routes, route_breaker)
-        stored, created = _lazy('open_breaker_store')(state_dir, clock=clock, probe_lease_seconds=lease)
-    except (refusal_type, OSError, sqlite3.Error) as exc:
-        breaker_unavailable = exc.code if isinstance(exc, refusal_type) else type(exc).__name__
-        log.error('breaker store cannot be opened (%s): every start is refused; reads and Stop still work',
-                  breaker_unavailable)
-    else:
-        breaker = _lazy('DurableRouteBreaker')(route_breaker, stored)
-        if created and registry.list():
-            log.warning('the breaker store was missing and was created empty while run records exist: '
-                        'earlier trips, run bindings and faults are not known to this daemon')
-    plugins = _lazy('PluginHost')(config_dir, state_dir, stored, plugin_dirs=plugin_dirs,
-                                  **{**(plugin_options or {}), 'require_signed': True})
-    launcher_factory = _lazy('make_fleet_launcher')(daemon, manager, state_dir, _lazy('ProductionLauncher'),
-                                                    _lazy('GuardedProductionLauncher'))
-    adapters = _lazy('build_engine_adapters')(hooks, routes, launcher_factory, clock, no_custody, environ)
-    service = _lazy('RouteService')(adapters, breaker if breaker is not None else route_breaker, clock)
-    starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
-                           breaker_unavailable=breaker_unavailable, environ=environ)
-    api = _lazy('ControlAPI')(registry, _lazy('UnitKillTree')(daemon), starter, time.time,
-                              confirm_timeout_s=confirm_timeout_s)
-    control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
-                            breaker=breaker, breaker_store='durable' if breaker is not None
-                            else f'unavailable: {breaker_unavailable}', hooks=hooks,
-                            wired_engines=hooks.engines.names())
-    directory = _lazy('socket_directory')(environ)
-    door = DeviceDoor(directory, publish=False)
-    if loaded_settings is None:
-        loaded_settings = _lazy('settings_file').load(environ)
-    server = control_server(directory, _lazy('with_ping_health')(control.handle), loaded_settings)
-    log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
-                                                         for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
-    context = control_hooks.ServiceContext(daemon=daemon, registry=daemon.registry, control_registry=registry,
-                                           control=control, store=None, state_dir=state_dir, clock=clock,
-                                           closing=hooks.closing)
-
-    hostos_svc, mcp_server = _lazy('start_composition_runtime')(
-        hooks=hooks, context=context, server=server, door=door, plugins=plugins, breaker=breaker,
-        control=control, starter=starter, runtime_dir=directory, state_dir=state_dir, log=log)
-    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context,
-                       hostos_svc=hostos_svc, mcp_server=mcp_server)
+    return 'recursion-run-' in text

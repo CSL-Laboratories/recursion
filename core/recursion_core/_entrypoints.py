@@ -4,7 +4,7 @@
     recursiond provision                        unit, stores and the route homes' custody root
     recursiond doctor [--json] [--show-remediation] [--show-native]
                                                 report this machine; no daemon is required
-    recursiond config-view [--preset personal|power|enterprise] [--operator]
+    recursiond config-view [--preset NAME] [--operator] [--diff-from NAME] [--posture-summary]
                                                 print the redacted agent or operator flat config view
     recursiond observe [--json]                 local tool setup, owner-only record
     recursiond import --from codex|claude|cursor --dry-run
@@ -53,6 +53,7 @@ def _prog() -> str:
 DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _IMPORT_SOURCES = ("codex", "claude", "cursor")
+_POSTURE_NAMES = ("casual", "personal", "power", "power-builder", "enterprise", "enterprise-airgap")
 _CROSSOS_COMMANDS = frozenset({"doctor", "local-doctor", "local-serve", "serve"})
 _SETUP_SPECS = (
     ("install", "create the daemon's stores and write its per-user systemd unit (twice changes nothing)"),
@@ -278,17 +279,42 @@ def _handle_explain(args) -> int:
 
 
 def _configure_config_view(parser) -> None:
-    parser.add_argument("--preset", default="personal", choices=("personal", "power", "enterprise"),
-                        help="preset to inspect: personal, power or enterprise")
+    parser.add_argument("--preset", default=None, choices=_POSTURE_NAMES,
+                        help="posture to inspect: casual (or personal), power (or power-builder) or enterprise "
+                             "(or enterprise-airgap); your posture.profile setting when not given")
     parser.add_argument("--operator", action="store_true",
                         help="print operator provenance view instead of the redacted agent view")
+    parser.add_argument("--diff-from", dest="diff_from", default=None, choices=_POSTURE_NAMES,
+                        help="print what changes from this posture, each loosened permission named")
+    parser.add_argument("--posture-summary", dest="posture_summary", action="store_true",
+                        help="print the posture with the organization's policy file applied")
 
 
 def _handle_config_view(args) -> int:
     import recursion_core.setup.config_introspect as config_introspect  # ast.Import: keeps ImportFrom set unchanged
+    import recursion_core.setup.posture_profiles as posture_profiles
 
-    eff = config_introspect.effective_config(args.preset)
-    out = config_introspect.explain_for_operator(eff) if getattr(args, "operator", False) else config_introspect.agent_json(eff)
+    name, operator = args.preset, getattr(args, "operator", False)
+    diff_from = getattr(args, "diff_from", None)
+    if name is None:
+        name, warnings = posture_profiles.configured_posture(os.environ)
+        for line in warnings:
+            print(line, file=sys.stderr)
+    if getattr(args, "posture_summary", False):
+        found = posture_profiles.evaluate_posture(name, org_policy=posture_profiles.read_org_policy())
+        show = posture_profiles.operator_posture_json if operator else posture_profiles.agent_posture_json
+        try:
+            out = show(found, diff_from=diff_from)
+        except PermissionError:
+            print("refused: agent.introspection is off, so an agent may not read this view; a person can add "
+                  "--operator", file=sys.stderr)
+            return EXIT_REFUSED
+    elif diff_from is not None:
+        out = posture_profiles.diff_json(diff_from, name)
+    else:
+        preset = posture_profiles.CONFIG_PRESETS[posture_profiles.resolve_posture_name(name)]
+        eff = config_introspect.effective_config(preset)
+        out = config_introspect.explain_for_operator(eff) if operator else config_introspect.agent_json(eff)
     sys.stdout.write(out)
     return EXIT_OK
 

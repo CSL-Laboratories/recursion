@@ -148,8 +148,11 @@ def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
             return False, False
         try:
             return os.getpgid(entry.pgid) == entry.pgid, False
-        except* OSError:
+        except OSError:
             pass
+        except BaseExceptionGroup:
+            with contextlib.suppress(OSError):
+                raise
     # A recycled zombie leader rules out the entire group, even after a verified stop.
     zombie = _proc.read_process_zombie_create_time(entry.pgid)
     return False, zombie is None or zombie == entry.create_time
@@ -255,7 +258,6 @@ def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
             return
     raise LookupError(f"untracked_cgroup:{entry.cgroup}")
 
-
 def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
     if (is_alive_fn := entry.is_alive_fn) is not None:  # A concurrent finalize clears the field.
         alive = is_alive_fn()
@@ -290,7 +292,6 @@ def _win32_or_cb_alive(entry: TrackedRun) -> bool | None:
             return active > 0 or rc is None
     return None
 
-
 def _release_handles(entry: TrackedRun, *, finalize: bool) -> None:
     with entry.io_lock:
         job, entry.job_handle = entry.job_handle, None
@@ -314,7 +315,6 @@ def _release_handles(entry: TrackedRun, *, finalize: bool) -> None:
                         close = _proc.close_win32_job
                     close(h)
 
-
 def _poll_owned_group(entry: TrackedRun) -> bool | None:
     """Only reap after escalation. The unreaped leader keeps the group ID pinned."""
     if entry.escalated and (rc := entry.process.poll()) is not None:
@@ -322,7 +322,6 @@ def _poll_owned_group(entry: TrackedRun) -> bool | None:
         entry.leader_reaped = True
         return _posix_pgroup_alive(entry.pgid)
     return True
-
 
 def _adopted_stop_alive(entry: TrackedRun, *, due: bool = False, escalate_at: float | None = None) -> bool | None:
     matches, gone = _adopted_posix_matches(entry)
@@ -340,7 +339,6 @@ def _adopted_stop_alive(entry: TrackedRun, *, due: bool = False, escalate_at: fl
     if entry.escalated:
         _reap_own_posix_zombie(entry)
     return _posix_pgroup_alive(entry.pgid)
-
 
 class CrossOSKillTree:
     """Real cross-OS process-tree stop, adoption & empty-tree verifier matching ``ControlAPI``'s ``KillTree``."""
@@ -482,8 +480,11 @@ class CrossOSKillTree:
                 done, rc = self.poll_entry_exit(entry)
                 if done:
                     exited.append((entry.run_id, entry.cgroup, rc))
-            except* Exception:  # One broken handle must not hide the runs after it.
+            except Exception:  # One broken handle must not hide the runs after it.
                 pass
+            except BaseExceptionGroup:
+                with contextlib.suppress(Exception):
+                    raise
         return exited
 
     def prune_exited(self) -> int:
@@ -735,6 +736,5 @@ class CrossOSKillTree:
         finally:
             with self._lock:
                 entry.confirm_in_flight = max(0, entry.confirm_in_flight - 1)
-
 
 __all__ = sorted(("CrossOSKillTree", "TrackedRun", *_PUBLIC_PROC_EXPORTS))

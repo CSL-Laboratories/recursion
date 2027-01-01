@@ -29,6 +29,34 @@ class _CountedRuns(dict):
 
 
 class KillTreeWorkTests(unittest.TestCase):
+    def test_adopted_leader_falls_back_only_for_suppressed_os_errors(self):
+        entry = kt.TrackedRun("r", "g", pgid=51, create_time="old", adopted_posix=True)
+        mixed = ExceptionGroup("lookup", [ProcessLookupError(), ValueError("invalid identity")])
+        with (patch.object(kt, "read_process_create_time", return_value="old"),
+              patch.object(kt, "read_process_zombie_create_time", return_value=None) as zombie,
+              patch.object(kt.os, "getpgid", create=True, side_effect=[ProcessLookupError(), mixed])):
+            self.assertEqual(kt._adopted_posix_matches(entry), (False, True))
+            with self.assertRaises(ExceptionGroup) as raised:
+                kt._adopted_posix_matches(entry)
+        self.assertEqual(raised.exception.exceptions, mixed.exceptions[1:])
+        self.assertIs(raised.exception.__context__, mixed)
+        zombie.assert_called_once_with(51)
+
+    def test_poll_suppresses_plain_errors_and_whole_exception_groups(self):
+        tree = kt.CrossOSKillTree()
+        for name in ("bad", "group", "good"):
+            tree.register(kt.TrackedRun(name, name))
+        group = ExceptionGroup("poll", [OSError(), ValueError()])
+        mixed = BaseExceptionGroup("interrupted", [group, KeyboardInterrupt()])
+        with (patch.object(group, "split", wraps=group.split) as split,
+              patch.object(tree, "poll_entry_exit", side_effect=[RuntimeError(), group, (True, 7), mixed])):
+            self.assertEqual(tree.poll_all_natural_exits(), [("good", "good", 7)])
+            split.assert_not_called()
+            with self.assertRaises(BaseExceptionGroup) as raised:
+                tree.poll_all_natural_exits()
+        self.assertEqual(raised.exception.exceptions, mixed.exceptions[1:])
+        self.assertIs(raised.exception.__context__, mixed)
+
     def test_full_registry_stops_at_first_reusable_slot_after_pruning(self):
         tree = kt.CrossOSKillTree()
         size = 512

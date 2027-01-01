@@ -195,7 +195,8 @@ def run(argv, cwd, env, label, expected=0, *, timeout=90):
     except OSError as exc:
         raise ValueError(f"{label} could not start ({type(exc).__name__})") from None
     require("Traceback" not in result.stdout + result.stderr, f"{label} produced a traceback")
-    require(result.returncode == expected, f"{label} exited {result.returncode}, expected {expected}")
+    allowed = expected if isinstance(expected, tuple) else (expected,)
+    require(result.returncode in allowed, f"{label} exited {result.returncode}, expected {expected}")
     return result
 
 
@@ -306,9 +307,32 @@ def probe(command, tmp, cwd, env, mode, version, cell):
     return "linux_free_threaded" if daemon_build else "build_not_free_threaded"
 
 
+def script_path(command, tmp, cell, name):
+    return beta._executable(tmp, name) if cell["install_method"] == "pip" else command[0].parent / name
+
+
+def check_native_doctor(command, script, tmp, cwd, env):
+    """Without the optional native wheel, the doctor still answers valid JSON and opens no outside connection."""
+    guard = tmp / "doctor-guard"
+    loaded = beta.write_network_guard(guard, guard / "blocked.log")
+    env = {k: v for k, v in env.items() if not k.upper().startswith("RECURSION_")} | {"PYTHONPATH": str(guard)}
+    result = run([*command, script, "local-doctor", "--show-native", "--json", "--state-dir", tmp / "s",
+                  "--runtime-dir", tmp / "r"], cwd, env, "recursion local-doctor", (0, 1))
+    require(loaded.is_file() and not (guard / "blocked.log").stat().st_size, "local-doctor network guard failed")
+    report = json.loads(result.stdout)
+    native = report["native"]
+    require(native["module"] == "csl_recursion_native" and native["loaded"] is False and native["disabled"] is False,
+            "unexpected native status without the optional wheel")
+    # The only accepted refusal is a host SQLite that is unsafe in WAL mode. That is no fault of the wheel.
+    failed = {row["id"] for row in report["checks"] if row["state"] == "fail"}
+    refused = "storage.sqlite" in failed and failed <= {"storage.sqlite", "storage.event_store"}
+    require(report["ok"] is (result.returncode == 0) and (refused if result.returncode else not failed),
+            f"local-doctor exited {result.returncode} with failed checks {sorted(failed)}")
+
+
 def check_scripts(command, tmp, cwd, env, cell):
     def invoke(name, *args, expected=0):
-        script = beta._executable(tmp, name) if cell["install_method"] == "pip" else command[0].parent / name
+        script = script_path(command, tmp, cell, name)
         require(script.is_file() and os.access(script, os.X_OK), f"missing script {name}")
         # Windows pip launchers contain a runnable Python zip. Passing the
         # installed script to Python keeps -X in force on both platforms.
@@ -352,6 +376,7 @@ def check_cell(exe, mode, wheel, version):
             command = [beta._executable(tmp, "python"), *flags]
             cell["daemon_contract"] = probe(command, tmp, cwd, env, mode, version, cell)
             check_scripts(command, tmp, cwd, env, cell)
+            check_native_doctor(command, script_path(command, tmp, cell, "recursion"), tmp, cwd, env)
             require(not any(cwd.iterdir()), "console command wrote to empty directory")
         cell["ok"] = True
     except Exception as exc:

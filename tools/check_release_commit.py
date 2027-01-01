@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 
@@ -32,6 +34,7 @@ MASTER = "refs/remotes/origin/master"
 CHECKS_APP = "github-actions"
 PAGE_SIZE = 100
 MAX_PAGES = 10
+MAX_BODY = 32 << 20
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -40,12 +43,20 @@ class Refused(Exception):
     """The commit may not be released; the message says why."""
 
 
+def _one_line(text: object) -> str:
+    """One line of printable ASCII, whatever an API answer or git put into the message."""
+    return "".join(char if " " <= char <= "~" else ascii(char)[1:-1] for char in str(text))
+
+
 def _git(run: Callable, *args: str) -> tuple[int, str]:
-    done = run(["git", *args], capture_output=True, text=True, timeout=60, check=False)
+    # A local refs/replace entry could graft an unreviewed commit onto master's history.
+    done = run(["git", "--no-replace-objects", *args], capture_output=True, text=True, timeout=60, check=False)
     return done.returncode, (done.stdout or "").strip()
 
 
 def commit_of(run: Callable, rev: str) -> str:
+    if not rev or rev.startswith("-"):
+        raise Refused(f"{rev!a} is not the name of a commit")
     code, out = _git(run, "rev-parse", "--verify", "--quiet", rev + "^{commit}")
     if code != 0 or not COMMIT.fullmatch(out):
         raise Refused(f"cannot read the commit of {rev}")
@@ -69,6 +80,25 @@ def check_ancestry(run: Callable, sha: str) -> str:
     return head
 
 
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise Refused("the check-runs response repeats a key")
+    return result
+
+
+def _finite(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise Refused(f"the check-runs response holds {token}, which is not a finite number")
+    return value
+
+
+def _origin(url: object) -> tuple[str, str]:
+    parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+    return parts.scheme, parts.netloc
+
+
 def fetch_json(url: str) -> object:
     request = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
@@ -80,7 +110,18 @@ def fetch_json(url: str) -> object:
         status = getattr(response, "status", None)
         if status != 200:
             raise Refused(f"the check-runs request answered HTTP {status}, not 200")
-        return json.loads(response.read().decode("utf-8"))
+        # urlopen follows a redirect to any host, and from https to http.
+        if _origin(getattr(response, "url", None)) != _origin(url):
+            raise Refused("the check-runs request was answered by another server")
+        body = response.read(MAX_BODY + 1)
+        if len(body) > MAX_BODY:
+            raise Refused(f"the check-runs response is larger than {MAX_BODY} bytes")
+        body += response.read()  # a sized read hides a short body; this one raises IncompleteRead
+    try:
+        return json.loads(body.decode("utf-8"), object_pairs_hook=_unique,
+                          parse_constant=_finite, parse_float=_finite)
+    except RecursionError:
+        raise Refused("the check-runs response is nested too deeply") from None
 
 
 def check_runs(fetch: Callable[[str], object], api: str, repo: str, sha: str) -> list:
@@ -117,6 +158,8 @@ def verify_checks(runs: list, sha: str) -> None:
         if not isinstance(item, dict):
             raise Refused("a check run is malformed")
         name = item.get("name")
+        if not isinstance(name, str):
+            raise Refused("a check run has no name")
         if name not in results:
             continue
         app = item.get("app")
@@ -146,7 +189,7 @@ def guard(environ: Mapping[str, str], run: Callable, fetch: Callable[[str], obje
     if not COMMIT.fullmatch(sha):
         raise Refused("GITHUB_SHA is not a commit id")
     repo = _need(environ, "GITHUB_REPOSITORY")
-    if not REPOSITORY.fullmatch(repo):
+    if not REPOSITORY.fullmatch(repo) or {".", ".."} & set(repo.split("/")):
         raise Refused("GITHUB_REPOSITORY is not owner/name")
     api = _need(environ, "GITHUB_API_URL").rstrip("/")
     if not api.startswith("https://"):
@@ -166,7 +209,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
         verdict = guard(os.environ if environ is None else environ, run, fetch)
     except (Refused, OSError, ValueError, subprocess.SubprocessError, urllib.error.URLError,
             http.client.HTTPException) as error:
-        print(f"release guard: {error}", file=sys.stderr)
+        print(f"release guard: {_one_line(error)}", file=sys.stderr)
         return 1
     print(f"release guard: {verdict}")
     return 0

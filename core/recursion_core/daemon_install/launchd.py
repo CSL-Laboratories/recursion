@@ -31,7 +31,7 @@ from .layout import (
     unlink_regular,
     write_exclusive,
 )
-from .unit import MARKER, render_unit
+from .unit import MARKER, MAX_SERVICE_BYTES, render_unit
 
 # Until the release name is cleared, the label is the command name. One token: a slash or a
 # ".." would leave ``~/Library/LaunchAgents``.
@@ -69,6 +69,8 @@ def render_plist(
     program = _program_arguments(exec_args)
     folder = _state_home_value(state_home)
     logs = _LOG_DIR if log_dir is None else _absolute_value(log_dir, "log_dir", "the log folder")
+    if len(folder) + 2 * len(logs) > MAX_SERVICE_BYTES:
+        raise InstallRefused("too_large", "the plist paths exceed 1 MiB")
     payload = {
         "RecursionInstaller": MARKER,
         "Label": checked,
@@ -85,9 +87,12 @@ def render_plist(
         "StandardErrorPath": f"{logs}/daemon.err.log",
     }
     try:
-        return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
+        blob = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
     except ValueError:
         raise InstallRefused("plist", "the LaunchAgent plist cannot be written as XML") from None
+    if len(blob) > MAX_SERVICE_BYTES:
+        raise InstallRefused("too_large", "the plist exceeds 1 MiB")
+    return blob
 
 
 def plan_commands_darwin(
@@ -103,6 +108,8 @@ def plan_commands_darwin(
 
     checked = _check_label(label)
     user = _check_uid(uid)
+    if type(action) is not str:
+        raise InstallRefused("action")
     if action not in ("install", "upgrade", "uninstall"):
         raise InstallRefused("action", repr(action))
     path = _contract_plist(checked) if plist is None else _check_plist_path(plist)
@@ -203,11 +210,13 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         homes = ensure_dir(paths.state_root, paths.homes, mode=_DIR_MODE)
         check_private_dir(paths.state_root, paths.homes, required=True)
         logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
+        # The state decision applies only to the file we read, even when replacing it.
+        check_dirs(paths.home, agents)
         if current:
             still_holds(plist, read)
             still_names(plist, info)
         else:
-            replace_regular(plist, blob, _PLIST_MODE)
+            replace_regular(plist, blob, _PLIST_MODE, expected=read)
         changed = (not current) or _any_created(made) or homes or logged
         return _plan("upgrade", changed, plist, user, checked, made)
 
@@ -223,25 +232,28 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
     ``plist_not_ours`` and is not removed.
     """
 
-    paths = owned_paths(roots)
+    paths = _removal_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
-    plist = _agent_plist(paths.home, checked)
+    plist = _check_plist_path(_agent_plist(paths.home, checked))
     check_dirs(paths.home, os.path.dirname(plist))
     if _print_says_loaded(launchctl, user, checked):
         raise InstallRefused(
             "agent_loaded",
             f"bootout gui/{user}/{checked} first; the plist is left as it is",
         )
+    check_dirs(paths.home, os.path.dirname(plist))  # the caller's probe may have changed the path
     if not os.path.lexists(plist):
         return _plan("uninstall", False, plist, user, checked)
     try:
-        with held_regular(plist) as (data, _info):
-            if not _is_ours(data):
+        with held_regular(plist) as read:
+            if not _is_ours(read[0]):
                 raise InstallRefused(
                     "plist_not_ours",
                     f"{plist} was not written by `recursiond install`; it is left as it is",
                 )
+            still_holds(plist, read)
+            still_names(plist, read[1])
             return _plan("uninstall", unlink_regular(plist), plist, user, checked)
     except InstallRefused as refusal:
         if refusal.kind != "unit_missing":
@@ -252,10 +264,17 @@ def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=Non
 def leftovers_agent(roots: Roots, label: str = LABEL) -> tuple[str, ...]:
     """The plist ``uninstall_agent`` removes, if it is present. The stores stay."""
 
-    paths = owned_paths(roots)
+    paths = _removal_paths(roots)
     checked = _check_label(label)
     plist = _agent_plist(paths.home, checked)
     return tuple(path for path in (plist,) if os.path.lexists(path))
+
+
+def _removal_paths(roots: Roots) -> Owned:
+    # Like systemd uninstall, leave state alone even when its location is no longer usable.
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    return owned_paths(Roots(roots.home))
 
 
 def _plan(
@@ -345,6 +364,10 @@ def _check_uid(uid: object) -> int:
 def _check_plist_path(plist: object) -> str:
     if type(plist) is not str or not plist or "\x00" in plist or "\n" in plist or "\r" in plist:
         raise InstallRefused("plist", "the plist path is one line")
+    try:
+        plist.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InstallRefused("plist", "the plist path cannot be written as UTF-8") from None
     return plist
 
 
@@ -356,15 +379,24 @@ def _agent_plist(home: str, label: str) -> str:
     return os.path.join(home, "Library", "LaunchAgents", label + ".plist")
 
 
+class _PlistDict(dict):
+    """Reject ambiguous assignments in both XML and binary plist dictionaries."""
+
+    def __setitem__(self, key, value):
+        if type(key) is not str or key in self:
+            raise ValueError("invalid or duplicate plist key")
+        super().__setitem__(key, value)
+
+
 def _state_elsewhere(data: bytes, state_home: str) -> str | None:
     try:
-        doc = plistlib.loads(data)
+        doc = plistlib.loads(data, dict_type=_PlistDict)
     except Exception:
         return "is not a plist this installer can read, so where it keeps the daemon's state cannot be told"
-    if type(doc) is not dict:
+    if type(doc) is not _PlistDict:
         return "is not a plist dictionary, so where it keeps the daemon's state cannot be told"
     env = doc.get("EnvironmentVariables")
-    if type(env) is not dict or "XDG_STATE_HOME" not in env:
+    if type(env) is not _PlistDict or "XDG_STATE_HOME" not in env:
         return "does not name XDG_STATE_HOME, so where it keeps the daemon's state cannot be told"
     if env.get("XDG_STATE_HOME") != state_home:
         return "names another XDG_STATE_HOME than the folder install prepared"
@@ -373,10 +405,10 @@ def _state_elsewhere(data: bytes, state_home: str) -> str | None:
 
 def _is_ours(data: bytes) -> bool:
     try:
-        doc = plistlib.loads(data)
+        doc = plistlib.loads(data, dict_type=_PlistDict)
     except Exception:
         return False
-    return type(doc) is dict and doc.get("RecursionInstaller") == MARKER
+    return type(doc) is _PlistDict and doc.get("RecursionInstaller") == MARKER
 
 
 def _print_says_loaded(launchctl: object, uid: int, label: str) -> bool:
@@ -389,8 +421,6 @@ def _print_says_loaded(launchctl: object, uid: int, label: str) -> bool:
     argv = ("launchctl", "print", f"gui/{uid}/{label}")
     try:
         result = launchctl(argv)  # type: ignore[operator]
-    except InstallRefused:
-        raise
     except Exception as exc:
         raise InstallRefused(
             "agent_loaded",
@@ -400,7 +430,7 @@ def _print_says_loaded(launchctl: object, uid: int, label: str) -> bool:
         return True
     if type(result) is int and result == _PRINT_NOT_FOUND:
         return False
-    if type(result) is int:
+    if type(result) is int and result.bit_length() <= 64:
         raise InstallRefused(
             "agent_loaded",
             f"launchctl print exited {result}, not {_PRINT_NOT_FOUND} (not found), so whether the agent is "

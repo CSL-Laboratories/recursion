@@ -5,6 +5,7 @@ import hashlib, importlib.util, json, os, re, struct, sys, threading
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from itertools import islice
@@ -37,15 +38,18 @@ def _python_hash(data: bytes) -> bytes:
     return _subtree(memoryview(data), 0, True)
 
 
+_REFERENCE_ONLY = ContextVar("mesh_reference_only", default=False)
 _HASH_CACHE: tuple[object, ...] = ()
 _ENV_FAST = (os.environ, os.environ._data, os.environ.encodekey("RECURSION_NATIVE"), os.environ.encodekey("RECURSION_NATIVE_SHADOW")) if hasattr(os.environ, "_data") and callable(getattr(os.environ, "encodekey", None)) else None
 
 
 def _hash_engine(probe, enabled: bool, pid: int) -> Callable[[bytes], bytes]:
     global _HASH_CACHE
+    if _REFERENCE_ONLY.get(): return _python_hash
+    # Let the import lock wait for concurrent initialization before reading dispatch state.
+    from recursion_core.plugin_security import _native_dispatch as nd
+
     mods, env, ef = sys.modules, os.environ, _ENV_FAST
-    if (nd := mods.get("recursion_core.plugin_security._native_dispatch")) is None:
-        from recursion_core.plugin_security import _native_dispatch as nd
     nat, miss = nd._native, nd._MISSING; fast = ef is not None and env is ef[0] and nat.SWITCH == "RECURSION_NATIVE"
     raw, shadow = (ef[1].get(ef[2]), ef[1].get(ef[3])) if fast else (env.get(nat.SWITCH), env.get("RECURSION_NATIVE_SHADOW"))
     p, tag = (nat.probe, None) if probe is None else (probe, bool(enabled))

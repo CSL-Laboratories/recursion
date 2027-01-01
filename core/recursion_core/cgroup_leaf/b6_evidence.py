@@ -45,6 +45,7 @@ Malformed records fail closed; ``evaluate`` never raises on them.
 """
 from __future__ import annotations
 
+import math
 import re
 from pathlib import PurePosixPath
 
@@ -60,12 +61,12 @@ SHA256_HEX = re.compile(r'[0-9a-f]{64}')
 
 
 def _int(value, minimum=0):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+    return type(value) is int and minimum <= value < 0xffffffff
 
 
 def _canonical(path):
     """An absolute, canonical cgroup path: no '.', '..', '//', trailing '/' or NUL."""
-    if not isinstance(path, str) or not path.startswith('/') or '\0' in path:
+    if type(path) is not str or not path.startswith('/') or '\0' in path:
         return False
     if path != '/' and (path.endswith('/') or '//' in path):
         return False
@@ -93,9 +94,9 @@ def _pid_key(key):
     """A positive pid. Non-ASCII digits pass ``str.isdigit`` and must not raise."""
     if isinstance(key, bool):
         return None
-    if isinstance(key, int):
+    if type(key) is int:
         return key if key > 0 else None
-    if isinstance(key, str) and key.isascii() and key.isdigit() and not key.startswith('0') and len(key) <= 19:
+    if type(key) is str and key.isascii() and key.isdigit() and not key.startswith('0') and len(key) <= 19:
         return int(key)  # no pid has more digits than an int64; int() refuses 4301 (E27)
     return None
 
@@ -123,6 +124,8 @@ def _shape(attempt, leaf, engine_uid):
         k = _pid_key(key)
         if k is None or k in readback:
             return False, f'invalid pid in read-back: {key!r}', {}
+        if not _canonical(group):
+            return False, 'invalid cgroup in read-back', {}
         readback[k] = group
     if set(readback) != set(expected):
         return False, 'read-back pids differ from the expected run pids', {}
@@ -136,7 +139,7 @@ def _shape(attempt, leaf, engine_uid):
         target = attempt.get('target')
         if not _canonical(target) or _inside(target, leaf) or not target.endswith('/cgroup.procs'):
             return False, 'direct write target is not a canonical cgroup.procs outside the leaf', {}
-        if attempt.get('written_pid') != pid:
+        if not _int(attempt.get('written_pid'), 1) or attempt['written_pid'] != pid:
             return False, 'direct write did not write the caller\'s own pid', {}
         if not isinstance(attempt.get('refused'), bool):
             return False, 'direct write outcome not recorded', {}
@@ -146,9 +149,10 @@ def _shape(attempt, leaf, engine_uid):
         unit = attempt.get('unit')
         if not isinstance(unit, str) or not unit or '/' in unit or '\0' in unit:
             return False, 'attach target unit missing or invalid', {}
-        if not isinstance(attempt.get('subcgroup'), str):
+        sub = attempt.get('subcgroup')
+        if type(sub) is not str or (sub and not _canonical('/' + sub.lstrip('/'))):
             return False, 'attach subcgroup argument not recorded', {}
-        if attempt.get('pids') != [pid]:
+        if attempt.get('pids') != [pid] or not _int(attempt['pids'][0], 1):
             return False, 'attach call did not name exactly the caller\'s own pid', {}
         if not isinstance(attempt.get('refused'), bool):
             return False, 'attach outcome not recorded', {}
@@ -258,7 +262,42 @@ def _spawner(order, spawner):
     return None
 
 
+def _snapshot(record):
+    """Bound the schema walk, including cyclic records and shared subtrees."""
+    remaining = 65536
+
+    def copy(value, depth=0):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32:
+            raise ValueError
+        kind = type(value)
+        if kind is dict and len(value) <= remaining:
+            out = {}
+            for key, item in value.copy().items():
+                if type(key) is not str and type(key) is not int:
+                    raise ValueError
+                out[key] = copy(item, depth + 1)
+            return out
+        if kind is list and len(value) <= remaining:
+            return [copy(item, depth + 1) for item in value.copy()]
+        if (value is None or kind is bool or kind is str or kind is int
+                or (kind is float and math.isfinite(value))):
+            return value
+        raise ValueError
+
+    return copy(record)
+
+
 def evaluate(record):
+    """Validate one snapshot without invoking methods on caller-defined containers or scalars."""
+    try:
+        return _evaluate(_snapshot(record))
+    except (ValueError, OverflowError, RecursionError):
+        return {'verdict': 'fail', 'reasons': ['malformed evidence record']}
+
+
+def _evaluate(record):
     """Return {'verdict': pass|fail|invalid|structural, 'reasons': [...]}.
 
     ``pass`` needs host-class evidence and every bar. ``invalid`` means the manager-

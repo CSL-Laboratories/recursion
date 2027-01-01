@@ -1,7 +1,5 @@
-"""Win32 in-process ``recursion_loop`` fast path: deferred stdout, tail cache, and pre-minted run slots.
-
-Opt-in: ``InProcessLoopLauncher`` enables it on native Win32 with a cached ``runs/`` handle, for unkeyed
-(ephemeral) runs only. Every helper is thread-safe, including on free-threaded (``-X gil=0``) builds."""
+"""Deferred stdout, cached tails and run slots for unkeyed in-process ``recursion_loop`` runs.
+``InProcessLoopLauncher`` opts in on native Win32 with a cached ``runs/`` handle."""
 
 from __future__ import annotations
 
@@ -19,6 +17,7 @@ from recursion_core.daemon._crossos_store import (  # noqa: F401 - close/delete 
     _get_win32_fs, _win32_close_handle, _win32_delete_and_close, _win32_write_all,
 )
 from recursion_core.daemon._flight_bridge import _hold_publishing_run  # imports no control_adapter: no cycle
+from recursion_core.daemon._inproc_fastpath_helpers import _publish_tail, _spill, _tail_lines
 from recursion_core.daemon._run_context import bounded_wait_s
 from recursion_core.daemon._win32_run_slots import (  # noqa: F401 - re-exported slot pool and run-dir handle helpers
     _pacing_s, _Win32RunSlotPool, _win32_create_slot_tmp, _win32_open_child_dir, _win32_open_dir_no_reparse,
@@ -37,17 +36,7 @@ def compute_output_tail(tail_bytes, total_bytes, *, live=False, aligned_start=Tr
     """Tail of a stream ending in ``tail_bytes``, as ``DaemonControl._output`` reads it; ``aligned_start`` says
     whether ``tail_bytes[0]`` begins a line (used only when the byte before the window is not in ``tail_bytes``)."""
     data, total = bytes(tail_bytes), max(0, int(total_bytes))
-    offset = max(0, total - len(data))  # stream offset of data[0]
-    start = max(0, total - max_bytes)
-    if start > offset:
-        rel = start - offset
-        window, aligned = data[rel:], data[rel - 1:rel] == b"\n"
-    else:
-        window, aligned, start = data, (aligned_start if offset else True), offset
-    if start and not aligned:  # mid-line: drop the partial first line; a line start is kept
-        window = window[window.find(b"\n") + 1:] if b"\n" in window else b""
-    whole = window if not live else window[:window.rfind(b"\n") + 1]
-    lines = [line.decode("utf-8", "replace") for line in whole.splitlines()[-max_lines:]] if max_lines > 0 else []
+    lines = _tail_lines(data, total, live, aligned_start, max_bytes, max_lines)
     return {"bytes": total, "lines": lines, "complete": not live}
 
 
@@ -62,18 +51,17 @@ class _DeferredStdoutBuffer:
 
     def append(self, raw: bytes) -> bool:
         with self._lock:
-            if self.capped or self.written + len(raw) > self.max_bytes:
+            if self.capped or self.written + (size := len(raw)) > self.max_bytes:
                 self.capped = True
                 return False
             self._chunks.append(raw)
-            self.pending_bytes += len(raw)
-            tail = self._tail
-            tail += raw
-            excess = len(tail) - self._tail_cap
-            if excess > 0:
-                self._tail_aligned_start = tail[excess - 1] == 0x0A
-                del tail[:excess]
-            self.written += len(raw)
+            self.pending_bytes += size
+            tail, cap = self._tail, self._tail_cap
+            tail += memoryview(raw)[-cap - 1:] if size > cap and type(raw) is bytes else raw
+            if len(tail) > cap:
+                self._tail_aligned_start = tail[-cap - 1] == 0x0A
+                del tail[:-cap]
+            self.written += size
             return True
 
     def should_spill(self, threshold: int = _SPILL_BYTES) -> bool:
@@ -103,42 +91,18 @@ class _DeferredStdoutBuffer:
             self._tail, self._tail_aligned_start = bytearray(), True
 
     def write_locked(self, writer: Any, raw: bytes) -> bool:
-        """Deferred ``_BoundedOutputWriter.write_delta``; the caller holds ``writer._lock`` throughout, so a
-        spill is taken and enqueued atomically and ``close()`` can never enqueue its final chunk ahead of it."""
+        """Hold ``writer._lock`` through enqueue so the final chunk cannot overtake a spill."""
         if writer._closed or writer._capped: return False
         ok = self.append(raw)
         writer._written, writer._capped = self.written, self.capped
         flusher = writer._stdout_flusher
         if ok and flusher is not None and self.should_spill():
-            if writer._dir_ev is not None: writer._consume_dir_locked()  # may drop writer._lock; re-checked below
-            run_dir = writer._run_dir_path
-            spill = self.take_pending() if not writer._closed and run_dir is not None else b""
-            if spill:
-                try: flusher.enqueue(run_dir, spill)
-                except BaseException:  # interrupted with the bytes in hand: never a complete tail without them
-                    flusher.record_failure(run_dir, retired=False)
-                    raise
+            _spill(self, writer, flusher)
         return ok
 
     def close_locked(self, writer: Any) -> None:
         """Deferred half of ``_BoundedOutputWriter.close``; the caller holds ``writer._lock`` throughout."""
-        total, lines, pending = self.finish()
-        flusher, cache, run_id, run_dir = writer._stdout_flusher, writer._tail_cache, writer._run_id, writer._run_dir_path
-        if pending and run_dir is None and flusher is not None:
-            from recursion_core.daemon._in_process_launcher import _ensure_in_process_run_dir
-            run_dir = _ensure_in_process_run_dir(writer._state_dir, run_id)
-        if flusher is not None and run_dir is not None:
-            try: flusher.finalize_run(run_dir, pending, cache=cache, run_id=run_id, total=total, lines=lines)
-            except BaseException:
-                if pending: flusher.record_failure(run_dir)
-                if cache is not None and run_id: cache.invalidate(run_id)
-                raise
-            return
-        if pending and flusher is not None:  # bytes with nowhere to land: drain() reports them lost
-            flusher.record_failure(run_id or "<missing-run-dir>")
-        if cache is not None and run_id:
-            if pending: cache.invalidate(run_id)  # never a misleading complete=True tail
-            elif total > 0: cache.put(run_id, total, lines)
+        _publish_tail(writer, *self.finish())
 
 
 def _win32_stdout_trusted(real: Any, fh: Any, sid: str) -> bool:
@@ -209,10 +173,8 @@ def _write_stdout_safe(run_dir_str: str, payload: bytes, dir_opener: Any = None)
 
 
 class _CoalescedStdoutFlusher:
-    """Lazy background writer batching deferred ``stdout.jsonl`` appends per run directory. Lock order is
-    ``_write_lock -> _cond -> cache._lock``; every append runs under ``_write_lock`` behind whatever is queued
-    (per-run FIFO). ``_done_seq`` is the highest seq whose bytes and ``on_flushed`` call both finished. Queued
-    bytes/runs are capped: past the cap a caller waits, writes inline, or (worker wedged) fails closed."""
+    """Bounded per-run FIFO for deferred stdout. Lock order is ``_write_lock -> _cond -> cache._lock``.
+    ``_done_seq`` covers both the write and its ``on_flushed`` callback."""
 
     _FAILED_KEYS_MAX = 512
 
@@ -226,14 +188,11 @@ class _CoalescedStdoutFlusher:
         self._batch_size, self._idle_exit_s = max(1, int(batch_size)), _pacing_s("idle_exit_s", idle_exit_s)
         self._max_queued_bytes, self._max_pending_runs = max(1, int(max_queued_bytes)), max(1, int(max_pending_runs))
         self._backpressure_timeout_s = _pacing_s("backpressure_timeout_s", backpressure_timeout_s)
-        # A background cycle writes at most max_dirs_per_cycle run dirs (drain()/backpressure write all) and
-        # yields briefly while publish_busy() reports hot path activity, never past the max_wait_s budget.
         self._max_dirs_per_cycle, self._publish_busy = max(1, int(max_dirs_per_cycle)), publish_busy
-        self._publish_yield_s = _pacing_s("publish_yield_s", publish_yield_s)
-        self._yield_step = self._publish_yield_s
+        self._yield_step = self._publish_yield_s = _pacing_s("publish_yield_s", publish_yield_s)
         self._dir_opener, self._on_flushed = dir_opener, on_flushed
         self._write_lock, self._cond = threading.Lock(), threading.Condition(threading.Lock())
-        self._pending: dict[str, list[Any]] = {}  # key -> [bytes, first_seq, last_seq, finalized, first_ts], FIFO
+        self._pending = collections.OrderedDict()  # key -> [bytes, first_seq, last_seq, finalized, first_ts]
         self._key_seq: dict[str, int] = {}  # key -> latest seq while queued or in flight
         self._in_flight_keys: dict[str, list[Any]] = {}  # key -> its in-flight entry
         self._inflight_flush_keys: set[str] = set()  # keys a flush_run() caller is writing under _write_lock
@@ -251,8 +210,9 @@ class _CoalescedStdoutFlusher:
         was_empty, entry = not self._pending, self._pending.get(key)
         self._last_ts = now = time.monotonic()
         if entry is None:
-            self._pending[key] = [bytearray(payload), seq, seq, final, now]
+            self._pending[key] = [payload if type(payload) is bytes else bytearray(payload), seq, seq, final, now]
         else:  # the key keeps its FIFO slot and its original first_ts
+            if type(entry[0]) is bytes: entry[0] = bytearray(entry[0])
             entry[0] += payload
             entry[2], entry[3] = seq, final
         self._count, self._pending_bytes = self._count + 1, self._pending_bytes + len(payload)
@@ -318,24 +278,24 @@ class _CoalescedStdoutFlusher:
 
     def _write_batch_locked(self, batch: Mapping[str, Any]) -> bool:
         """Append each run's bytes; the caller holds ``_write_lock`` and counted ``batch`` in flight."""
-        results: list[tuple[str, bool]] = []
+        results: dict[str, bool] = {}
         try:
             for key, entry in batch.items():
-                results.append((key, self._write_one(key, bytes(entry[0]), retired=False)))
+                results[key] = self._write_one(key, bytes(entry[0]), retired=False)
             with self._cond:  # out of flight before its callback: finalize_run pins after it or not at all
                 for key in batch: self._in_flight_keys.pop(key, None)
                 done = [(key, ok and not self._is_failed_locked(key), batch[key][2])  # once its last bytes land
-                        for key, ok in results if not ok or key not in self._pending]
+                        for key, ok in results.items() if not ok or key not in self._pending]
             self._notify_flushed(done)
         except BaseException:  # interrupted: a run whose write did not finish is lost, not flushed
-            lost = [key for key in batch if key not in {landed for landed, _ok in results}]
+            lost = [key for key in batch if key not in results]
             with self._cond:
                 for key in lost: self._mark_failed_locked(key, retired=bool(batch[key][3]))
             self._notify_flushed([(key, False, batch[key][2]) for key in lost])
             raise
         finally:
             with self._cond:  # _done_seq moves only after on_flushed: drain() also covers the cache
-                for key, ok in results:  # finalized mid-write: retired only once on_flushed invalidated its tail
+                for key, ok in results.items():  # finalized mid-write: retire after invalidating its tail
                     if not ok and batch[key][3] and key in self._active_failed: self._retire_failed_locked(key)
                 self._in_flight -= 1
                 for key in batch:
@@ -343,7 +303,7 @@ class _CoalescedStdoutFlusher:
                     if key not in self._pending: self._key_seq.pop(key, None)
                 self._advance_done_locked()
                 self._cond.notify_all()
-        return len(results) == len(batch) and all(ok for _key, ok in results)
+        return len(results) == len(batch) and all(results.values())
 
     def _notify_flushed(self, done: Sequence[tuple[str, bool, int]]) -> None:
         """Run ``on_flushed`` per ``(key, ok, seq)``; never under ``_cond``; one callback error never skips the rest."""
@@ -354,28 +314,31 @@ class _CoalescedStdoutFlusher:
                 log.exception("deferred stdout flush callback failed")
 
     def _flush_pending_locked(self, target: int | None = None, deadline: float | None = None) -> None:
-        """Write queued batches FIFO (bounded: up to ``target``, ``batch_size`` runs a time; with a ``deadline`` one
-        run a time, the deadline checked before every write)."""
+        """Flush FIFO up to ``target``, checking any deadline before every write."""
         while True:
             with self._cond:
                 if (not self._pending or (target is not None and self._done_seq >= target)
                         or (deadline is not None and time.monotonic() >= deadline)):
                     return
-                if deadline is not None:
-                    batch = self._pop_oldest_locked(1)
-                elif target is None:
-                    batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-                    self._first_ts = 0.0
-                else:
-                    batch = self._pop_oldest_locked(self._batch_size)
+                if deadline is None and target is None: batch = self._take_all_locked()
+                else: batch = self._pop_oldest_locked(1 if deadline is not None else self._batch_size)
                 self._start_locked(batch)
             self._write_batch_locked(batch)
 
+    def _take_all_locked(self) -> dict[str, list[Any]]:
+        batch, self._pending = self._pending, collections.OrderedDict()
+        self._count = self._pending_bytes = 0
+        self._first_ts = 0.0
+        return batch
+
     def _pop_oldest_locked(self, limit: int) -> dict[str, list[Any]]:
         """Pop the ``limit`` oldest queued keys (FIFO); the caller holds ``_cond``."""
-        batch = {k: self._pending.pop(k) for k in list(itertools.islice(self._pending, limit))}
+        batch = {}
+        for _ in itertools.islice(range(len(self._pending)), limit):
+            key, entry = self._pending.popitem(last=False)
+            batch[key] = entry
+            self._pending_bytes -= len(entry[0])
         self._count = len(self._pending)
-        self._pending_bytes -= sum(len(entry[0]) for entry in batch.values())
         self._refresh_first_ts_locked()
         return batch
 
@@ -433,17 +396,12 @@ class _CoalescedStdoutFlusher:
             with self._write_lock:  # taken only after the wait above: never held while sleeping
                 with self._cond:
                     if self._thread is not me: return
-                    if not self._pending:
-                        self._yield_step = self._publish_yield_s
-                        continue
-                    if self._closed:  # one key per write: a close() that gave up never leaves a large batch behind
-                        batch = self._pop_oldest_locked(1)
-                    elif self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
-                        batch, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-                        self._first_ts = 0.0  # drain() and backpressure write everything now
-                    else:  # an ordinary background cycle stays short: the oldest dirs first, the rest next cycle
-                        batch = self._pop_oldest_locked(self._max_dirs_per_cycle)
                     self._yield_step = self._publish_yield_s
+                    if not self._pending: continue
+                    if self._closed: batch = self._pop_oldest_locked(1)
+                    elif self._drain_waiters or len(self._pending) <= self._max_dirs_per_cycle:
+                        batch = self._take_all_locked()
+                    else: batch = self._pop_oldest_locked(self._max_dirs_per_cycle)
                     self._start_locked(batch)
                     if self._drain_waiters: self._cond.notify_all()  # budget freed: wake backpressured callers
                 self._write_batch_locked(batch)
@@ -590,9 +548,7 @@ class _CoalescedStdoutFlusher:
         return done_ok and not had_failure
 
     def close(self, timeout_s: float = 2.0) -> None:
-        """Stop the worker and flush pending appends under one deadline (join, write lock, every write). Past it,
-        nothing is waited on: queued (and, with the worker wedged, in-flight) bytes are failed closed. Queued bytes
-        are only ever written by a (daemon) worker: the closing thread never starts a disk write itself."""
+        """Give the worker one deadline to drain, then fail outstanding writes closed. Never write here."""
         deadline = time.monotonic() + bounded_wait_s(timeout_s)
         with self._cond:
             self._closed = True
@@ -623,8 +579,7 @@ class _CoalescedStdoutFlusher:
         """Fail closed every queued key (and every in-flight one with ``in_flight``) so no pinned complete tail
         outlives bytes that never land; ``on_flushed(False)`` runs outside ``_cond``. Takes ``_cond`` itself."""
         with self._cond:
-            dropped, self._pending, self._count, self._pending_bytes = self._pending, {}, 0, 0
-            self._first_ts = 0.0
+            dropped = self._take_all_locked()
             doomed = dict(self._in_flight_keys) if in_flight else {}
             for key in self._inflight_flush_keys if in_flight else ():  # a concurrent flush_run() write fails closed too
                 if key not in doomed: doomed[key] = [b"", 0, self._key_seq.get(key, 0), True]
@@ -651,25 +606,33 @@ class _OutputTailCache:
 
     def put(self, run_id: str, total_bytes: int, lines: Sequence[str], *, pinned: bool = False,
             pin_seq: int | None = None) -> None:
-        if int(total_bytes) <= 0: return
-        entry = (int(total_bytes), tuple(lines[-OUTPUT_TAIL_LINES:]))
+        total = int(total_bytes)
+        if total <= 0: return
+        entry = (total, tuple(lines[-OUTPUT_TAIL_LINES:]))
         with self._lock:
             self._data[run_id] = entry
             self._data.move_to_end(run_id)
             if pin_seq is not None: self._pinned[run_id] = max(self._pinned.get(run_id, 0), int(pin_seq))
             elif pinned: self._pinned.setdefault(run_id, 0)
-            else: self._pinned.pop(run_id, None)
+            else:
+                self._pinned.pop(run_id, None)
+                if len(self._pinned) >= self._maxsize: del self._data[run_id]
             self._trim_locked()
 
     def _trim_locked(self) -> None:
         excess = len(self._data) - self._maxsize
-        if excess > 0:  # oldest unpinned first
-            for run_id in list(itertools.islice((r for r in self._data if r not in self._pinned), excess)):
-                del self._data[run_id]
+        if excess <= 0 or len(self._data) == len(self._pinned): return
+        if excess == 1 and not self._pinned: self._data.popitem(last=False)
+        else:
+            victims = (r for r in self._data if r not in self._pinned)
+            for run_id in list(itertools.islice(victims, excess)): del self._data[run_id]
 
     def unpin(self, run_id: str, *, upto_seq: int | None = None) -> None:
         with self._lock:
-            if upto_seq is None or self._pinned.get(run_id, 0) <= upto_seq: self._pinned.pop(run_id, None)
+            if upto_seq is None or self._pinned.get(run_id, 0) <= upto_seq:
+                self._pinned.pop(run_id, None)
+                # Only pins can exceed capacity. This is then the sole evictable entry.
+                if len(self._data) > self._maxsize: self._data.pop(run_id, None)
             self._trim_locked()
 
     def on_flushed(self, key: Any, ok: bool, seq: int | None = None) -> None:
@@ -712,10 +675,11 @@ class CrossOSControlAPI(ControlAPI):
     def set_slot_pool(self, slot_pool: _Win32RunSlotPool | None) -> None: self._slot_pool = slot_pool
 
     def start(self, params: Mapping) -> dict:
-        snap = dict(params) if isinstance(params, Mapping) else params  # one snapshot: never a slot for a keyed run
+        if type(params) is dict: snap = params.copy()
+        else: snap = dict(params) if isinstance(params, Mapping) else params
         tls, pool = self._mint_tls, self._slot_pool
         prev = getattr(tls, "state", None)
-        eligible = (pool is not None and isinstance(snap, Mapping)
+        eligible = (pool is not None and type(snap) is dict
                     and snap.get("engine") == "recursion_loop" and snap.get("client_key") is None)
         state: list[Any] = [eligible, None, pool]
         tls.state = state

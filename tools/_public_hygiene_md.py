@@ -653,14 +653,13 @@ def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
         empty_li = False
         tb_ch, tb_start = _thematic_tail(line)
         unmatched = matched < len(stack)
-        at_list_boundary = unmatched and stack.frames[matched][0] == "li"
         if unmatched and in_para:
             indent, pos, _c = _cursor_indent(line, i, col, extra)
             body = line[pos:]
             opens_bq = _try_bq(line, i, col, extra)[0]
-            opens_li = _try_list(
-                line, i, col, extra, in_para=not at_list_boundary, tb_ch=tb_ch, tb_start=tb_start,
-            ) is not None
+            # The open paragraph is inside an unmatched container, so the 5.2 limits on a list that
+            # interrupts a paragraph do not apply: "> p" then "2) x" starts a list.
+            opens_li = _try_list(line, i, col, extra, in_para=False, tb_ch=tb_ch, tb_start=tb_start) is not None
             leaf_int = indent <= 3 and (
                 (body[0] in "`~" and _is_fence_opener(line, pos) is not None)
                 or (body[0] == "#" and _ATX_HEADING_RE.match(body) is not None)
@@ -668,10 +667,10 @@ def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
                 or _html_block_closer(body, in_para=True) is not None
             )
             if not (opens_bq or opens_li or leaf_int):
-                para_lines.append((lineno, (" " * extra + line[i:]) if extra else line[i:]))
+                para_lines.append((lineno, body))
                 continue
         if unmatched: _flush(); stack.trim(matched)
-        list_in_para = False if at_list_boundary else in_para
+        list_in_para = in_para and not unmatched
         while True:
             ok_bq, bi, bcol, bextra = _try_bq(line, i, col, extra)
             if ok_bq:
@@ -702,7 +701,8 @@ def _iter_markdown_links(text: str) -> list[tuple[int, str]]:
             _flush()
             if not _html_block_ends(h_closer, body): html_blk = (h_closer, len(stack))
             continue
-        para_lines.append((lineno, (" " * extra + line[i:]) if extra else line[i:]))
+        # Paragraph lines lose their indentation, tabs included, before definitions are read (4.7, 4.8).
+        para_lines.append((lineno, body))
         in_para = True
     _flush()
     results: list[tuple[int, str]] = []

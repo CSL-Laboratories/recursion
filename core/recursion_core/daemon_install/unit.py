@@ -33,6 +33,7 @@ STOP_TIMEOUT_S = 90  # systemd's own default, stated: finite, and long enough fo
 STATE_HOME = ".local/state"  # the standard's default, relative to the home (layout.default_state_home)
 MAX_ARGS = 16
 MAX_ARG_LEN = 256
+MAX_SERVICE_BYTES = 1 << 20  # layout.held_regular must be able to read back every service we write
 _ARG = re.compile(r"[A-Za-z0-9_./:%@=+-]+")
 # systemd 255's line ends, a NUL among them (Grok R1 on #382); str.splitlines also ends lines at \v, \f, \x1c-\x1e,
 # \x85, \u2028 and \u2029, which systemd reads within a line (Grok R3 of round 10)
@@ -59,6 +60,8 @@ def daemon_exec_args(interpreter: str) -> tuple[str, ...]:
 
     if type(interpreter) is not str or not os.path.isabs(interpreter):
         raise InstallRefused("exec_arg", "the interpreter path is not absolute")
+    if "\0" in interpreter:
+        raise InstallRefused("exec_arg", "the interpreter path holds a NUL character")
     return (interpreter.replace("%", "%%"), "-I", "-X", "gil=0", "-m", DAEMON_MODULE)
 
 
@@ -80,7 +83,7 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
     if type(exec_args) is not tuple or not exec_args or len(exec_args) > MAX_ARGS:
         raise InstallRefused("exec_args")
     for arg in exec_args:
-        if type(arg) is not str or not _ARG.fullmatch(arg) or len(arg) > MAX_ARG_LEN:
+        if type(arg) is not str or len(arg) > MAX_ARG_LEN or not _ARG.fullmatch(arg):
             raise InstallRefused("exec_arg", "each argument is one token of letters, digits and ./:%@=+-_")
         if ".." in arg.split("/"):
             raise InstallRefused("exec_arg", "no '..' segment")
@@ -89,8 +92,12 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
     if state_home is None:
         shown, environment = f"%h/{STATE_HOME}", f"XDG_STATE_HOME=%h/{STATE_HOME}"
     elif type(state_home) is str and os.path.isabs(state_home):
+        if len(state_home) > MAX_SERVICE_BYTES // 2:
+            raise InstallRefused("too_large", "the unit repeats the state folder twice")
         if "\0" in state_home:
             raise InstallRefused("state_home_invalid", "the unit's state folder holds a NUL character")
+        if _has_noncharacter(state_home):
+            raise InstallRefused("state_home_invalid", "the unit's state folder holds a Unicode noncharacter")
         try:
             state_home.encode("utf-8")
         except UnicodeEncodeError:
@@ -98,7 +105,8 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
         shown = _systemd_escaped(state_home)
         environment = f'"XDG_STATE_HOME={shown}"'
     else:
-        raise InstallRefused("state_home_relative", f"the unit's state folder must be an absolute path, not {state_home!r}")
+        shown = repr(state_home) if type(state_home) is str else "a non-string value"
+        raise InstallRefused("state_home_relative", f"the unit's state folder must be an absolute path, not {shown}")
     text = (
         f"{MARKER}\n"
         "# `recursiond upgrade` rewrites this file and `recursiond uninstall` removes it.\n"
@@ -125,6 +133,8 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
         "[Install]\n"
         "WantedBy=default.target\n"
     )
+    if state_home is not None and len(text.encode("utf-8")) > MAX_SERVICE_BYTES:
+        raise InstallRefused("too_large", "the unit exceeds 1 MiB")
     return text
 
 
@@ -184,6 +194,8 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
         text = unit.decode("utf-8-sig")  # a byte order mark first is skipped, as systemd skips it (DeepSeek H9-3)
     except UnicodeDecodeError:
         return "is not UTF-8 text, so where it keeps the daemon's state cannot be told"
+    if _has_noncharacter(text):
+        return "contains a Unicode noncharacter, so where it keeps the daemon's state cannot be told"
     section = ""
     assigned: dict[str, str] = {}
     files: list[str] = []
@@ -496,6 +508,10 @@ def _one_mark(raw: str, skipped: bool) -> tuple[str, bool]:
     return raw, skipped
 
 
+def _has_noncharacter(text: str) -> bool:
+    return not text.isascii() and any(_noncharacter(ord(c)) for c in text)
+
+
 def _noncharacter(code: int) -> bool:
     """Whether ``code`` is a Unicode noncharacter. systemd's ``unichar_is_valid`` rejects these.
     A ``\\u`` one skips that word; a ``\\U`` one stops the line."""
@@ -649,7 +665,10 @@ def _expand_specifiers(value: str, home: str) -> str | None:
     verbatim so a ``%`` in the home path is never re-expanded.
     """
 
+    if "%" not in value:
+        return value if len(value) <= MAX_SERVICE_BYTES else None
     out: list[str] = []
+    extra = 0
     i = 0
     n = len(value)
     while i < n:
@@ -664,11 +683,16 @@ def _expand_specifiers(value: str, home: str) -> str | None:
         if nxt == "%":
             out.append("%")
         elif nxt == "h":
+            # Count the expansion before joining. Many short %h tokens can otherwise
+            # multiply a bounded file by the length of the home directory.
+            extra += len(home) - 1
+            if len(out) + extra >= MAX_SERVICE_BYTES:
+                return None
             out.append(home)
         else:
             return None
         i += 2
-    return "".join(out)
+    return "".join(out) if len(out) + extra <= MAX_SERVICE_BYTES else None
 
 
 def _unset_exact(var: str, value: str, unset_pairs: frozenset[str], home: str) -> tuple[bool, str | None]:

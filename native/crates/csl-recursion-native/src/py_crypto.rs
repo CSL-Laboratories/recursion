@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt};
 
 // A checksum or MAC may include the frame prefix and authentication tag.
-const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
+pub(crate) const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
 
 pub fn bounded_input(obj: &Bound<'_, PyAny>, cap: usize, code: &'static str) -> PyResult<Input> {
     bounded_input_with(obj, cap, code, contract_err)
@@ -101,7 +101,7 @@ pub fn mldsa65_verify(
 
 // Defer invalid lengths until after the key/context check, including values
 // too large for usize. Zero is outside the permitted output range.
-fn hash_out_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+pub(crate) fn hash_out_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     Ok(value.cast_exact::<PyInt>().ok().and_then(|n| n.extract().ok()).unwrap_or_default())
 }
 
@@ -145,12 +145,12 @@ pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
 
 // Defer type and range checks until after fork validation:
 // None => non-int (TypeError); Some(MAX_FRAME_BYTES + 1) => out-of-range int (E_LZ4_BOUND).
-fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+pub(crate) fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     let Ok(n) = value.cast::<PyInt>() else { return Ok(None); };
     Ok(Some(n.extract::<usize>().ok().filter(|&v| v <= MAX_FRAME_BYTES).unwrap_or(MAX_FRAME_BYTES + 1)))
 }
 
-fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
+pub(crate) fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
     value.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("expected an int"))
 }
 
@@ -168,7 +168,7 @@ pub fn lz4_compress_bounded(
     }
     let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
     let bytes = input.as_bytes();
-    let compress = || boundary::compress_bounded(bytes, max_out).status();
+    let compress = || crate::turn_lz4::Encoder::default().compress(bytes, max_out);
     output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
 }
 

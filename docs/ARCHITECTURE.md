@@ -117,7 +117,7 @@ missing backend is a typed refusal, never a skipped check.
 | Ed25519 dispatch operation | `cryptography` | Provided by the wheel | `signature_backend_unavailable` |
 | Plugin manifest signatures (Ed25519) | `cryptography>=43` (`[plugins]` extra) | Accelerated; `cryptography` is still required | Plugin refused |
 | ML-DSA-65 dispatch operation | `cryptography>=48` | Provided by the wheel | `pqc_backend_unavailable` |
-| P-256 DSSE signatures | Pinned keys are validated, signatures are refused | Same: the Rust verifier in `csl-crypto-jcs` is not exported by the wheel | `E_MULTISIG_BACKEND_UNAVAILABLE` |
+| P-256 DSSE signatures | Pinned keys are validated; signatures are refused by default. Builds that offer the explicit opt-in verify through `cryptography` when it is enabled | Same default refusal; when opted in, a wheel that exports a P-256 verifier is used, otherwise `cryptography` | `E_MULTISIG_BACKEND_UNAVAILABLE`, also the default without the opt-in |
 
 ## Trust Boundaries
 

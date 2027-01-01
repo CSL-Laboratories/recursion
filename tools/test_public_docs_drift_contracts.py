@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ast
+import inspect
+import os
 import re
+import sys
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "core" / "recursion_core"
@@ -81,12 +85,36 @@ class ArchitectureDriftTests(unittest.TestCase):
         self.assertIn("RECURSION_NATIVE=0", " ".join(rows[0]))
         self.assertIn("cryptography>=43", _row(rows, "Plugin manifest"))
         self.assertIn("cryptography>=48", _row(rows, "ML-DSA-65"))
-        # P-256 pins are parsed, but no shipped path verifies them. If one is added, update the table.
-        mesh = (CORE / "mesh/hw_dsse_multisig.py").read_text(encoding="utf-8")
-        self.assertIn('if pin.alg == "p256": raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE', mesh)
-        exports = _read("native/crates/csl-recursion-native/src/lib.rs")
-        self.assertNotRegex(exports, r"wrap_pyfunction!\([\w:]*(?:p256|dsse)")
-        self.assertIn("E_MULTISIG_BACKEND_UNAVAILABLE", _row(rows, "P-256"))
+        row = _row(rows, "P-256")
+        for token in ("validated", "refused by default", "opt-in", "`cryptography`", "wheel",
+                      "E_MULTISIG_BACKEND_UNAVAILABLE"):
+            self.assertIn(token, row)
+
+    def test_p256_signatures_are_refused_without_an_explicit_opt_in(self) -> None:
+        # Checks behavior, not source text, so it holds with or without an opt-in P-256 verifier.
+        with mock.patch.object(sys, "path", [str(ROOT / "core"), *sys.path]), \
+                mock.patch.dict(os.environ, {"RECURSION_NATIVE": "0"}):
+            from recursion_core.mesh import MeshError
+            from recursion_core.mesh import hw_dsse_multisig as dsse
+
+            for name, option in inspect.signature(dsse.verify_dsse_multisig).parameters.items():
+                if "p256" in name:
+                    self.assertIs(option.default, False, name)
+            principals, entry, keyid = ("human:a", "human:b"), "7" * 64, "hardware:a"
+            key = bytes.fromhex("025b36890dacbd7c9a96bb74a1ee28b3d2d75b72e09a20ef25cf8e6fd8a9f0350d")
+            pin = dsse.PinnedHardwareKey(
+                principal=principals[0], keyid=keyid, ed25519_pubkey_b64=dsse.b64url_encode_nopad(key),
+                attestation_sha256="0" * 64, rp_id="", expected_site="", alg="p256", authenticator="piv")
+            # Not a DER signature: a verifier that is on by default reports another code, even with no backend.
+            signature = {"principal": principals[0], "keyid": keyid, "authenticator": "piv", "alg": "p256",
+                         "sig_b64": "A" * 64}
+            envelope = {"payloadType": "application/json", "payload_jcs_b64": dsse.b64url_encode_nopad(b"{}"),
+                        "policy": {"m": 2, "n": 2, "principals": list(principals), "policy_rsl_entry": entry},
+                        "signatures": [signature]}
+            record = dsse.PolicyRslRecord(entry, 2, 2, principals, (pin,))
+            with self.assertRaises(MeshError) as refused:
+                dsse.verify_dsse_multisig(envelope, {entry: record})
+            self.assertEqual(refused.exception.code, "E_MULTISIG_BACKEND_UNAVAILABLE")
 
     def test_remote_exclusions_match_pyproject(self) -> None:
         backend = tomllib.loads(_read("pyproject.toml"))["tool"]["uv"]["build-backend"]

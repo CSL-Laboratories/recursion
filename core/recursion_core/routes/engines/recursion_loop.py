@@ -164,7 +164,7 @@ def _rfc3339_utc(epoch_s: float) -> str:
 
 
 def _prompt_tokens(settings: _rt.pcp.PlanSettings) -> Callable[[_rt.sp.Prompt], int]:
-    return lambda prompt: _rt.pcp.estimated_tokens(sum(len(t) for t in prompt.tiers), settings)
+    return lambda prompt: _rt.pcp.estimated_tokens(sum(map(len, prompt.tiers)), settings)
 
 
 _HEAD_CACHE_LOCK = threading.Lock()
@@ -231,6 +231,7 @@ class DirectLoopSession:
         self._display = _rt.cg.DisplaySyncState(stream_id)
         self._history: list[dict[str, Any]] = []
         self._history_cache = _rt.pcp.HistoryCache()
+        self._configured_head = None
         self._last_prompt: _rt.sp.Prompt | None = None
         self._last_turn_at: float | None = None
         self._turn_counter = self._display_rev = 0
@@ -246,7 +247,7 @@ class DirectLoopSession:
         if not self._tools and self._tool_executor is None:
             self._tools = bridge.tools if self._config.facts is None else _rt.deepcopy(bridge.tools)
             self._tool_executor = bridge.tool_executor
-            self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
+            self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = self._configured_head = None
             return
         self.register_tool_provider(bridge.tools, bridge.tool_executor)
 
@@ -264,7 +265,7 @@ class DirectLoopSession:
                 merged[name] = entry
             if provider_names:
                 self._tools = _rt.deepcopy(tuple(merged.values()))
-                self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = None
+                self._openai_tools_cache = self._openai_tools_json = self._tool_blocks_cache = self._configured_head = None
             prev = self._tool_executor
             owned = frozenset(provider_names)
             exec_cancel = _rt.accepts_cancel_event(executor)
@@ -340,79 +341,8 @@ class DirectLoopSession:
 
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
                         *, inter_turn_gap_s: int | None = None) -> tuple[_rt.pcp.RequestPlan, list[dict[str, Any]]]:
-        now_wall, now_mono = self._wall(), self._clock()
-        gap_s = (0 if self._last_turn_at is None else max(0, int(now_mono - self._last_turn_at))) \
-            if inter_turn_gap_s is None else max(0, int(inter_turn_gap_s))
-        self._turn_counter += 1
-        stamp = _rfc3339_utc(now_wall)
-        rules = self._pinned_rules()
-        head = self._fast_compiled_head(rules)
-        if head is None: self._history_cache.reset()
-        tail_blocks = (("clock", stamp), ("counter", ("turn", self._turn_counter)), ("turn", turn_prompt))
-
-        def _make_plan(hist: Sequence[Mapping[str, Any]]) -> _rt.pcp.RequestPlan:
-            if head is not None:
-                return _rt.pcp.plan_request_with_head(
-                    self._profile, head, hist, tail_blocks, headers=outbound_headers, history_cache=self._history_cache,
-                )
-            blocks = self._build_blocks(hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
-            return _rt.pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
-
-        plan = _make_plan(self._history)
-        previous = self._last_prompt if self._last_prompt is not None else plan.prompt
-        required_rules = (self._config.constraint_ledger.render_pinned_block()
-                          if self._config.constraint_ledger is not None else None)
-        token_counter = _prompt_tokens(self._plan_settings)
-        compacted_history: list[dict[str, Any]] | None = None
-
-        def do_compact(cand: _rt.sp.Prompt) -> _rt.sp.Prompt:
-            nonlocal compacted_history
-            before, wm = token_counter(cand), self._config.watermarks
-            best_hist: list[dict[str, Any]] | None = None
-            best_prompt: _rt.sp.Prompt | None = None
-            for keep in range(self._config.keep_recent_history, -1, -1):
-                trial_hist = _rt.compact_history_records(self._history, keep_recent=keep)
-                trial_prompt = (
-                    _rt.pcp.partition_with_head(head, trial_hist, tail_blocks, settings=self._plan_settings)
-                    if head is not None else _rt.pcp.partition(
-                        self._build_blocks(trial_hist, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp),
-                        settings=self._plan_settings,
-                    )
-                )
-                after = token_counter(trial_prompt)
-                best_hist, best_prompt = trial_hist, trial_prompt
-                if after < before and (before - after) >= wm.min_gain_tokens and after < wm.hard_water:
-                    break
-            compacted_history = best_hist
-            return best_prompt if best_prompt is not None else cand
-
-        transition = self._compactor.advance(
-            previous, plan.prompt, inter_turn_gap_s=gap_s, token_counter=token_counter,
-            compact_fn=do_compact, required_pinned_rules=required_rules,
-        )
-        if transition.compacted and compacted_history is not None:
-            self._history = compacted_history
-            plan = _make_plan(self._history)
-            self._display_rev += 1
-            self._display.commit_turn(self._display_rev, transition.before_tokens)
-            self._display_rev += 1
-            self._display.commit_compaction(self._display_rev, transition.after_tokens)
-            events.append(c.event("compaction", f"{ENGINE}.compaction_guard", {
-                "action": transition.decision.action.value, "before_tokens": transition.before_tokens,
-                "after_tokens": transition.after_tokens, "revision": transition.revision,
-            }))
-        else:
-            self._display_rev += 1
-            self._display.commit_turn(self._display_rev, transition.after_tokens)
-        reused_bytes = (self._ledger.observe_with_head(plan, head, history_cache=self._history_cache)
-                        if head is not None else self._ledger.observe(plan))
-        self._last_prompt, self._last_turn_at = plan.prompt, now_mono
-        events.append(c.event("cache_plan", f"{ENGINE}.prompt_cache_plan", {
-            "profile_id": plan.profile_id, "head_sha256": plan.head_sha256[:16],
-            "request_bytes": plan.request_bytes, "reused_bytes": reused_bytes,
-            "live_tokens": self._display.live_tokens, "marks": len(plan.marks),
-        }))
-        return plan, list(self._history)
+        from ._recursion_loop_helpers import plan_and_guard
+        return plan_and_guard(_rt, self, turn_prompt, outbound_headers, events, inter_turn_gap_s)
 
     def _run_tools(
         self, calls: Sequence[Mapping[str, Any]], cancel_event: Any, deadline_at: float, events: list[dict], *,
@@ -441,6 +371,7 @@ class DirectLoopSession:
             if cancel_event is not None and cancel_event.is_set():
                 raise _rt.StreamCancelled("cancelled after tool call")
             text_out = _rt.tool_output(output)
+            del parsed, output
             pending_events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
             raw_results.append((idx, {"role": "tool", "tool_call_id": call_id, "name": name, "content": text_out}))
         events.extend(pending_events)
@@ -487,7 +418,7 @@ class DirectLoopSession:
                     detail = "context_full" if "context full" in str(exc) else "compaction_refused"
                     return _finish(c.ENGINE_ERROR, detail=detail)
                 messages = _rt.openai_messages(self._config.system_prompt, self._pinned_rules(),
-                                           self._config.facts or {}, snap_hist, turn_input)
+                                               self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
                 if self._tools: payload["tools"] = self._openai_tools_json or self._cached_openai_tools()
                 round_text: list[str] = []
@@ -552,11 +483,15 @@ class DirectLoopSession:
                     return _finish(c.ENGINE_ERROR, detail=detail)
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
+                del stream, payload, messages, snap_hist, plan
                 calls = tool_deltas.calls()
-                norm_reason = (round_finish_reason or "").strip().lower()
+                del tool_deltas
+                reason = (round_finish_reason or "").strip()
+                norm_reason = reason.lower()
                 if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
-                    safe_reason = "".join(ch for ch in (round_finish_reason or "").strip()
-                                          if 32 < ord(ch) < 127)[:64] or "missing_tool_calls"
+                    from itertools import islice
+                    printable = (ch for ch in reason if 32 < ord(ch) < 127)
+                    safe_reason = "".join(islice(printable, 64)) or "missing_tool_calls"
                     return _finish(c.ENGINE_ERROR, detail=f"incomplete stream: finish_reason={safe_reason}")
                 if calls:
                     usage_acc.emit_call(events)
@@ -575,6 +510,7 @@ class DirectLoopSession:
                         self._history.append({"role": "user", "content": turn_input})
                     self._history.append({"role": "assistant", "content": assistant_text, "tool_calls": wire_calls})
                     self._history.extend(tool_msgs)
+                    del calls, tool_msgs, wire_calls
                     turn_input = ""
                     continue
                 if turn_input:

@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from recursion_core.control.mcp._ext_computer_use import (
     ComputerUseBridge, dispatch_host_persistence, mcp_host_status_snapshot,
@@ -33,6 +33,9 @@ from recursion_core.control.mcp.client import (
 )
 from recursion_core.gui import codemode, codemode_bridge, codemode_worker, surface_ir
 from recursion_core.plugin_host import polyglot_abi
+
+if TYPE_CHECKING:
+    from recursion_core.control.mcp._ext_surface_translator import SurfaceTranslator
 
 __all__ = [
     "AllowlistedMcpServer", "CodeModeExecutor", "ComputerUseConfig", "ExtensionRuntime", "ExternalMcpBridge",
@@ -654,6 +657,7 @@ class ExtensionRuntime:
         self, *, codemode_executor: CodeModeExecutor | None = None,
         plugin_registry: PluginToolRegistry | None = None, mcp_bridge: ExternalMcpBridge | None = None,
         computer_use: ComputerUseBridge | None = None, advertise_host_tools: bool | None = None,
+        surface_translator: SurfaceTranslator | None = None,
     ) -> None:
         self.codemode = CodeModeExecutor() if codemode_executor is None else codemode_executor
         self.plugins = PluginToolRegistry() if plugin_registry is None else plugin_registry
@@ -661,6 +665,28 @@ class ExtensionRuntime:
         self.computer_use = ComputerUseBridge() if computer_use is None else computer_use
         self._advertise_host_tools = (computer_use is not None) if advertise_host_tools is None else bool(advertise_host_tools)
         self._host_persistence_status: Callable[[], dict[str, Any]] | None = None
+        self._surface_lock = threading.Lock()
+        self._surface_translator = surface_translator
+        self._advertise_surface_tools: bool | None = None
+
+    @property
+    def surface_translator(self) -> SurfaceTranslator:
+        """The dynamic-widget translator, built on first use. Its host and human methods are never dispatched."""
+
+        with self._surface_lock:
+            if self._surface_translator is None:
+                from recursion_core.control.mcp._ext_surface_translator import SurfaceTranslator
+
+                self._surface_translator = SurfaceTranslator()
+            return self._surface_translator
+
+    @property
+    def surface_tools_enabled(self) -> bool:
+        if self._advertise_surface_tools is not None:
+            return self._advertise_surface_tools
+        return _parse_bool_flag(os.environ.get("RECURSION_MCP_SURFACE_TRANSLATOR"), default=False) is True
+
+    def enable_surface_tools(self, enabled: bool = True) -> None: self._advertise_surface_tools = bool(enabled)
 
     def bind_host_persistence(self, status_provider: Callable[[], dict[str, Any]] | None) -> None:
         self._host_persistence_status = status_provider if callable(status_provider) else None
@@ -724,15 +750,23 @@ class ExtensionRuntime:
             return self.computer_use.call(payload)
         if method == "ext.host.persistence":
             return dispatch_host_persistence(payload, status_provider=self._host_persistence_status)
+        if method.startswith("ext.surface."):
+            return self.surface_translator.call(method, payload)
         if method == "ext.tools.list":
             host_tools = ["recursion_ext_computer_use", "recursion_ext_host_persistence"] if self.host_tools_enabled else []
             hp = mcp_host_status_snapshot(None, self._host_persistence_status)
+            surface = {"surface_tools": [f"recursion_surface_{verb}" for verb in ("inspect", "read", "patch", "pin_request")]}
             return {
                 "code": "ok", "plugin_tools": self.plugins.export_descriptor_dicts(),
                 "external_servers": self.mcp_client.list_servers(), "host_persistence": hp,
                 "computer_use": self.computer_use.status(), "host_tools": host_tools,
+                **(surface if self.surface_tools_enabled else {}),
             }
         return {"code": "method_unknown", "method": bounded_text(method, 128)}
 
     def close(self) -> None:
+        with self._surface_lock:
+            translator, self._surface_translator = self._surface_translator, None
+        if translator is not None:
+            translator.stop()  # a request still holding it can write nothing more
         self.codemode.close()

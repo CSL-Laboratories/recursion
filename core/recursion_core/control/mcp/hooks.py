@@ -9,7 +9,7 @@ Exposes the four additive cross-family orchestration MCP tools:
 And wires the live daemon control socket methods for cross-family orchestration and harness
 extensions (``subagent.spawn``, ``subagent.await``, ``thread.agents.list``,
 ``thread.message.send``, ``ext.codemode.run``, ``ext.plugin.call``, ``ext.mcp.call``,
-``ext.tools.list``) plus the table method ``plugin.call``.
+``ext.tools.list``, ``ext.surface.*``) plus the table method ``plugin.call``.
 
 Code-Over-Doc Precedence: ``control/mcp_tools.py`` ``TOOLS`` and ``control/mcp/tools.py``
 ``tool_table()`` stay strictly at the four legacy run tools, and ``composed_tool_table()`` /
@@ -89,6 +89,10 @@ _EXTENSION_METHODS = frozenset({
     "ext.tools.list",
     "ext.computer_use",
     "ext.host.persistence",
+    "ext.surface.inspect",
+    "ext.surface.read",
+    "ext.surface.patch",
+    "ext.surface.pin_request",
 })
 SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
 

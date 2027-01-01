@@ -13,9 +13,22 @@ What is here (first slice):
   the host key pinned to one known_hosts file.
 * ``pairing`` and ``device_state``: in-memory models of a one-time pairing offer and of a paired
   device's lifecycle. They mint nothing and store nothing, and no daemon reads them.
+* ``stepup_seam``: one fresh hardware assertion for one dangerous frame, and the rights a relay key holds
+  for that frame. Its names load on first use, so that importing this package stays cheap.
 
 What is not here: no network listener, no device store, no token, no phone page, nothing registered
 with the daemon. A relay tested against today's socket proves the transport; it does not prove the
 later scope and security claims (scopes are lane CONTROL's; the device store and the phone page come in
 this lane's later slices). README.md has the authorized_keys line and the design notes.
 """
+
+_STEPUP_NAMES = ("AttenuatedPrincipal", "StepUpAssertion", "StepUpReceipt", "StepUpVerifier",
+                 "attenuate_relay_principal", "frame_digest")
+__all__ = ["stepup_seam", *_STEPUP_NAMES]
+
+
+def __getattr__(name: str):
+    if name in _STEPUP_NAMES:
+        from recursion_core.remote import stepup_seam
+        return getattr(stepup_seam, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

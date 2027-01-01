@@ -52,12 +52,15 @@ _BOMS: tuple[tuple[bytes, str], ...] = (
 _GIT_REPO_ENV_VARS = frozenset({
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SUPER_PREFIX",
+    "GIT_NAMESPACE", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
 })
 
 _HOST_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]Users[\\/]"
-    r"|(?:file://|(?<![A-Za-z0-9/]))/(?:Users|home)/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))"
-    r"|\bwsl(?:\.exe)?\s+-d\b"
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]"
+    r"|(?:file://(?:localhost)?|(?<![A-Za-z0-9/]))/(?:Users|home)/[A-Za-z0-9._-]+(?:/|(?![A-Za-z0-9._-]))"
+    r"|(?<![A-Za-z0-9._/-])(?:/mnt)?/[A-Za-z]/Users/"
+    r"|[\\/]{2}wsl(?:\$|\.localhost)[\\/]"
+    r"|\bwsl(?:\.exe)?\s+(?:-d|--distribution)\b"
     r"|(?<![A-Za-z0-9._])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\."
     r"(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9]|\.[0-9]))",
     re.IGNORECASE,
@@ -95,6 +98,11 @@ class Violation(NamedTuple):
         return {"path": self.path, "line": self.line, "code": self.code, "detail": self.detail}
 
 
+def _printable(text: object) -> str:
+    """One line of printable ASCII, so that no document or path can break or forge a report line."""
+    return "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in str(text))
+
+
 def _git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() not in _GIT_REPO_ENV_VARS}
 
@@ -113,7 +121,8 @@ def _run_git(root: Path, args: list[str], *, stdin: bytes | None = None) -> byte
         raise GitError(f"cannot read repository root: {root}")
     safe_dir = root_resolved.as_posix()
     cmd = [
-        "git", "--no-optional-locks", "-c", "core.longpaths=true",
+        # A local refs/replace entry must not stand in for the bytes that were committed.
+        "git", "--no-optional-locks", "--no-replace-objects", "-c", "core.longpaths=true",
         "-c", "core.quotePath=false", "-c", f"safe.directory={safe_dir}", *args,
     ]
     try:
@@ -121,7 +130,7 @@ def _run_git(root: Path, args: list[str], *, stdin: bytes | None = None) -> byte
             cmd, cwd=root_resolved, env=_git_env(), input=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=30,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # ValueError: NUL in an argument
         raise GitError(f"git command unavailable or timed out: {exc}") from exc
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} exited {proc.returncode}"
@@ -240,6 +249,8 @@ def _derive_commit_dirs(
 
 def _prepare_raw_rel_path(raw_path: str) -> tuple[str | None, str | None]:
     """Validate repo-relative input; return (raw_posix_with_dotdot, lexical_norm) or (None, None)."""
+    if type(raw_path) is not str:  # a subclass may clean itself into the name of another file
+        return None, None
     cleaned = raw_path.strip().replace("\\", "/")
     if not cleaned or "\x00" in cleaned or cleaned.startswith("/") or _DRIVE_RE.match(cleaned):
         return None, None
@@ -310,6 +321,8 @@ def _resolve_worktree_path(root_resolved: Path, raw_joined: str) -> tuple[Path |
                 return None, "path_escape"
             queue = t_parts + queue
             continue
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            return None, "invalid"  # a FIFO, socket or device is never a document or a link target
         if queue and not stat.S_ISDIR(st.st_mode):
             return None, "missing"
         cur_parts.append(comp)
@@ -465,10 +478,13 @@ def run_check(root: Path, paths: list[str] | None = None, *, rev: str | None = N
     raw_paths = list(DEFAULT_PUBLIC_DOCS) if paths is None else list(paths)
     violations: list[Violation] = []
     candidates: list[str] = []
+    if not raw_paths:
+        violations.append(Violation("", 0, "missing_file", "no document was requested"))
     for item in raw_paths:
         raw_posix, norm = _prepare_raw_rel_path(item)
         if raw_posix is None or norm is None:
-            violations.append(Violation(item, 0, "path_escape", "path must be relative and stay inside root"))
+            label = item if type(item) is str else ascii(item)
+            violations.append(Violation(label, 0, "path_escape", "path must be relative and stay inside root"))
         elif raw_posix not in candidates:
             candidates.append(raw_posix)
     candidates.sort()
@@ -600,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
                 "violations": [],
             }
             print(json.dumps(err_report, indent=2, sort_keys=True))
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print("ERROR: " + str(exc).encode("ascii", "backslashreplace").decode("ascii"), file=sys.stderr)
         return 2
 
     if args.json:
@@ -610,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"FAIL: {report['violation_count']} public hygiene violation(s) across {report['checked_count']} document(s)")
         for item in report["violations"]:
-            print(f" - {item['path']}:{item['line']}: [{item['code']}] {item['detail']}")
+            print(_printable(f" - {item['path']}:{item['line']}: [{item['code']}] {item['detail']}"))
     return 0 if report["ok"] else 1
 
 

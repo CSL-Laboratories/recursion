@@ -1,63 +1,13 @@
-"""A person's own settings: one owner-only file, ``$XDG_CONFIG_HOME/recursion/settings.toml``.
+"""Read the person's optional, owner-only recursion/settings.toml. Nothing here writes it.
 
-A trade-off the core makes is a setting with a default, declared once in ``SETTINGS``; it is never a
-second mechanism. The file is optional: with no file every default is in force. Its form::
+Read at daemon start in this build; a later reload may call ``load`` again. Use only the daemon's
+own absolute XDG_CONFIG_HOME or HOME/.config. A missing file means defaults. A file that fails
+ownership, parsing or version checks leaves every default in force and produces a warning.
+Unknown keys warn and are skipped. Invalid values keep their own defaults. A broken TOGETHER
+rule restores every row in that rule. The command and start log show sources, notes and tiers.
 
-    version = 1
-
-    [plugin_host]
-    gil_check = true      # a comment may say why
-
-The rules this module keeps:
-
-* ONE place. The file is read only at ``$XDG_CONFIG_HOME/recursion/settings.toml`` of the daemon's own
-  environment (``$HOME/.config`` when the variable is unset, as for ``routes.json``; a relative value is
-  ignored, so the current folder is never the place). ``load`` takes that environment and nothing else: never the current folder, a
-  project, a run's workspace or environment, a plugin's folder, message or manifest, or a command-line value.
-* OWNER-ONLY. The file is used only if it is a regular file, not a link, owned by the daemon's user and not
-  writable by group or others (``owner_only_file``, the check ``load_routes`` makes on ``routes.json``).
-* NEVER WRITTEN. Nothing here writes the file; the standard library reads TOML and cannot write it. A model or
-  a plugin never writes it: a person keeps what a model proposes.
-* A WRONG FILE STARTS NOTHING WRONG. A file that fails the owner check, is not TOML, has another ``version``
-  or cannot be read leaves every default in force (note ``settings_unreadable``, a warning that names the fault
-  and the way out; the command then ends with ``EXIT_WARNED``). A key ``SETTINGS`` does not
-  declare is skipped and reported (``settings_unknown_key``): a newer file read by an older core keeps the
-  keys this core knows. That note is a warning, names a close known key or table when there is one, and makes
-  the command end with ``EXIT_WARNED``; nothing is ever corrected. So is a quoted key that holds a dot
-  (``"plugin_host.gil_check" = ...``): it is never a second spelling of a setting. A value of the wrong type
-  or outside its floor and ceiling keeps that setting's default, never a clamped value
-  (``settings_value_out_of_range``). Each note names the key, the value found and what is allowed.
-  Rows that must hold together (``TOGETHER``, declared beside the rows with the rule in a person's words) and
-  do not keep their defaults, all of them (``settings_values_do_not_fit``, a warning that names each row, its
-  value and the rule in those words).
-* SHOWN. ``python -m recursion_core.settings`` prints the file path and the values a daemon started
-  from this environment would take, with their defaults, sources and any notes. With no argument it
-  writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
-  log at start, with the process id and a time on each line.
-* THE RISKS A PERSON ACCEPTS. A row that carries ``risk`` (one sentence of what it lets happen) is named
-  ``accept_risk.<words>``, ships off and has a policy key. In this build its value in the file is NEVER in
-  force: accepting a risk is not available yet (``control/accept_risk.py``: ``--risks``, ``--accept <row>``, which
-  says so, and ``--refuse <row>`` of this command); no confirmation is read from any file,
-  and this module still writes nothing. Such a row may be written as its value or as a table with ``value``
-  and ``until`` (a time with its offset). A LIST row (type ``tuple``) holds ids in the form the plugin loader
-  takes, each once; it is read as a tuple.
-* WHO MAY MOVE A ROW. Every row carries a ``tier``, one of ``TIERS``: ``model_sets`` (the model may set this for
-  you), ``model_tunes`` (the model tunes this as it works) or ``person_only`` (only you change this). A row that
-  does not say is ``person_only``. A row that decides who moves what is declared ``meta`` (a row whose name
-  begins with one of ``META_PREFIXES`` must say so; nothing is inferred from a name), and a ``meta`` row, a row
-  with ``risk`` and a row marked ``never_model`` are ``person_only`` by structure; a ``model_tunes`` row is
-  bounded, harmless and applied live, and only a number row names which side is stricter (``direction``); ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
-  this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row. The command
-  and the start log give each row's tier on a line of its own after the lines of ``lines``: ``tier_lines``.
-* WHERE A PLUGIN'S ROWS START. A plugin's own row belongs to a class (``CLASSES``: look, work, reach, risk). The
-  person's rows ``tiers.first_tier.<class>`` give the tier a row of that class takes when its declaration names
-  none, and a person's table ``[tiers.first_tier.plugins."<plugin id>"]`` (``look`` and ``work``) caps one
-  plugin. ``tier_in_force`` is the one function that gives a declared row its tier: the strictest of the
-  declaration (or the class value), what the person set, and the policy's cap; a declaration above its class's
-  ceiling is refused (``plugin_settings_tier_above_class``).
-
-Read at daemon start in this build; a later reload may call ``load`` again. ``load`` keeps no state between
-calls. ``SETTINGS`` is append-only: a row is added, never renamed or given another meaning.
+SETTINGS is append-only. Meta and risk rows are person_only. No model moves rows in this build.
+Plugin declarations are subject to class ceilings, personal overrides and policy caps.
 """
 
 from __future__ import annotations
@@ -171,6 +121,10 @@ class Setting:
     meta: bool = False
 
     def __post_init__(self) -> None:
+        for name in ("choices", "band", "default"):
+            value = getattr(self, name)
+            if type(value) is list:
+                object.__setattr__(self, name, tuple(value))
         if self.tier_ceiling is None:
             object.__setattr__(self, "tier_ceiling", self.tier)
 
@@ -181,18 +135,20 @@ class DeclarationRefused(ValueError):
 
 def strictest(*tiers: str) -> str:
     """The strictest of ``tiers`` (each one of ``TIERS``)."""
+    if any(type(t) is not str for t in tiers):
+        raise ValueError("invalid tier")
     return max(tiers, key=TIER_ORDER.index)
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _band_faults(row: Setting, who: str) -> list[str]:
     """What keeps ``row`` from being tuned by a model, in words that name what to give it."""
     faults = []
     closed = row.type is bool or row.choices is not None
-    if not closed and not (row.type in (int, float) and row.floor is not None and row.ceiling is not None):
+    if not closed and not ((row.type is int or row.type is float) and _number(row.floor) and _number(row.ceiling)):
         faults.append(f"{who} is tuned by a model but has no closed choices and no floor and ceiling; bound it "
                       "or make it person_only")
     elif row.band is None:
@@ -200,10 +156,10 @@ def _band_faults(row: Setting, who: str) -> list[str]:
                       "or the choices a model may pick")
     elif closed:
         allowed = (True, False) if row.type is bool else row.choices
-        if not (isinstance(row.band, tuple) and row.band and all(v in allowed and type(v) is type(allowed[0])
+        if not (type(row.band) is tuple and row.band and all(type(v) is row.type and v in allowed
                                                                  for v in row.band)):
             faults.append(f"{who} has a band that is not a list of its own choices; name only choices it has")
-    elif not (isinstance(row.band, tuple) and len(row.band) == 2 and all(_number(v) for v in row.band)
+    elif not (type(row.band) is tuple and len(row.band) == 2 and all(_number(v) for v in row.band)
               and row.floor <= row.band[0] <= row.band[1] <= row.ceiling):
         faults.append(f"{who} has a band that is not (floor, ceiling) inside its range {row.floor} to "
                       f"{row.ceiling}; give one inside it")
@@ -224,7 +180,10 @@ def tier_faults(rows) -> list[str]:
         who = f"the row {row.name!r}"
         tier, ceiling = getattr(row, "tier", PERSON_ONLY), getattr(row, "tier_ceiling", None)
         ceiling = tier if ceiling is None else ceiling
-        if tier not in TIERS or ceiling not in TIERS:
+        if type(row.name) is not str or any(v is not None and not _number(v) for v in (row.floor, row.ceiling)):
+            faults.append(f"{who} needs a plain name and finite bounds")
+            continue
+        if type(tier) is not str or type(ceiling) is not str or tier not in TIERS or ceiling not in TIERS:
             faults.append(f"{who} has the tier {tier!r} and the ceiling {ceiling!r}; give each one of "
                           + ", ".join(TIERS))
             continue
@@ -233,7 +192,7 @@ def tier_faults(rows) -> list[str]:
                           "the person may raise it to, never stricter than its tier")
         for field, value, allowed in (("harm", row.harm, HARMS), ("direction", row.direction, DIRECTIONS),
                                       ("applies", row.applies, APPLIES)):
-            if value not in allowed:
+            if type(value) is not str or value not in allowed:
                 faults.append(f"{who} has {field}={value!r}; give one of " + ", ".join(allowed))
         for field, value in (("noticeable", row.noticeable), ("never_model", row.never_model),
                              ("meta", getattr(row, "meta", False))):
@@ -385,13 +344,8 @@ class Note:
 
 @dataclass(frozen=True)
 class Loaded:
-    """The settings in force: one ``Value`` per declared setting, the file looked at, and the notes.
-
-    A row that carries ``risk`` is in force only when the family's own check (``control/accept_risk.py``) says so,
-    and in this build it never does. So for such a row every reader of these settings (``loaded[name]``, ``values``
-    by index, ``get`` or iteration, and what is made from them: ``lines``, a log, a child's environment) is handed
-    its off default with source default, whatever the file says. What the file sets for it is kept only to be
-    shown as set and not in force, through ``set_in_file``."""
+    """Effective values, source file and notes. Risk rows stay at their off defaults.
+    Only ``set_in_file`` exposes the requested risk values for display."""
 
     path: str | None
     values: MappingProxyType
@@ -401,10 +355,14 @@ class Loaded:
 
     def __post_init__(self) -> None:
         in_force, in_file = dict(self.values), {}
-        for name, found in self.values.items():
+        caps = {k: MappingProxyType(dict(v)) for k, v in self.plugin_tiers.items()}
+        object.__setattr__(self, "plugin_tiers", MappingProxyType(caps))
+        object.__setattr__(self, "notes", tuple(self.notes))
+        for name, found in in_force.items():
             row = DECLARED.get(name)
-            if row is not None and row.risk is not None and found.source != SOURCE_DEFAULT:
-                in_file[name] = found
+            if row is not None and row.risk is not None:
+                if found.source != SOURCE_DEFAULT:
+                    in_file[name] = found
                 in_force[name] = Value(name, row.default, row.default, SOURCE_DEFAULT)
         object.__setattr__(self, "values", MappingProxyType(in_force))
         # Not a field: it is in no repr, no comparison and no field list; only set_in_file reads it.
@@ -414,27 +372,65 @@ class Loaded:
         return self.values[name].value
 
     def set_in_file(self, name: str) -> Value | None:
-        """For SHOWING a row that carries ``risk``: the ``Value`` the person's file sets for it, which is NOT in force
-        (None when the file does not set it, and for every ordinary row). Only the family's own module and the
-        settings command read it; a use of a setting never does."""
+        """Return the requested risk value for display, or None for ordinary or unset rows."""
         return self._set_in_file(name)
 
 
 def settings_path(environ) -> Path | None:
-    """``$XDG_CONFIG_HOME/recursion/settings.toml`` of ``environ``, or under ``$HOME/.config``. A relative
-    ``XDG_CONFIG_HOME`` is ignored (the base directory specification); None when no absolute folder is known."""
+    """Use an absolute XDG_CONFIG_HOME, falling back to HOME/.config."""
+    if type(environ) is not dict and type(environ) is not MappingProxyType and environ is not os.environ:
+        return None
+    for key, suffix in (("XDG_CONFIG_HOME", ()), ("HOME", (".config",))):
+        base = environ.get(key, "")
+        if type(base) is not str or not base.isprintable() or ".." in Path(base).parts:
+            return None
+        if os.path.isabs(base):
+            return Path(base, *suffix, *SETTINGS_FILE)
+    return None
 
-    base = environ.get("XDG_CONFIG_HOME") or ""
-    if not os.path.isabs(base):
-        home = environ.get("HOME") or ""
-        base = os.path.join(home, ".config") if os.path.isabs(home) else ""
-    return Path(base, *SETTINGS_FILE) if base else None
+
+def _reparse(info):
+    return getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
 def owner_only_file(info: os.stat_result) -> bool:
-    """A regular file (an ``lstat`` of a link is not), owned by this user, writable by no group or other."""
+    """A regular file owned by this user, writable by no group or other."""
+    uid = getattr(os, "geteuid", lambda: None)()
+    return (type(uid) is int and 0 <= uid < 0xffffffff and type(info.st_uid) is int and info.st_uid == uid
+            and stat.S_ISREG(info.st_mode) and not _reparse(info) and not info.st_mode & 0o022)
 
-    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+
+def _file_info(path):
+    """Expand only root-owned ancestor links. Leave the final entry unfollowed."""
+    if not path.is_absolute() or ".." in path.parts or "\0" in str(path):
+        raise ValueError("invalid settings path")
+    if not hasattr(os, "O_DIRECTORY"):
+        return os.lstat(path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    pending = list(reversed(path.parts[1:-1]))
+    uid, hops = os.geteuid(), 0
+    fd = os.open(path.anchor, flags)
+    try:
+        while True:
+            info = os.fstat(fd)
+            sticky = bool(pending) and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if _reparse(info) or info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not sticky):
+                raise PermissionError("unsafe settings directory")
+            if not pending:
+                return os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            part = pending.pop()
+            entry = os.lstat(part, dir_fd=fd)
+            if stat.S_ISLNK(entry.st_mode):
+                hops += 1
+                if entry.st_uid != 0 or info.st_mode & 0o022 or hops > 40:
+                    raise PermissionError("unsafe settings link")
+                # An absolute target starts with '/', which reopens the root below.
+                pending.extend(reversed(Path(os.readlink(part, dir_fd=fd)).parts))
+                continue
+            parent, fd = fd, os.open(part, flags, dir_fd=fd)
+            os.close(parent)
+    finally:
+        os.close(fd)
 
 
 def _shown(value: object) -> str:
@@ -474,17 +470,17 @@ _MAX_INT_VALUE = (1 << 63) - 1
 
 def _fits(row: Setting, value: object) -> bool:
     if row.type is bool:
-        return isinstance(value, bool)
+        return type(value) is bool
     if row.type is str:
-        return isinstance(value, str) and (row.choices is None or value in row.choices)
+        return type(value) is str and (row.choices is None or value in row.choices)
     if row.type is tuple:
-        return (isinstance(value, list) and all(type(item) is str and LIST_ID.fullmatch(item) for item in value)
+        return (type(value) is list and all(type(item) is str and LIST_ID.fullmatch(item) for item in value)
                 and len(set(value)) == len(value))
-    if isinstance(value, bool) or not isinstance(value, (int, float) if row.type is float else int):
+    if not _number(value) or (row.type is not float and (row.type is not int or type(value) is not int)):
         return False
     if isinstance(value, int) and (value < _MIN_INT_VALUE or value > _MAX_INT_VALUE):
         return False
-    if isinstance(value, float) and not math.isfinite(value):
+    if any(v is not None and not _number(v) for v in (row.floor, row.ceiling)):
         return False
     return not ((row.floor is not None and value < row.floor) or (row.ceiling is not None and value > row.ceiling))
 
@@ -503,15 +499,20 @@ def _flatten(table: dict, prefix: str = ""):
             yield name, value
 
 
-def _read(path: Path) -> tuple[dict | None, str | None]:
-    """The parsed file, or (None, None) when there is no file, or (None, why) when it cannot be used."""
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
 
+def _read(path: Path) -> tuple[dict | None, str | None]:
+    """Diagnose bare filenames too, but open only checked absolute paths."""
     try:
-        info = os.lstat(path)
+        info = os.lstat(path) if path.name == str(path) and path.name != ".." else _file_info(path)
     except FileNotFoundError:
         return None, None
-    except OSError as exc:
-        return None, f"cannot be looked at ({type(exc).__name__})"
+    except (OSError, ValueError) as exc:
+        return None, f"cannot be opened ({type(exc).__name__})"
     if not owner_only_file(info):
         if not stat.S_ISREG(info.st_mode):
             fault = "it is a link or another kind of file; put a regular file there"
@@ -520,8 +521,10 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
         else:
             fault = f"its mode is {stat.S_IMODE(info.st_mode):04o}; run chmod 600 on it"
         return None, f"must be a regular file (not a link) owned by this user and not group or other writable: {fault}"
-    if info.st_nlink > 1:
+    if info.st_nlink != 1:
         return None, "must not have multiple hard links; put an unlinked regular file there"
+    if not path.is_absolute():
+        return None, "cannot be opened (expected an absolute path)"
     try:
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
@@ -530,7 +533,7 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
     try:
         opened = os.fstat(fd)
         if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
-                or not owner_only_file(opened) or opened.st_nlink > 1):
+                or not owner_only_file(opened) or opened.st_nlink != 1):
             return None, "changed while it was opened"
         with os.fdopen(fd, "rb", closefd=False) as fh:
             data = fh.read(MAX_BYTES + 1)
@@ -541,7 +544,7 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
     if len(data) > MAX_BYTES:
         return None, f"is larger than {MAX_BYTES} bytes"
     try:
-        doc = tomllib.loads(data.decode("utf-8"))
+        doc = tomllib.loads(data.decode("utf-8"), parse_float=_finite_float)
     except UnicodeDecodeError as exc:
         return None, f"is not UTF-8 (at byte {exc.start}); save it as UTF-8"
     except tomllib.TOMLDecodeError as exc:  # its text ends with the line and column, as the reader reports them
@@ -558,14 +561,17 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
 def _bounded(row: Setting, table: dict):
     """A risk row written as ``{value = ..., until = <a time with its offset>}``: (value, until in UTC or None), or
     (None, _QUOTED) when the table holds another key, no value, a value that does not fit or a time without offset."""
-    if not set(table) <= {"value", "until"} or "value" not in table or not _fits(row, table["value"]):
+    if type(table) is not dict or not set(table) <= {"value", "until"} or "value" not in table or not _fits(row, table["value"]):
         return None, _QUOTED
     until = table.get("until")
     if until is None:
         return table["value"], None
     if type(until) is not datetime.datetime or until.tzinfo is None or until.utcoffset() is None:
         return None, _QUOTED
-    return table["value"], until.astimezone(datetime.timezone.utc)
+    try:
+        return table["value"], until.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
+        return None, _QUOTED
 
 
 def _take_plugin_tiers(doc: dict) -> tuple[dict, dict, list]:
@@ -631,7 +637,11 @@ def tier_in_force(plugin_id: str, cls: str, loaded: Loaded, *, tier: str | None 
     line of the table per plugin, so the plugin's line only narrows the class's row, never widens it; (c) the
     policy's cap for the class (``policy_caps``, ``{class: tier}``). It is never looser than the class's ceiling; a
     declared tier above that ceiling raises ``TierAboveClass``."""
-    if cls not in CLASSES:
+    if (type(plugin_id) is not str or type(harm) is not str or type(bounded) is not bool
+            or (tier is not None and type(tier) is not str)
+            or (policy_caps is not None and type(policy_caps) is not dict and type(policy_caps) is not MappingProxyType)):
+        raise ValueError("invalid plugin tier declaration")
+    if type(cls) is not str or cls not in CLASSES:
         raise ValueError(f"{cls!r} is not a class of a plugin's rows; use one of " + ", ".join(CLASSES))
     ceiling = _class_ceiling(cls, bounded, harm)
     row = FIRST_TIER + cls
@@ -670,7 +680,7 @@ def load(environ) -> Loaded:
     nothing is written. Every declared setting gets a value; the notes say what was not used and why."""
 
     values = _defaults()
-    if not hasattr(os, "geteuid"):  # Windows: the owner check has no uid, so no file is read
+    if os.name == "nt" or not hasattr(os, "geteuid"):  # Windows: the owner check has no uid, so no file is read
         note = Note(NOT_READ_HERE, "this system has no owner check for the settings file; every default is in force")
         return Loaded(None, MappingProxyType(values), (note,))
     path = settings_path(environ)
@@ -679,7 +689,7 @@ def load(environ) -> Loaded:
         return Loaded(None, MappingProxyType(values), (note,))
     try:
         doc, why = _read(path)
-    except OSError as exc:
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
         doc, why = None, f"cannot be read ({type(exc).__name__})"
     if why is not None:
         note = Note(UNREADABLE, f"{path} {why}; every default is in force", warns=True)

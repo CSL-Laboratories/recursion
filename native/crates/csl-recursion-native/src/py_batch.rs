@@ -11,6 +11,30 @@ const BOUND: &str = "E_BATCH_BOUND";
 pub const MAX_OUTPUT: usize = 64 * MAX_FRAME_BYTES;
 pub type Blocks = Vec<Py<PyBytes>>;
 
+type Seal = (u64, Option<String>, Option<String>, String);
+
+#[pyfunction]
+pub fn compliance_seal_jsonl(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Option<Seal>> {
+    ensure_not_forked(py)?;
+    // An immutable stream can span any number of frames. Bound private copies
+    // of other exporters just as for the other single-buffer operations.
+    let cap = if data.is_exact_instance_of::<PyBytes>() { usize::MAX } else { MAX_INPUT };
+    let input = InputRef::new(data, cap, "E_ALLOC_BOUND")?;
+    let bytes = input.as_bytes();
+    let scan = || crypto::ed25519_strict::seal_dsse_jsonl(bytes);
+    let result = (if bytes.len() >= 4096 { py.detach(scan) } else { scan() })
+        .map_err(|err| contract_err(py, err.code(), "DSSE seal"))?;
+    let hex = |digest: [u8; 32]| {
+        use std::fmt::Write;
+        let mut text = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(text, "{byte:02x}");
+        }
+        text
+    };
+    Ok(result.map(|(count, first, last, seal)| (count, first.map(hex), last.map(hex), hex(seal))))
+}
+
 pub fn snapshot<'py>(items: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     ensure_not_forked(items.py())?;
     py_mesh::sequence(items, MAX_ITEMS, BOUND)

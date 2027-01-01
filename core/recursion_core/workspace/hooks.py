@@ -1,17 +1,7 @@
-"""Lane WORKSPACE's registrant (``recursion_core.workspace.hooks``, in ``control/hooks.py``).
+"""Workspace flight recording, replay and CoW mounts for daemon composition.
 
-``register(hooks)`` registers ``WorkspaceFlightService`` as a live S13 service
-on the composition and binds it weakly to ``hooks`` (retrieved via
-``service_of(hooks)``). In accordance with ``control/hooks.py`` rules,
-``register(hooks)`` opens no files, starts no threads, reads no state, and does
-not claim unregistered control methods or enable the versioned start path.
-
-``WorkspaceFlightService`` wires the full ``vfs`` subsystem (``capture``,
-``classify``, ``escalate``, ``names``, ``ops``, ``overlay``, ``publish``), the
-``events.hooks`` TBW1 turn-log binder, and the causal flight-recorder,
-CoT-stripped split-rubric grader, and deterministic ``t0`` replay engine into
-live daemon composition, backing ``workspace.checkpoint``, ``workspace.diff``,
-and causal replay operations cleanly under both GIL and free-threaded runtimes.
+Registration only binds the service. Control methods attach at start, and
+the first flight operation builds the controller and replays buffered starts.
 """
 
 from __future__ import annotations
@@ -40,24 +30,12 @@ _DEFAULT_MAX_RAM_BYTES = 32 * 1024 * 1024
 _FLIGHT_DEFER_FLUSH_S = 1.0
 _MAX_PENDING_FLIGHT_EVENTS = 256
 _MAX_PENDING_FLIGHT_BYTES = 4 * 1024 * 1024
-FLIGHT_METHODS = frozenset({
-    "flight.status",
-    "flight.list",
-    "flight.record",
-    "flight.replay",
-    "flight.grade",
-})
+FLIGHT_METHODS = frozenset({"flight.status", "flight.list", "flight.record", "flight.replay", "flight.grade"})
 MUTATING_FLIGHT_METHODS = frozenset({"flight.record"})
 
 __all__ = [
-    "DEFAULT_FLIGHT_BUDGET_BYTES",
-    "FLIGHT_METHODS",
-    "MAX_FLIGHT_BUDGET_BYTES",
-    "MUTATING_FLIGHT_METHODS",
-    "WorkspaceFlightService",
-    "install",
-    "register",
-    "service_of",
+    "DEFAULT_FLIGHT_BUDGET_BYTES", "FLIGHT_METHODS", "MAX_FLIGHT_BUDGET_BYTES", "MUTATING_FLIGHT_METHODS",
+    "WorkspaceFlightService", "install", "register", "service_of",
 ]
 
 _SERVICES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
@@ -66,23 +44,56 @@ _UNSET = object()
 
 def _approx_payload_bytes(obj, *, limit):
     """Charge payloads without serializing them. Deep or cyclic inputs bypass buffering."""
-    def measure(value, remaining, depth):
-        if isinstance(value, str):
-            return 8 + len(value) * (1 if value.isascii() else 4)
-        if isinstance(value, (bytes, bytearray)):
-            return 8 + len(value)
-        if not isinstance(value, (Mapping, list, tuple)):
-            return 16
-        if depth >= 32 or len(value) * 8 > remaining:
-            return remaining + 1
-        size = 16
-        for item in value.items() if isinstance(value, Mapping) else value:
-            size += measure(item, remaining - size, depth + 1)
-            if size > remaining:
-                break
-        return size
+    return _measure_payload(obj, limit, 0)
 
-    return measure(obj, limit, 0)
+
+def _measure_payload(value, remaining, depth):
+    if isinstance(value, str):
+        return 8 + len(value) * (1 if value.isascii() else 4)
+    kind = type(value)
+    if kind is dict:
+        mapping = True
+    elif kind is list or kind is tuple:
+        mapping = False
+    elif value is None or kind is int or kind is bool or kind is float:
+        return 16
+    elif isinstance(value, (bytes, bytearray)):
+        return 8 + len(value)
+    else:
+        mapping = isinstance(value, Mapping)
+        if not mapping and not isinstance(value, (list, tuple)):
+            return 16
+    if depth >= 32 or len(value) * 8 > remaining:
+        return remaining + 1
+    size = 16
+    # Mapping entries count as two-element tuples, including their depth and overhead.
+    for item in value.items() if mapping else value:
+        size += _measure_payload(item, remaining - size, depth + 1)
+        if size > remaining:
+            break
+    return size
+
+
+def _is_mapping(value):
+    return type(value) is dict or isinstance(value, Mapping)
+
+
+def _file_pairs(before, after):
+    """Merge the two immutable views' name-ordered items with one lookahead."""
+    after = iter(after)
+    new = next(after, None)
+    for name, old_blob in before:
+        while new is not None and new[0] < name:
+            yield new[0], None, new[1]
+            new = next(after, None)
+        if new is not None and new[0] == name:
+            yield name, old_blob, new[1]
+            new = next(after, None)
+        else:
+            yield name, old_blob, None
+    while new is not None:
+        yield new[0], None, new[1]
+        new = next(after, None)
 
 
 class WorkspaceFlightService:
@@ -232,9 +243,11 @@ class WorkspaceFlightService:
     def leave_flight_op(self) -> None:
         """Release an admitted in-flight op and wake teardown when drained."""
         with self._lock:
-            self._inflight_ops = max(0, self._inflight_ops - 1)
-            if self._inflight_ops == 0:
+            if self._inflight_ops <= 1:
+                self._inflight_ops = 0
                 self._inflight_cond.notify_all()
+            else:
+                self._inflight_ops -= 1
 
     @property
     def flight_dir(self) -> Path | None:
@@ -444,20 +457,22 @@ class WorkspaceFlightService:
         if not (
             answer.get("code") in ("started", "start_unconfirmed")
             and answer.get("duplicate") is not True
-            and isinstance(params, Mapping)
+            and _is_mapping(params)
             and params.get("engine") == "recursion_loop"
             and "workspace_dir" not in params and "cwd" not in params
             and len(self._pending_flight_events) < _MAX_PENDING_FLIGHT_EVENTS
         ):
             return False
         run = answer.get("run")
-        observed = run.get("observed") if isinstance(run, Mapping) else None
-        if isinstance(observed, Mapping) and observed.get("detail") == "result_publish_failed":
+        has_run = _is_mapping(run)
+        observed = run.get("observed") if has_run else None
+        has_observed = _is_mapping(observed)
+        if has_observed and observed.get("detail") == "result_publish_failed":
             return False
         snapshot = dict(answer)
-        if isinstance(run, Mapping):
+        if has_run:
             snapshot["run"] = dict(run)
-            if isinstance(observed, Mapping):
+            if has_observed:
                 snapshot["run"]["observed"] = dict(observed)
         event = ("run.start", dict(params), snapshot)
         remaining = self._pending_byte_cap - self._pending_flight_bytes
@@ -469,7 +484,7 @@ class WorkspaceFlightService:
         return True
 
     def _on_run_event(self, method: str, params: Any = None, answer: Any = None) -> None:
-        if not isinstance(answer, Mapping) or not self.ready:
+        if not _is_mapping(answer) or not self.ready:
             return
         existing = self._flight_ctrl
         if existing is not None:
@@ -504,7 +519,7 @@ class WorkspaceFlightService:
             return
         if self._flight_ctrl is None and (
             stage != "before"
-            or not isinstance(params, Mapping)
+            or not _is_mapping(params)
             or ("workspace_dir" not in params and "cwd" not in params)
         ):
             return  # nothing to capture and no snapshot to release
@@ -529,13 +544,7 @@ class WorkspaceFlightService:
 
     # -- CoW VFS mounts, checkpoints (workspace.checkpoint), and diffs (workspace.diff) ----------
 
-    def mount_directory(
-        self,
-        mount_id: str,
-        root: str,
-        *,
-        exclude=_UNSET,
-    ) -> vfs_overlay.Mount:
+    def mount_directory(self, mount_id: str, root: str, *, exclude=_UNSET) -> vfs_overlay.Mount:
         from recursion_core.vfs import capture as vfs_capture
         from recursion_core.vfs import overlay as vfs_overlay
 
@@ -584,26 +593,16 @@ class WorkspaceFlightService:
             self._checkpoints[(str(mount_id), cp_id)] = record
         return dict(record)
 
-    def diff(
-        self,
-        mount_id: str,
-        *,
-        base_branch_id: int = 0,
-        target_branch_id: int = 0,
-    ) -> dict:
+    def diff(self, mount_id: str, *, base_branch_id: int = 0, target_branch_id: int = 0) -> dict:
         """Compute deterministic file diff between two branches backing ``workspace.diff``."""
         from recursion_core.vfs import names as vfs_names
 
         mount = self.get_mount(mount_id)
         base_view = mount.branch(base_branch_id).view()
         target_view = mount.branch(target_branch_id).view()
-        base_map = dict(base_view.items())
-        target_map = dict(target_view.items())
         changes = []
-        for name in sorted(set(base_map) | set(target_map)):
+        for name, old_blob, new_blob in _file_pairs(base_view.items(), target_view.items()):
             canon = vfs_names.canonical(name)
-            old_blob = base_map.get(canon)
-            new_blob = target_map.get(canon)
             if old_blob is not None and new_blob is not None and old_blob.sha256 == new_blob.sha256:
                 continue
             action = "add" if old_blob is None else ("delete" if new_blob is None else "modify")
@@ -634,28 +633,14 @@ class WorkspaceFlightService:
 
         return vfs_classify.classify(plan)
 
-    def build_escalation(
-        self,
-        mount_id: str,
-        branch_id: int,
-        plan: dict,
-        *,
-        grants,
-        expected_writes=(),
-    ) -> dict:
+    def build_escalation(self, mount_id: str, branch_id: int, plan: dict, *, grants, expected_writes=()) -> dict:
         from recursion_core.vfs import escalate as vfs_escalate
 
         branch = self.get_mount(mount_id).branch(branch_id)
         return vfs_escalate.build_record(branch, plan, grants=grants, expected_writes=expected_writes)
 
-    def import_escalation(
-        self,
-        mount_id: str,
-        parent_branch_id: int,
-        result_files: dict,
-        *,
-        record: dict | None = None,
-    ) -> vfs_overlay.Branch:
+    def import_escalation(self, mount_id: str, parent_branch_id: int, result_files: dict, *,
+                          record: dict | None = None) -> vfs_overlay.Branch:
         from recursion_core.vfs import escalate as vfs_escalate
 
         mount = self.get_mount(mount_id)
@@ -676,14 +661,8 @@ class WorkspaceFlightService:
 
     # -- Live causal flight recorder, split-rubric grader, and deterministic replay --------------
 
-    def recorder(
-        self,
-        session_id: str = "default",
-        *,
-        turnlog_dir=_UNSET,
-        require_ready: bool = False,
-        **kwargs,
-    ) -> flight_recorder.CausalFlightRecorder:
+    def recorder(self, session_id: str = "default", *, turnlog_dir=_UNSET, require_ready: bool = False,
+                 **kwargs) -> flight_recorder.CausalFlightRecorder:
         """Return or lazily construct a named ``CausalFlightRecorder``."""
         from recursion_core.events import hooks as events_hooks
         from recursion_core.workspace import flight_recorder
@@ -697,11 +676,7 @@ class WorkspaceFlightService:
                 return existing
             chosen_dir = self._state_dir if turnlog_dir is _UNSET else turnlog_dir
             filename = kwargs.pop("turnlog_filename", f"{key}-{events_hooks.TURNLOG_FILE}")
-            created = flight_recorder.CausalFlightRecorder(
-                turnlog_dir=chosen_dir,
-                turnlog_filename=filename,
-                **kwargs,
-            )
+            created = flight_recorder.CausalFlightRecorder(turnlog_dir=chosen_dir, turnlog_filename=filename, **kwargs)
             self._recorders[key] = created
             return created
 
@@ -713,58 +688,30 @@ class WorkspaceFlightService:
         if existing is not None:
             existing.shutdown()
 
-    def grade_bundle(
-        self,
-        bundle: flight_recorder.FlightBundle,
-        rubric: split_rubric.SplitRubric,
-    ) -> split_rubric.GradeVerdict:
+    def grade_bundle(self, bundle: flight_recorder.FlightBundle,
+                     rubric: split_rubric.SplitRubric) -> split_rubric.GradeVerdict:
         return rubric.grade(bundle)
 
-    def replay_bundle(
-        self,
-        bundle: flight_recorder.FlightBundle,
-        rubric: split_rubric.SplitRubric,
-        *,
-        corrected_actions=None,
-        corrected_claim: str = "",
-        corrected_cot: str = "",
-    ) -> replay.ReplayReport:
+    def replay_bundle(self, bundle: flight_recorder.FlightBundle, rubric: split_rubric.SplitRubric, *,
+                      corrected_actions=None, corrected_claim: str = "", corrected_cot: str = "") -> replay.ReplayReport:
         from recursion_core.workspace import replay
 
         return replay.replay_and_grade(
-            bundle,
-            rubric,
-            corrected_actions=corrected_actions,
-            corrected_claim=corrected_claim,
+            bundle, rubric, corrected_actions=corrected_actions, corrected_claim=corrected_claim,
             corrected_cot=corrected_cot,
         )
 
-    def compile_rl_fixture(
-        self,
-        bundle: flight_recorder.FlightBundle,
-        rubric: split_rubric.SplitRubric,
-        **kwargs,
-    ) -> replay.CounterfactualRLFixture:
+    def compile_rl_fixture(self, bundle: flight_recorder.FlightBundle, rubric: split_rubric.SplitRubric,
+                           **kwargs) -> replay.CounterfactualRLFixture:
         from recursion_core.workspace import replay
 
         return replay.compile_counterfactual_rl_fixture(bundle, rubric, **kwargs)
 
-    def load_bundle_from_turnlog(
-        self,
-        source,
-        run_id: str,
-        *,
-        inline_threshold: int = 4096,
-        k: int = 9,
-    ) -> flight_recorder.FlightBundle:
+    def load_bundle_from_turnlog(self, source, run_id: str, *, inline_threshold: int = 4096,
+                                 k: int = 9) -> flight_recorder.FlightBundle:
         from recursion_core.workspace import flight_recorder
 
-        return flight_recorder.load_bundle_from_turnlog(
-            source,
-            run_id,
-            inline_threshold=inline_threshold,
-            k=k,
-        )
+        return flight_recorder.load_bundle_from_turnlog(source, run_id, inline_threshold=inline_threshold, k=k)
 
 
 def install(hooks, service: WorkspaceFlightService) -> WorkspaceFlightService:

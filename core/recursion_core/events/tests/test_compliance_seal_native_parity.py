@@ -122,13 +122,13 @@ class SealParity(unittest.TestCase):
         data = frame(b"x" * 3015)
         self.assertEqual(len(data), 4096)
         expected = reference(data)
-        with patch.dict(os.environ, RECURSION_NATIVE="auto"), patch.object(dispatch, "impl", return_value=lambda d: None) as get:
+        with patch.dict(os.environ, RECURSION_NATIVE="auto"), patch.object(export, "_try_native_seal", return_value=None) as get:
             for buf in (Derived(data), bytearray(data), data[:-1], frame()):
                 self.assertEqual(outcome(buf), reference(buf))
             self.assertEqual(reference(data), expected)
             get.assert_not_called()
             self.assertEqual(export._compute_seal(data), expected)
-            get.assert_called_once_with(SEAL)
+            get.assert_called_once_with(data)
 
     def test_native_summary_bypasses_python_and_shadow_compares(self):
         data = frame() * 60
@@ -157,14 +157,23 @@ class SealParity(unittest.TestCase):
     def test_cold_import(self):
         script = """
 import sys
+from unittest.mock import patch
 from recursion_core.events import compliance_export as export
-export._compute_seal(b"")
-assert 'recursion_core.events._compliance_seal_native' not in sys.modules
+with patch.object(export, '_try_native_seal', side_effect=AssertionError):
+    export._compute_seal(b"")
 assert 'cryptography' not in sys.modules
 assert 'csl_recursion_native' not in sys.modules
 """
         flags = ["-X", "gil=0"] if _native.free_threaded_build() else []
         subprocess.run([sys.executable, "-B", *flags, "-c", script], check=True, timeout=30)
+
+    def test_cold_seal_peak_memory(self):
+        case = ("recursion_core.events.tests.test_compliance_export_streaming_rex_contracts."
+                "StreamingComplianceTests.test_seal_peak_memory")
+        flags = ["-X", "gil=0"] if _native.free_threaded_build() else []
+        env = dict(os.environ, RECURSION_NATIVE="auto")
+        subprocess.run([sys.executable, "-B", *flags, "-m", "unittest", case],
+                       env=env, check=True, timeout=60)
 
 
 class P256Parity(unittest.TestCase):

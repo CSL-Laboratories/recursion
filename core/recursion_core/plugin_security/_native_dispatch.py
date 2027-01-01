@@ -156,6 +156,10 @@ def _is_canonical_fn(fn, mod, name: str, argcount: int, defaults=None) -> bool:
 def _is_real_probe(probe) -> bool: return _is_canonical_fn(probe, _native, "probe", 0)
 
 
+# Cache the reference code before the first bounded operation, without loading the wheel.
+_is_real_probe(_native.probe)
+
+
 def _probe_with_snapshot(probe, real: bool):
     if not real: return probe()
     try: mod = _native.importlib.import_module(_native.MODULE)

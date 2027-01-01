@@ -1,9 +1,4 @@
-"""Local cache planning for the core loop. No provider calls or billed estimates.
-
-Partition stable blocks from per-turn data, enforce header and prefix checks, and place marks within
-the profile budget. Anchors are local SHA-256 digests and are never sent. CacheLedger estimates reuse
-at marks and provider lookback boundaries. See serving_profile.billed_reuse for provider reports.
-"""
+"""Local cache planning and reuse estimates. SHA-256 anchors are never sent to a provider."""
 
 from __future__ import annotations
 
@@ -17,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import NamedTuple
 
-from recursion_core.routes import serving_profile as sp
+from recursion_core.routes import _prompt_cache_helpers as _cache, serving_profile as sp
 
 STABLE_KINDS = ("system", "tool", "policy", "fact", "history")
 TAIL_KINDS = ("clock", "counter", "workspace_state", "turn")
@@ -28,19 +23,16 @@ SPOOFED_CLIENT_HEADER_REFUSED = "SPOOFED_CLIENT_HEADER_REFUSED"
 HEADER_NOT_ALLOWED = "HEADER_NOT_ALLOWED"
 HEADER_VALUE_REFUSED = "HEADER_VALUE_REFUSED"
 
-# Header names that carry a client's identity or a signed-in session. The core's own loop never sends them, and
-# no setting allows them. A name is read in lower case with "_" as "-", so "session_id" is "session-id".
+# Identity headers are forbidden even with custom settings or underscores in place of hyphens.
 IDENTITY_HEADERS = frozenset({
     "x-app", "originator", "x-client-name", "x-client-version", "x-client-id", "client-name", "client-version",
     "chatgpt-account-id", "cookie", "x-goog-api-client", "x-session-id", "session-id",
 })
 IDENTITY_HEADER_STARTS = ("x-stainless-", "anthropic-client-", "x-client-", "x-vendor-client-")
-# Marks of another vendor's own client in a header value, read in lower case.
 VENDOR_CLIENT_MARKS = (
     "claude-cli", "claude-code", "claude_code", "claudecode", "codex_cli", "codex-cli", "codex-tui",
     "codex_vscode", "gemini-cli", "geminicli", "cursor", "copilot", "windsurf", "antigravity",
 )
-# Marks of a subscription sign-in (an OAuth access token or the OAuth feature flag) in a header value.
 SUBSCRIPTION_MARKS = ("sk-ant-oat", "oauth")
 CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-key"})
 DEFAULT_ALLOWED_HEADERS = frozenset({
@@ -53,17 +45,16 @@ _SUBSCRIPTION_MARKS_RE = re.compile("|".join(re.escape(m) for m in SUBSCRIPTION_
 _HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
 _HEADER_VALUE = re.compile(r"[\x20-\x7e]*", re.ASCII)
 _CLIENT_NAME = re.compile(r"[a-z][a-z0-9._-]{1,63}", re.ASCII)
-# RFC 3339 date-time, the strict subset: upper-case T and Z, an hour to 23, a minute and a second to 59 (no leap
-# second), an offset to 23:59, ASCII digits only, the whole text and nothing after it.
+# Strict RFC 3339 subset with uppercase T and Z and no leap second.
 _STAMP = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})"
     r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
     re.ASCII,
 )
-# A clock reading inside head text: a date and an hour, whatever the separator, or the compact form (20261212T0800).
-_HEAD_CLOCK = re.compile(r"(?<![0-9])(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}|[0-9]{8}[Tt][0-9]{4})",
-                         re.ASCII)
+# Match the first digit before checking its left neighbor so the engine skips non-digits.
+_HEAD_CLOCK = re.compile(r"[0-9](?<![0-9][0-9])(?:[0-9]{3}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+                         r"|[0-9]{7}[Tt][0-9]{4})", re.ASCII)
 # Keys whose values are data, not schema: their lists keep the order given.
 _DATA_KEYS = frozenset({"default", "const", "enum", "examples", "example"})
 # Keys whose values map names of the caller's choosing to schemas: such a name is never read as a keyword.
@@ -73,8 +64,7 @@ _BAD_TYPE = "block holds an unsupported value type; use exact str, int, float, b
 
 
 class HeaderRefused(ValueError):
-    """A header the core's own loop does not send. ``code`` says which rule refused it; the text names the header
-    and never its value."""
+    """Report the refusal code and header name without revealing the value."""
 
     def __init__(self, code: str, name: str) -> None:
         super().__init__(f"{code}: header {name!r}")
@@ -116,7 +106,6 @@ def _whole(value: object, low: int, high: int) -> bool:
 
 def check_settings(settings: PlanSettings) -> PlanSettings:
     """``settings`` when every field is in range, or ``ValueError`` naming the field."""
-
     if settings is DEFAULT_SETTINGS:
         return settings
     if type(settings) is not PlanSettings:
@@ -145,10 +134,7 @@ def check_settings(settings: PlanSettings) -> PlanSettings:
 
 def valid_timestamp(value: object) -> bool:
     """True for an RFC 3339 date-time in the strict subset (see ``_STAMP``) on a date that exists."""
-
-    if type(value) is not str:
-        return False
-    found = _STAMP.fullmatch(value)
+    found = _STAMP.fullmatch(value) if type(value) is str else None
     if found is None:
         return False
     try:
@@ -158,11 +144,8 @@ def valid_timestamp(value: object) -> bool:
     return True
 
 
-# ------------------------------------------------------------------------------------------ headers
 def own_user_agent(value: str, settings: PlanSettings = DEFAULT_SETTINGS) -> bool:
-    """True for ``client_name`` alone or ``client_name/version``, the version one token of ASCII letters, digits,
-    ".", "_" and "-". Nothing may follow it, so no other client's token rides after the core's name."""
-
+    """Accept only the client name with an optional single version token."""
     if type(value) is not str:
         return False
     if settings.client_name == DEFAULT_SETTINGS.client_name:
@@ -172,21 +155,16 @@ def own_user_agent(value: str, settings: PlanSettings = DEFAULT_SETTINGS) -> boo
 
 
 def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_SETTINGS) -> tuple:
-    """The headers as ``((name, value), ...)``, names in lower case and in order, or ``HeaderRefused``.
-
-    Fails shut: a name not in ``settings.allowed_headers`` is refused; an identity header (also written with
-    "_"), a user agent other than ``own_user_agent``, another vendor's client mark in a value, and a subscription
-    sign-in in any value are refused as ``SPOOFED_CLIENT_HEADER_REFUSED``, whatever the settings say."""
-
+    """Return pairs ordered by lowercase name. Identity checks take precedence over the allowlist."""
     check_settings(settings)
     if type(headers) is dict:
-        if len(headers) > settings.max_headers:
-            raise ValueError(f"more than {settings.max_headers} headers")
-        pairs: Iterable = headers.items()
+        pairs = headers.items()
+    elif type(headers) is tuple:
+        pairs = headers
     else:
         pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
-        if len(pairs) > settings.max_headers:
-            raise ValueError(f"more than {settings.max_headers} headers")
+    if len(pairs) > settings.max_headers:
+        raise ValueError(f"more than {settings.max_headers} headers")
     seen: dict[str, str] = {}
     for pair in pairs:
         if type(pair) is not tuple or len(pair) != 2:
@@ -197,7 +175,7 @@ def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_
             raise HeaderRefused(SPOOFED_CLIENT_HEADER_REFUSED, loose)
         if type(raw) is not str or not _HEADER_NAME.fullmatch(raw):
             raise HeaderRefused(HEADER_VALUE_REFUSED, str(raw)[:64])
-        name = raw.lower()
+        name = loose
         if name in seen:
             raise HeaderRefused(HEADER_VALUE_REFUSED, name)
         if (type(value) is not str or len(value) > settings.max_header_value_bytes
@@ -216,7 +194,6 @@ def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_
     return tuple(sorted(seen.items()))
 
 
-# ------------------------------------------------------------------------------------------ partition
 def _required_in_order(items: list) -> list:
     if not all(type(item) is str for item in items) or len(set(items)) != len(items):
         raise ValueError("a required list holds distinct names")
@@ -224,9 +201,7 @@ def _required_in_order(items: list) -> list:
 
 
 def _schema(value: object, depth: int = 0) -> object:
-    """A copy of a tool definition with each JSON Schema ``required`` list in order. Data values are copied as
-    given."""
-
+    """Sort schema required lists while preserving data and user-defined property names."""
     if depth > _MAX_DEPTH:
         raise ValueError("a tool definition nests too deep")
     t = type(value)
@@ -261,11 +236,11 @@ def _clock_in(value: object, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return False   # canonical_text refuses the depth itself
     t = type(value)
-    if t is not str and _is_leaf(t):
+    if t is str or isinstance(value, str):
+        return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
+    if _is_leaf(t):
         return False
     nd = depth + 1
-    if isinstance(value, str):
-        return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
     if t is dict or isinstance(value, Mapping):
         for key, item in value.items():
             if _clock_in(key, nd) or _clock_in(item, nd):
@@ -295,7 +270,7 @@ def _plain(value: object, depth: int = 0) -> bool:
         for item in value:
             if not _is_leaf(type(item)) and not _plain(item, nd):
                 return False
-    return t is dict or t is list or isinstance(value, (Mapping, list, tuple))   # anything else has no JSON text
+    return t is dict or t is list or isinstance(value, (Mapping, list, tuple))
 
 
 def _pair(body: object, kind: str) -> tuple:
@@ -351,34 +326,30 @@ def _add_tail_block(kind: str, body: object, tail: dict, counters: dict) -> bool
     return True
 
 
-def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
-              settings: PlanSettings = DEFAULT_SETTINGS) -> sp.Prompt:
-    """The request's blocks, each a ``(kind, body)`` pair in any order, compiled as a ``serving_profile.Prompt``.
+def _block(block):
+    if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
+        raise ValueError("a block is a (kind, body) pair")
+    kind, body = block
+    if not _plain(body):
+        raise ValueError(f"a {kind!r} {_BAD_TYPE}")
+    return block
 
-    Head kinds: ``system`` (text, exactly one), ``tool`` (a mapping with a ``name``), ``policy`` (a rule's text,
-    order kept), ``fact`` (a ``(key, value)`` pair), ``history`` (a mapping, order kept). Tail kinds: ``clock``
-    (an RFC 3339 date-time, at most one), ``counter`` (a ``(name, whole number)`` pair), ``workspace_state`` (a
-    mapping, at most one), ``turn`` (the user's turn, text or a mapping, at most one)."""
 
+def _split(blocks, epoch, settings, *, head_only):
     check_settings(settings)
-    blocks = list(blocks)
+    blocks = blocks if type(blocks) is tuple else list(blocks)
     if len(blocks) > settings.max_blocks:
         raise ValueError(f"more than {settings.max_blocks} blocks")
-    system: list[str] = []
-    tools: list = []
-    rules: list[str] = []
-    facts: dict = {}
-    history: list = []
-    tail: dict = {}
-    counters: dict = {}
+    if head_only and (type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch)):
+        raise ValueError("epoch is three whole numbers")
+    system, tools, rules, facts = [], [], [], {}
+    history, tail, counters = [], {}, {}
     for block in blocks:
-        if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
-            raise ValueError("a block is a (kind, body) pair")
-        kind, body = block
-        if not _plain(body):
-            raise ValueError(f"a {kind!r} {_BAD_TYPE}")
+        kind, body = _block(block)
         if _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
             continue
+        if head_only:
+            raise ValueError(f"unsupported head block kind {kind!r}")
         if kind == "history":
             if not isinstance(body, Mapping):
                 raise ValueError("a history block is a mapping")
@@ -391,14 +362,20 @@ def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
         tail["counters"] = counters
     if settings.refuse_head_clock and _clock_in((system, tools, rules, facts)):
         raise HeadJitter("a clock reading in the stable head changes it every turn; give it as a clock block")
-    prompt = sp.compile_prompt(system=system[0], tools=tools, facts=facts, rules=rules, history=history,
+    return system[0], tools, rules, facts, history, tail, len(blocks)
+
+
+def partition(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
+              settings: PlanSettings = DEFAULT_SETTINGS) -> sp.Prompt:
+    """Compile one system block and any stable or tail blocks, retaining rule and history order."""
+    system, tools, rules, facts, history, tail, _ = _split(blocks, epoch, settings, head_only=False)
+    prompt = sp.compile_prompt(system=system, tools=tools, facts=facts, rules=rules, history=history,
                                tail=tail, epoch=epoch)
-    if sum(len(tier) for tier in prompt.tiers) > settings.max_request_bytes:
+    if sum(map(len, prompt.tiers)) > settings.max_request_bytes:
         raise ValueError(f"the request is over {settings.max_request_bytes} bytes")
     return prompt
 
 
-# ------------------------------------------------------------------------------------------ anchors and plans
 class Anchor(NamedTuple):
     name: str      # the tier it ends: static, pinned or history
     end: int       # its byte offset in the request
@@ -406,7 +383,7 @@ class Anchor(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
-class CompiledHead:
+class CompiledHead(_cache.PrefixState):
     """Immutable validated tiers 0 and 1 compiled once for reuse across turns with identical stable head."""
 
     system: str; tools_key: str; rules: tuple[str, ...]; facts_key: str
@@ -417,35 +394,22 @@ class CompiledHead:
 def compile_head(blocks: Iterable, *, epoch: tuple[int, int, int] = (0, 0, 0),
                  settings: PlanSettings = DEFAULT_SETTINGS) -> CompiledHead:
     """Validate and compile stable head blocks (system, tool, policy, fact) once for ``plan_request_with_head``."""
-
-    check_settings(settings)
-    items = list(blocks)
-    if len(items) > settings.max_blocks: raise ValueError(f"more than {settings.max_blocks} blocks")
-    if type(epoch) is not tuple or len(epoch) != 3 or not all(type(n) is int and n >= 0 for n in epoch):
-        raise ValueError("epoch is three whole numbers")
-    system: list[str] = []; tools: list = []; rules: list[str] = []; facts: dict = {}
-    for block in items:
-        if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
-            raise ValueError("a block is a (kind, body) pair")
-        kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
-        if not _add_head_block(kind, body, system, tools, rules, facts, settings.sort_required):
-            raise ValueError(f"unsupported head block kind {kind!r}")
-    if not system: raise ValueError("a request needs its system block")
-    if settings.refuse_head_clock and _clock_in((system, tools, rules, facts)):
-        raise HeadJitter("a clock reading in the stable head changes it every turn; give it as a clock block")
-    tier0, tier1 = sp.compile_head(system=system[0], tools=tools, facts=facts, rules=rules)
+    system, tools, rules, facts, _, _, count = _split(blocks, epoch, settings, head_only=True)
+    tier0, tier1 = sp.compile_head(system=system, tools=tools, facts=facts, rules=rules)
     if len(tier0) + len(tier1) > settings.max_request_bytes:
         raise ValueError(f"the request is over {settings.max_request_bytes} bytes")
-    h = hashlib.sha256(ANCHOR_TAG); h.update(tier0)
+    factory, tag = hashlib.sha256, ANCHOR_TAG
+    h = factory(tag)
+    h.update(tier0)
     static_anchor = Anchor("static", len(tier0), h.hexdigest())
     h.update(tier1)
     pinned_anchor = Anchor("pinned", len(tier0) + len(tier1), h.hexdigest())
-    return CompiledHead(
-        system=system[0], tools_key=static_anchor.sha256, rules=tuple(rules), facts_key=pinned_anchor.sha256,
-        tier0=tier0, tier1=tier1, settings=settings, epoch=epoch, head_block_count=len(items),
-        static_anchor=static_anchor, pinned_anchor=pinned_anchor,
-    )
+    head = CompiledHead(system, static_anchor.sha256, tuple(rules), pinned_anchor.sha256, tier0, tier1,
+                        settings, epoch, count, static_anchor, pinned_anchor)
+    if callable(copy_hash := getattr(h, "copy", None)) and type(tier0) is bytes and type(tier1) is bytes:
+        seed = _cache.Seed(factory, tag, tier0, tier1, copy_hash, static_anchor.sha256, pinned_anchor.sha256)
+        object.__setattr__(head, "_prefix", seed)
+    return head
 
 
 def _snapshot(value, depth=0):
@@ -456,8 +420,12 @@ def _snapshot(value, depth=0):
     if depth < _MAX_DEPTH:
         if t is dict:
             items = value.copy()
-            if all(type(k) is str for k in items):
-                return {k: _snapshot(v, depth + 1) for k, v in items.items()}
+            if not all(type(key) is str for key in items):
+                raise TypeError
+            for key, item in items.items():
+                if not _is_leaf(type(item)):
+                    items[key] = _snapshot(item, depth + 1)
+            return items
         elif t is list or t is tuple:
             return t(_snapshot(v, depth + 1) for v in tuple(value))
     raise TypeError
@@ -476,7 +444,10 @@ def _unchanged(value, saved):
         if len(items) != len(saved):
             return False
         for key, item in items.items():
-            if type(key) is not str or key not in saved or not _unchanged(item, saved[key]):
+            if type(key) is not str or key not in saved:
+                return False
+            other = saved[key]
+            if item is not other and not _unchanged(item, other):
                 return False
         return True
     if t is list or t is tuple:
@@ -508,20 +479,13 @@ class HistoryCache:
                 return b""
             return previous.tier2
         if previous is None:
-            running = hashlib.sha256(ANCHOR_TAG)
-            running.update(head.tier0)
-            running.update(head.tier1)
+            running = _cache.start(head, hashlib.sha256, ANCHOR_TAG, (head.tier0, head.tier1))
             digests = {a.end: a.sha256 for a in (head.static_anchor, head.pinned_anchor)}
             records, tier2 = (), b""
         else:
             running, digests = previous.running.copy(), previous.digests.copy()
             records, tier2 = previous.records, previous.tier2
-        base, start, view = head.pinned_anchor.end + len(tier2), 0, memoryview(suffix)
-        while start < len(suffix):
-            end = suffix.index(b"\n", start) + 1
-            running.update(view[start:end])
-            digests[base + end] = running.hexdigest()
-            start = end
+        _cache.extend(running, digests, head.pinned_anchor.end + len(tier2), suffix)
         tier2 += suffix
         self._state = _History(head, records + added, tier2, running, digests)
         return tier2
@@ -535,7 +499,6 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
                         epoch: tuple[int, int, int] | None = None,
                         settings: PlanSettings | None = None, history_cache: HistoryCache | None = None) -> sp.Prompt:
     """Validate and compile history and tail blocks onto a pre-compiled ``CompiledHead``."""
-
     if type(head) is not CompiledHead: raise ValueError("expected a CompiledHead")
     eff_settings = head.settings if settings is None else check_settings(settings)
     if (eff_settings.sort_required != head.settings.sort_required
@@ -559,14 +522,12 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
         except TypeError:
             history_cache, previous, added = None, None, hist_list
     for record in added:
-        if not isinstance(record, Mapping): raise ValueError("a history block is a mapping")
+        if type(record) is not dict and not isinstance(record, Mapping):
+            raise ValueError("a history block is a mapping")
         if not _plain(record): raise ValueError(f"a 'history' {_BAD_TYPE}")
     tail, counters = {}, {}
     for block in tail_list:
-        if type(block) is not tuple or len(block) != 2 or type(block[0]) is not str:
-            raise ValueError("a block is a (kind, body) pair")
-        kind, body = block
-        if not _plain(body): raise ValueError(f"a {kind!r} {_BAD_TYPE}")
+        kind, body = _block(block)
         if not _add_tail_block(kind, body, tail, counters): raise ValueError(f"unknown tail block kind {kind!r}")
     if counters: tail["counters"] = counters
     prompt = sp.compile_prompt_with_head(head.tier0, head.tier1, history=added, tail=tail, epoch=eff_epoch)
@@ -579,34 +540,34 @@ def partition_with_head(head: CompiledHead, history: Iterable = (), tail_blocks:
 
 def cache_anchors(prompt: sp.Prompt) -> tuple[Anchor, ...]:
     """One anchor at the end of each cached tier, in request order."""
-
     if type(prompt) is not sp.Prompt:
         raise ValueError("expected a serving_profile.Prompt")
     h, end, anchors = hashlib.sha256(ANCHOR_TAG), 0, []
     for name, tier in zip(ANCHOR_NAMES, prompt.tiers):
-        h.update(tier)
-        end += len(tier)
-        anchors.append(Anchor(name, end, h.hexdigest()))
+        if not anchors or type(tier) is not bytes or tier:
+            h.update(tier)
+            end += len(tier)
+            digest = h.hexdigest()
+        anchors.append(Anchor(name, end, digest))
     return tuple(anchors)
 
 
 def boundaries(prompt: sp.Prompt) -> tuple[int, ...]:
-    """Every record boundary of the stable head, in order: the end of tier 0, of tier 1, and of each history
-    record. The last is the end of the head."""
-
+    """End offsets of tiers 0 and 1 and each history record."""
     tier0, tier1, tier2 = prompt.tiers[0], prompt.tiers[1], prompt.tiers[2]
     base = len(tier0) + len(tier1)
     ends = [len(tier0), base]
-    at = tier2.find(b"\n")
-    while at >= 0:
-        ends.append(base + at + 1)
-        at = tier2.find(b"\n", at + 1)
+    at = 0
+    while (at := tier2.find(b"\n", at) + 1):
+        ends.append(base + at)
     return tuple(ends)
+
+
+_DEFAULT_BOUNDARIES = boundaries
 
 
 def estimated_tokens(size: int, settings: PlanSettings = DEFAULT_SETTINGS) -> int:
     """Tokens for ``size`` bytes, rounded up: an estimate, not a tokenizer's count."""
-
     return -(-size // settings.bytes_per_token)
 
 
@@ -631,7 +592,6 @@ class RequestPlan(NamedTuple):
 
 def breakpoint_budget(profile: sp.Profile, settings: PlanSettings = DEFAULT_SETTINGS) -> int:
     """The marks a plan may place: the profile's own count, or the setting when it is lower."""
-
     if settings.max_breakpoints is None:
         return profile.max_breakpoints
     return min(settings.max_breakpoints, profile.max_breakpoints)
@@ -642,7 +602,6 @@ def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, histor
                            epoch: tuple[int, int, int] | None = None,
                            settings: PlanSettings | None = None, history_cache: HistoryCache | None = None) -> RequestPlan:
     """Plan one request using a pre-compiled ``CompiledHead``, preserving every header, tail, and anchor check."""
-
     if type(head) is not CompiledHead:
         raise ValueError("expected a CompiledHead")
     eff_settings = head.settings if settings is None else check_settings(settings)
@@ -657,8 +616,8 @@ def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, histor
     elif history_cache is not None and (digests := history_cache._lookup(head, t2)):
         digest = digests[end]
     else:
-        h = hashlib.sha256(ANCHOR_TAG)
-        for tier in prompt.tiers[:3]: h.update(tier)
+        h = _cache.start(head, hashlib.sha256, ANCHOR_TAG, prompt.tiers)
+        h.update(t2)
         digest = h.hexdigest()
     anchors = (head.static_anchor, head.pinned_anchor, Anchor(ANCHOR_NAMES[2], end, digest))
     size = end + len(prompt.tiers[3])
@@ -668,49 +627,40 @@ def plan_request_with_head(profile: sp.Profile | str, head: CompiledHead, histor
 def _marks(profile, prompt, settings):
     budget = breakpoint_budget(profile, settings)
     if not budget: return ()
-    ends = sp.breakpoints(profile._replace(max_breakpoints=budget), prompt)
+    if budget is not profile.max_breakpoints:
+        profile = profile._replace(max_breakpoints=budget)
+    ends = sp.breakpoints(profile, prompt)
     return tuple(end for end in ends if estimated_tokens(end, settings) >= settings.min_anchor_tokens)
 
 
 def plan_request(profile: sp.Profile | str, blocks: Iterable, *, headers: Mapping | Iterable = (),
                  epoch: tuple[int, int, int] = (0, 0, 0),
                  settings: PlanSettings = DEFAULT_SETTINGS) -> RequestPlan:
-    """The plan of one request: headers checked first, then the blocks partitioned and the marks placed (the
-    deepest first, at most ``breakpoint_budget``, none before ``min_anchor_tokens``)."""
-
+    """Validate headers before blocks, then place the deepest eligible marks within budget."""
     check_settings(settings)
     profile = _profile(profile)
     checked = check_headers(headers, settings)
     prompt = partition(blocks, epoch=epoch, settings=settings)
     marks = _marks(profile, prompt, settings)
     anchors = cache_anchors(prompt)
-    size = sum(len(tier) for tier in prompt.tiers)
+    size = sum(map(len, prompt.tiers))
     return RequestPlan(profile.profile_id, prompt, checked, anchors, marks, anchors[-1].sha256, size,
                        estimated_tokens(size, settings))
 
 
-# ------------------------------------------------------------------------------------------ the ledger
 class CacheLedger:
-    """A local replay of plans against one profile's cache.
+    """Match prefix digests at marks and lookback boundaries under one lock per ledger.
 
-    A plan with marks writes a cache record at each mark, and is served up to the deepest of its marks, or of the
-    ``lookback_blocks`` record boundaries before each mark, whose digest a record holds. A profile that matches by
-    itself (no marks) writes and reads at every record boundary, and what it serves is rounded down to the
-    profile's block. A record is the digest of the request's bytes up to it (as ``cache_anchors``), so a hit
-    means those bytes are equal. One lock per ledger, so threads may share one."""
+    Self-matching profiles read and write every boundary and round reuse down to whole blocks.
+    """
 
     def __init__(self, profile: sp.Profile | str, settings: PlanSettings = DEFAULT_SETTINGS) -> None:
         self.profile = _profile(profile)
         self.settings = check_settings(settings)
         self._lock = threading.Lock()
         self._records: OrderedDict[str, int] = OrderedDict()
-        self.turns = 0
-        self.hits = 0
-        self.evictions = 0
-        self.request_bytes = 0
-        self.reused_bytes = 0
-        self.request_tokens = 0
-        self.saved_tokens = 0
+        self.turns = self.hits = self.evictions = 0
+        self.request_bytes = self.reused_bytes = self.request_tokens = self.saved_tokens = 0
 
     def _points(self, plan: RequestPlan, bounds):
         if self.profile.max_breakpoints == 0:
@@ -724,14 +674,11 @@ class CacheLedger:
         return sorted(reads), list(plan.marks)
 
     def observe(self, plan: RequestPlan) -> int:
-        """Count one plan; the bytes of it the earlier plans' records could serve. Bytes are the plan's own and
-        tokens are estimated by this ledger's ``bytes_per_token``, so the served share stays within the request."""
-
+        """Return reused bytes and account for tokens at the ledger's own rate."""
         return self._observe_impl(plan, head_hint=None)
 
     def observe_with_head(self, plan: RequestPlan, head: CompiledHead, *, history_cache: HistoryCache | None = None) -> int:
         """Observe ``plan`` reusing verified ``CompiledHead`` digests when tiers 0 and 1 match by identity."""
-
         if type(head) is not CompiledHead:
             raise ValueError("expected a CompiledHead")
         return self._observe_impl(plan, head_hint=head, history_cache=history_cache)
@@ -748,29 +695,18 @@ class CacheLedger:
             raise ValueError("a plan's marks lie inside its stable head")
         same_head = head_hint is not None and tiers[0] is head_hint.tier0 and tiers[1] is head_hint.tier1
         digests = history_cache._lookup(head_hint, tiers[2]) if same_head and t2_len and history_cache else None
-        if digests and all(mark in digests for mark in plan.marks):
-            reads, writes = self._points(plan, digests)
-        elif same_head and not t2_len and all(mark in (t0_len, head) for mark in plan.marks):
-            reads, writes = self._points(plan, (t0_len, head))
+        if same_head and not t2_len and all(mark in (t0_len, head) for mark in plan.marks):
             digests = {t0_len: head_hint.static_anchor.sha256, head: head_hint.pinned_anchor.sha256}
-        else:
-            reads, writes = self._points(plan, boundaries(plan.prompt))
-            digests = {}
-            running, at = hashlib.sha256(ANCHOR_TAG), 0
-            views = tuple(map(memoryview, tiers[:3]))
-            for end in sorted(set(reads) | set(writes)):
-                base = 0
-                for tier in views:
-                    if at < base + len(tier):
-                        running.update(tier[at - base:end - base])
-                        at = min(end, base + len(tier))
-                    if at == end: break
-                    base += len(tier)
-                digests[end] = running.hexdigest()
+        elif digests and not all(mark in digests for mark in plan.marks):
+            digests = None
+        bounds = None
+        if self.profile.max_breakpoints and (digests or boundaries is _DEFAULT_BOUNDARIES):
+            bounds = _cache.window(tiers, plan.marks, self.settings.lookback_blocks, digests)
+        reads, writes = self._points(plan, bounds or digests or boundaries(plan.prompt))
+        if not digests:
+            digests = _cache.prefix_digests(tiers, reads, head_hint if same_head else None, hashlib.sha256, ANCHOR_TAG)
         with self._lock:
-            reused = 0
-            for end in reads:
-                if digests[end] in self._records: reused = max(reused, end)
+            reused = next((end for end in reversed(reads) if digests[end] in self._records), 0)
             if self.profile.max_breakpoints == 0: reused -= reused % self.profile.block_bytes
             for end in writes:
                 d = digests[end]; self._records[d] = end; self._records.move_to_end(d)
@@ -783,7 +719,6 @@ class CacheLedger:
 
     def report(self) -> dict:
         """The ``prompt_cache_plan.v1`` record so far. Basis points are whole and rounded down."""
-
         with self._lock:
             def bps(part: int, whole: int) -> int:
                 return part * 10000 // whole if whole else 0

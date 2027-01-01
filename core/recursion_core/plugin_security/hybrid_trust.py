@@ -35,7 +35,15 @@ from functools import lru_cache
 from hashlib import sha256, sha512, shake_128, shake_256
 from hmac import compare_digest
 
+from . import _hybrid_trust_merkle as _proofs
 from . import signing
+from ._hybrid_trust_merkle import _is_digest, _split
+from ._hybrid_trust_primitives import (
+    MLDSA65_PUBLIC_BYTES, MLDSA65_SIGNATURE_BYTES, _BETA, _C_BYTES, _D, _DROP, _ELL, _ENCODED_IDENTITY,
+    _GAMMA1, _GAMMA2, _IDENTITY, _K, _L, _N, _N_INV, _OMEGA, _P, _Q, _SQRT_M1, _TAU, _ZETAS,
+    _center, _decode_polys, _ed_add, _ed_decode, _ed_encode, _encode_polys, _high_bits, _hint_decode,
+    _intt, _matvec, _ntt, _xof_stream, public_id as _public_id,
+)
 from ._merkle_batch import _check_index, _check_leaves, _leaf_hash, _node_hash, inclusion_proofs_batch
 from .canonical import MAX_INT
 from .canonical import canonical as _canonical
@@ -147,49 +155,7 @@ def _count(value: object, low: int, code: str) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Ed25519, RFC 8032 section 5.1, verify only. Points are extended (X, Y, Z, T) with X*Y = Z*T.
-
-_P = (1 << 255) - 19
-_L = (1 << 252) + 27742317777372353535851937790883648493
-_D = -121665 * pow(121666, -1, _P) % _P
-_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
-_IDENTITY = (0, 1, 1, 0)
-_ENCODED_IDENTITY = b"\x01" + bytes(31)
-
-
-def _ed_decode(data: bytes) -> tuple:
-    value = int.from_bytes(data, "little")
-    y = value & ((1 << 255) - 1)
-    sign = value >> 255
-    if y >= _P:
-        raise ValueError("noncanonical y")
-    yy = y * y % _P
-    xx = (yy - 1) * pow(_D * yy + 1, -1, _P) % _P
-    x = pow(xx, (_P + 3) // 8, _P)
-    if x * x % _P != xx:
-        x = x * _SQRT_M1 % _P
-    if x * x % _P != xx or (x == 0 and sign):
-        raise ValueError("not a curve point")
-    if x & 1 != sign:
-        x = _P - x
-    return x, y, 1, x * y % _P
-
-
-def _ed_encode(point: tuple) -> bytes:
-    x, y, z, _ = point
-    inv = pow(z, -1, _P)
-    return (y * inv % _P | ((x * inv % _P) & 1) << 255).to_bytes(32, "little")
-
-
-def _ed_add(left: tuple, right: tuple) -> tuple:
-    x1, y1, z1, t1 = left
-    x2, y2, z2, t2 = right
-    a = (y1 - x1) * (y2 - x2) % _P
-    b = (y1 + x1) * (y2 + x2) % _P
-    c = 2 * _D * t1 * t2 % _P
-    d = 2 * z1 * z2 % _P
-    e, f, g, h = b - a, d - c, d + c, b + a
-    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+# Ed25519, RFC 8032 section 5.1, verify only.
 
 
 def _ed_doublings(point: tuple, count: int) -> tuple:
@@ -215,7 +181,7 @@ def _ed_scalar(data: bytes) -> int:
     return int.from_bytes(sha512(data).digest(), "little") % _L
 
 
-def _ed_key_table(public: bytes) -> tuple | None:
+def _build_ed_table(public: bytes) -> tuple | None:
     """Doublings of A when A is canonical, not the identity and of prime order L, else None."""
     if public == _ENCODED_IDENTITY:
         return None
@@ -227,6 +193,21 @@ def _ed_key_table(public: bytes) -> tuple | None:
     if _ed_encode(_ed_multiply(_L, table)) != _ENCODED_IDENTITY:
         return None
     return table
+
+
+# Match the matrix cache's bound. Only exact, fixed-size public bytes may reach
+# the cache. Replaced arithmetic must neither consume nor publish cached tables.
+_cached_ed_table = lru_cache(maxsize=32)(_build_ed_table)
+_ED_DECODE, _ED_ENCODE, _ED_ADD = _ed_decode, _ed_encode, _ed_add
+_ED_DOUBLINGS, _ED_MULTIPLY = _ed_doublings, _ed_multiply
+
+
+def _ed_key_table(public: bytes) -> tuple | None:
+    if (type(public) is bytes and len(public) == 32 and _ed_decode is _ED_DECODE
+            and _ed_encode is _ED_ENCODE and _ed_add is _ED_ADD
+            and _ed_doublings is _ED_DOUBLINGS and _ed_multiply is _ED_MULTIPLY):
+        return _cached_ed_table(public)
+    return _build_ed_table(public)
 
 
 def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
@@ -254,93 +235,6 @@ def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
 
 # ---------------------------------------------------------------------------------------------------------
 # ML-DSA-65, FIPS 204 (2024), Verify (Algorithms 3 and 8), pure mode with an empty context string.
-
-_N, _Q, _DROP = 256, 8380417, 13
-_K, _ELL, _TAU, _BETA, _OMEGA = 6, 5, 49, 196, 55
-_GAMMA1, _GAMMA2 = 1 << 19, (8380417 - 1) // 32
-_C_BYTES = 48
-MLDSA65_PUBLIC_BYTES, MLDSA65_SIGNATURE_BYTES = 1952, 3309
-_ZETAS = tuple(pow(1753, int(f"{i:08b}"[::-1], 2), _Q) for i in range(_N))
-_N_INV = pow(_N, -1, _Q)
-
-
-def _ntt(poly) -> list:
-    """Algorithm 41 on a fresh local copy."""
-    a = list(poly)
-    index = 0
-    width = _N // 2
-    while width:
-        for start in range(0, _N, 2 * width):
-            index += 1
-            zeta = _ZETAS[index]
-            for j in range(start, start + width):
-                t = zeta * a[j + width] % _Q
-                a[j + width] = a[j] - t
-                a[j] += t
-        width //= 2
-    return [x % _Q for x in a]
-
-
-def _intt(transformed) -> list:
-    """Algorithm 42."""
-    a = list(transformed)
-    index = _N
-    width = 1
-    while width < _N:
-        for start in range(0, _N, 2 * width):
-            index -= 1
-            zeta = _ZETAS[index]
-            for j in range(start, start + width):
-                x, y = a[j], a[j + width]
-                a[j] = x + y
-                a[j + width] = zeta * (y - x) % _Q
-        width *= 2
-    return [x * _N_INV % _Q for x in a]
-
-
-def _matvec(matrix, vector) -> list:
-    out = []
-    for row in matrix:
-        acc = [0] * _N
-        for a, b in zip(row, vector, strict=True):
-            acc = [x + y * z for x, y, z in zip(acc, a, b)]
-        out.append([x % _Q for x in acc])
-    return out
-
-
-def _center(x: int) -> int:
-    return (x + _Q // 2) % _Q - _Q // 2
-
-
-def _encode_polys(polys, width: int, top: int | None = None) -> bytes:
-    """Algorithms 16 and 17 (simple or signed), little-endian coefficient order."""
-    out = bytearray()
-    for poly in polys:
-        acc = 0
-        for x in reversed(poly):
-            acc = (acc << width) | (x if top is None else top - x)
-        out.extend(acc.to_bytes(width * 32, "little"))
-    return bytes(out)
-
-
-def _decode_polys(data: bytes, width: int, top: int | None = None) -> list:
-    """Algorithms 18 and 19. Callers check lengths and bounds."""
-    size = width * 32
-    mask = (1 << width) - 1
-    out = []
-    for i in range(0, len(data), size):
-        acc = int.from_bytes(data[i:i + size], "little")
-        poly = [(acc >> j) & mask for j in range(0, _N * width, width)]
-        out.append(poly if top is None else [top - x for x in poly])
-    return out
-
-
-def _xof_stream(xof, size: int):
-    # hashlib's SHAKE digest(n) restarts the output, so read longer outputs and skip what was read.
-    offset = 0
-    while True:
-        yield from xof.digest(size)[offset:]
-        offset, size = size, size * 2
 
 
 def _sample_in_ball(seed: bytes) -> list:
@@ -375,11 +269,6 @@ def _expand_a(rho: bytes) -> tuple:
     return tuple(tuple(_rej_uniform(rho + bytes((j, i))) for j in range(_ELL)) for i in range(_K))
 
 
-def _high_bits(x: int) -> int:
-    """Algorithms 36 and 37 for gamma2 = (q - 1) / 32: the top cell wraps to zero."""
-    return ((x % _Q + _GAMMA2 - 1) // (2 * _GAMMA2)) % 16
-
-
 def _use_hint(x: int, hint: bool) -> int:
     """Algorithm 40."""
     high = _high_bits(x)
@@ -387,23 +276,6 @@ def _use_hint(x: int, hint: bool) -> int:
         return high
     low = _center(x - high * (2 * _GAMMA2))
     return (high + (1 if low > 0 else -1)) % 16
-
-
-def _hint_decode(data: bytes) -> list | None:
-    """Algorithm 21, refusing every alternative encoding of the same hint."""
-    hints = []
-    start = 0
-    for end in data[_OMEGA:]:
-        if not start <= end <= _OMEGA:
-            return None
-        row = data[start:end]
-        if any(x >= y for x, y in zip(row, row[1:])):
-            return None
-        hints.append(frozenset(row))
-        start = end
-    if any(data[start:_OMEGA]):
-        return None
-    return hints
 
 
 def _mu(tr: bytes, message: bytes) -> bytes:
@@ -427,9 +299,13 @@ def mldsa65_verify(public: bytes, message: bytes, signature: bytes) -> bool:
     if any(abs(x) >= _GAMMA1 - _BETA for poly in z for x in poly):
         return False
     mu = _mu(shake_256(public).digest(64), message)
-    t1 = _decode_polys(public[32:], 10)
     c_hat = _ntt(_sample_in_ball(c))
-    az_hat = _matvec(_expand_a(public[:32]), [_ntt(poly) for poly in z])
+    # Release each vector before allocating the next one.
+    z_hat = [_ntt(poly) for poly in z]
+    del z
+    az_hat = _matvec(_expand_a(public[:32]), z_hat)
+    del z_hat
+    t1 = _decode_polys(public[32:], 10)
     w1 = []
     for az, t, hint in zip(az_hat, t1, hints, strict=True):
         t_hat = _ntt(x << _DROP for x in t)
@@ -457,15 +333,15 @@ class HybridKey:
 
     @property
     def key_id(self) -> str:
-        return "hybrid:" + sha256(b"recursion.plugin.hybrid.key/v1\x00" + self.ed25519 + self.mldsa65).hexdigest()
+        return _public_id(sha256, "hybrid:", self.ed25519, self.mldsa65)
 
     @property
     def ed25519_id(self) -> str:
-        return "ed25519:" + sha256(self.ed25519).hexdigest()
+        return _public_id(sha256, "ed25519:", self.ed25519)
 
     @property
     def mldsa65_id(self) -> str:
-        return "mldsa65:" + sha256(self.mldsa65).hexdigest()
+        return _public_id(sha256, "mldsa65:", self.mldsa65)
 
 
 def signing_input(purpose: str, key: HybridKey, payload: bytes) -> bytes:
@@ -565,15 +441,6 @@ def verify_hybrid(key: HybridKey, purpose: str, payload: bytes, envelope: bytes,
 _MAX_SIZE = MAX_INT
 
 
-def _is_digest(value: object) -> bool:
-    return type(value) is bytes and len(value) == 32
-
-
-def _split(start: int, stop: int) -> int:
-    """The end of the left subtree: the largest power of two strictly below the range length."""
-    return start + (1 << ((stop - start - 1).bit_length() - 1))
-
-
 def _tree(leaves: tuple, start: int, stop: int) -> bytes:
     if stop - start == 1:
         return _leaf_hash(leaves[start])
@@ -591,17 +458,7 @@ def inclusion_proof(leaves: tuple, index: int) -> tuple[bytes, ...]:
     """PATH(m, D[n]) in leaf-to-root order."""
     _check_leaves(leaves)
     _check_index(index, len(leaves))
-    start, stop = 0, len(leaves)
-    path = []
-    while stop - start > 1:
-        mid = _split(start, stop)
-        if index < mid:
-            path.append(_tree(leaves, mid, stop))
-            stop = mid
-        else:
-            path.append(_tree(leaves, start, mid))
-            start = mid
-    return tuple(reversed(path))
+    return _proofs.inclusion_path(leaves, index, _split, _tree)
 
 
 def verify_inclusion(leaf: bytes, index: int, size: int, path: tuple, root: bytes) -> bool:
@@ -610,21 +467,8 @@ def verify_inclusion(leaf: bytes, index: int, size: int, path: tuple, root: byte
             or not 0 <= index < size <= _MAX_SIZE or not _is_digest(root) or type(path) is not tuple
             or len(path) > (size - 1).bit_length() or not all(map(_is_digest, path))):
         return False
-    fn, sn = index, size - 1
-    node = _leaf_hash(leaf)
-    for sibling in path:
-        if sn == 0:
-            return False
-        if fn & 1 or fn == sn:
-            node = _node_hash(sibling, node)
-            while fn and not fn & 1:
-                fn >>= 1
-                sn >>= 1
-        else:
-            node = _node_hash(node, sibling)
-        fn >>= 1
-        sn >>= 1
-    return sn == 0 and compare_digest(node, root)
+    node = _proofs.inclusion_root(_leaf_hash(leaf), index, size, path, _node_hash)
+    return node is not None and compare_digest(node, root)
 
 
 def _subproof(leaves: tuple, m: int, start: int, stop: int, whole: bool) -> list:
@@ -655,26 +499,8 @@ def verify_consistency(first: int, second: int, first_root: bytes, second_root: 
         return path == () and compare_digest(first_root, second_root)
     if not path:
         return False
-    nodes = (first_root, *path) if first & (first - 1) == 0 else path
-    fn, sn = first - 1, second - 1
-    while fn & 1:
-        fn >>= 1
-        sn >>= 1
-    fr = sr = nodes[0]
-    for c in nodes[1:]:
-        if sn == 0:
-            return False
-        if fn & 1 or fn == sn:
-            fr = _node_hash(c, fr)
-            sr = _node_hash(c, sr)
-            while fn and not fn & 1:
-                fn >>= 1
-                sn >>= 1
-        else:
-            sr = _node_hash(sr, c)
-        fn >>= 1
-        sn >>= 1
-    return sn == 0 and compare_digest(fr, first_root) and compare_digest(sr, second_root)
+    roots = _proofs.consistency_roots(first, second, first_root, path, _node_hash)
+    return roots is not None and compare_digest(roots[0], first_root) and compare_digest(roots[1], second_root)
 
 
 def log_leaf(manifest: bytes, publisher_envelope: bytes) -> bytes:
@@ -710,8 +536,9 @@ class TrustPolicy:
             raise Refused("trust_policy_invalid", "quorum must be a majority of the witnesses")
         _count(self.max_age_s, 1, "trust_policy_invalid")
         keys = (*self.publishers, self.revoker, *self.witnesses)
-        if any(type(key) is not HybridKey for key in keys):
-            raise Refused("trust_policy_invalid", "keys")
+        for key in keys:
+            if type(key) is not HybridKey:
+                raise Refused("trust_policy_invalid", "keys")
         if len({k.ed25519 for k in keys}) != len(keys) or len({k.mldsa65 for k in keys}) != len(keys):
             raise Refused("trust_policy_invalid", "a key part is reused across roles")
 

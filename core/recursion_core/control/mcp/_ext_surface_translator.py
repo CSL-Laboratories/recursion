@@ -202,7 +202,7 @@ class SurfaceLifecycleConfig:
 
 class _Surface:
     """``run_id`` is the author run's write grant, ``None`` once a pin severed it. ``log`` holds one dict per
-    write: its new and old leaf values, its origin, and the revisions it spans."""
+    write: its new and old leaf values, its actor, and the revisions it spans."""
     def __init__(self, surface_id: str, doc: dict[str, Any], run_id: str, rev: int) -> None:
         self.surface_id, self.doc, self.rev, self.digest = surface_id, doc, rev, widget_digest(doc)
         self.run_id: str | None = run_id
@@ -222,7 +222,7 @@ class _Surface:
         """The latest human edit that no later agent write of the same leaf has superseded."""
         covered: set[str] = set()
         for entry in reversed(self.log):
-            if entry["origin"] != HUMAN:
+            if entry["actor"] != HUMAN:
                 covered.update(entry["new"])
             elif entry["undoable"] and covered.isdisjoint(entry["new"]):
                 return entry
@@ -294,7 +294,7 @@ class SurfaceTranslator:
     def surface_read(self, surface_id: str) -> dict[str, Any]:
         """The whole surface, with the human edits made since an agent last wrote to it."""
         s = self._get(surface_id)
-        since = max((e["last_rev"] for e in s.log if e["origin"] == AGENT), default=0)
+        since = max((e["last_rev"] for e in s.log if e["actor"] == AGENT), default=0)
         return {"code": "ok", "document": copy.deepcopy(s.doc), "user_deltas": self._deltas(s, since)[0],
                 "trust_boundary": "TOOL_DATA_ONLY", "stop_epoch": self._epoch, **s.shown()}
 
@@ -320,7 +320,7 @@ class SurfaceTranslator:
         s = self._get(surface_id, running=True)
         if s.pin["state"] == "ACTIVE":
             raise SurfaceRefused("ALREADY_PINNED")
-        if base_rev != s.rev:
+        if type(base_rev) is not int or base_rev != s.rev:
             return self._resync(s, base_rev)
         if s.pin["state"] != "PENDING" or s.pin["binding"] != self._bind(s):
             s.pin["state"] = "QUARANTINED"  # a confirmation of the replaced request must not land
@@ -350,7 +350,7 @@ class SurfaceTranslator:
     def user_deltas(self, after: int = 0) -> dict[str, Any]:
         """Human edits queued after ``after``, again if one grew by coalescing. ``lost``: reread the surfaces."""
         events = [_delta(s.surface_id, e) for s in self._surfaces.values() for e in s.log
-                  if e["origin"] == HUMAN and e["seq"] > after]
+                  if e["actor"] == HUMAN and e["seq"] > after]
         return {"code": "ok", "events": sorted(events, key=lambda event: event["seq"]), "next_seq": self._seq,
                 "lost": after < self._lost_seq}
 
@@ -399,7 +399,7 @@ class SurfaceTranslator:
     def reserve_effect(self, surface_id: str, base_rev: int) -> dict[str, Any]:
         """Bind one later effect to this exact surface state, workspace tree and stop epoch."""
         s = self._get(surface_id, running=True)
-        if base_rev != s.rev:
+        if type(base_rev) is not int or base_rev != s.rev:
             raise SurfaceRefused("STALE")
         if len(self._reserved) + len(self._effects) >= MAX_EFFECTS:  # drop dead reservations and settled effects
             self._reserved = {key: e for key, e in self._reserved.items() if self._drift(e, "RESERVED") is None}
@@ -475,7 +475,7 @@ class SurfaceTranslator:
         partial, cost = s.trimmed_rev > base_rev, 0
         for entry in reversed([e for e in s.log if e["last_rev"] > base_rev]):
             cost += 400 + sum(6 * len(value) for value in entry["new"].values() if type(value) is str)
-            if entry["origin"] == HUMAN and cost <= MAX_DELTA_COST:
+            if entry["actor"] == HUMAN and cost <= MAX_DELTA_COST:
                 out.append(_delta(s.surface_id, entry))
             else:
                 partial = True
@@ -488,16 +488,16 @@ class SurfaceTranslator:
         return _reply("RESYNC_REQUIRED", state_rev=s.rev, user_deltas=deltas, read_required=partial,
                       detail="nothing was written: take in user_deltas, read if read_required, retry at state_rev")
 
-    def _write(self, s: _Surface, changes: dict[str, Any], origin: str, *, base_rev: int | None = None,
+    def _write(self, s: _Surface, changes: dict[str, Any], actor: str, *, base_rev: int | None = None,
                undoable: bool = True) -> str:
         """Apply leaf replacements to a copy, admit the copy whole, then make it the state."""
         doc, new, old = copy.deepcopy(s.doc), {}, {}
         leaves = _leaves(doc)
         for path, value in changes.items():
-            field = path.split("/")[3:4]  # a leaf that is never this origin's is refused even at a stale base_rev
-            if field == ["measured"] and origin != HOST:
+            field = path.split("/")[3:4]  # a leaf that is never this actor's is refused even at a stale base_rev
+            if field == ["measured"] and actor != HOST:
                 raise SurfaceRefused("measured_leaf_host_only", "changes")
-            if field == ["decision"] and origin == AGENT:
+            if field == ["decision"] and actor == AGENT:
                 raise SurfaceRefused("decision_leaf_human_only", "changes")
             if path not in leaves or type(value) not in _SCALARS:
                 raise SurfaceRefused("INVALID_PATCH", "changes: expected pointers to existing leaves, and scalars")
@@ -507,19 +507,19 @@ class SurfaceTranslator:
         if base_rev is not None and base_rev != s.rev:
             return "STALE"
         _validate(doc, author=False)
-        if origin != HOST:
-            self._open(s, force=origin == HUMAN)
+        if actor != HOST:
+            self._open(s, force=actor == HUMAN)
         if not new:
             return "UNCHANGED"
         s.doc, s.digest, s.rev = doc, widget_digest(doc), s.rev + 1
-        now, last, human = self._clock(), s.log[-1] if s.log else None, origin == HUMAN
+        now, last, human = self._clock(), s.log[-1] if s.log else None, actor == HUMAN
         s.human_edited |= human
         self._seq += human
         if human and undoable and last and last["undoable"] and last["new"].keys() == new.keys() and (
                 now - last["at"] <= COALESCE_S):
             last.update(seq=self._seq, last_rev=s.rev, new=new, at=now)
         else:
-            s.log.append({"seq": self._seq, "first_rev": s.rev, "last_rev": s.rev, "origin": origin, "new": new,
+            s.log.append({"seq": self._seq, "first_rev": s.rev, "last_rev": s.rev, "actor": actor, "new": new,
                           "old": old, "at": now, "undoable": undoable and human})
             if len(s.log) > LOG_MAX:
                 s.trimmed_rev = s.log[0]["last_rev"]
@@ -543,7 +543,7 @@ class SurfaceTranslator:
         return True
 
     def _lose(self, entries: Any) -> None:
-        self._lost_seq = max([self._lost_seq, *(e["seq"] for e in entries if e["origin"] == HUMAN)])
+        self._lost_seq = max([self._lost_seq, *(e["seq"] for e in entries if e["actor"] == HUMAN)])
 
     def _forget(self, s: _Surface) -> None:
         # Revisions never restart below a forgotten one, so a stale base_rev cannot match a reused name.

@@ -10,12 +10,16 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from recursion_core.control import recovery
 from recursion_core.control.mcp import _ext_surface_translator as st
 from recursion_core.control.mcp import extension_tools, hooks as mcp_hooks
 from recursion_core.control.mcp.tools import check_arguments
+from recursion_core.daemon import plugins as daemon_plugins
+from recursion_core.daemon._crossos_plugins import _LazyEmptyLinuxPluginHost
+from recursion_core.daemon.control_adapter import DaemonControl
 
 WAIT_S = 30.0
 QUARTET = ["recursion_surface_inspect", "recursion_surface_read", "recursion_surface_patch",
@@ -133,6 +137,40 @@ class QuartetContractTest(SurfaceCase):
         spoof = {"name": QUARTET[0], "inputSchema": {"type": "object"}}
         self.assertFalse(set(QUARTET) & {t.name for t in extension_tools.composed_extension_tool_table(
             plugin_tools=[spoof], environ={})})
+
+    def test_lazy_composed_daemon_lists_the_same_surface_tools_in_process_and_over_the_socket(self) -> None:
+        env, table = extension_tools.SURFACE_TRANSLATOR_ENV, extension_tools.composed_extension_tool_table
+        bundle = extension_tools.cached_direct_loop_tool_bundle
+        # The real host is built for Linux only; what matters here is that discovery never builds one.
+        host = SimpleNamespace(loader=None, _modules={}, close=lambda: None)
+        for flag, expected in (("1", set(QUARTET)), ("0", set()), (None, set())):
+            with self.subTest(flag=flag), mock.patch.dict(os.environ), \
+                    mock.patch.object(daemon_plugins, "PluginHost", return_value=host):
+                os.environ.pop(env, None)
+                if flag is not None:
+                    os.environ[env] = flag
+                plugins = _LazyEmptyLinuxPluginHost(Path("config"), Path("state"), {})
+                self.addCleanup(plugins.close)
+                control = DaemonControl(None, None, None, None, "state", plugins=plugins)
+                provider = mcp_hooks.MCPOrchestrationService()
+                provider._attach_control(control)
+                self.addCleanup(provider._detach_control)
+
+                class Socket:  # a socket client holds no provider: it can only ask the daemon
+                    call = staticmethod(control.call)
+
+                # The caller's own environment says nothing; the daemon process's does.
+                inproc = {t.name for t in table(control, environ={})}
+                direct = bundle(control, is_socket=False, extensions_enabled=True, environ={})[2]
+                refused = {t.name for t in table(control, environ={env: "0"})}
+                self.assertIsNone(provider._runtime)  # discovery left the daemon lazy
+                self.assertIsNone(plugins._host)
+                socket = {t.name for t in table(Socket(), query_api=True, environ={})}
+                self.addCleanup(provider.runtime.close)
+                self.assertEqual(expected, set(QUARTET) & socket)
+                self.assertEqual((socket, socket), (inproc, direct))
+                self.assertFalse(set(QUARTET) & refused)
+                self.assertEqual(socket, {t.name for t in table(control, environ={})})  # and once it is built
 
     def test_quartet_dispatches_through_the_runtime_and_control_methods(self) -> None:
         runtime = extension_tools.ExtensionRuntime()
@@ -326,6 +364,19 @@ class PinAndStopTest(SurfaceCase):
         self.assertEqual(6, self.create()["state_rev"])
         reused = self.tr.surface_patch("w", 5, changes={value: 3})
         self.assertEqual(("RESYNC_REQUIRED", [], True), tuple(reused[k] for k in ("status", "user_deltas", "read_required")))
+
+    def test_bool_base_rev_is_not_revision_one(self) -> None:
+        self.create()  # at revision 1, which True equals
+        for bad in (True, 1.0):
+            asked = self.tr.surface_pin_request("w", bad)
+            self.assertEqual(("INVALID_REV", False), (asked["status"], "pin_id" in asked), bad)
+            held = self.tr.reserve_effect("w", bad)
+            self.assertEqual(("STALE", False), (held["status"], "ticket" in held), bad)
+            patched = self.tr.surface_patch("w", bad, changes={"/nodes/0/value": 1})
+            self.assertEqual("INVALID_REQUEST", patched["status"], bad)
+        self.assertEqual([], self.tr.pending_pins())
+        self.assertEqual("RESERVED", self.tr.reserve_effect("w", 1)["status"])
+        self.pin(1)
 
     def test_stop_epoch_fence_has_zero_post_stop_commits(self) -> None:
         self.create(doc=document(*(metric(f"m{i}") for i in range(8))))

@@ -463,7 +463,11 @@ def composed_extension_tool_table(
         dynamic.extend(_tools_from_exported_dicts(plugin_tools))
     else:
         if runtime is None:
-            runtime = _peek_provider_runtime(_provider_for_api(api))
+            provider = _provider_for_api(api)
+            runtime = _peek_provider_runtime(provider)
+            if want_surface is None and runtime is None and provider is not None:
+                # A daemon that has not built its runtime yet: use the process flag that runtime will read.
+                want_surface = _host_tools_env_flag(None, SURFACE_TRANSLATOR_ENV)
         if runtime is not None:
             dynamic.extend(runtime.plugins.tool_descriptors())
             if want_host is None and runtime.host_tools_enabled:
@@ -527,14 +531,17 @@ def cached_direct_loop_tool_bundle(
 ) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
     """Return ``(raw_tools, openai_defs, tool_names)``, caching static tool sets; each caller owns its copy."""
     if not is_socket:
-        rt = _peek_provider_runtime(_provider_for_api(api)) if extensions_enabled else None
+        provider = _provider_for_api(api) if extensions_enabled else None
+        rt = _peek_provider_runtime(provider)
         has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
         if not has_dyn:
             want_host = _host_tools_env_flag(environ) if extensions_enabled else False
             if want_host is None and rt is not None and rt.host_tools_enabled:
                 want_host = True
             want_surface = _host_tools_env_flag(environ, SURFACE_TRANSLATOR_ENV) if extensions_enabled else False
-            if want_surface is None:
+            if want_surface is None and rt is None and provider is not None:
+                want_surface = _host_tools_env_flag(None, SURFACE_TRANSLATOR_ENV)
+            elif want_surface is None:
                 want_surface = getattr(rt, "surface_tools_enabled", False)
             key = (extensions_enabled, bool(want_host), bool(want_surface))
             with _DIRECT_BRIDGE_CACHE_LOCK:

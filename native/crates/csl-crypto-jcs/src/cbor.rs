@@ -55,6 +55,31 @@ fn argument(value: u64) -> (u8, usize) {
     }
 }
 
+/// Minimal headers for a streaming encoder. A container's count may only
+/// be known after the last child, so allow backfilling a one-byte slot.
+#[derive(Clone, Copy)]
+pub enum Head {
+    Integer(i64),
+    Text(usize),
+    Array(usize),
+    Map(usize),
+}
+
+impl Head {
+    pub fn bytes(self, buf: &mut [u8; 9]) -> Result<&[u8], CborError> {
+        let (major, n) = match self {
+            Self::Integer(value) => int_parts(value)?,
+            Self::Text(n) => (TEXT, n as u64),
+            Self::Array(n) => (ARRAY, n as u64),
+            Self::Map(n) => (MAP, n as u64),
+        };
+        let (info, width) = argument(n);
+        buf[0] = (major << 5) | info;
+        buf[1..1 + width].copy_from_slice(&n.to_be_bytes()[8 - width..]);
+        Ok(&buf[..1 + width])
+    }
+}
+
 fn header(out: &mut Vec<u8>, major: u8, n: u64) {
     let (info, width) = argument(n);
     out.push((major << 5) | info);
@@ -236,6 +261,21 @@ pub fn encode_byte_array(frames: &[&[u8]]) -> Result<Vec<u8>, CborError> {
 mod tests {
     use super::*;
     use JcsValue::*;
+
+    #[test]
+    fn streaming_heads_match_tree_encoder() -> Result<(), CborError> {
+        let mut buf = [0; 9];
+        for n in [0, 23, 24, 255, 256, 65535, 65536] {
+            assert_eq!(Head::Text(n).bytes(&mut buf)?, &encode_cbor(&Str("x".repeat(n)))?[..1 + argument(n as u64).1]);
+            for i in [n as i64, -1 - n as i64] {
+                assert_eq!(Head::Integer(i).bytes(&mut buf)?, encode_cbor(&Int(i))?);
+            }
+        }
+        assert_eq!(Head::Integer(i64::MIN).bytes(&mut buf), Err(CborError::IntRange));
+        assert_eq!(Head::Array(24).bytes(&mut buf)?, [0x98, 24]);
+        assert_eq!(Head::Map(256).bytes(&mut buf)?, [0xb9, 1, 0]);
+        Ok(())
+    }
 
     #[test]
     fn encoded_order_and_shortest_forms() -> Result<(), CborError> {

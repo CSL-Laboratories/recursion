@@ -32,8 +32,10 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import tomllib
@@ -48,6 +50,10 @@ _SPEC = importlib.util.spec_from_file_location("check_product_pin", ROOT / "tool
 pin_check = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(pin_check)
 PIN = pin_check.PIN
+_SPEC = importlib.util.spec_from_file_location("_a53_ci_parallel", ROOT / "tools" / "_ci_parallel.py")
+_TREES = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_TREES)
+_DEFAULT_RUN = subprocess.run
 
 GIL = "GIL"
 FREE_THREADED = "free-threaded"
@@ -83,6 +89,27 @@ print("A53-PROBE " + json.dumps({"before": before, "after": after, "modules": mo
 """
 
 
+def strict_json(text: str) -> object:
+    """json.loads that refuses what it would hide: a repeated key, NaN, an infinity, endless nesting."""
+    def pairs(items):
+        out = dict(items)
+        if len(out) != len(items):
+            raise ValueError("a JSON object repeats a key")
+        return out
+
+    def constant(token):
+        raise ValueError(f"{token} is not a JSON number")
+
+    def number(token):
+        value = float(token)
+        return value if math.isfinite(value) else constant(token)
+
+    try:
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=constant, parse_float=number)
+    except RecursionError:
+        raise ValueError("the JSON is nested too deeply") from None
+
+
 def _dotted(version) -> str:
     return ".".join(str(part) for part in version)
 
@@ -110,6 +137,7 @@ def _pattern(glob: str) -> re.Pattern:
 def excluded(path: str, globs) -> bool:
     """True when a glob matches the posix path or one of its parent folders (a matched folder takes
     everything under it, as the build backend does)."""
+    globs = [globs] if isinstance(globs, str) else globs  # one glob, not a list of its characters
     parts = path.split("/")
     candidates = ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
     return any(_pattern(glob).fullmatch(candidate) for glob in globs for candidate in candidates)
@@ -117,7 +145,10 @@ def excluded(path: str, globs) -> bool:
 
 def wheel_excludes(pyproject: Path = PYPROJECT) -> list[str]:
     with open(pyproject, "rb") as handle:
-        return list(tomllib.load(handle)["tool"]["uv"]["build-backend"]["wheel-exclude"])
+        globs = tomllib.load(handle)["tool"]["uv"]["build-backend"]["wheel-exclude"]
+    if type(globs) is not list or not all(type(glob) is str for glob in globs):
+        raise ValueError("wheel-exclude must be a list of strings")
+    return globs
 
 
 def shipped_modules(core: Path = CORE, globs=None) -> list[str]:
@@ -151,12 +182,22 @@ def lane_argv(python: str, lane: str, core: Path = CORE, pin: Path = PIN) -> lis
     return [python, "-I", "-X", "utf8", "-B", *gil_off, "-c", PROBE, str(core), str(pin)]
 
 
+def _run_probe(argv: list[str], text: str, timeout: float) -> subprocess.CompletedProcess:
+    """Run one probe. A probe that runs out of time is ended with every process it started."""
+    if subprocess.run is not _DEFAULT_RUN:  # a caller's own runner, as in tools/_ci_parallel.py
+        return subprocess.run(argv, input=text, capture_output=True, text=True, encoding="utf-8",
+                              errors="backslashreplace", timeout=timeout)
+    done = _TREES.run_captured_tree(argv, timeout=timeout, stdin=text.encode("utf-8"))
+    out, err = (raw.decode("utf-8", "backslashreplace").replace("\r\n", "\n") for raw in (done.stdout, done.stderr))
+    return subprocess.CompletedProcess(argv, done.returncode, out, err)
+
+
 def run_lane(python: str, lane: str, modules: list[str], *, core: Path = CORE, pin: Path = PIN,
              timeout: int = PROBE_TIMEOUT_SECONDS):
     """(report, None) from one lane's probe, or (None, the reason it gave no report)."""
     try:
-        done = subprocess.run(lane_argv(python, lane, core, pin), input=json.dumps(modules), capture_output=True,
-                              text=True, encoding="utf-8", errors="backslashreplace", timeout=timeout)
+        timeout = _TREES.checked_timeout(timeout)
+        done = _run_probe(lane_argv(python, lane, core, pin), json.dumps(modules), timeout)
     except subprocess.TimeoutExpired:
         return None, f"{lane} lane: the probe ran past {timeout} seconds"
     except (OSError, ValueError) as exc:
@@ -165,8 +206,10 @@ def run_lane(python: str, lane: str, modules: list[str], *, core: Path = CORE, p
         tail = " | ".join(done.stderr.strip().splitlines()[-3:]) or "no output"
         return None, f"{lane} lane: the probe exited {done.returncode}: {tail}"
     lines = [line for line in done.stdout.splitlines() if line.startswith(MARKER)]
+    if len(lines) > 1:  # an imported module can print a line of its own, also at exit
+        return None, f"{lane} lane: the probe gave {len(lines)} reports, not one"
     try:
-        report = json.loads(lines[-1][len(MARKER):])
+        report = strict_json(lines[0][len(MARKER):])
     except (IndexError, ValueError):
         return None, f"{lane} lane: the probe gave no report"
     return report, None
@@ -237,8 +280,10 @@ def check(gil_python: str, free_threaded_python: str, *, pin_path: Path = PIN, c
     """The whole check as plain values: {"problems": [...], "pin": ..., "lanes": ..., "alike": [...]}."""
     result = {"problems": [], "pin": None, "lanes": {}, "alike": []}
     try:
+        if not stat.S_ISREG(os.lstat(pin_path).st_mode):  # a FIFO would hold the check forever
+            raise OSError("not a regular file")
         pin_bytes = Path(pin_path).read_bytes()
-        pin = json.loads(pin_bytes.decode("utf-8"))
+        pin = strict_json(pin_bytes.decode("utf-8"))
     except (OSError, ValueError) as exc:
         result["problems"].append(f"cannot read {pin_path}: {exc}")
         return result
@@ -250,14 +295,19 @@ def check(gil_python: str, free_threaded_python: str, *, pin_path: Path = PIN, c
         return result
     result["pin"] = {"commit": pin["commit"], "sha256": pin["sha256"],
                      "file_sha256": hashlib.sha256(pin_bytes).hexdigest()}
-    with open(pyproject, "rb") as handle:
-        requires = tomllib.load(handle)["project"].get("requires-python")
+    try:
+        with open(pyproject, "rb") as handle:
+            requires = tomllib.load(handle)["project"].get("requires-python")
+        globs = wheel_excludes(pyproject)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        result["problems"].append(f"cannot read the wheel rules of {pyproject}: {type(exc).__name__}: {exc}")
+        return result
     floor = requires_python_floor(requires)
     if floor is None:
         result["problems"].append(f"pyproject.toml requires-python {requires!r} is not one '>=X.Y' floor")
         return result
     try:
-        modules = shipped_modules(core, wheel_excludes(pyproject))
+        modules = shipped_modules(core, globs)
     except OSError as exc:
         result["problems"].append(f"cannot enumerate shipped modules: {exc}")
         return result

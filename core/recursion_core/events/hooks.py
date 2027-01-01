@@ -387,13 +387,24 @@ def bind_observability(hooks, plane_a=None, *, replace: bool = False, **options)
 
 def observability_of(hooks) -> _hooks.ObservabilityLoop | None:
     """Return the ``ObservabilityLoop`` bound to ``hooks``, or None."""
-    return _OBSERVABILITY.get(_HooksRef(hooks)) if hooks is not None and _OBSERVABILITY else None
+    if hooks is None:
+        return None
+    with _TURNLOG_LOCK:
+        try:
+            return _OBSERVABILITY.get(_HooksRef(hooks))
+        except TypeError:
+            return None
 
 
 def unbind_observability(hooks) -> None:
     """Detach the ``ObservabilityLoop`` of ``hooks``. Whoever attached a store to it still owns and closes it."""
-    if hooks is not None:
-        _OBSERVABILITY.pop(_HooksRef(hooks), None)
+    if hooks is None:
+        return
+    with _TURNLOG_LOCK:
+        try:
+            _OBSERVABILITY.pop(_HooksRef(hooks), None)
+        except TypeError:
+            return
 
 
 def append_flight_turn(

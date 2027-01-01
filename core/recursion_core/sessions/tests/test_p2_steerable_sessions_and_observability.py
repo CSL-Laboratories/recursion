@@ -14,6 +14,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest import mock
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.registry import EMPTY, POPULATED
@@ -39,6 +40,15 @@ def _live(probe=None, prompts=("first",), **options):
     for prompt in prompts[1:]:
         assert orch.session_turn({"session_id": sid, "prompt": prompt})["code"] == "ok"
     return orch, SessionSteeringCoordinator(orch, capability_probe=probe, **options), sid
+
+
+def _steerable_daemon(**options):
+    """The composed daemon of the lifecycle tests, with the six methods opted in to its composition."""
+    def register(hooks) -> None:
+        session_hooks.install(hooks, include_steering_methods=True)
+
+    with mock.patch.object(session_hooks, "register", register):
+        return _make_composed_daemon(**options)
 
 
 class SteerTests(unittest.TestCase):
@@ -234,7 +244,7 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertNotEqual(orch.store.get_session(sid).status, "idle")
 
     def test_on_the_daemon_the_run_is_stopped_and_the_session_stays_idle_and_resumable(self) -> None:
-        tmpdir, hooks, control, registry, kill, _starter, context, store = _make_composed_daemon()
+        tmpdir, hooks, control, registry, kill, _starter, context, store = _steerable_daemon()
         self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
         done = control.call("session.interrupt", {"command_id": "cmd-int-0001", "session_id": sid})
@@ -250,7 +260,7 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertEqual(control.call("session.status", {"session_id": sid})["session"]["status"], "active")
 
     def test_an_unconfirmed_stop_is_pending_and_asking_again_settles_it(self) -> None:
-        tmpdir, hooks, control, _registry, kill, _starter, context, store = _make_composed_daemon(
+        tmpdir, hooks, control, _registry, kill, _starter, context, store = _steerable_daemon(
             kill=FakeKillTree(answers=(POPULATED,)))
         self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
@@ -356,16 +366,28 @@ class ObservabilityTests(unittest.TestCase):
 
 
 class CompositionTests(unittest.TestCase):
-    def test_compose_wires_the_six_methods_and_leaves_start_and_stop_opt_in(self) -> None:
-        registered = control_hooks.compose().methods.registered()
-        self.assertLessEqual(set(SIX), set(registered))
-        self.assertFalse({"session.start", "session.stop"} & set(registered))
-        full = control_hooks.Hooks()
-        session_hooks.install(full, include_lifecycle_methods=True)
-        self.assertLessEqual({*SIX, "session.start", "session.stop"}, set(full.methods.registered()))
+    def test_compose_binds_the_coordinator_and_leaves_the_six_and_start_and_stop_opt_in(self) -> None:
+        composed = control_hooks.compose()
+        opt_in = {*SIX, "session.start", "session.stop"}
+        self.assertFalse(opt_in & set(composed.methods.registered()))
+        self.assertIsInstance(session_hooks.steering_of(composed), SessionSteeringCoordinator)
+        for name in SIX:
+            self.assertEqual(composed.methods.dispatch(name, {"command_id": "cmd-0001"}, control_hooks.OWNER, None),
+                             {"code": "unsupported", "detail": "not_implemented"})
+        for options, mounted in (
+            ({}, set()),
+            ({"include_steering_methods": True}, set(SIX)),
+            ({"include_lifecycle_methods": True}, {"session.start", "session.stop"}),
+            ({"include_steering_methods": True, "include_lifecycle_methods": True}, opt_in),
+        ):
+            with self.subTest(options=options):
+                hooks = control_hooks.Hooks()
+                session_hooks.install(hooks, **options)
+                self.assertEqual(opt_in & set(hooks.methods.registered()), mounted)
+                self.assertIsInstance(session_hooks.steering_of(hooks), SessionSteeringCoordinator)
 
     def test_the_daemon_answers_the_six_and_takes_the_origin_from_the_caller(self) -> None:
-        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _make_composed_daemon()
+        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon()
         self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
         loop = events_hooks.bind_observability(hooks)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
@@ -409,6 +431,9 @@ class CompositionTests(unittest.TestCase):
         self.assertIs(events_hooks.bind_observability(one, mine, replace=True).telemetry, mine)
         events_hooks.unbind_observability(one)
         self.assertIsNone(events_hooks.observability_of(one))
+        for never_bound in (None, object()):  # object() takes no weak reference
+            self.assertIsNone(events_hooks.observability_of(never_bound))
+            self.assertIsNone(events_hooks.unbind_observability(never_bound))
         events_hooks.bind_observability(two)
         held = len(events_hooks._OBSERVABILITY)
         del two

@@ -44,6 +44,7 @@ STEER_PRIORITY = 0  # the most urgent: a steer that could not go mid-turn is the
 DEFAULT_PRIORITY = 5
 MAX_PRIORITY = 10
 ORIGINS = ("human", "subagent", "trigger")  # most trusted first; an edit can only move an item to the right
+_ORIGIN_KEY = "origin"  # the wire key of who sent a message: one of ORIGINS, never an address
 MAX_RECEIPTS = 512
 
 _COMMAND_ID = re.compile(r"[A-Za-z0-9._:-]{8,128}")
@@ -227,7 +228,7 @@ class SessionSteeringCoordinator:
 
     # -- queue items (the caller holds _lock) -----------------------------------------------------
     def _add_locked(
-        self, rec: SessionRecord, text: str, *, priority: int, origin: str, delivery: str, state: str = "queued",
+        self, rec: SessionRecord, text: str, *, priority: int, source: str, delivery: str, state: str = "queued",
     ) -> dict[str, Any]:
         queue = self._queue_locked(rec)
         if state == "queued" and self._full_locked(queue):
@@ -236,8 +237,8 @@ class SessionSteeringCoordinator:
             "item_id": f"qi-{uuid.uuid4().hex[:16]}", "session_id": rec.session_id, "order": queue.next_order,
             "text": text, "revision": 1, "delivery": delivery, "state": state,
             "delivery_id": None if state == "queued" else f"dlv-{uuid.uuid4().hex[:16]}", "turn_id": None,
-            "created_at": _timestamp(self._store._clock()), "priority": priority, "origin": origin,
-            "trusted": origin != "trigger",
+            "created_at": _timestamp(self._store._clock()), "priority": priority, _ORIGIN_KEY: source,
+            "trusted": source != "trigger",
         }
         queue.next_order += 1
         queue.items[item["item_id"]] = item
@@ -288,8 +289,8 @@ class SessionSteeringCoordinator:
 
     def _steer(self, data: dict[str, Any]) -> dict[str, Any]:
         text = strict_text(data.get("text"), field="text", max_bytes=self._store._max_message_bytes)
-        origin = _choice(data, "origin", ORIGINS, "human")
-        if origin == "trigger":  # a steer runs under approvals already given to the turn it joins
+        source = _choice(data, _ORIGIN_KEY, ORIGINS, "human")
+        if source == "trigger":  # a steer runs under approvals already given to the turn it joins
             raise SessionError("scope_refused", "untrusted_origin")
         rec = self._session(data)
         live = _live_turn(rec)
@@ -297,7 +298,7 @@ class SessionSteeringCoordinator:
         mid_turn = live is not None and self._supports(rec.engine, "mid_turn_input") is True
         with self._lock:
             injector = self._drivers.get(("injector", rec.session_id)) if mid_turn else None
-            item = self._add_locked(rec, text, priority=STEER_PRIORITY, origin=origin, delivery="steer",
+            item = self._add_locked(rec, text, priority=STEER_PRIORITY, source=source, delivery="steer",
                                     state="queued" if injector is None else "delivering")
             if injector is None:
                 return {"code": "ok", "item": dict(item), "fallback_used": "next_turn"}
@@ -305,7 +306,7 @@ class SessionSteeringCoordinator:
         try:
             answer = injector({
                 "session_id": rec.session_id, "turn_id": live, "item_id": item["item_id"],
-                "delivery_id": item["delivery_id"], "text": text, "origin": origin,
+                "delivery_id": item["delivery_id"], "text": text, _ORIGIN_KEY: source,
             })
             state = "queued" if _refusal_code(answer) else "delivered"
         except Exception:  # noqa: BLE001 - reported as the item's state
@@ -326,11 +327,11 @@ class SessionSteeringCoordinator:
 
     def _enqueue(self, data: dict[str, Any]) -> dict[str, Any]:
         text = strict_text(data.get("text"), field="text", max_bytes=self._store._max_message_bytes)
-        priority, origin = _priority(data, DEFAULT_PRIORITY), _choice(data, "origin", ORIGINS, "human")
+        priority, source = _priority(data, DEFAULT_PRIORITY), _choice(data, _ORIGIN_KEY, ORIGINS, "human")
         rec = self._session(data)
         with self._lock:
             return {"code": "ok", "item": dict(
-                self._add_locked(rec, text, priority=priority, origin=origin, delivery="next_turn"))}
+                self._add_locked(rec, text, priority=priority, source=source, delivery="next_turn"))}
 
     def queue_update(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
         """Edit an item that is still queued, at the revision its caller read.
@@ -342,17 +343,18 @@ class SessionSteeringCoordinator:
     def _update(self, data: dict[str, Any]) -> dict[str, Any]:
         if not {"text", "priority", "delivery"} & data.keys():
             raise SessionError("request_invalid", "no_change")
-        editor = _choice(data, "origin", ORIGINS, "human")
+        editor = _choice(data, _ORIGIN_KEY, ORIGINS, "human")
         with self._lock:
             item = self._editable_locked(data)
             text = strict_text(data.get("text", item["text"]), field="text", max_bytes=self._store._max_message_bytes)
             delivery = _choice(data, "delivery", ("next_turn", "steer"), item["delivery"])
-            origin = max(item["origin"], editor, key=ORIGINS.index)
+            source = max(item[_ORIGIN_KEY], editor, key=ORIGINS.index)
             urgent = data.get("delivery") == "steer"  # an item that waits is steered by being the next turn
-            if urgent and origin == "trigger":
+            if urgent and source == "trigger":
                 raise SessionError("scope_refused", "untrusted_origin")
             priority = _priority(data, STEER_PRIORITY if urgent else item["priority"])
-            item.update(text=text, delivery=delivery, priority=priority, origin=origin, trusted=origin != "trigger")
+            item.update({"text": text, "delivery": delivery, "priority": priority, _ORIGIN_KEY: source,
+                         "trusted": source != "trigger"})
             return {"code": "ok", "item": self._move_locked(item, "queued")}
 
     def queue_cancel(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -418,7 +420,8 @@ class SessionSteeringCoordinator:
             answer = self._orch.session_turn({
                 "session_id": rec.session_id, "prompt": item["text"], "expected_revision": rec.revision,
                 "client_key": item["delivery_id"],
-                "metadata": {"queue_item_id": item["item_id"], "origin": item["origin"], "trusted": item["trusted"]},
+                "metadata": {
+                    "queue_item_id": item["item_id"], _ORIGIN_KEY: item[_ORIGIN_KEY], "trusted": item["trusted"]},
             })
             if answer.get("code") in ("ok", "start_unconfirmed"):
                 state, turn_id = "delivered", (answer.get("turn") or {}).get("turn_id")

@@ -20,8 +20,9 @@ mounting session.start and session.stop on hooks.methods cleanly for full
 session control API compositions with zero HookError conflicts.
 
 session.steer, session.queue, session.interrupt, session.fork, queue.update and
-queue.cancel are always mounted, over the one SessionSteeringCoordinator of the
-composition (steering_of(hooks)).
+queue.cancel are opt-in the same way (include_steering_methods=True): the default
+composition leaves them unregistered. The SessionSteeringCoordinator they run over
+is bound either way (steering_of(hooks)).
 """
 
 from __future__ import annotations
@@ -315,6 +316,7 @@ def install(
     orchestrator: CrossFamilyOrchestrator | None = None,
     *,
     include_lifecycle_methods: bool = False,
+    include_steering_methods: bool = False,
     capability_probe: Callable[[str], object] | None = None,
 ) -> SessionsService:
     """Register the sessions service and session handlers into hooks."""
@@ -328,9 +330,10 @@ def install(
     hooks.methods.register("session.status", table["session.status"])
     hooks.methods.register("session.turn", table["session.turn"], tenant=tenant_of)
     steering = SessionSteeringCoordinator(orch, capability_probe=capability_probe)
-    item_tenant_of = _item_tenant(steering, tenant_of)
-    for name, handler in steering_handlers(steering, hooks).items():
-        hooks.methods.register(name, handler, tenant=tenant_of if name.startswith("session.") else item_tenant_of)
+    if include_steering_methods:
+        item_tenant_of = _item_tenant(steering, tenant_of)
+        for name, handler in steering_handlers(steering, hooks).items():
+            hooks.methods.register(name, handler, tenant=tenant_of if name.startswith("session.") else item_tenant_of)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
         stop_tenant_of, stop = _stop_command(orch)

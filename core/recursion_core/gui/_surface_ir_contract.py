@@ -284,6 +284,7 @@ def _walk(value, depth, counters, jcs, min_int):
 _encode = json.JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False,
                            separators=(",", ":")).encode
 _ORIGINAL_BUDGET, _ORIGINAL_ENCODE = _budget, _encode
+_NATIVE_MIN_BUDGET = 512  # Keep small documents off the cold probe, which can open files.
 
 
 def _native_bytes(doc):
@@ -304,10 +305,14 @@ def _native_bytes(doc):
 def _canonical(doc, *, as_bytes):
     # V0 and S1 agree on ASCII trees without floats. Other keys may sort
     # differently under UTF-16, and JCS changes spellings such as -0.0.
-    if (_budget is not _ORIGINAL_BUDGET or _encode is not _ORIGINAL_ENCODE
-            or os.environ.get("RECURSION_NATIVE", "").strip() == "0"):
-        _budget(doc, 1, [0, 0])
-    elif _walk(doc, 1, [0, 0], True, -MAX_INT):
+    counters = [0, 0]
+    if _budget is _ORIGINAL_BUDGET and _encode is _ORIGINAL_ENCODE:
+        eligible = _walk(doc, 1, counters, True, -MAX_INT) and counters[1] >= _NATIVE_MIN_BUDGET
+    else:
+        _budget(doc, 1, counters)
+        eligible = False
+    del counters
+    if eligible and os.environ.get("RECURSION_NATIVE", "").strip() != "0":
         data = _native_bytes(doc)
         if data is not None:
             if len(data) > MAX_BYTES:

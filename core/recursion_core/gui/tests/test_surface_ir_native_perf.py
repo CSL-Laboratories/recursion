@@ -1,5 +1,6 @@
 """S1 wire fixtures, dispatch boundaries and bounded validation."""
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -15,6 +16,8 @@ from recursion_core.gui import _surface_ir_contract as ir
 DOC = {"z": "\x01\b\t\n\f\r\\", "a": [True, False, None, -9007199254740991]}
 WIRE = br'{"a":[true,false,null,-9007199254740991],"z":"\u0001\b\t\n\f\r\\"}'
 DIGEST = "3f8079fcb48706ed9cba9db2536ae4b79576c83029bbf904a94bc7f57a8fc9e8"
+LARGE = [DOC] * 32
+LARGE_WIRE = b"[" + b",".join([WIRE] * 32) + b"]"
 
 
 class CanonicalTests(unittest.TestCase):
@@ -35,48 +38,74 @@ class CanonicalTests(unittest.TestCase):
         shared = ["\x7f", "a/b", '"']
         self.assertEqual(ir.canonical_bytes([shared, shared]), b'[["\x7f","a/b","\\""],["\x7f","a/b","\\""]]')
 
-    def test_import_and_disabled_path_leave_native_unloaded(self):
+    def test_cold_dst_and_disabled_paths_leave_native_unloaded(self):
         code = """
 import os, sys
 sys.path.insert(0, sys.argv[1])
 from recursion_core.gui import _surface_ir_contract as ir
+from tests.dst import guard, ports
+for mode in ("auto", "1"):
+    os.environ["RECURSION_NATIVE"] = mode
+    with guard.active():
+        ports.AuthoritySink(ports.SimClock())
+        assert ir.canonical_bytes({"k": [1]}) == b'{"k":[1]}'
 os.environ["RECURSION_NATIVE"] = "0"
-ir.document_digest({"k": [1]})
+ir.document_digest({"k": "x" * 1024})
 for name in ("recursion_core.plugin_security._native_dispatch", "recursion_core._native",
              "csl_recursion_native", "cryptography"):
     if name in sys.modules:
         raise AssertionError(name)
 """
-        subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(Path(__file__).resolve().parents[3])],
+        flags = ["-X", "gil=0"] if sys._xoptions.get("gil") == "0" else []
+        subprocess.run([sys.executable, "-I", "-S", "-B", *flags, "-c", code, str(Path(__file__).resolve().parents[3])],
                        check=True, timeout=30)
 
+    def test_dispatch_at_512_budget_units(self):
+        with (patch.dict(os.environ, RECURSION_NATIVE="1"),
+              patch.object(ir, "_native_bytes", return_value=None) as native):
+            self.assertEqual(ir.canonical_bytes({"a": "x" * 508}), b'{"a":"' + b"x" * 508 + b'"}')
+            native.assert_not_called()
+            doc = {"a": "x" * 509}
+            self.assertEqual(ir.canonical_bytes(doc), b'{"a":"' + b"x" * 509 + b'"}')
+            native.assert_called_once_with(doc)
+
+    def test_multi_widget_digest(self):
+        from recursion_core.gui.tests.test_surface_ir import sample
+
+        doc = sample()
+        doc["widgets"][0]["rows"][2]["cells"][1] = 2  # Integer fare makes the five widgets V0-compatible.
+        with (patch.dict(os.environ, RECURSION_NATIVE="auto"),
+              patch.object(self.dispatch, "impl", wraps=self.dispatch.impl) as resolve):
+            self.assertEqual(ir.document_digest(doc), "9dab4cee8053ed062549053c38ab2619054313e74e7439787229808421a57ef0")
+            resolve.assert_called_once_with("jcs_canonicalize")
+
     def test_switch_and_live_backend_replacement(self):
-        first = Mock(return_value=WIRE)
+        first = Mock(return_value=LARGE_WIRE)
         backend = SimpleNamespace(jcs_canonicalize=first)
         with (patch.dict(os.environ, RECURSION_NATIVE="auto", RECURSION_NATIVE_SHADOW="0"),
               patch.object(self.dispatch, "_CACHE", (None,) * 4),
               patch.object(self.dispatch._native, "probe", return_value=backend),
               patch.object(self.dispatch, "impl", wraps=self.dispatch.impl) as resolve):
-            self.assertEqual(ir.document_digest(DOC), DIGEST)
+            self.assertEqual(ir.document_digest(LARGE), hashlib.sha256(LARGE_WIRE).hexdigest())
             resolve.assert_called_once_with("jcs_canonicalize")
-            first.assert_called_once_with(DOC, profile=self.dispatch.V0)
-            backend.jcs_canonicalize = Mock(return_value=b'{"a":1}')
+            first.assert_called_once_with(LARGE, profile=self.dispatch.V0)
+            backend.jcs_canonicalize = Mock(return_value=LARGE_WIRE)
             os.environ["RECURSION_NATIVE"] = " 0 "
-            self.assertEqual(ir.canonical_bytes(DOC), WIRE)
+            self.assertEqual(ir.canonical_bytes(LARGE), LARGE_WIRE)
             self.assertEqual(resolve.call_count, 1)
             backend.jcs_canonicalize.assert_not_called()
             os.environ["RECURSION_NATIVE"] = "1"
-            self.assertEqual(ir._canonical({"a": 1}, as_bytes=False), '{"a":1}')
-            backend.jcs_canonicalize.assert_called_once_with({"a": 1}, profile=self.dispatch.V0)
+            self.assertEqual(ir._canonical(LARGE, as_bytes=False), LARGE_WIRE.decode("ascii"))
+            backend.jcs_canonicalize.assert_called_once_with(LARGE, profile=self.dispatch.V0)
 
     def test_python_encoder_and_budget_replacements(self):
         with (patch.dict(os.environ, RECURSION_NATIVE="auto"),
               patch.object(self.dispatch, "impl", side_effect=AssertionError)):
             with patch.object(ir, "_encode", return_value='"patched"') as encode:
-                self.assertEqual(ir.canonical_bytes(DOC), b'"patched"')
-                encode.assert_called_once_with(DOC)
+                self.assertEqual(ir.canonical_bytes(LARGE), b'"patched"')
+                encode.assert_called_once_with(LARGE)
             with patch.object(ir, "_budget", wraps=ir._budget) as budget:
-                self.assertEqual(ir.canonical_bytes({"key": [True]}), b'{"key":[true]}')
+                self.assertEqual(ir.canonical_bytes({"key": ["x" * 512]}), b'{"key":["' + b"x" * 512 + b'"]}')
                 self.assertEqual([call.args[1] for call in budget.call_args_list], [1, 2, 3])
 
     def test_python_only_spellings_and_surrogates(self):
@@ -87,6 +116,8 @@ for name in ("recursion_core.plugin_security._native_dispatch", "recursion_core.
             keys = {"\U00010000": 0, "\ue000": 1}
             self.assertEqual(ir.canonical_bytes(keys), '{"\ue000":1,"\U00010000":0}'.encode())
             self.assertEqual(ir.canonical_bytes(["caf\xe9"]), b'["caf\xc3\xa9"]')
+            for item in (doc, keys, "caf\xe9"):
+                ir.canonical_bytes([LARGE, item])
             for doc in ({"\udfff": 0}, ["\ud800"], ["\x01" * 3000, "\ud800"]):
                 self.refused(doc, "a lone surrogate, not Unicode text")
 
@@ -131,7 +162,7 @@ for name in ("recursion_core.plugin_security._native_dispatch", "recursion_core.
                 fault = self.dispatch.NativeDispatchError(code)
                 with (patch.object(self.dispatch, "impl", side_effect=fault),
                       self.assertRaises(self.dispatch.NativeDispatchError) as caught):
-                    ir.document_digest(DOC)
+                    ir.document_digest(LARGE)
                 self.assertIs(caught.exception, fault)
 
     def test_preflight_allocation_bound(self):

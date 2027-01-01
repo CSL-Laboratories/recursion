@@ -36,65 +36,25 @@ from recursion_core.control.mcp import jsonrpc
 from recursion_core.control.mcp.framing import decode_line, decode_line_with_finite, encode
 
 from ._result_cut import (
-    ANSWERS_DROPPED,
-    BAD_ANSWER,
-    CALL_ABANDONED,
-    CALL_CUT_CEILING,
-    CALL_TIMEOUT,
-    CLIENT_SHUT,
-    INITIALIZE_REFUSED,
-    LATEST_PROTOCOL,
-    LEGACY_PROTOCOL,
-    LIST_CUT_PAGES,
-    LIST_CUT_TIME,
-    MESSAGE_TOO_LARGE,
-    OUTPUT_FAILED,
-    PROTOCOL_UNSUPPORTED,
-    RESULT_CUT,
-    SERVER_CUT_OFF,
-    SERVER_ERROR,
-    SERVER_GONE,
-    SERVER_REQUEST_REFUSED,
-    SERVER_START_TIMEOUT,
-    SESSION_NOT_OPEN,
-    TOOL_LIST_CUT,
-    McpClientError,
-    McpServerError,
-    McpSessionEnded,
-    ToolCall,
-    ToolList,
-    _TEXTS,
-    _Pending,
-    _cut_result,
-    _finite,
-    _held,
-    _ignore,
-    _marked_copy,
-    _own_copy,
-    _server_text,
-    _settle,
-    _wire_size,
-    _without,
+    ANSWERS_DROPPED, BAD_ANSWER, CALL_ABANDONED, CALL_CUT_CEILING, CALL_TIMEOUT, CLIENT_SHUT,
+    INITIALIZE_REFUSED, LATEST_PROTOCOL, LEGACY_PROTOCOL, LIST_CUT_PAGES, LIST_CUT_TIME,
+    MESSAGE_TOO_LARGE, OUTPUT_FAILED, PROTOCOL_UNSUPPORTED, RESULT_CUT, SERVER_CUT_OFF,
+    SERVER_ERROR, SERVER_GONE, SERVER_REQUEST_REFUSED, SERVER_START_TIMEOUT, SESSION_NOT_OPEN, TOOL_LIST_CUT,
+    McpClientError, McpServerError, McpSessionEnded, ToolCall, ToolList,
+    _TEXTS, _Pending, _cut_result, _finite, _held, _ignore, _marked_copy, _own_copy,
+    _server_text, _settle, _wire_size, _without,
 )
 from .limits import (
-    BREACH_WINDOW_S,
-    CALL_CEILING_S,
-    CALL_DEADLINE_S,
-    INITIALIZE_DEADLINE_S,
-    MAX_BREACHES,
-    MAX_LIST_PAGES,
-    MAX_MESSAGE_BYTES,
-    MAX_SERVER_TEXT_CHARS,
-    MAX_TOOL_RESULT_TEXT_BYTES,
-    MAX_TOOLS,
-    MAX_UNSENT_ANSWER_BYTES,
-    bounded_seconds,
+    BREACH_WINDOW_S, CALL_CEILING_S, CALL_DEADLINE_S, INITIALIZE_DEADLINE_S, MAX_BREACHES,
+    MAX_LIST_PAGES, MAX_MESSAGE_BYTES, MAX_SERVER_TEXT_CHARS, MAX_TOOL_RESULT_TEXT_BYTES,
+    MAX_TOOLS, MAX_UNSENT_ANSWER_BYTES, bounded_seconds,
 )
 
 _ACCEPTED = {LATEST_PROTOCOL: (LATEST_PROTOCOL, LEGACY_PROTOCOL), LEGACY_PROTOCOL: (LEGACY_PROTOCOL,)}
 _CLIENT_INFO = {"name": "recursion", "version": "0.0.0"}
 _MAY_BE_NOT_FINITE = re.compile(rb"[0-9][eE][+-]?[0-9]|(?<![0-9])[0-9]{309}")
 _REAL_FINITE = _finite
+_REAL_CLASSIFY, _REAL_VALID_ID = jsonrpc.classify, jsonrpc.valid_id
 _REEXPORTED = (CALL_ABANDONED, RESULT_CUT, SERVER_ERROR, _TEXTS, _cut_result, _held, _wire_size, _without, ToolCall)
 
 
@@ -366,14 +326,15 @@ class McpClient:
             page = result.get("tools")
             if not isinstance(page, list):
                 raise McpClientError(BAD_ANSWER, "tools/list: tools is not a list")
-            if not all(isinstance(tool, dict) for tool in page):
-                raise McpClientError(BAD_ANSWER, "tools/list: a tool is not an object")
-            tools.extend(page)
+            for tool in page:
+                if not isinstance(tool, dict):
+                    raise McpClientError(BAD_ANSWER, "tools/list: a tool is not an object")
             listed += len(page)
-            if len(tools) > MAX_TOOLS:  # listed to the limit; no further page is asked for
-                del tools[MAX_TOOLS:]
+            if listed > MAX_TOOLS:  # validate the whole page, but only retain the prefix that fits
+                tools.extend(itertools.islice(page, MAX_TOOLS - len(tools)))
                 tools.cut = TOOL_LIST_CUT
                 break
+            tools.extend(page)
             cursor = result.get("nextCursor")
             if cursor is None:
                 break
@@ -459,9 +420,7 @@ class McpClient:
         return pending
 
     def _time_out(self, request_id: int) -> bool:
-        """End a call whose deadline has passed (``CALL_TIMEOUT``), from whichever path sees it first: its
-        caller's ``wait``, the writer's thread or the reader. ``False`` only while the call is in flight and its
-        deadline, which a progress report may have moved, has not passed."""
+        """Expire a call from the reader, writer or waiter. False only for a still-live deadline."""
 
         return self._abandon(request_id, CALL_TIMEOUT, due=True) is not None
 
@@ -503,7 +462,7 @@ class McpClient:
             return True
 
     def _answer(self, message: dict) -> None:
-        """Hand over an answer the client owes the server, or drop it (the module text, LIMITS: unsent answers)."""
+        """Queue an encoded reply within the unsent answer budget and count consecutive drops."""
 
         data = encode(message)
         size = len(data)
@@ -537,8 +496,9 @@ class McpClient:
                     continue
                 if entry is None:
                     break
-                _message, size, data, _request = entry
-                written = self._write(data)
+                size = entry[1]
+                written = self._write(entry[2])
+                del entry  # release the message and encoded line before waiting for more work
                 if size:
                     with self._cond:
                         self._unsent_answer_bytes -= size
@@ -552,8 +512,7 @@ class McpClient:
             self._shut_output()
 
     def _next_job(self) -> tuple[list, tuple | None]:
-        """Under the lock, waiting for the first of them: the ids of the calls whose deadline has passed, or the
-        next message to write, or ``([], None)`` once the session has ended and the outbox is empty."""
+        """Under the lock, wait for due calls, a write or a drained session, in that order."""
 
         while True:
             now, first, due = time.monotonic(), math.inf, []
@@ -578,22 +537,25 @@ class McpClient:
                 taken = self._pending.get(entry[3]) if entry[3] is not None else None
                 if taken is not None:
                     taken.written = True
-                return [], entry
+                return due, entry
             if self.ending is not None:
-                return [], None
+                return due, None
             self._cond.wait(None if first == math.inf else first - now)
 
     def _write(self, data: bytes) -> bool:
-        """The bytes of one message, whole (a short write is given the rest), then flushed; ``False`` when the
-        stream failed (a write took nothing, or raised): the rule of the Control MCP server's ``FrameWriter``."""
+        """Write the whole frame and flush once. A failed or stalled write returns False."""
 
         try:
-            view = memoryview(data)
-            while view:
-                taken = self._out.write(view)
+            remaining: bytes | memoryview = data
+            while remaining:
+                taken = self._out.write(remaining)
                 if not taken or taken < 0:  # 0, None (a raw stream that would block) or a negative count
                     return False
-                view = view[taken:]
+                if type(taken) is int and taken == len(remaining):
+                    break
+                if remaining is data:
+                    remaining = memoryview(data)
+                remaining = remaining[taken:]
             self._out.flush()
             return True
         except Exception:  # noqa: BLE001 - a pipe the server stopped reading, a stream already shut
@@ -610,29 +572,44 @@ class McpClient:
                     break
                 if not line or self.ending is not None:  # end of input, or a line read after the ending
                     break
-                if len(line) > MAX_MESSAGE_BYTES:
+                if (line_bytes := len(line)) > MAX_MESSAGE_BYTES:
                     ending = MESSAGE_TOO_LARGE
                     self._end(ending)  # first: a slow on_record never holds the session open
                     self._callback(self._on_record, {"record": MESSAGE_TOO_LARGE, "limit_bytes": MAX_MESSAGE_BYTES})
                     break
                 if _finite is _REAL_FINITE:
                     frame, is_finite = decode_line_with_finite(line)
-                    if frame is not None and frame.error is None:
-                        if is_finite:
-                            self._receive(frame.message, len(line))
-                        else:
-                            self._not_finite(frame.message)
                 else:
                     frame = decode_line(line)
-                    if frame is not None and frame.error is None:
-                        if _MAY_BE_NOT_FINITE.search(line) is None or _finite(frame.message):
-                            self._receive(frame.message, len(line))
-                        else:
-                            self._not_finite(frame.message)
+                    is_finite = (frame is None or frame.error is not None
+                                 or _MAY_BE_NOT_FINITE.search(line) is None or _finite(frame.message))
+                del line  # callbacks and the next blocking read only need the decoded message
+                if frame is not None and frame.error is None:
+                    if is_finite:
+                        self._receive(frame.message, line_bytes)
+                    else:
+                        self._not_finite(frame.message)
         finally:  # end of input, a read that raised, or a line over the bound: every waiting call is answered
             self._end(ending)
 
     def _receive(self, message: Any, line_bytes: int = -1) -> None:
+        # Skip classification objects for decoded replies, notifications and valid pings.
+        # All refusals and any classifier overrides still go through jsonrpc.classify.
+        if (type(message) is dict and jsonrpc.classify is _REAL_CLASSIFY and jsonrpc.valid_id is _REAL_VALID_ID
+                and type(version := message.get("jsonrpc")) is str and version == "2.0"):
+            if "method" not in message and ("result" in message or "error" in message):
+                self._response(message, line_bytes)
+                return
+            method = message.get("method")
+            if type(method) is str and method:
+                params = message.get("params")
+                if "id" not in message:
+                    self._notification(method, params if isinstance(params, dict) else {})
+                    return
+                if (method == "ping" and jsonrpc.valid_id(message["id"])
+                        and ("params" not in message or isinstance(params, dict))):
+                    self._answer(jsonrpc.result(message["id"], {}))
+                    return
         kind = jsonrpc.classify(message)
         if isinstance(kind, jsonrpc.Response):
             self._response(message, line_bytes)
@@ -643,33 +620,22 @@ class McpClient:
                 self._answer(jsonrpc.error(kind.id, jsonrpc.METHOD_NOT_FOUND, "Method not found"))
                 self._callback(self._on_record, self._refused_record(kind.method))
         elif isinstance(kind, jsonrpc.Notification):
-            if kind.method == "notifications/progress":
-                self._progress(kind.params)
-            elif kind.method == "notifications/tools/list_changed":
-                self._schedule_relist()
+            self._notification(kind.method, kind.params)
         else:
             self._answer(jsonrpc.error(kind.id, kind.code, kind.message))
 
+    def _notification(self, method: str, params: dict) -> None:
+        if method == "notifications/progress":
+            self._progress(params)
+        elif method == "notifications/tools/list_changed":
+            self._schedule_relist()
+
     def _not_finite(self, message: Any) -> None:
-        """A message holding a number that is not finite is dropped; one that answers a request in flight
-        fails that request ``BAD_ANSWER``, so its caller gets no value (a late reply past the call's
-        deadline still ends as a timeout)."""
+        """Drop non-finite messages. Only an on-time reply can fail a call with ``BAD_ANSWER``."""
 
         if not isinstance(jsonrpc.classify(message), jsonrpc.Response):
             return
-        request_id = message.get("id")
-        if not jsonrpc.valid_id(request_id):
-            return
-        with self._cond:
-            pending = self._pending.get(request_id)
-            if pending is None or not pending.written:
-                return
-            late = pending.cancel and pending.deadline <= time.monotonic()
-            if not late:
-                pending = self._pop_pending(request_id)
-        if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
-            self._time_out(request_id)
-            return
+        pending = self._take_response(message)
         if pending is not None:
             pending.failure = McpClientError(BAD_ANSWER, "a number that is not finite")
             pending.done.set()
@@ -683,21 +649,22 @@ class McpClient:
             record["method_excerpt"] = {"length": length, "cut": length is None or length > MAX_SERVER_TEXT_CHARS}
         return record
 
-    def _response(self, message: dict, line_bytes: int = -1) -> None:
+    def _take_response(self, message: dict) -> _Pending | None:
         request_id = message.get("id")
         if not jsonrpc.valid_id(request_id):
-            return
+            return None
         with self._cond:
             pending = self._pending.get(request_id)
             if pending is None or not pending.written:
-                return
-            late = pending.cancel and pending.deadline <= time.monotonic()
-            if not late:
-                pending = self._pop_pending(request_id)
-        if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
-            self._time_out(request_id)
-            return
-        if pending is None:  # a late answer to an abandoned call, or one never asked for: dropped
+                return None
+            if not (pending.cancel and pending.deadline <= time.monotonic()):
+                return self._pop_pending(request_id)
+        self._time_out(request_id)  # a late reply lost to the deadline, even if the writer has not seen it
+        return None
+
+    def _response(self, message: dict, line_bytes: int = -1) -> None:
+        pending = self._take_response(message)
+        if pending is None:
             return
         record = None
         try:
@@ -727,7 +694,9 @@ class McpClient:
             if sound:
                 pending.progress = value
             if not late and sound and pending.method == "tools/call":  # never past the ceiling
-                pending.deadline = max(pending.deadline, min(time.monotonic() + pending.limit_s, pending.ceiling))
+                extended = min(time.monotonic() + pending.limit_s, pending.ceiling)
+                if extended > pending.deadline:
+                    pending.deadline = extended
         if late:  # its deadline passed before the timer saw it: no more time, it ends as a timeout here
             self._time_out(token)
             return

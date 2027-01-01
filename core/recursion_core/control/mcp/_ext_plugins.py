@@ -1,10 +1,4 @@
-"""Plugin MCP tool admission and guarded dispatch (polyglot_abi + plugin_security).
-
-Admits plugin-contributed MCP tools through ``polyglot_abi`` (``Declaration``, ``HostGrant``,
-``admit``, ``check_use``) and enforces ``plugin_security`` ``CoreHealth``, ``ConnectionBreaker``,
-and ``ApprovalGate`` before every call. Default-deny for unregistered, ungranted, undeclared,
-revoked, or tier-S0 capabilities.
-"""
+"""Admit plugin MCP tools through polyglot_abi and enforce plugin_security gates on each call."""
 
 from __future__ import annotations
 
@@ -19,7 +13,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any
 
-from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp import _ext_plugins_helpers as _helpers, tools as mcp_table
 from recursion_core.control.mcp._ext_recovery import bounded_text, exception_text, ext_errors, snapshot_json
 from recursion_core.control.mcp.tools import Tool, check_arguments
 from recursion_core.plugin_host import polyglot_abi
@@ -58,10 +52,8 @@ _REAL_ADMIT = polyglot_abi.admit
 _REAL_REQUIRE_SUPPORTED = mcp_table._require_supported
 _ABI_CACHE_LOCK = threading.Lock()
 _GRANT_CACHE: dict[frozenset[str], polyglot_abi.HostGrant] = {}
-_ADMIT_CACHE: dict[
-    tuple[frozenset[str], tuple[Any, ...]],
-    tuple[polyglot_abi.Declaration, tuple[str, ...], polyglot_abi.Admission, tuple[str, ...]],
-] = {}
+_Admitted = tuple[polyglot_abi.Declaration, tuple[str, ...], polyglot_abi.Admission, tuple[str, ...]]
+_ADMIT_CACHE: dict[tuple[frozenset[str], tuple[Any, ...]], _Admitted] = {}
 _SCHEMA_CACHE: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 _ABI_CACHE_MAX = 32
 _DEFAULT_ADV_SCHEMA: dict[str, Any] = {
@@ -70,34 +62,40 @@ _DEFAULT_ADV_SCHEMA: dict[str, Any] = {
 }
 _SCHEMA_KEY_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
 _RESULT_ENCODER = json.JSONEncoder(sort_keys=True, allow_nan=False)
+_EMPTY_CAPS = frozenset()
+
+
+def _remember(cache: dict, key: Any, value: Any) -> None:
+    with _ABI_CACHE_LOCK:
+        if key not in cache and len(cache) >= _ABI_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
 
 
 def parse_capabilities(raw: Any) -> tuple[frozenset[str] | None, str | None]:
     """Parse a comma-separated string, JSON array string, or sequence of capability names."""
 
     if raw is None or raw == "":
-        return frozenset(), None
+        return _EMPTY_CAPS, None
     if type(raw) is str:
         text = raw.strip()
         if not text:
-            return frozenset(), None
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-            except (ValueError, RecursionError):  # nesting past the JSON reader's depth is invalid too
-                return None, "capabilities JSON array is invalid"
-            if type(parsed) is not list or any(type(item) is not str for item in parsed):
-                return None, "capabilities JSON array must hold strings"
-            items = [item.strip() for item in parsed if item.strip()]
-        else:
-            items = [part.strip() for part in text.split(",") if part.strip()]
-    elif type(raw) is list or type(raw) is tuple:
-        if any(type(item) is not str for item in raw):
-            return None, "capabilities sequence must hold strings"
-        items = [item.strip() for item in raw if item.strip()]
-    else:
-        return None, "capabilities must be a string or list of capability names"
-    return frozenset(items), None
+            return _EMPTY_CAPS, None
+        if not text.startswith("["):
+            if "," not in text:
+                return frozenset((text,)), None
+            items = [name for part in text.split(",") if (name := part.strip())]
+            return frozenset(items), None
+        try:
+            raw = json.loads(text)
+        except (ValueError, RecursionError):
+            return None, "capabilities JSON array is invalid"
+        if type(raw) is not list:
+            return None, "capabilities JSON array must hold strings"
+        return _helpers.capability_sequence(raw, "capabilities JSON array must hold strings")
+    if type(raw) is list or type(raw) is tuple:
+        return _helpers.capability_sequence(raw, "capabilities sequence must hold strings")
+    return None, "capabilities must be a string or list of capability names"
 
 
 def plugin_arguments_digest(arguments: Mapping[str, Any]) -> str:
@@ -170,8 +168,7 @@ def _advertised_input_schema(base_schema: Mapping[str, Any]) -> dict[str, Any]:
     schema = mcp_table._clone_dict(base_schema) if type(base_schema) is dict else mcp_table._clone_json(dict(base_schema))
     props = schema.get("properties")
     if props is None:
-        props = {}
-        schema["properties"] = props
+        props = schema["properties"] = {}
     for key, sub in _ENVELOPE_PROPERTIES.items():
         if key not in props:
             props[key] = dict(sub)
@@ -180,9 +177,11 @@ def _advertised_input_schema(base_schema: Mapping[str, Any]) -> dict[str, Any]:
 
 def _all_str_keys(obj: Any) -> bool:
     if type(obj) is dict:
-        return all(type(k) is str and _all_str_keys(v) for k, v in obj.items())
-    if type(obj) is list:
-        return all(_all_str_keys(v) for v in obj)
+        for key, value in obj.items():
+            if type(key) is not str or not _all_str_keys(value):
+                return False
+    elif type(obj) is list:
+        return all(map(_all_str_keys, obj))
     return True
 
 
@@ -212,10 +211,7 @@ def _resolve_validated_schema(
     adv_schema = _advertised_input_schema(schema)
     if cache_key is not None:
         tpl = (mcp_table._clone_dict(schema), mcp_table._clone_dict(adv_schema))
-        with _ABI_CACHE_LOCK:
-            if cache_key not in _SCHEMA_CACHE and len(_SCHEMA_CACHE) >= _ABI_CACHE_MAX:
-                _SCHEMA_CACHE.pop(next(iter(_SCHEMA_CACHE)))
-            _SCHEMA_CACHE[cache_key] = tpl
+        _remember(_SCHEMA_CACHE, cache_key, tpl)
         return schema, adv_schema, tpl
     return schema, adv_schema, None
 
@@ -223,39 +219,15 @@ def _resolve_validated_schema(
 def _plugin_tool_descriptor(entry: RegisteredPluginTool) -> dict[str, Any]:
     if entry._advertised_descriptor is not None:
         return mcp_table._clone_dict(entry._advertised_descriptor)
-    annotations = {
-        "title": entry.title, "readOnlyHint": entry.read_only,
-        "destructiveHint": entry.destructive, "idempotentHint": entry.read_only,
-        "openWorldHint": False,
-    }
-    return {
-        "name": entry.mcp_name, "title": entry.title, "description": entry.description,
-        "inputSchema": _advertised_input_schema(entry.input_schema), "annotations": annotations,
-    }
+    return _helpers.descriptor(entry.mcp_name, entry.title, entry.description,
+                               _advertised_input_schema(entry.input_schema), entry.read_only, entry.destructive)
 
 
 def _active_modules_from_host(plugin_host: Any) -> list[tuple[str, Any]]:
-    loader = getattr(plugin_host, "loader", None)
-    if loader is not None:
-        snapshot = getattr(loader, "active_plugins", None)
-        if callable(snapshot):
-            items = snapshot()
-            if isinstance(items, (tuple, list)):
-                return [
-                    (item.plugin_id, item.module)
-                    for item in items
-                    if isinstance(getattr(item, "plugin_id", None), str) and getattr(item, "module", None) is not None
-                ]
-            return []
-        active_map = getattr(loader, "_active", None)
-        if isinstance(active_map, Mapping):
-            return [
-                (pid, getattr(item, "module", None))
-                for pid, item in sorted(active_map.items())
-                if getattr(item, "module", None) is not None
-            ]
-    modules = getattr(plugin_host, "_modules", None)
-    return sorted(modules.items()) if isinstance(modules, Mapping) else []
+    return list(_helpers.host_modules(plugin_host))
+
+
+_REAL_ACTIVE_MODULES = _active_modules_from_host
 
 
 def _exported_specs(exporter: Callable[[], Any]) -> list[Any]:
@@ -263,6 +235,18 @@ def _exported_specs(exporter: Callable[[], Any]) -> list[Any]:
     specs = exporter()
     listed = isinstance(specs, Sequence) and not isinstance(specs, (str, bytes))
     return list(islice(specs, _MAX_PLUGIN_SPECS)) if listed else []
+
+
+def _admit_tool(grant: polyglot_abi.HostGrant, caps: frozenset[str], needs: tuple,
+                abi_unpatched: bool) -> _Admitted:
+    if not abi_unpatched or not all(type(n) is str for n in needs):
+        return _helpers.admit(polyglot_abi, grant, needs)
+    key = (caps, needs)
+    result = _ADMIT_CACHE.get(key)
+    if result is None:
+        result = _helpers.admit(polyglot_abi, grant, needs)
+        _remember(_ADMIT_CACHE, key, result)
+    return result
 
 
 class PluginToolRegistry:
@@ -301,9 +285,10 @@ class PluginToolRegistry:
 
     def _refuse_if_gil_enabled(self, where: str) -> bool:
         with self._lock:
-            req_ft, host = self._require_free_threaded, self._plugin_host
-            probe, health = self._gil_probe, self._health
-        if req_ft and _gil_enabled(host, probe, default_if_missing=True):
+            if not self._require_free_threaded:
+                return False
+            host, probe, health = self._plugin_host, self._gil_probe, self._health
+        if _gil_enabled(host, probe, default_if_missing=True):
             health.poison(f"gil_enabled_{where}")
             return True
         return False
@@ -336,17 +321,14 @@ class PluginToolRegistry:
         required_host_permissions: Sequence[str] = (),
         _pre_admitted: polyglot_abi.Admission | None = None,
         _pre_req_caps: tuple[str, ...] | None = None,
-        _skip_gil_check: bool = False,
-        _schema_validated: bool = False,
+        _skip_gil_check: bool = False, _schema_validated: bool = False,
         _schema_tpl: tuple[dict[str, Any], dict[str, Any]] | None = None,
         _pre_schemas: tuple[dict[str, Any], dict[str, Any]] | None = None,
         _commit_batch: list[tuple[tuple[str, str], RegisteredPluginTool]] | None = None,
     ) -> RegisteredPluginTool:
         if not _skip_gil_check and self._refuse_if_gil_enabled("on_plugin_register"):
-            raise SecurityRefused(
-                "core_poisoned_gil_enabled",
-                "plugin registration requires free-threaded Python (-X gil=0)",
-            )
+            raise SecurityRefused("core_poisoned_gil_enabled",
+                                  "plugin registration requires free-threaded Python (-X gil=0)")
         if type(plugin_id) is not str or not _ID_RE.fullmatch(plugin_id):
             raise ValueError("plugin_id must be a safe ASCII identifier")
         if type(tool_name) is not str or not _ID_RE.fullmatch(tool_name):
@@ -390,28 +372,17 @@ class PluginToolRegistry:
         tool_desc = (description if type(description) is str and description
                      else f"Plugin tool {tool_name} contributed by {plugin_id}.")
         read_only_flag, destructive_flag = bool(read_only), bool(destructive)
-        adv_desc = {
-            "name": chosen_name, "title": tool_title, "description": tool_desc,
-            "inputSchema": adv_schema,
-            "annotations": {
-                "title": tool_title, "readOnlyHint": read_only_flag,
-                "destructiveHint": destructive_flag, "idempotentHint": read_only_flag,
-                "openWorldHint": False,
-            },
-        }
+        adv_desc = _helpers.descriptor(chosen_name, tool_title, tool_desc, adv_schema, read_only_flag, destructive_flag)
         entry = RegisteredPluginTool(
             plugin_id=plugin_id, tool_name=tool_name, mcp_name=chosen_name,
-            title=tool_title, description=tool_desc,
-            input_schema=schema, declaration=declaration, grant=grant, admission=admission,
+            title=tool_title, description=tool_desc, input_schema=schema,
+            declaration=declaration, grant=grant, admission=admission,
             required_capabilities=req_caps, handler=handler, connection=bound_connection,
             requires_approval=requires_approval, effect_kind=effect_kind,
-            read_only=read_only_flag, destructive=destructive_flag,
-            host_managed=bool(host_managed),
-            required_host_permissions=(
-                required_host_permissions
-                if (_pre_admitted is not None and type(required_host_permissions) is tuple)
-                else tuple(sorted(set(required_host_permissions)))
-            ),
+            read_only=read_only_flag, destructive=destructive_flag, host_managed=bool(host_managed),
+            required_host_permissions=(required_host_permissions
+                                       if _pre_admitted is not None and type(required_host_permissions) is tuple
+                                       else tuple(sorted(set(required_host_permissions)))),
             _advertised_descriptor=adv_desc,
         )
         key = (plugin_id, tool_name)
@@ -475,45 +446,35 @@ class PluginToolRegistry:
         if loader is None:
             return 0
         added = 0
-        abi_unpatched = (
-            polyglot_abi.HostGrant is _REAL_HOST_GRANT
-            and polyglot_abi.Declaration is _REAL_DECLARATION
-            and polyglot_abi.admit is _REAL_ADMIT
-        )
-        grants_by_caps: dict[frozenset[str], polyglot_abi.HostGrant] = {}
-        admit_cache: dict[
-            tuple[frozenset[str], tuple[Any, ...]],
-            tuple[polyglot_abi.Declaration, tuple[str, ...], polyglot_abi.Admission, tuple[str, ...]],
-        ] = {}
+        abi_unpatched = (polyglot_abi.HostGrant is _REAL_HOST_GRANT
+                         and polyglot_abi.Declaration is _REAL_DECLARATION and polyglot_abi.admit is _REAL_ADMIT)
+        by_caps: dict[frozenset[str], tuple[polyglot_abi.HostGrant, dict[tuple, _Admitted]]] = {}
         batch: list[tuple[tuple[str, str], RegisteredPluginTool]] = []
         for pid, mod in _active_modules_from_host(plugin_host):
             exporter = getattr(mod, "mcp_tools", None)
             if not callable(exporter):
                 continue
-            perms = tuple(p for p in loader.permissions(pid) if type(p) is str and p)
-            if not perms:
+            granted_caps = frozenset(f"plugin.{p}" for p in loader.permissions(pid) if type(p) is str and p)
+            if not granted_caps:
                 continue
-            granted_caps = frozenset(f"plugin.{p}" for p in perms)
             try:
                 specs = self._run_host_guarded(_exported_specs, exporter)
             except BaseException:  # noqa: BLE001 - misbehaving plugin export never breaks startup
                 continue
             if self._refuse_if_gil_enabled("on_plugin_register"):
                 continue
-            grant = grants_by_caps.get(granted_caps)
-            if grant is None and abi_unpatched:
-                grant = _GRANT_CACHE.get(granted_caps)
+            grant, admit_cache = by_caps.get(granted_caps, (None, None))
             if grant is None:
-                try:
-                    grant = polyglot_abi.HostGrant(capabilities=granted_caps)
-                except Exception:  # noqa: BLE001 - invalid grant keeps plugin excluded
-                    continue
-                if abi_unpatched:
-                    with _ABI_CACHE_LOCK:
-                        if granted_caps not in _GRANT_CACHE and len(_GRANT_CACHE) >= _ABI_CACHE_MAX:
-                            _GRANT_CACHE.pop(next(iter(_GRANT_CACHE)))
-                        _GRANT_CACHE[granted_caps] = grant
-            grants_by_caps[granted_caps] = grant
+                grant = _GRANT_CACHE.get(granted_caps) if abi_unpatched else None
+                if grant is None:
+                    try:
+                        grant = polyglot_abi.HostGrant(capabilities=granted_caps)
+                    except Exception:  # noqa: BLE001 - invalid grant keeps plugin excluded
+                        continue
+                    if abi_unpatched:
+                        _remember(_GRANT_CACHE, granted_caps, grant)
+                admit_cache = {}
+                by_caps[granted_caps] = grant, admit_cache
             validated_schemas: dict[int, tuple[dict[str, Any], tuple[dict[str, Any], dict[str, Any]]]] = {}
             for spec in specs:
                 if type(spec) is not dict and not isinstance(spec, Mapping):
@@ -522,41 +483,17 @@ class PluginToolRegistry:
                     raw_needs = tuple(spec.get("needs", ()))
                     if not raw_needs:
                         continue
-                    admit_key = (granted_caps, raw_needs)
-                    cached_admit = admit_cache.get(admit_key)
-                    if cached_admit is None and abi_unpatched and all(type(n) is str for n in raw_needs):
-                        cached_admit = _ADMIT_CACHE.get(admit_key)
+                    cached_admit = admit_cache.get(raw_needs)
                     if cached_admit is None:
-                        decl = polyglot_abi.Declaration(needs=raw_needs)
-                        admission = polyglot_abi.admit(decl, grant)
-                        sorted_needs = tuple(sorted(decl.needs))
-                        for cap in sorted_needs:
-                            admission.check_use(cap)
-                        req_perms = tuple(sorted(c[7:] for c in sorted_needs if c.startswith("plugin.")))
-                        cached_admit = (decl, req_perms, admission, sorted_needs)
-                        if abi_unpatched and all(type(n) is str for n in raw_needs):
-                            with _ABI_CACHE_LOCK:
-                                if admit_key not in _ADMIT_CACHE and len(_ADMIT_CACHE) >= _ABI_CACHE_MAX:
-                                    _ADMIT_CACHE.pop(next(iter(_ADMIT_CACHE)))
-                                _ADMIT_CACHE[admit_key] = cached_admit
-                    admit_cache[admit_key] = cached_admit
+                        cached_admit = _admit_tool(grant, granted_caps, raw_needs, abi_unpatched)
+                        admit_cache[raw_needs] = cached_admit
                     decl, req_perms, admission, sorted_needs = cached_admit
-                    raw_schema = spec.get("inputSchema")
-                    schema_tpl: tuple[dict[str, Any], dict[str, Any]] | None = None
-                    pre_schemas: tuple[dict[str, Any], dict[str, Any]] | None = None
-                    if type(raw_schema) is dict:
-                        prev = validated_schemas.get(id(raw_schema))
-                        if prev is not None and prev[0] is raw_schema:
-                            schema_tpl = prev[1]
-                        else:
-                            *pre_schemas, cached_tpl = _resolve_validated_schema(raw_schema, str(spec["name"]))
-                            if cached_tpl is not None:
-                                validated_schemas[id(raw_schema)] = (raw_schema, cached_tpl)
+                    raw_schema, schema_tpl, pre_schemas = _helpers.spec_schemas(
+                        spec, validated_schemas, _resolve_validated_schema)
                     self.register_tool(
                         plugin_id=pid, tool_name=spec["name"], handler=spec["handler"],
                         declaration=decl, grant=grant, title=spec.get("title"),
-                        description=spec.get("description", ""), input_schema=raw_schema,
-                        connection=spec.get("connection"),
+                        description=spec.get("description", ""), input_schema=raw_schema, connection=spec.get("connection"),
                         requires_approval=bool(spec.get("requires_approval", False)),
                         effect_kind=spec.get("effect_kind"),
                         read_only=spec.get("read_only", True) is True,  # "false" is not a promise to only read
@@ -627,11 +564,16 @@ class PluginToolRegistry:
         loader = getattr(host, "loader", None) if host is not None else None
         if loader is None:
             return self._deny("plugin_permission_revoked", "plugin host loader is unavailable")
-        if not any(pid == entry.plugin_id for pid, _ in _active_modules_from_host(host)):
+        if _active_modules_from_host is _REAL_ACTIVE_MODULES:
+            active = next(_helpers.host_modules(host, entry.plugin_id), None) is not None
+        else:
+            active = any(pid == entry.plugin_id for pid, _ in _active_modules_from_host(host))
+        if not active:
             return self._deny("plugin_permission_revoked", f"plugin {entry.plugin_id} is not active")
-        live_perms = frozenset(p for p in loader.permissions(entry.plugin_id) if type(p) is str and p)
-        if not live_perms or not set(entry.required_host_permissions) <= live_perms:
+        live_perms = {p for p in loader.permissions(entry.plugin_id) if type(p) is str and p}
+        if not live_perms or not live_perms.issuperset(entry.required_host_permissions):
             return self._deny("plugin_permission_revoked", f"plugin {entry.plugin_id} lacks live grant")
+        # HostGrant reports the first invalid name in the frozenset's iteration order.
         live_caps = frozenset(f"plugin.{p}" for p in live_perms)
         if live_caps != entry.grant.capabilities or entry.grant.failures:
             try:
@@ -643,18 +585,14 @@ class PluginToolRegistry:
     def _check_breaker(
         self, entry: RegisteredPluginTool, params: Mapping[str, Any], effect: Mapping[str, Any] | None,
     ) -> dict[str, Any] | None:
-        # The call and its effect may each name a run and a connection: neither name hides the other, and one that is
-        # present but is not an exact non-empty str is refused, with or without a breaker, never read as absent.
-        runs: list[str | None] = []
-        conns: list[str | None] = []
-        for source in (params, {} if effect is None else effect):
-            run_id, conn = source.get("run_id"), source.get("connection")
-            if "run_id" in source and (type(run_id) is not str or not run_id):
-                return {"code": "request_invalid", "reason": "run_id_invalid", "detail": "run_id must be a non-empty string"}
-            if "connection" in source and (type(conn) is not str or not conn):
-                return {"code": "request_invalid", "detail": "connection must be a non-empty string"}
-            runs.append(run_id)
-            conns.append(conn)
+        call_run, call_conn, problem = _helpers.breaker_fields(params)
+        if problem is not None:
+            return problem
+        effect_run = effect_conn = None
+        if effect is not None:
+            effect_run, effect_conn, problem = _helpers.breaker_fields(effect)
+            if problem is not None:
+                return problem
         breaker = self._breaker
         if breaker is None:
             return None
@@ -664,9 +602,9 @@ class PluginToolRegistry:
                 return self._deny("connection_tripped", f"connection {entry.connection} is tripped")
             if effect is not None and effect.get("plugin_id") != entry.plugin_id:
                 return self._deny("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
-            call_conn = conns[0] or conns[1] or entry.connection
-            effect_conn = conns[1] or (entry.connection if runs[1] else call_conn)
-            for run_id, conn in dict.fromkeys(((runs[0], call_conn), (runs[1] or runs[0], effect_conn))):
+            call_conn = call_conn or effect_conn or entry.connection
+            effect_conn = effect_conn or (entry.connection if effect_run else call_conn)
+            for run_id, conn in dict.fromkeys(((call_run, call_conn), (effect_run or call_run, effect_conn))):
                 if run_id is not None:
                     breaker.check(run_id, conn, entry.plugin_id)
                 elif conn != entry.connection and breaker.tripped(conn):
@@ -699,10 +637,8 @@ class PluginToolRegistry:
         if (type(payload) is not dict or payload.get("tool_name") != entry.tool_name
                 or type(payload.get("arguments_sha256")) is not str
                 or not secrets.compare_digest(payload["arguments_sha256"], args_digest)):
-            return None, self._deny(
-                "effect_arguments_mismatch",
-                "effect payload must bind tool_name and canonical arguments_sha256",
-            )
+            return None, self._deny("effect_arguments_mismatch",
+                                    "effect payload must bind tool_name and canonical arguments_sha256")
         try:
             digest = gate.take(approval_id, dict(effect))
             if gate.is_vetoed(digest):
@@ -711,16 +647,20 @@ class PluginToolRegistry:
         except SecurityRefused as exc:
             return None, self._deny(exc.code, exc.detail)
 
-    def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
-            return {"code": "request_invalid", "detail": "params must be an object"}
+    def _check_call_health(self) -> dict[str, Any] | None:
         try:
             self._health.require_healthy()
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
         if self._refuse_if_gil_enabled("on_plugin_call"):
             return self._deny("core_poisoned_gil_enabled", "plugin execution requires free-threaded Python (-X gil=0)")
+        return None
 
+    def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        if type(params) is not dict and not isinstance(params, Mapping):
+            return {"code": "request_invalid", "detail": "params must be an object"}
+        if (refusal := self._check_call_health()) is not None:
+            return refusal
         entry: RegisteredPluginTool | None = None
         mcp_name, plugin_id, tool_name = params.get("mcp_name"), params.get("plugin_id"), params.get("tool_name")
         with self._lock:
@@ -731,9 +671,8 @@ class PluginToolRegistry:
         if entry is None:
             return self._deny("tool_not_granted", "plugin tool is not admitted")
 
-        perm_refusal = self._check_live_host_permissions(entry)
-        if perm_refusal is not None:
-            return perm_refusal
+        if (refusal := self._check_live_host_permissions(entry)) is not None:
+            return refusal
 
         arguments, effect = params.get("arguments"), params.get("effect")
         arguments = {} if arguments is None else arguments
@@ -754,14 +693,16 @@ class PluginToolRegistry:
         if cap_err is not None or requested_caps is None:
             return {"code": "request_invalid", "detail": cap_err or "invalid requested_capabilities"}
         try:
-            for cap in (*entry.required_capabilities, *sorted(requested_caps)):
+            for cap in entry.required_capabilities:
                 entry.admission.check_use(cap)
+            if requested_caps:
+                for cap in sorted(requested_caps):
+                    entry.admission.check_use(cap)
         except polyglot_abi.Refused as exc:
             return self._deny(exc.code, exc.detail)
 
-        breaker_refusal = self._check_breaker(entry, params, effect)
-        if breaker_refusal is not None:
-            return breaker_refusal
+        if (refusal := self._check_breaker(entry, params, effect)) is not None:
+            return refusal
         approval_digest, approval_refusal = self._check_approval(entry, params, arguments, effect)
         if approval_refusal is not None:
             return approval_refusal
@@ -773,12 +714,8 @@ class PluginToolRegistry:
         except BaseException as exc:  # noqa: BLE001 - SystemExit/KeyboardInterrupt contained safely
             return self._fatal_exit(entry, exc)
 
-        try:
-            self._health.require_healthy()
-        except SecurityRefused as exc:
-            return self._deny(exc.code, exc.detail)
-        if self._refuse_if_gil_enabled("on_plugin_call"):
-            return self._deny("core_poisoned_gil_enabled", "plugin execution requires free-threaded Python (-X gil=0)")
+        if (refusal := self._check_call_health()) is not None:
+            return refusal
 
         try:
             encoded_str = _RESULT_ENCODER.encode(raw_result)

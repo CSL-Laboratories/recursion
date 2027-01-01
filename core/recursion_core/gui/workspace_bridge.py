@@ -1,9 +1,7 @@
 """Workspace bridge over the GUI's ControlClient. Supervisory views stay local.
 
-List all routed engines, labelling missing routes as catalogue entries. Show the daemon's
-own start refusals and Stop states. Stop goes only through client.stop_run.
-When session.* is unsupported, keep bounded local sessions and start one run per turn
-with earlier turns in the prompt. Track subagents by parent run and last seen state.
+With session.* unsupported, keep bounded local history and start one run per turn.
+Stop goes only through client.stop_run.
 One lock guards the bridge's records. Never call the client while holding it.
 """
 
@@ -18,6 +16,7 @@ from collections import OrderedDict, deque
 
 from recursion_core.approvals import effect_card, principal_registry
 from recursion_core.fleet.blackboard import BlackboardError
+from recursion_core.gui import _workspace_bridge_helpers as _records
 from recursion_core.gui import agent_stories, jhm3_monitor, mobile_bridge, supervisory_rungs
 from recursion_core.gui.client import ControlError
 from recursion_core.gui.workspace_stream import StreamAccumulator, usage_of
@@ -52,6 +51,11 @@ _SESSION = re.compile(r"ses-[A-Za-z0-9_-]{1,60}", re.ASCII)
 _STORY = re.compile(r"st_[0-9a-f]{16}")
 _PROJECT = re.compile(r"[a-z0-9_.-]{1,64}")
 _REF = re.compile(r"[!-~]{1,128}")
+_DUMPS = json.dumps
+_ENCODE = json.JSONEncoder(sort_keys=True).encode
+_READS = {"bootstrap": "bootstrap", "engines": "engines", "session.list": "sessions", "run.list": "runs"}
+_CALLS = {"session.start": "session_start", "session.turn": "session_turn", "session.status": "session_status",
+          "run.start": "run_start", "run.status": "run_status", "subagent.spawn": "subagent"}
 
 
 class BadInput(ValueError):
@@ -92,12 +96,7 @@ def _ident(params, name, pattern, *, required=True):
 
 
 def _key(params):
-    value = params.get("client_key")
-    if value is None:
-        return "ws-" + secrets.token_hex(12)
-    if type(value) is not str or not _KEY.fullmatch(value):
-        raise BadInput("client_key")
-    return value
+    return _ident(params, "client_key", _KEY, required=False) or "ws-" + secrets.token_hex(12)
 
 
 def _run_id_of(answer):
@@ -114,8 +113,20 @@ def _first_line(text, limit=80):
 
 
 def _bounded(value, limit=MAX_TRACE):
+    if type(value) is dict and type(limit) is int and json.dumps is _DUMPS:
+        chars = 0
+        for key, item in value.items():
+            if type(key) is not str or type(item) is not str:
+                break
+            chars += len(key) + len(item)
+        else:
+            # At most two Unicode escapes per character, plus quotes, separators and braces.
+            if 12 * chars + 8 * len(value) + 2 <= limit:
+                return value
+            if chars > limit:
+                return {"withheld": "record larger than %d bytes" % limit}
     try:
-        size = len(json.dumps(value, sort_keys=True))
+        size = len(_ENCODE(value) if json.dumps is _DUMPS else json.dumps(value, sort_keys=True))
     except (TypeError, ValueError):
         return {"withheld": "not JSON data"}
     return value if size <= limit else {"withheld": "record larger than %d bytes" % limit}
@@ -148,6 +159,7 @@ class WorkspaceBridge:
         self._hem05_lock = threading.RLock()
         self._hem05_events = threading.local()
         self._sessions, self._runs, self._streams = OrderedDict(), OrderedDict(), OrderedDict()
+        self._children, self._answer_index = None, {}
         self._resolved_refs: OrderedDict = OrderedDict()
         self._widgets = WorkspaceWidgets()
         self._default_human_principal = default_human_principal
@@ -432,7 +444,6 @@ class WorkspaceBridge:
             return response
         raise BadInput("op")
 
-    # -- the control API ---------------------------------------------------------------------
     def _control(self, method, params) -> dict:
         try:
             return self._client.control(method, params)
@@ -450,84 +461,41 @@ class WorkspaceBridge:
             routes, live, detail = self._client.routes(), True, "control API attached"
         except ControlError as exc:
             routes, live, detail = [], False, exc.code
-        rows = []
-        for name in ROUTED:
-            label, family, family_label = ENGINE_META.get(name, (name, "other", "Other"))
-            route = next((r for r in routes if type(r) is dict and r.get("engine") == name), None)
-            row = {"name": name, "label": label, "family": family, "family_label": family_label,
-                   "maturity": MATURITY.get(name), "source": "catalogue", "configured": False,
-                   "route_id": None, "blocker": None}
-            if route is not None:
-                blocker = route.get("blocker")
-                row.update(source="route", configured=route.get("configured") is True,
-                           route_id=route.get("id") if type(route.get("id")) is str else None,
-                           blocker=blocker[:240] if type(blocker) is str and blocker else None)
-            rows.append(row)
-        return {"live": live, "detail": detail, "engines": rows}
+        return {"live": live, "detail": detail, "engines": _records.engine_rows(routes, ROUTED, ENGINE_META, MATURITY)}
 
-    # -- records -----------------------------------------------------------------------------
     @staticmethod
     def _record_state(entry, run, *, poll=False) -> tuple[str, bool]:
-        state = entry["state"] = run.get("state") if type(run.get("state")) is str else "unknown"
-        observed = run.get("observed") if type(run.get("observed")) is dict else {}
-        # Exit can precede result.json. Allow the first status read plus three retries.
-        awaiting_result = (state in ("ended", "unknown") and type(run.get("result")) is not dict
-                           and "result_publish_failed" not in (run.get("detail"), observed.get("detail"))
-                           and observed.get("state") not in ("lost_reboot", "failed", "start_failed"))
-        if state in LIVE_STATES or state in ("started", "start_unconfirmed"):
-            entry.pop("result_polls_left", None)
-        elif awaiting_result:
-            # A list refresh neither spends retries nor reopens a completed wait.
-            remaining = entry.get("result_polls_left", RESULT_GRACE_POLLS + 1)
-            entry["result_polls_left"] = remaining - 1 if poll and remaining else remaining
-        else:
-            entry["result_polls_left"] = 0
-        return state, state in LIVE_STATES or bool(entry.get("result_polls_left"))
+        return _records.record_state(entry, run, poll, LIVE_STATES, RESULT_GRACE_POLLS)
 
     def _note_run(self, run_id, run, *, poll=False, **fields) -> tuple[str, bool]:
         with self._lock:
-            entry = self._runs.setdefault(run_id, {"run_id": run_id, "parent_run_id": None, "role": "run",
-                                                   "session_id": None, "engine": None, "state": None,
-                                                   "title": "", "started_at": self._clock()})
-            entry.update({k: v for k, v in fields.items() if v is not None})
-            self._runs.move_to_end(run_id)
-            while len(self._runs) > MAX_RUNS:
-                self._runs.popitem(last=False)
+            entry = _records.note_run(self._runs, self._children, run_id, fields, self._clock(), MAX_RUNS)
             return self._record_state(entry, run, poll=poll)
 
     def lineage(self) -> list:
         with self._lock:
-            rows = [dict(r) for r in self._runs.values()]
+            rows = [r.copy() for r in self._runs.values()]
         for row in rows:
             row.pop("result_polls_left", None)
             row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
         return rows
 
     def _bridged_view(self, session) -> dict:
-        turns = [{k: v for k, v in t.items() if k != "_from_result"} for t in session["turns"]]
-        live = False
         with self._lock:
-            for turn in turns:
-                seen = self._runs.get(turn.get("run_id") or "", turn)
-                turn["state"] = seen.get("state")
-                if turn["state"] in LIVE_STATES or seen.get("result_polls_left"):
-                    live = True
-        return {**{k: v for k, v in session.items() if k not in ("turns", "_turn_seq")}, "turns": turns,
-                "state": "live" if live else "idle"}
+            return _records.bridged_view(session, self._runs, LIVE_STATES)
 
     def _bridged(self, session_id):
         with self._lock:
             session = self._sessions.get(session_id)
-            return None if session is None else {**session, "turns": [dict(t) for t in session["turns"]]}
+            return None if session is None else {**session, "turns": [t.copy() for t in session["turns"]]}
 
     def sessions(self) -> dict:
         answer = self._control("session.list", {"limit": 100})
         with self._lock:
-            kept = [{**s, "turns": [dict(t) for t in s["turns"]]} for s in reversed(self._sessions.values())]
-        bridged = [self._bridged_view(s) for s in kept]
+            bridged = [self._bridged_view(s) for s in reversed(self._sessions.values())]
         if answer.get("code") == "ok" and type(answer.get("sessions")) is list:
-            live = [{**s, "mode": "live"} for s in answer["sessions"] if type(s) is dict]
-            return {"mode": "live", "detail": "the daemon's sessions", "sessions": bridged + live}
+            bridged.extend({**s, "mode": "live"} for s in answer["sessions"] if type(s) is dict)
+            return {"mode": "live", "detail": "the daemon's sessions", "sessions": bridged}
         mode = "bridged" if answer.get("code") in UNSUPPORTED else "unavailable"
         return {"mode": mode, "detail": "%s: %s" % (answer.get("code"), answer.get("detail")),
                 "sessions": bridged}
@@ -535,11 +503,10 @@ class WorkspaceBridge:
     def runs(self, limit=50) -> dict:
         answer = self._control("run.list", {"limit": limit})
         runs = answer.get("runs") if type(answer.get("runs")) is list else []
-        for run in runs:
-            if type(run) is dict and type(run.get("run_id")) is str:
-                with self._lock:
-                    if run["run_id"] in self._runs:
-                        self._record_state(self._runs[run["run_id"]], run)
+        with self._lock:
+            for run in runs:
+                if type(run) is dict and type(rid := run.get("run_id")) is str and rid in self._runs:
+                    self._record_state(self._runs[rid], run)
         return {"code": answer.get("code"), "detail": answer.get("detail"),
                 "runs": [_bounded(r, 4096) for r in runs if type(r) is dict]}
 
@@ -551,7 +518,6 @@ class WorkspaceBridge:
                 "limits": {"prompt": MAX_PROMPT, "sessions": MAX_SESSIONS, "turns": MAX_TURNS},
                 "stop": {"path": "/api/workspace/stop", "confirm": "explicit"}}
 
-    # -- starts ------------------------------------------------------------------------------
     def _start_run(self, engine, prompt, key, *, title, session_id=None, parent=None, role="run") -> dict:
         answer = self._control("run.start", {"tenant": TENANT, "engine": engine, "prompt": prompt,
                                              "client_key": key})
@@ -564,18 +530,7 @@ class WorkspaceBridge:
                 "answer": _bounded(answer, 8192)}
 
     def _context_prompt(self, session, prompt) -> tuple[str, int]:
-        parts, used, count = [], len(prompt), 0
-        for turn in reversed(session["turns"]):
-            piece = "User: %s\nAssistant: %s" % (turn.get("prompt", ""), turn.get("answer") or "(no answer read)")
-            if used + len(piece) > MAX_CONTEXT:
-                break
-            parts.insert(0, piece)
-            used, count = used + len(piece), count + 1
-        if not parts:
-            return prompt, 0
-        head = ("Earlier turns of this conversation (Recursion workspace session %s):\n\n"
-                % session["session_id"])
-        return head + "\n\n".join(parts) + "\n\nUser (this turn): " + prompt, count
+        return _records.context_prompt(session, prompt, MAX_CONTEXT)
 
     def session_start(self, params) -> dict:
         engine, prompt, key = _engine(params), _text(params, "prompt", MAX_PROMPT), _key(params)
@@ -583,15 +538,15 @@ class WorkspaceBridge:
                                                  "prompt": prompt})
         if answer.get("code") not in UNSUPPORTED:
             return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
-        label, family, _ = ENGINE_META[engine]
         session = {"session_id": "ses-ws" + secrets.token_hex(8), "mode": "bridged", "engine": engine,
-                   "family": family, "title": _first_line(prompt), "created_at": self._clock(), "turns": [],
-                   "_turn_seq": 0,
+                   "family": ENGINE_META[engine][1], "title": _first_line(prompt), "created_at": self._clock(),
+                   "turns": [], "_turn_seq": 0,
                    "bridged_because": "%s: %s" % (answer.get("code"), answer.get("detail"))}
         with self._lock:
             self._sessions[session["session_id"]] = session
+            self._answer_index[session["session_id"]] = {}
             while len(self._sessions) > MAX_SESSIONS:
-                self._sessions.popitem(last=False)
+                self._answer_index.pop(self._sessions.popitem(last=False)[0], None)
         return self._bridged_turn(session["session_id"], engine, prompt, key)
 
     def _bridged_turn(self, session_id, engine, prompt, key) -> dict:
@@ -601,9 +556,8 @@ class WorkspaceBridge:
                 raise BadInput("session_id")
             if len(kept["turns"]) >= MAX_TURNS:
                 return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
-            kept["_turn_seq"] = kept.get("_turn_seq", len(kept["turns"])) + 1
-            turn_seq = kept["_turn_seq"]
-            snapshot = {**kept, "turns": [dict(t) for t in kept["turns"]]}
+            turn_seq = kept["_turn_seq"] = kept.get("_turn_seq", len(kept["turns"])) + 1
+            snapshot = {**kept, "turns": [t.copy() for t in kept["turns"]]}
             turn = {"turn_id": "turn-ws%d" % turn_seq, "run_id": None,
                     "engine": engine, "prompt": prompt, "context_turns": 0, "answer": None,
                     "started_at": self._clock(), "state": "starting"}
@@ -622,7 +576,10 @@ class WorkspaceBridge:
             turn.update(run_id=started["run_id"], context_turns=context, state=started["code"])
             if session_id in self._sessions:
                 self._sessions.move_to_end(session_id)
-            turn_copy = dict(turn)
+            if self._sessions.get(session_id) is kept and (index := self._answer_index.get(session_id)) is not None:
+                rid = turn["run_id"]
+                index[rid] = turn if rid not in index else next(t for t in kept["turns"] if t.get("run_id") == rid)
+            turn_copy = turn.copy()
         view = self._bridged(session_id)
         return {"code": started["code"], "detail": started["detail"], "mode": "bridged",
                 "run_id": started["run_id"], "turn": turn_copy, "answer": started["answer"],
@@ -662,25 +619,11 @@ class WorkspaceBridge:
 
     def _ingest_stream(self, run_id: str, output) -> dict:
         with self._lock:
-            slot = self._streams.get(run_id)
-            if slot is None:
-                acc, before = StreamAccumulator(), 0
-                slot = [acc, 0]
-                self._streams[run_id] = slot
-                while len(self._streams) > MAX_RUNS:
-                    self._streams.popitem(last=False)
-            else:
-                acc, before = slot
-                self._streams.move_to_end(run_id)
-            streamed = acc.ingest(output)
-            after = streamed["lines"]
-            slot[1] = after
-            delta = max(0, after - before)
+            streamed, delta = _records.ingest(self._streams, run_id, output, StreamAccumulator, MAX_RUNS)
         if delta > 0:
             self._widgets.note_run_updates(run_id, count=delta)
         return streamed
 
-    # -- reads -------------------------------------------------------------------------------
     def run_status(self, params) -> dict:
         run_id = _ident(params, "run_id", _RUN)
         answer = self._control("run.status", {"run_id": run_id})
@@ -714,20 +657,28 @@ class WorkspaceBridge:
 
     def _keep_answer(self, run_id, text, *, from_result) -> None:
         with self._lock:
-            for session in self._sessions.values():
-                for turn in session["turns"]:
-                    if turn.get("run_id") == run_id:
-                        if from_result or not turn.get("_from_result"):
-                            turn.update(answer=text[:MAX_ANSWER_KEPT], _from_result=from_result)
-                        return
+            for sid, session in self._sessions.items():
+                index = self._answer_index.get(sid)
+                if index is None:
+                    # Duplicate run IDs go to the earliest admitted turn in the first matching session.
+                    index = self._answer_index[sid] = {t.get("run_id"): t for t in reversed(session["turns"])}
+                if (turn := index.get(run_id)) is not None:
+                    if from_result or not turn.get("_from_result"):
+                        turn.update(answer=text[:MAX_ANSWER_KEPT], _from_result=from_result)
+                    return
 
     def _lineage_of(self, run_id) -> dict:
         with self._lock:
-            entry = dict(self._runs.get(run_id) or {})
-            children = [r["run_id"] for r in self._runs.values() if r.get("parent_run_id") == run_id]
-        return {"parent_run_id": entry.get("parent_run_id"), "role": entry.get("role"), "children": children}
+            entry = self._runs.get(run_id) or {}
+            if self._children is None:
+                self._children = {}
+                for row in self._runs.values():
+                    if (parent := row.get("parent_run_id")) is not None:
+                        self._children.setdefault(parent, {})[row["run_id"]] = None
+            children = (list(self._children.get(run_id, ())) if run_id is not None else
+                        [r["run_id"] for r in self._runs.values() if r.get("parent_run_id") is None])
+            return {"parent_run_id": entry.get("parent_run_id"), "role": entry.get("role"), "children": children}
 
-    # -- Stop --------------------------------------------------------------------------------
     def stop(self, run_id) -> dict:
         """The run Stop through ``client.stop_run``; the state shown is the one the control API reported."""
         try:
@@ -751,20 +702,14 @@ class WorkspaceBridge:
 
     def surface_compile(self, params) -> dict:
         session_id = _ident(params, "session_id", _RUN, required=False)
-        target = params.get("target")
-        scroll_y = params.get("scroll_y")
+        target, scroll_y = params.get("target"), params.get("scroll_y")
         resume = params.get("resume", False)
         if type(resume) is not bool:
             raise BadInput("resume")
-        return self._widgets.compile(
-            params.get("doc"), params.get("viewport"),
-            target="canvas2d" if target is None else target,
-            session_id=session_id,
-            scroll_y=0 if scroll_y is None else scroll_y,
-            resume=resume,
-        )
+        return self._widgets.compile(params.get("doc"), params.get("viewport"), session_id=session_id,
+                                     target="canvas2d" if target is None else target,
+                                     scroll_y=0 if scroll_y is None else scroll_y, resume=resume)
 
-    # -- the dispatch table ------------------------------------------------------------------
     def dispatch(self, op, params, *, authenticated_conn_id=None) -> dict:
         if type(params) is not dict:
             raise BadInput("params")
@@ -785,15 +730,11 @@ class WorkspaceBridge:
             return self.stop(_ident(params, "run_id", _RUN))
         if op == "surface.compile":
             return self.surface_compile(params)
-        table = {
-            "bootstrap": lambda p: self.bootstrap(), "engines": lambda p: self.engines(),
-            "session.list": lambda p: self.sessions(), "session.start": self.session_start,
-            "session.turn": self.session_turn, "session.status": self.session_status,
-            "run.list": lambda p: self.runs(), "run.start": self.run_start, "run.status": self.run_status,
-            "subagent.spawn": self.subagent, "lineage": lambda p: {"code": "ok", "lineage": self.lineage()},
-            "surface.compile": self.surface_compile,
-        }
-        handler = table.get(op) if type(op) is str else None
-        if handler is None:
-            raise BadInput("op")
-        return handler(params)
+        if type(op) is str:
+            if op in _READS:
+                return getattr(self, _READS[op])()
+            if op in _CALLS:
+                return getattr(self, _CALLS[op])(params)
+            if op == "lineage":
+                return {"code": "ok", "lineage": self.lineage()}
+        raise BadInput("op")

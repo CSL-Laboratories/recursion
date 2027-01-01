@@ -31,14 +31,18 @@ import ipaddress
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
-from recursion_core.child_env import build_child_env, spawn
+from recursion_core.child_env import build_child_env
 from recursion_core.child_env.policy import (
-    BASE_NAMES, VALUE_ALL_PROXY, VALUE_URLS, _ALL_PROXY_SCHEMES, _unsafe_proxy,
+    BASE_NAMES, VALUE_ALL_PROXY, VALUE_URLS, _ALL_PROXY_SCHEMES, _plain_text, _unsafe_proxy,
 )
 from recursion_core.shown_address import holds_sign_in, shown_address
+
+from ._argv_binding import _MODEL_FLAGS, _argv_binds_model
+from .validated_launch import _launch_args, _mapping_snapshot, _spawn_validated
 
 __all__ = [
     "COPILOT_TOKEN_ENV",
@@ -90,7 +94,7 @@ def _ambient_secret(name: str) -> bool:
 def _proxy_value_refused(name: str, value: object) -> bool:
     """A proxy value ``child_env`` would refuse (userinfo, a bad host, a bad scheme) does not launch."""
 
-    if name not in _PROXY_VALUES or not isinstance(value, str):
+    if name not in _PROXY_VALUES or type(value) is not str:
         return False
     schemes = _ALL_PROXY_SCHEMES if name in VALUE_ALL_PROXY else ("http", "https")
     return _unsafe_proxy(value, schemes) is not None
@@ -102,14 +106,17 @@ def _project_child(
     """The parent names that may reach the child, and the names that were removed. A name that is not text
     refuses, and so does a value that is not text under a name the child would get."""
 
-    if not all(isinstance(name, str) for name in parent):
+    parent = _mapping_snapshot(parent)
+    if parent is None:
         raise OwnLoopRouteRefused(engine, "parent_env_malformed")
     removed: list[str] = []
     child: dict[str, str] = {}
     for name, value in parent.items():
+        if not name or "=" in name:
+            raise OwnLoopRouteRefused(engine, "parent_env_malformed")
         if blocked(name) or name not in _CHILD_ALLOW or _ambient_secret(name) or _proxy_value_refused(name, value):
             removed.append(name)
-        elif not isinstance(value, str):
+        elif not _plain_text(value):
             raise OwnLoopRouteRefused(engine, "parent_env_malformed", name)
         else:
             child[name] = value
@@ -120,7 +127,7 @@ def _model(engine: str, value: object) -> str:
     """Optional model id: printable, no spaces, at most 128 characters. ``""`` when absent."""
     if value is None:
         return ""
-    if not isinstance(value, str) or not value or len(value) > _MODEL_MAX or \
+    if type(value) is not str or not value or value.startswith("-") or len(value) > _MODEL_MAX or \
             any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
         raise OwnLoopRouteRefused(engine, "model_malformed")
     return value
@@ -156,24 +163,25 @@ class OwnLoopDecision:
 
 
 def _norm(value: object) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         return ""
     return "_".join(value.strip().lower().replace("-", " ").replace("_", " ").split())
 
 
 def _common(engine: str, route: object, allowed: frozenset[str], method: str) -> Mapping[str, object]:
-    if not isinstance(route, Mapping):
+    route = _mapping_snapshot(route)
+    if route is None:
         raise OwnLoopRouteRefused(engine, "route_malformed")
-    held = sorted(k for k in route if isinstance(k, str) and any(h in k.lower() for h in _TOKEN_HINTS))
+    held = sorted(k for k in route if any(h in k.lower() for h in _TOKEN_HINTS))
     if held:
         raise OwnLoopRouteRefused(engine, "recursion_holds_no_token", ",".join(held))
-    unknown = sorted(str(k) for k in set(route) - allowed)
+    unknown = sorted(set(route) - allowed)
     if unknown:
         raise OwnLoopRouteRefused(engine, "route_unknown_field", ",".join(unknown))
     if _norm(route.get("engine")) != engine:
-        raise OwnLoopRouteRefused(engine, "engine_mismatch", str(route.get("engine")))
+        raise OwnLoopRouteRefused(engine, "engine_mismatch")
     if _norm(route.get("auth")) != "subscription":
-        raise OwnLoopRouteRefused(engine, "auth_not_subscription", str(route.get("auth")))
+        raise OwnLoopRouteRefused(engine, "auth_not_subscription")
     got = _norm(route.get("method"))
     if got != method:
         raise OwnLoopRouteRefused(engine, "method_not_allowed", got or "missing")
@@ -191,9 +199,12 @@ def check_copilot_own_loop(
     and ``COPILOT_API_URL`` removed, or raises ``OwnLoopRouteRefused``.
     """
 
-    _common("copilot", route, _COPILOT_FIELDS, "copilot_cli_sign_in")
-    if not isinstance(parent_env, Mapping):
-        raise OwnLoopRouteRefused("copilot", "parent_env_malformed")
+    route = _common("copilot", route, _COPILOT_FIELDS, "copilot_cli_sign_in")
+    model = _model("copilot", route.get("model"))
+    strip = COPILOT_STRIP_ENV + _GH_FALLBACK_ENV
+    # Any other provider credential (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) is not this run's either.
+    # The allowlist then drops whatever the strip does not name (GH_PAT, AWS_*, GIT_CONFIG_*).
+    child, removed = _project_child("copilot", parent_env, lambda name: name in strip or _is_provider_credential(name))
     if has_copilot_login is None:
         raise OwnLoopRouteRefused("copilot", "copilot_login_unknown", "no stored-login probe; gh fallback refused")
     try:
@@ -202,11 +213,6 @@ def check_copilot_own_loop(
         raise OwnLoopRouteRefused("copilot", "copilot_login_unknown", type(exc).__name__) from None
     if not present:
         raise OwnLoopRouteRefused("copilot", "no_stored_copilot_login", "run `copilot login`; gh fallback refused")
-    model = _model("copilot", route.get("model"))
-    strip = COPILOT_STRIP_ENV + _GH_FALLBACK_ENV
-    # Any other provider credential (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) is not this run's either.
-    # The allowlist then drops whatever the strip does not name (GH_PAT, AWS_*, GIT_CONFIG_*).
-    child, removed = _project_child("copilot", parent_env, lambda name: name in strip or _is_provider_credential(name))
     return OwnLoopDecision("copilot", "copilot_cli_sign_in", MappingProxyType(child), removed, model=model)
 
 
@@ -238,7 +244,7 @@ def _ip(host: str):
 
 
 def _loopback_url(base_url: object) -> str:
-    if not isinstance(base_url, str) or not base_url.strip():
+    if type(base_url) is not str or not base_url.strip():
         raise OwnLoopRouteRefused("nous", "proxy_address_missing")
     text = base_url.strip()
     # A user name or a password in the authority is looked for first, on the text as given, so such an
@@ -266,9 +272,9 @@ def _loopback_url(base_url: object) -> str:
 def _adapters(value: object) -> tuple[str, ...]:
     if value is None:
         return (NOUS_ADAPTER,)
-    if isinstance(value, str) or not isinstance(value, Iterable):
+    if type(value) is not tuple and type(value) is not list:
         raise OwnLoopRouteRefused("nous", "adapters_malformed")
-    names = tuple(_norm(v) for v in value)
+    names = tuple(_norm(v) for v in tuple(value))
     off = sorted({n for n in names if n in _NOUS_OFF_ADAPTERS})
     if off:
         raise OwnLoopRouteRefused("nous", "adapter_must_stay_off", ",".join(off))
@@ -288,9 +294,11 @@ def _other_users(current_user: object, interactive_users: object) -> tuple[tuple
     (it would be read letter by letter), and an entry that is not exactly ``str`` names no account: a subclass
     can fail to hash, compare or sort. Never raises."""
 
-    if isinstance(interactive_users, (str, bytes, bytearray)):
-        return (), False
     try:
+        if (isinstance(interactive_users, (str, bytes, bytearray, Mapping))
+                or (isinstance(interactive_users, list) and type(interactive_users) is not list)
+                or (isinstance(interactive_users, tuple) and type(interactive_users) is not tuple)):
+            return (), False
         users = list(interactive_users)
     except Exception:  # not iterable, or an iterator that fails part way
         return (), False
@@ -322,7 +330,7 @@ def nous_proxy_doctor(
     except OwnLoopRouteRefused as exc:
         return {"ok": False,
                 "address": (shown_address(base_url, schemes=_NOUS_SCHEMES)
-                            if isinstance(base_url, str) and base_url.strip() else ""),
+                            if type(base_url) is str and base_url.strip() else ""),
                 "cause": exc.cause, "warnings": warnings}
     shown = shown_address(url, schemes=_NOUS_SCHEMES, plain_path=True)  # the one place that shows a path
     return {"ok": True, "address": shown, "cause": "", "warnings": warnings}
@@ -350,9 +358,7 @@ def check_nous_own_loop(
     The returned child env carries no Nous, xAI or OpenAI credential; Hermes holds the Portal sign-in.
     """
 
-    _common("nous", route, _NOUS_FIELDS, "hermes_local_proxy")
-    if not isinstance(parent_env, Mapping):
-        raise OwnLoopRouteRefused("nous", "parent_env_malformed")
+    route = _common("nous", route, _NOUS_FIELDS, "hermes_local_proxy")
     url = _loopback_url(route.get("base_url"))
     adapters = _adapters(route.get("adapters"))
     model = _model("nous", route.get("model"))
@@ -378,13 +384,24 @@ def _is_provider_credential(name: str) -> bool:
     return upper.endswith(("_API_KEY", "_TOKEN", "_AUTH_TOKEN")) or upper in ("OPENAI_BASE_URL",)
 
 
-def _spawn_checked(argv: Sequence[str], decision: OwnLoopDecision, home: str, cwd: str | None) -> subprocess.Popen:
+def _spawn_checked(args, decision: OwnLoopDecision, home: str) -> subprocess.Popen:
     """Rebuild the checked child through ``build_child_env`` and start it. ``Popen`` is read at the call."""
 
+    if "\0" in decision.base_url:
+        raise OwnLoopRouteRefused(decision.engine, "proxy_address_malformed")
+    argv, _ = args
+    if decision.model:
+        if not _argv_binds_model(argv, decision.model):
+            raise OwnLoopRouteRefused(decision.engine, "model_malformed")
+    else:
+        for option in argv[1:]:
+            if option == "--":
+                break
+            if option in _MODEL_FLAGS or option.startswith("--model="):
+                raise OwnLoopRouteRefused(decision.engine, "model_malformed")
     parent = {name: value for name, value in decision.child_env.items() if name != "HOME"}
     validated = build_child_env("codex", home=home, auth_mode="subscription", parent=parent)
-    args = argv if isinstance(argv, (str, bytes)) else list(argv)
-    return spawn(args, validated, cwd=cwd, popen=subprocess.Popen)
+    return _spawn_validated(args, validated)
 
 
 def spawn_copilot_own_loop(
@@ -394,12 +411,13 @@ def spawn_copilot_own_loop(
     *,
     home: str,
     has_copilot_login: Callable[[], bool] | None = None,
-    cwd: str | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_copilot_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 
+    args = _launch_args(argv, cwd)
     decision = check_copilot_own_loop(route, parent_env, has_copilot_login=has_copilot_login)
-    return decision, _spawn_checked(argv, decision, home, cwd)
+    return decision, _spawn_checked(args, decision, home)
 
 
 def spawn_nous_own_loop(
@@ -410,11 +428,12 @@ def spawn_nous_own_loop(
     home: str,
     current_user: str | None = None,
     interactive_users: Iterable[str] | None = None,
-    cwd: str | None = None,
+    cwd: str | Path | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_nous_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 
+    args = _launch_args(argv, cwd)
     decision = check_nous_own_loop(
         route, parent_env, current_user=current_user, interactive_users=interactive_users,
     )
-    return decision, _spawn_checked(argv, decision, home, cwd)
+    return decision, _spawn_checked(args, decision, home)

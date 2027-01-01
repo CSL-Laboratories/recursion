@@ -76,6 +76,15 @@ APPROVED = "approved by the person"
 KNOWN_DESTINATION = "destination approved since the daemon started"
 
 
+def _name(value: object) -> bool:
+    return type(value) is str and value.isascii() and value.isprintable() and bool(value.strip())
+
+
+def _identity(plugin_id, run_id, connection):
+    if not (_name(plugin_id) and _name(run_id) and _name(connection)):
+        raise Refused("effect_fields")
+
+
 class NetworkFirstUses:
     """The (plugin, destination) pairs the person approved since this daemon started.
 
@@ -101,8 +110,8 @@ class NetworkFirstUses:
             return any(destination == key for _, destination in self._seen)
 
     def record(self, plugin_id: str, destination: str) -> None:
-        if type(plugin_id) is not str or type(destination) is not str:
-            raise TypeError("plugin_id and destination must be str")
+        if not _name(plugin_id) or not _name(destination):
+            raise TypeError("plugin_id and destination must be printable names")
         with self._lock:
             self._seen.add((plugin_id, destination))
 
@@ -114,7 +123,7 @@ def _check(origin: object, handle: object, target: object, lifted: object) -> st
         raise ValueError("origin must be 'person', 'model', 'unknown' or None")
     if type(handle) is not str or handle not in HANDLES:
         raise ValueError("handle must be 'credential', 'network' or 'process'")
-    if type(target) is not str or not target:
+    if not _name(target):
         raise TypeError("target must be a non-empty str")
     if type(lifted) is not bool:
         raise TypeError("lifted must be a bool")
@@ -129,13 +138,24 @@ def decide(origin: str | None, handle: str, target: str, *, lifted: bool = False
         return GO
     if lifted:
         return GO
-    if handle == "network" and type(plugin_id) is str and (plugin_id, target) in first_uses:
-        return GO
+    if handle == "network" and _name(plugin_id):
+        if type(first_uses) is NetworkFirstUses:
+            return GO if (plugin_id, target) in first_uses else ASK
+        # For plain collections of pairs, never ask an untrusted __contains__
+        # or compare an unvalidated entry with the plugin's identity.
+        kind = type(first_uses)
+        if kind is tuple or kind is list or kind is set or kind is frozenset or kind is dict:
+            for entry in tuple(first_uses):
+                if (type(entry) is tuple and len(entry) == 2 and type(entry[0]) is str
+                        and type(entry[1]) is str and entry == (plugin_id, target)):
+                    return GO
     return ASK
 
 
 def confirmation_effect(handle: str, target: str, *, plugin_id: str, run_id: str, connection: str) -> dict:
     """The effect the approval area draws for one use."""
+    _check(None, handle, target, False)
+    _identity(plugin_id, run_id, connection)
     return {
         "schema": EFFECT_SCHEMA, "kind": _KINDS[handle], "plugin_id": plugin_id, "run_id": run_id,
         "connection": connection, "scope": {field: _NO_SCOPE for field in SCOPE_FIELDS},
@@ -156,7 +176,9 @@ def confirm(gate: ApprovalGate, wait: Callable[[str, str], None], *, origin: str
     A refusal that reaches the gate after that question is not seen by this call: the use
     goes and, for a network use, the pair is recorded.
     """
-    origin = _check(origin, handle, target, lifted)
+    _identity(plugin_id, run_id, connection)
+    if type(handle) is str and handle == "network" and type(first_uses) is not NetworkFirstUses:
+        raise TypeError("network confirmations require NetworkFirstUses")
     if decide(origin, handle, target, lifted=lifted, first_uses=first_uses, plugin_id=plugin_id) == GO:
         if origin == "person":
             return PERSON
@@ -165,12 +187,20 @@ def confirm(gate: ApprovalGate, wait: Callable[[str, str], None], *, origin: str
         return KNOWN_DESTINATION
     effect = confirmation_effect(handle, target, plugin_id=plugin_id, run_id=run_id, connection=connection)
     approval_id, digest = gate.request(effect)
+    if type(approval_id) is not str or not approval_id:
+        raise Refused("approval_required")
+    if type(digest) is not str or not digest:
+        raise Refused("approval_digest_mismatch")
     wait(approval_id, digest)
-    gate.take(approval_id, effect)
+    # Rebuild from the checked names. The request side may still hold its copy.
+    expected = confirmation_effect(handle, target, plugin_id=plugin_id, run_id=run_id, connection=connection)
+    taken = gate.take(approval_id, expected)
+    if type(taken) is not str or taken != digest:
+        raise Refused("approval_digest_mismatch")
     # A refusal of this same use that the person gave after the take returned is final too,
     # when it reaches the gate before this question: ask the gate again before anything is
     # recorded, as the core's commit section does. A later refusal is not seen here.
-    if gate.is_vetoed(digest):
+    if gate.is_vetoed(digest) is not False:
         raise Refused("approval_vetoed")
     if handle == "network":
         first_uses.record(plugin_id, target)

@@ -114,53 +114,33 @@ def _win32_apis():
                 ("bInheritHandle", wintypes.BOOL),
             ]
 
+        def bind(fn: Any, restype: Any, *argtypes: Any) -> None:
+            fn.argtypes = argtypes
+            fn.restype = restype
+
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.OpenJobObjectW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
-        k32.OpenJobObjectW.restype = wintypes.HANDLE
-        k32.DuplicateHandle.argtypes = (
-            wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE),
-            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
-        )
-        k32.DuplicateHandle.restype = wintypes.BOOL
-        k32.GetCurrentProcess.argtypes = ()
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.QueryInformationJobObject.argtypes = (
-            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-        )
-        k32.QueryInformationJobObject.restype = wintypes.BOOL
-        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
-        k32.IsProcessInJob.restype = wintypes.BOOL
-        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.GetProcessTimes.argtypes = (
-            wintypes.HANDLE, ctypes.POINTER(_FileTime), ctypes.POINTER(_FileTime),
-            ctypes.POINTER(_FileTime), ctypes.POINTER(_FileTime),
-        )
-        k32.GetProcessTimes.restype = wintypes.BOOL
-        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-        k32.GetExitCodeProcess.restype = wintypes.BOOL
-        k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        k32.WaitForSingleObject.restype = wintypes.DWORD
-        k32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-        k32.TerminateProcess.restype = wintypes.BOOL
-        k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W))
-        k32.Process32FirstW.restype = wintypes.BOOL
-        k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W))
-        k32.Process32NextW.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        k32.CloseHandle.restype = wintypes.BOOL
+        HANDLE, DWORD, BOOL = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+        bind(k32.CreateJobObjectW, HANDLE, ctypes.c_void_p, wintypes.LPCWSTR)
+        bind(k32.OpenJobObjectW, HANDLE, DWORD, BOOL, wintypes.LPCWSTR)
+        bind(k32.DuplicateHandle, BOOL, HANDLE, HANDLE, HANDLE, ctypes.POINTER(HANDLE), DWORD, BOOL, DWORD)
+        bind(k32.GetCurrentProcess, HANDLE)
+        bind(k32.AssignProcessToJobObject, BOOL, HANDLE, HANDLE)
+        bind(k32.TerminateJobObject, BOOL, HANDLE, wintypes.UINT)
+        bind(k32.QueryInformationJobObject, BOOL, HANDLE, ctypes.c_int, ctypes.c_void_p, DWORD, ctypes.POINTER(DWORD))
+        bind(k32.IsProcessInJob, BOOL, HANDLE, HANDLE, ctypes.POINTER(BOOL))
+        bind(k32.OpenProcess, HANDLE, DWORD, BOOL, DWORD)
+        ptime = ctypes.POINTER(_FileTime)
+        bind(k32.GetProcessTimes, BOOL, HANDLE, ptime, ptime, ptime, ptime)
+        bind(k32.GetExitCodeProcess, BOOL, HANDLE, ctypes.POINTER(DWORD))
+        bind(k32.WaitForSingleObject, DWORD, HANDLE, DWORD)
+        bind(k32.TerminateProcess, BOOL, HANDLE, wintypes.UINT)
+        bind(k32.CreateToolhelp32Snapshot, HANDLE, DWORD, DWORD)
+        bind(k32.Process32FirstW, BOOL, HANDLE, ctypes.POINTER(_ProcessEntry32W))
+        bind(k32.Process32NextW, BOOL, HANDLE, ctypes.POINTER(_ProcessEntry32W))
+        bind(k32.CloseHandle, BOOL, HANDLE)
 
         ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
-        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
-        ntdll.NtResumeProcess.restype = ctypes.c_long
+        bind(ntdll.NtResumeProcess, ctypes.c_long, HANDLE)
 
         _K32_CACHE = (
             k32, ntdll, ctypes, wintypes, _JobBasicAccounting,
@@ -172,8 +152,13 @@ def _win32_apis():
 def close_proc_pipes(proc: Any) -> None:
     for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
         if pipe is not None:
-            with contextlib.suppress(OSError, ValueError):
+            try:
                 pipe.close()
+            except (OSError, ValueError):
+                pass
+            except BaseExceptionGroup:
+                with contextlib.suppress(OSError, ValueError):
+                    raise
 
 
 def pgroup_signalable(pgid: object) -> bool:
@@ -216,7 +201,8 @@ def win32_job_active_processes(job_handle: int) -> int | None:
 
 
 def win32_handle_creation_ticks(handle: int) -> int | None:
-    k32, _ntdll, ctypes, _wintypes, _acc, ft_cls = _win32_apis()[:6]
+    apis = _win32_apis()
+    k32, ctypes, ft_cls = apis[0], apis[2], apis[5]
     ct, et, kt, ut = ft_cls(), ft_cls(), ft_cls(), ft_cls()
     if not k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
         return None
@@ -236,7 +222,8 @@ def win32_parse_creation_ticks(create_time: str | None) -> int | None:
 
 
 def _open_query_process(pid: int) -> int | None:
-    k32, _ntdll, ctypes = _win32_apis()[:3]
+    apis = _win32_apis()
+    k32, ctypes = apis[0], apis[2]
     handle = k32.OpenProcess(_SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle and ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
         handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -245,11 +232,13 @@ def _open_query_process(pid: int) -> int | None:
 
 def win32_handle_exit_code(handle: int) -> tuple[bool | None, int | None]:
     """Return ``(still_active, exit_code)``; ``(None, None)`` on Win32 API failure (never falsely exited)."""
-    k32, _ntdll, ctypes, wintypes = _win32_apis()[:4]
+    apis = _win32_apis()
+    k32 = apis[0]
     # A signalled handle disambiguates an actual exit code of STILL_ACTIVE.
     wait = k32.WaitForSingleObject(handle, 0)
     if wait == _WAIT_TIMEOUT:
         return True, None
+    ctypes, wintypes = apis[2], apis[3]
     code = wintypes.DWORD(0)
     if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
         return None, None
@@ -325,36 +314,32 @@ def win32_job_member_identities(job_handle: int) -> list[tuple[int, str]] | None
         return None
     k32, _ntdll, ctypes, wintypes, _acc, _ft, hdr_cls, _pe, _sa = _win32_apis()
     cap = 64
-    pids: list[int] | None = None
+    offset = ctypes.sizeof(hdr_cls)
+    pid_size = ctypes.sizeof(ctypes.c_size_t)
     for _ in range(5):
-        sz = ctypes.sizeof(hdr_cls) + cap * ctypes.sizeof(ctypes.c_size_t)
+        sz = offset + cap * pid_size
         buf = ctypes.create_string_buffer(sz)
         ret = wintypes.DWORD(0)
         ok = k32.QueryInformationJobObject(job_handle, _JOB_BASIC_PROCESS_ID_LIST_CLASS, buf, sz, ctypes.byref(ret))
         hdr = hdr_cls.from_buffer_copy(buf)
         assigned = int(hdr.NumberOfAssignedProcesses)
         in_list = int(hdr.NumberOfProcessIdsInList)
-        if ok:
-            if in_list < assigned:
-                needed = max(cap * 2, assigned + 16)
-                if needed > 4096:
-                    return None
-                cap = needed
-                continue
-            arr_t = ctypes.c_size_t * in_list
-            pids = [int(p) for p in arr_t.from_buffer_copy(buf, ctypes.sizeof(hdr_cls)) if int(p) > 0]
+        if ok and in_list >= assigned:
+            pids = (ctypes.c_size_t * in_list).from_buffer_copy(buf, offset)
+            del buf
             break
-        if ctypes.get_last_error() == _ERROR_MORE_DATA:
-            needed = max(cap * 2, assigned + 16)
-            if needed > 4096:
-                return None
-            cap = needed
-            continue
-        return None
-    if pids is None:
+        if not ok and ctypes.get_last_error() != _ERROR_MORE_DATA:
+            return None
+        cap = max(cap * 2, assigned + 16)
+        if cap > 4096:
+            return None
+    else:
         return None
     members: list[tuple[int, str]] = []
-    for pid in pids:
+    for raw_pid in pids:
+        pid = int(raw_pid)
+        if pid <= 0:
+            continue
         h = _open_query_process(pid)
         if not h:
             if ctypes.get_last_error() == _ERROR_INVALID_PARAMETER:
@@ -421,15 +406,11 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
                     all_seeds_proven_gone = False
                 continue
             active, ticks = _win32_live_ticks(k32, h)
-            if active is None:
-                all_seeds_proven_gone = False
-                k32.CloseHandle(h)
-                continue
             if active and ticks == expected_ticks:
                 opened[pid] = (int(h), expected_ct, ticks)
                 all_seeds_proven_gone = False
             else:
-                if active and ticks is None:
+                if active is None or (active and ticks is None):
                     all_seeds_proven_gone = False
                 k32.CloseHandle(h)
 
@@ -440,21 +421,23 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
         snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
         if snap and int(snap) != _INVALID_HANDLE_VALUE:
             try:
-                by_parent: dict[int, list[int]] = {}
+                from collections import defaultdict, deque
+
+                by_parent = defaultdict(list)
                 pe = pe_cls()
                 pe.dwSize = ctypes.sizeof(pe_cls)
-                if k32.Process32FirstW(snap, ctypes.byref(pe)):
-                    while True:
-                        cpid, ppid = int(pe.th32ProcessID), int(pe.th32ParentProcessID)
-                        if cpid > 0 and ppid > 0 and cpid != ppid:
-                            by_parent.setdefault(ppid, []).append(cpid)
-                        if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                            break
-                queue = list(opened.keys())
+                entry = ctypes.byref(pe)
+                found = k32.Process32FirstW(snap, entry)
+                while found:
+                    cpid, ppid = int(pe.th32ProcessID), int(pe.th32ParentProcessID)
+                    if cpid > 0 and ppid > 0 and cpid != ppid:
+                        by_parent[ppid].append(cpid)
+                    found = k32.Process32NextW(snap, entry)
+                queue = deque(opened)
                 while queue:
-                    ppid = queue.pop(0)
+                    ppid = queue.popleft()
                     parent_ticks = opened[ppid][2]
-                    for cpid in by_parent.get(ppid, ()):
+                    for cpid in by_parent.pop(ppid, ()):
                         if cpid in opened or cpid == os.getpid():
                             continue
                         h = k32.OpenProcess(access, False, cpid)
@@ -463,14 +446,15 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
                         active, cticks = _win32_live_ticks(k32, h)
                         if active is True and cticks is not None and cticks >= parent_ticks:
                             opened[cpid] = (int(h), f"win32:{cticks}", cticks)
-                            queue.append(cpid)
+                            if cpid in by_parent:
+                                queue.append(cpid)
                         else:
                             k32.CloseHandle(h)
             finally:
                 k32.CloseHandle(snap)
         return [(pid, h, ct) for pid, (h, ct, _t) in opened.items()], False
     except BaseException:
-        for _pid, (h, _ct, _t) in opened.items():
+        for h, _ct, _t in opened.values():
             with contextlib.suppress(OSError):
                 k32.CloseHandle(h)
         raise
@@ -559,11 +543,11 @@ def verify_posix_process_group(proc: Any) -> int:
 
 def posix_leader_exited_nowait(proc: Any) -> bool | str:
     """Optional non-reaping zombie probe via ``os.waitid(WNOWAIT)`` (or Darwin ``libSystem`` ``waitid``)."""
-    waitid = getattr(os, "waitid", None)
-    p_pid = getattr(os, "P_PID", None)
-    wexited = getattr(os, "WEXITED", None)
-    wnohang = getattr(os, "WNOHANG", None)
-    wnowait = getattr(os, "WNOWAIT", None)
+    try:
+        waitid, p_pid = os.waitid, os.P_PID
+        wexited, wnohang, wnowait = os.WEXITED, os.WNOHANG, os.WNOWAIT
+    except AttributeError:
+        waitid = None
     pid = getattr(proc, "pid", None)
     if not is_pid(pid):
         return _WAITID_UNAVAILABLE
@@ -584,14 +568,8 @@ class IsolatedProcess:
     """Process launched atomically inside OS tree isolation (Win32 Job Object or POSIX process group)."""
 
     def __init__(
-        self,
-        *,
-        process: Any,
-        job_handle: int | None,
-        pgid: int | None,
-        create_time: str | None = None,
-        job_name: str | None = None,
-        _sentinel: object,
+        self, *, process: Any, job_handle: int | None, pgid: int | None,
+        create_time: str | None = None, job_name: str | None = None, _sentinel: object,
     ) -> None:
         if _sentinel is not _ISOLATED_SENTINEL:
             raise TypeError("use spawn_isolated_process() to create IsolatedProcess")
@@ -664,10 +642,10 @@ def _win32_clone_startupinfo_with_handle(old_si: Any, handle_val: int) -> Any:
         si.hStdOutput = old_si.hStdOutput
         si.hStdError = old_si.hStdError
         si.wShowWindow = old_si.wShowWindow
-        old_attr = getattr(old_si, "lpAttributeList", None)
-        if isinstance(old_attr, dict):
-            si.lpAttributeList = dict(old_attr)
-    attr = dict(getattr(si, "lpAttributeList", None) or {})
+    old_attr = getattr(old_si, "lpAttributeList", None)
+    if not isinstance(old_attr, dict):
+        old_attr = getattr(si, "lpAttributeList", None) or {}
+    attr = dict(old_attr)
     hlist = list(attr.get("handle_list") or ())
     hlist.append(int(handle_val))
     attr["handle_list"] = hlist
@@ -680,8 +658,7 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
     subprocess = _process.subprocess
     if is_native_win32():
         k32, ntdll, ctypes, wintypes = _win32_apis()[:4]
-        kwargs = dict(popen_kwargs)
-        kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
+        popen_kwargs["creationflags"] = int(popen_kwargs.get("creationflags", 0)) | _CREATE_SUSPENDED
         job, job_name = _win32_create_named_job()
         proc: subprocess.Popen[Any] | None = None
         query_h = wintypes.HANDLE()
@@ -692,9 +669,10 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
             if not k32.DuplicateHandle(cur_proc, job, cur_proc, ctypes.byref(query_h), _JOB_OBJECT_QUERY, True, 0):
                 raise OSError(ctypes.get_last_error(), "DuplicateHandle failed")
             try:
-                kwargs["startupinfo"] = _win32_clone_startupinfo_with_handle(kwargs.get("startupinfo"), int(query_h.value))
-                kwargs["close_fds"] = True
-                proc = subprocess.Popen(cmd, **kwargs)
+                si = popen_kwargs.get("startupinfo")
+                popen_kwargs["startupinfo"] = _win32_clone_startupinfo_with_handle(si, int(query_h.value))
+                popen_kwargs["close_fds"] = True
+                proc = subprocess.Popen(cmd, **popen_kwargs)
             finally:
                 k32.CloseHandle(query_h)
             raw_handle = getattr(proc, "_handle", None)
@@ -722,9 +700,8 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
             close_win32_job(int(job))
             raise
     if os.name != "nt":
-        kwargs = dict(popen_kwargs)
-        kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, **kwargs)
+        popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         try:
             pgid = verify_posix_process_group(proc)
             ct = read_process_create_time(proc.pid)
@@ -745,31 +722,14 @@ def spawn_isolated_process(cmd: Any, **popen_kwargs: Any) -> IsolatedProcess:
 
 
 __all__ = [
-    "IsolatedProcess",
-    "_WAITID_ECHILD",
-    "_WAITID_UNAVAILABLE",
-    "_win32_apis",
-    "close_proc_pipes",
-    "close_win32_job",
-    *_DARWIN_GROUP_HELPERS,
-    "linux_boot_id",
-    "linux_pgroup_has_live_members",
-    "linux_pgroup_has_verified_descendant",
-    "linux_pgroup_session_matches",
-    "open_win32_job",
-    "parse_linux_create_time",
-    "pgroup_signalable",
-    "posix_leader_exited_nowait",
-    "read_process_create_time",
-    "read_process_zombie_create_time",
-    "spawn_isolated_process",
-    "terminate_win32_job",
-    "verify_posix_process_group",
-    "win32_handle_creation_ticks",
-    "win32_handle_creation_time",
-    "win32_handle_exit_code",
-    "win32_job_active_processes",
-    "win32_job_member_identities",
-    "win32_open_verified_job_leader",
-    "win32_open_verified_tree_handles",
+    "IsolatedProcess", "_WAITID_ECHILD", "_WAITID_UNAVAILABLE", "_win32_apis",
+    "close_proc_pipes", "close_win32_job", *_DARWIN_GROUP_HELPERS,
+    "linux_boot_id", "linux_pgroup_has_live_members", "linux_pgroup_has_verified_descendant",
+    "linux_pgroup_session_matches", "open_win32_job", "parse_linux_create_time",
+    "pgroup_signalable", "posix_leader_exited_nowait",
+    "read_process_create_time", "read_process_zombie_create_time",
+    "spawn_isolated_process", "terminate_win32_job", "verify_posix_process_group",
+    "win32_handle_creation_ticks", "win32_handle_creation_time", "win32_handle_exit_code",
+    "win32_job_active_processes", "win32_job_member_identities",
+    "win32_open_verified_job_leader", "win32_open_verified_tree_handles",
 ]

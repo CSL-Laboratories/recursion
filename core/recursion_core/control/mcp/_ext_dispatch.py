@@ -1,15 +1,7 @@
-"""Execution engines for Control MCP harness extensions (Code-Mode & external MCP bridge).
+"""Dispatch Control MCP extensions for ``extension_tools.py`` and ``control/mcp/hooks.py``.
 
-Provides thread-safe executors consumed by ``extension_tools.py`` and ``control/mcp/hooks.py``:
-
-* ``CodeModeExecutor``: runs bounded Code-Mode cells in-process (``gui.codemode``) or in an
-  isolated worker subprocess (``gui.codemode_worker``), enforces ``polyglot_abi`` capability
-  grants (refusing tier-S0 names), and optionally publishes emitted widgets onto a
-  ``SurfaceAuthority`` through ``gui.codemode_bridge.WidgetBridge``.
-* ``ExternalMcpBridge``: invokes allowlisted external MCP servers through
-  ``control.mcp.client.McpClient`` with strict allowlist and safe-transport enforcement.
-* ``ExtensionRuntime``: composes ``CodeModeExecutor``, ``PluginToolRegistry`` (from
-  ``_ext_plugins``), and ``ExternalMcpBridge`` into one live dispatcher.
+``ExtensionRuntime`` routes requests to bounded Code-Mode cells, admitted plugin tools,
+allowlisted MCP servers and opt-in host tools.
 """
 
 from __future__ import annotations
@@ -72,13 +64,12 @@ _CAPS_TOO_DEEP = "capabilities JSON array is nested too deeply"
 
 
 def _capabilities_too_deep(raw: Any) -> bool:
-    """Whether a JSON capability array could nest past what the JSON reader takes without a RecursionError.
+    """Bound JSON nesting by counting openers. A grantable name contains no brackets."""
 
-    Counts openers, so the answer is the same on every interpreter. A capability name holds no bracket,
-    so a list that could be granted is never refused here.
-    """
-
-    return type(raw) is str and raw.lstrip()[:1] == "[" and raw.count("[") + raw.count("{") > _MAX_CAPS_NESTING
+    if type(raw) is not str or len(raw) <= _MAX_CAPS_NESTING or not raw.lstrip().startswith("["):
+        return False
+    arrays = raw.count("[")
+    return arrays > _MAX_CAPS_NESTING or arrays + raw.count("{") > _MAX_CAPS_NESTING
 
 
 def _release_all(*steps: Any) -> None:
@@ -109,6 +100,8 @@ def _spawnable(text: Any) -> bool:
 
     if type(text) is not str or "\x00" in text:
         return False
+    if text.isascii():
+        return True
     try:
         text.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
@@ -121,7 +114,7 @@ def _checked_env(raw: Any) -> dict[str, str] | None:
 
     if raw is None:
         return None
-    if not isinstance(raw, Mapping):
+    if type(raw) is not dict and not isinstance(raw, Mapping):
         raise ValueError("mcp_config_invalid: env must be an object of strings")
     env = dict(raw)
     for key, value in env.items():
@@ -137,9 +130,13 @@ def _checked_tools(raw: Any) -> frozenset[str] | None:
 
     if raw is None:
         return None
-    if not isinstance(raw, (frozenset, set, list, tuple)) or any(type(name) is not str or not name for name in raw):
-        raise ValueError("mcp_config_invalid: allowed_tools must be a list of non-empty strings")
-    return frozenset(raw)
+    if isinstance(raw, (frozenset, set, list, tuple)):
+        for name in raw:
+            if type(name) is not str or not name:
+                break
+        else:
+            return frozenset(raw)
+    raise ValueError("mcp_config_invalid: allowed_tools must be a list of non-empty strings")
 
 
 def _parse_bool_flag(raw: Any, *, default: bool) -> bool | None:
@@ -170,9 +167,7 @@ class CodeModeExecutor:
     ) -> None:
         self._lock = threading.RLock()
         self._spans = codemode.SpanStore() if spans is None else spans
-        self._authority = (
-            surface_ir.SurfaceAuthority(max_surfaces=32) if authority is None else authority
-        )
+        self._authority = surface_ir.SurfaceAuthority(max_surfaces=32) if authority is None else authority
         self._bridge = codemode_bridge.WidgetBridge(self._authority)
         # NaN compares false with everything, so min() in run would drop the cap; bool("no") is True.
         if (not (type(max_worker_deadline_s) is int or type(max_worker_deadline_s) is float)
@@ -182,8 +177,9 @@ class CodeModeExecutor:
             raise ValueError("allow_worker must be a boolean")
         self._max_worker_deadline_s, self._allow_worker = float(max_worker_deadline_s), allow_worker
         self._host_tools: dict[str, Callable[[dict[str, Any]], Any]] = {}
-        for name, handler in dict(host_tools or {}).items():
-            self.register_host_tool(name, handler)
+        if host_tools:
+            for name, handler in dict(host_tools).items():
+                self.register_host_tool(name, handler)
         self._worker: codemode_worker.CodeModeWorker | None = None
 
     @property
@@ -222,15 +218,13 @@ class CodeModeExecutor:
             worker.close()
 
     def run(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
+        if type(params) is not dict and not isinstance(params, Mapping):
             return {"code": "request_invalid", "detail": "params must be an object"}
         source = params.get("source")
         if type(source) is not str or not source:
             return {"code": "request_invalid", "detail": "source must be a non-empty string"}
         inputs = params.get("inputs")
-        if inputs is None:
-            inputs = {}
-        elif type(inputs) is not dict:
+        if inputs is not None and type(inputs) is not dict:
             return {"code": "request_invalid", "detail": "inputs must be an object"}
         mode = params.get("mode", "inprocess")
         if type(mode) is not str or mode not in ("inprocess", "worker"):
@@ -266,12 +260,10 @@ class CodeModeExecutor:
                 "code": "request_invalid",
                 "detail": f"max_payload_bytes must be an int in [{codemode.PAYLOAD_MIN}, {codemode.PAYLOAD_CAP}]",
             }
-        deadline_s = min(deadline_ms / 1000.0, self._max_worker_deadline_s if mode == "worker" else 30.0)
-        budget = codemode.CellBudget(
-            max_steps=max_steps,
-            max_payload_bytes=max_payload_bytes,
-            deadline_s=deadline_s,
-        )
+        deadline_s = deadline_ms / 1000.0
+        if mode == "worker":
+            deadline_s = min(deadline_s, self._max_worker_deadline_s)
+        budget = codemode.CellBudget(max_steps=max_steps, max_payload_bytes=max_payload_bytes, deadline_s=deadline_s)
 
         publish_widget = _parse_bool_flag(params.get("publish_widget"), default=True)
         if publish_widget is None:
@@ -286,15 +278,14 @@ class CodeModeExecutor:
         if type(expected_reuse) is not int or expected_reuse < 1:
             return {"code": "request_invalid", "detail": "expected_reuse must be an int >= 1"}
 
+        if inputs is None:
+            inputs = {}
         if mode == "worker":
-            worker = self._get_worker()
-            outcome = worker.run(source, inputs, grant=grant, budget=budget)
+            outcome = self._get_worker().run(source, inputs, grant=grant, budget=budget)
         else:
             with self._lock:
-                tools = dict(self._host_tools)
-            outcome = codemode.run_cell(
-                source, inputs, grant=grant, tools=tools, budget=budget, spans=self._spans
-            )
+                tools = self._host_tools.copy()
+            outcome = codemode.run_cell(source, inputs, grant=grant, tools=tools, budget=budget, spans=self._spans)
 
         if outcome.refused is not None:
             return {"code": "scope_refused", "reason": "codemode_refused", "refused": outcome.refused,
@@ -304,12 +295,7 @@ class CodeModeExecutor:
         parsed_result = json.loads(payload_text) if payload_text else None
         bridge_reply: dict[str, Any] | None = None
         if outcome.widget is not None and publish_widget:
-            bridge_reply = self._bridge.publish(
-                outcome.widget,
-                run_id=run_id,
-                human=human,
-                expected_reuse=expected_reuse,
-            )
+            bridge_reply = self._bridge.publish(outcome.widget, run_id=run_id, human=human, expected_reuse=expected_reuse)
         return {
             "code": "ok", "mode": mode, "result": parsed_result,
             "payload_sha256": outcome.payload_sha256, "receipt": outcome.receipt,
@@ -353,13 +339,23 @@ def validate_server_target(target: AllowlistedMcpServer) -> None:
     else:
         if type(target.command) is not tuple or not target.command:
             raise ValueError("unsafe_transport: stdio transport requires a non-empty command tuple")
-        if any(not _spawnable(part) or not part for part in target.command):
-            raise ValueError("unsafe_transport: command arguments must be non-empty NUL-free strings")
+        for part in target.command:
+            if not _spawnable(part) or not part:
+                raise ValueError("unsafe_transport: command arguments must be non-empty NUL-free strings")
         exe = target.command[0]
         if not os.path.isabs(exe):
             raise ValueError("unsafe_transport: stdio executable path must be absolute")
         if _is_shell(exe):
             raise ValueError("unsafe_transport: shell wrapper executables are refused")
+
+
+def _protocol_error(server_id: str, reason: str, detail: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"code": "protocol_error", "server_id": server_id, "reason": reason, "detail": detail,
+            "records": records.copy(), "errors": ext_errors("mcp_client_error")}
+
+
+def _noop() -> None:
+    pass
 
 
 class ExternalMcpBridge:
@@ -386,14 +382,9 @@ class ExternalMcpBridge:
     def list_servers(self) -> list[dict[str, Any]]:
         with self._lock:
             items = sorted(self._servers.values(), key=lambda item: item.server_id)
-        return [
-            {
-                "server_id": item.server_id,
-                "transport": item.transport,
-                "allowed_tools": None if item.allowed_tools is None else sorted(item.allowed_tools),
-            }
-            for item in items
-        ]
+        return [{"server_id": item.server_id, "transport": item.transport,
+                 "allowed_tools": None if item.allowed_tools is None else sorted(item.allowed_tools)}
+                for item in items]
 
     @staticmethod
     def _read_trusted_config_bytes(path: str) -> bytes:
@@ -408,7 +399,7 @@ class ExternalMcpBridge:
         staged: list[AllowlistedMcpServer] = []
         seen_ids: set[str] = set()
         for item in entries:
-            if type(item) is not dict or set(item) - _CONFIG_SERVER_KEYS:
+            if type(item) is not dict or not item.keys() <= _CONFIG_SERVER_KEYS:
                 raise ValueError("mcp_config_invalid: invalid server entry fields")
             transport = item.get("transport", "stdio")
             if transport != "stdio":
@@ -422,9 +413,7 @@ class ExternalMcpBridge:
             if not 0 < deadline <= CALL_DEADLINE_S:  # before float(), which overflows on a long int
                 raise ValueError(f"max_deadline_s must be in (0, {CALL_DEADLINE_S}]")
             target = AllowlistedMcpServer(
-                server_id=item.get("server_id", ""),
-                transport="stdio",
-                command=tuple(cmd),
+                server_id=item.get("server_id", ""), transport="stdio", command=tuple(cmd),
                 allowed_tools=_checked_tools(item.get("allowed_tools")),
                 max_deadline_s=float(deadline),
                 env_overrides=_checked_env(item.get("env")),
@@ -455,7 +444,7 @@ class ExternalMcpBridge:
         if target.transport == "pipe":
             assert target.stream_factory is not None
             instream, outstream, closer = target.stream_factory()
-            return instream, outstream, None, (closer if callable(closer) else (lambda: None))
+            return instream, outstream, None, (closer if callable(closer) else _noop)
         env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV_ALLOW}
         if target.env_overrides:
             env.update(target.env_overrides)  # checked and copied when the server was registered
@@ -485,7 +474,7 @@ class ExternalMcpBridge:
         return proc.stdout, proc.stdin, terminate_before_close, tear_down
 
     def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
+        if type(params) is not dict and not isinstance(params, Mapping):
             return {"code": "request_invalid", "detail": "params must be an object"}
         if "command" in params or "transport" in params or "url" in params:
             return {
@@ -533,8 +522,12 @@ class ExternalMcpBridge:
         if type(deadline_ms) is not int or not 50 <= deadline_ms <= 60_000:
             return {"code": "request_invalid", "detail": "deadline_ms must be an int in [50, 60000]"}
         deadline_s = min(deadline_ms / 1000.0, target.max_deadline_s)
-        hard_deadline = time.monotonic() + deadline_s
+        return self._call_server(target, server_id, action, tool_name, arguments, deadline_s)
 
+    def _call_server(
+        self, target: AllowlistedMcpServer, server_id: str, action: str, tool_name: Any, arguments: Any, deadline_s: float,
+    ) -> dict[str, Any]:
+        hard_deadline = time.monotonic() + deadline_s
         records: list[dict[str, Any]] = []
         instream = outstream = None
         terminate_before_close: Callable[[], None] | None = None
@@ -542,10 +535,9 @@ class ExternalMcpBridge:
         teardown_lock = threading.Lock()
         client: McpClient | None = None
         deadline_lock = threading.Lock()
-        finished = False
-        closing_out = False
+        finished = closing_out = False
         hard_timed_out = threading.Event()
-        active_call: list[Any] = []
+        active_call: Any = None
         timer: threading.Timer | None = None
 
         def _tear_down_once() -> None:
@@ -558,31 +550,24 @@ class ExternalMcpBridge:
 
         def _timeout_reply() -> dict[str, Any]:
             hard_timed_out.set()  # the client's own timeout may beat the watchdog
-            return {
-                "code": "protocol_error", "server_id": server_id, "reason": "call_timeout",
-                "detail": f"external MCP call exceeded absolute deadline ({deadline_s:.3f}s)",
-                "records": list(records), "errors": ext_errors("mcp_client_error"),
-            }
+            detail = f"external MCP call exceeded absolute deadline ({deadline_s:.3f}s)"
+            return _protocol_error(server_id, "call_timeout", detail, records)
 
         def _deadline_reached(exc_code: str = "") -> bool:
             if hard_timed_out.is_set():
                 return True
             now = time.monotonic()
-            if now >= hard_deadline:
-                return True
-            return exc_code in ("mcp_call_timeout", "mcp_server_start_timeout") and (hard_deadline - now) <= 0.05
+            return now >= hard_deadline or (
+                exc_code in ("mcp_call_timeout", "mcp_server_start_timeout") and hard_deadline - now <= 0.05)
 
         def _on_hard_deadline() -> None:
             with deadline_lock:
                 callbacks = ()
-                should_tear_down = False
+                should_tear_down = not finished or closing_out
                 if not finished:
-                    should_tear_down = True
                     hard_timed_out.set()
-                    in_flight = active_call[0] if active_call else None
-                    callbacks = (terminate_before_close, getattr(in_flight, "abandon", None), getattr(client, "close", None))
-                elif closing_out:
-                    should_tear_down = True
+                    callbacks = (terminate_before_close, getattr(active_call, "abandon", None),
+                                 getattr(client, "close", None))
             _release_all(*callbacks, _tear_down_once if target.transport == "pipe" and should_tear_down else None)
 
         def _commit_ok(reply: dict[str, Any]) -> dict[str, Any]:
@@ -591,7 +576,7 @@ class ExternalMcpBridge:
                 if hard_timed_out.is_set() or time.monotonic() >= hard_deadline:
                     return _timeout_reply()
                 finished = True
-            reply["records"] = list(records)  # the client's record thread may still append to its own list
+            reply["records"] = records.copy()  # the client's record thread may still append to its own list
             return reply
 
         def _peer_first() -> None:
@@ -626,7 +611,7 @@ class ExternalMcpBridge:
             assert type(tool_name) is str
             in_flight = client.begin_call(tool_name, arguments, deadline_s=rem)
             with deadline_lock:
-                active_call.append(in_flight)
+                active_call = in_flight
                 already_due = hard_timed_out.is_set()
             if already_due:
                 in_flight.abandon()
@@ -641,25 +626,17 @@ class ExternalMcpBridge:
                 return _timeout_reply()
             return {
                 "code": "engine_error", "reason": "mcp_server_error", "server_id": server_id,
-                "error": exc.error, "detail": exc.detail, "records": list(records),
+                "error": exc.error, "detail": exc.detail, "records": records.copy(),
                 "errors": ext_errors("mcp_server_error"),
             }
         except (McpClientError, McpSessionEnded) as exc:
             if _deadline_reached(exc.code):
                 return _timeout_reply()
-            return {
-                "code": "protocol_error", "server_id": server_id, "reason": exc.code,
-                "detail": exc.detail or str(exc), "records": list(records),
-                "errors": ext_errors("mcp_client_error"),
-            }
+            return _protocol_error(server_id, exc.code, exc.detail or str(exc), records)
         except Exception as exc:  # noqa: BLE001 - a stream factory may raise anything; the daemon is owed an answer
             if _deadline_reached():
                 return _timeout_reply()
-            return {
-                "code": "protocol_error", "server_id": server_id, "reason": "transport_failed",
-                "detail": exception_text(exc), "records": list(records),
-                "errors": ext_errors("mcp_client_error"),
-            }
+            return _protocol_error(server_id, "transport_failed", exception_text(exc), records)
         finally:
             with deadline_lock:
                 finished = True
@@ -728,8 +705,9 @@ class ExtensionRuntime:
     def call_plugin(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """Call one admitted plugin tool, refusing a capability list nested too deep for the registry to parse."""
 
-        if isinstance(params, Mapping) and _capabilities_too_deep(params.get("requested_capabilities")):
-            return {"code": "request_invalid", "detail": _CAPS_TOO_DEEP}
+        if type(params) is dict or isinstance(params, Mapping):
+            if _capabilities_too_deep(params.get("requested_capabilities")):
+                return {"code": "request_invalid", "detail": _CAPS_TOO_DEEP}
         return self.plugins.call(params)
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:

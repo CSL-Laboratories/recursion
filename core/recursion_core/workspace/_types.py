@@ -1,7 +1,4 @@
-"""Core immutable data models and constants for the workspace causal flight recorder.
-
-Python standard library only; pure 7-bit ASCII, zero external dependencies.
-"""
+"""Core immutable data models and constants for the workspace causal flight recorder."""
 
 from __future__ import annotations
 
@@ -16,17 +13,17 @@ from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
 from recursion_core.vfs.overlay import Head, Mount, VfsError, View, WHITEOUT, avl_items
+from recursion_core.workspace import _types_native as _codec
+from recursion_core.workspace._types_native import _CANONICAL_ENCODE, _STRICT_DECODE, _finite_number, _unique_keys
 
 __all__ = [
-    "AmbientBoundary", "BUNDLE_SCHEMA", "BoundarySnapshot", "DEFAULT_MAX_DWPD",
-    "DEFAULT_MAX_RAM_BYTES", "DEFAULT_MAX_SSD_BYTES_PER_DAY", "DEFAULT_SSD_CAPACITY_BYTES",
-    "EvidenceProvenance", "FlightBundle", "MAX_ALLOWED_DWPD", "PromotionPolicy",
-    "PromotionReceipt", "RamBudgetExceeded", "RecorderStats", "ToolStep",
-    "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
-    "clone_json_value", "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
-    "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
-    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths", "strict_json",
-    "utf8_safe",
+    "AmbientBoundary", "BUNDLE_SCHEMA", "BoundarySnapshot", "DEFAULT_MAX_DWPD", "DEFAULT_MAX_RAM_BYTES",
+    "DEFAULT_MAX_SSD_BYTES_PER_DAY", "DEFAULT_SSD_CAPACITY_BYTES", "EvidenceProvenance", "FlightBundle",
+    "MAX_ALLOWED_DWPD", "PromotionPolicy", "PromotionReceipt", "RamBudgetExceeded", "RecorderStats", "ToolStep",
+    "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts", "clone_json_value",
+    "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths", "has_uncaptured_search_scope",
+    "is_dir_listed_file", "overlay_partial_dir_listing", "partial_dir_absent_at_t0", "preview_patch_files",
+    "scanned_search_paths", "strict_json", "utf8_safe",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -42,32 +39,22 @@ class RamBudgetExceeded(RuntimeError):
     """Raised when an active recording session exceeds ``max_ram_bytes``."""
 
 
-_CANONICAL_ENCODE = json.JSONEncoder(
-    sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
-).encode
-
-
 def canonical_json(obj) -> str:
-    return _CANONICAL_ENCODE(obj)
+    return _codec.encode(obj, _CANONICAL_ENCODE)
 
 
-def _unique_keys(pairs: list) -> dict:
-    out = dict(pairs)
-    if len(out) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return out
+_DEFAULT_JSON = canonical_json
 
 
-def _finite_number(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("non-finite JSON number")
-    return value
+def _encoded(obj) -> str | bytes:
+    """Keep native bytes for hashing and sizing. Both representations are ASCII."""
+    if canonical_json is not _DEFAULT_JSON:
+        return canonical_json(obj)
+    return _codec.encode(obj, _CANONICAL_ENCODE, keep_bytes=True)
 
 
-_STRICT_DECODE = json.JSONDecoder(
-    object_pairs_hook=_unique_keys, parse_float=_finite_number, parse_constant=_finite_number,
-).decode
+def _pairs(items):
+    return _codec.pairs(items, canonical_json is _DEFAULT_JSON and _CANONICAL_ENCODE is _codec._CANONICAL_ENCODE)
 
 
 def strict_json(text: str):
@@ -94,25 +81,20 @@ def clone_json_value(obj, _depth: int = 0):
         raise ValueError("Out of range float values are not JSON compliant")
     if _depth > 32:
         return json.loads(_CANONICAL_ENCODE(obj))
-    if t is dict or isinstance(obj, Mapping):
+    if t is dict or (t is not list and t is not tuple and isinstance(obj, Mapping)):
         out = {}
         for k, v in obj.items():
             if type(k) is not str:
                 return json.loads(_CANONICAL_ENCODE(dict(obj)))
             vt = type(v)
-            if v is None or vt is str or vt is int or vt is bool:
-                out[k] = v
-            elif vt is float and math.isfinite(v):
+            if v is None or vt is str or vt is int or vt is bool or (vt is float and math.isfinite(v)):
                 out[k] = v
             else:
                 out[k] = clone_json_value(v, _depth + 1)
         return out
     if t is list or t is tuple:
-        return [
-            item if item is None or (it := type(item)) is str or it is int or it is bool
-            else clone_json_value(item, _depth + 1)
-            for item in obj
-        ]
+        return [item if item is None or (it := type(item)) is str or it is int or it is bool
+                else clone_json_value(item, _depth + 1) for item in obj]
     return json.loads(_CANONICAL_ENCODE(obj))
 
 
@@ -159,16 +141,12 @@ class AmbientBoundary:
         new_cons = {**self.constraints_dict(), **{str(k): str(v) for k, v in (target_constraints or {}).items()}}
         return AmbientBoundary.create(
             permissions=self.permissions if permissions is None else permissions,
-            feature_flags=new_flags,
-            env_boundary=new_env,
-            target_constraints=new_cons,
+            feature_flags=new_flags, env_boundary=new_env, target_constraints=new_cons,
         )
 
     def to_dict(self, *, redact_env_secrets: bool = False) -> dict:
-        env_map = {
-            k: ("<redacted>" if (redact_env_secrets and _is_secret_env_key(k)) else v)
-            for k, v in self.env_boundary
-        }
+        env_map = ({k: v for k, v in self.env_boundary} if redact_env_secrets is False else
+                   {k: "<redacted>" if redact_env_secrets and _is_secret_env_key(k) else v for k, v in self.env_boundary})
         return {
             "permissions": list(self.permissions),
             "feature_flags": dict(self.feature_flags),
@@ -177,7 +155,8 @@ class AmbientBoundary:
         }
 
     def digest(self) -> str:
-        return hashlib.sha256(canonical_json(self.to_dict(redact_env_secrets=False)).encode("ascii")).hexdigest()
+        data = _encoded(self.to_dict(redact_env_secrets=False))
+        return hashlib.sha256(data if type(data) is bytes else data.encode("ascii")).hexdigest()
 
 
 class ToolStep(NamedTuple):
@@ -200,7 +179,7 @@ class ToolStep(NamedTuple):
         return hashlib.sha256(self.output.encode("utf-8")).hexdigest()
 
     def approx_bytes(self) -> int:
-        args_len = len(canonical_json(self.args))
+        args_len = len(_encoded(self.args))
         out_len = len(self.output) if self.output.isascii() else len(self.output.encode("utf-8"))
         meta_len = (len(self.tool) + len(self.turn_id) + len(self.path or "")
                     + len(self.span_id) + len(self.parent_span_id or ""))
@@ -209,18 +188,13 @@ class ToolStep(NamedTuple):
     def to_turn_payload(self, run_id: str) -> dict:
         """Strict TBW1 payload (keys match ``[a-z][a-z0-9_]{0,31}``; large strings become SHA-256 blobs)."""
         return {
-            "run_id": run_id,
-            "step_index": self.step_index,
-            "tool": self.tool,
-            "path": self.path or "",
+            "run_id": run_id, "step_index": self.step_index,
+            "tool": self.tool, "path": self.path or "",
             "args_json": canonical_json(self.args),
-            "output": self.output,
-            "output_sha256": self.output_digest,
+            "output": self.output, "output_sha256": self.output_digest,
             "exit_code": self.exit_code,
-            "span_id": self.span_id,
-            "parent_span_id": self.parent_span_id or "",
-            "pre_sha256": self.pre_blob_sha256 or "",
-            "post_sha256": self.post_blob_sha256 or "",
+            "span_id": self.span_id, "parent_span_id": self.parent_span_id or "",
+            "pre_sha256": self.pre_blob_sha256 or "", "post_sha256": self.post_blob_sha256 or "",
         }
 
     def to_dict(self) -> dict:
@@ -254,7 +228,7 @@ class BoundarySnapshot(NamedTuple):
 
     @property
     def captured_blob_bytes(self) -> int:
-        return sum(len(data) for data in self.content_blobs.values())
+        return sum(map(len, self.content_blobs.values()))
 
     def dir_listings_dict(self) -> dict[str, tuple[tuple[str, str], ...]]:
         return dict(self.dir_listings)
@@ -266,21 +240,15 @@ class BoundarySnapshot(NamedTuple):
 def boundary_maps_ram_bytes(read_set, write_set, read_pre_values: dict, write_pre_values: dict,
                             write_post_values: dict, dir_listings) -> int:
     """Canonical RAM byte accounting for all touched-set and directory-listing boundary maps."""
-    if not dir_listings:
-        dl_len = 2
-    else:
-        dl_obj = ({d: [[n, k] for n, k in ents] for d, ents in sorted(dir_listings.items())}
-                  if isinstance(dir_listings, dict)
-                  else {d: [[n, k] for n, k in ents] for d, ents in dir_listings})
-        dl_len = len(canonical_json(dl_obj))
-    return (
-        (len(canonical_json(sorted(read_set))) if read_set else 2)
-        + (len(canonical_json(sorted(write_set))) if write_set else 2)
-        + (len(canonical_json(read_pre_values)) if read_pre_values else 2)
-        + (len(canonical_json(write_pre_values)) if write_pre_values else 2)
-        + (len(canonical_json(write_post_values)) if write_post_values else 2)
-        + dl_len
-    )
+    total = 2
+    if dir_listings:
+        dirs = sorted(dir_listings.items()) if isinstance(dir_listings, dict) else dir_listings
+        total = len(_encoded({d: _pairs(ents) for d, ents in dirs}))
+    for paths in (read_set, write_set):
+        total += len(_encoded(sorted(paths))) if paths else 2
+    for values in (read_pre_values, write_pre_values, write_post_values):
+        total += len(_encoded(values)) if values else 2
+    return total
 
 
 @dataclass(frozen=True)
@@ -301,10 +269,10 @@ class EvidenceProvenance:
         return self
 
     def approx_bytes(self, exclude_shas=()) -> int:
-        meta = canonical_json({
-            "known_contents": [[p, s] for p, s in self.known_contents],
+        meta = _encoded({
+            "known_contents": _pairs(self.known_contents),
             "known_absent": list(self.known_absent),
-            "known_dirs": {d: [[n, k] for n, k in ents] for d, ents in self.known_dirs},
+            "known_dirs": {d: _pairs(ents) for d, ents in self.known_dirs},
         })
         return len(meta) + sum(len(raw) for sha, raw in self.known_blobs if sha not in exclude_shas)
 
@@ -334,7 +302,7 @@ class FlightBundle:
         steps_bytes = sum(s.approx_bytes() for s in self.steps)
         claim_len = len(self.assistant_claim) if self.assistant_claim.isascii() else len(self.assistant_claim.encode("utf-8"))
         cot_len = len(self.cot_trace) if self.cot_trace.isascii() else len(self.cot_trace.encode("utf-8"))
-        amb_bytes = len(canonical_json(self.ambient_boundary.to_dict()))
+        amb_bytes = len(_encoded(self.ambient_boundary.to_dict()))
         maps_bytes = boundary_maps_ram_bytes(
             b.read_set, b.write_set, b.read_pre_values, b.write_pre_values, b.write_post_values, b.dir_listings,
         )
@@ -575,8 +543,6 @@ def failed_vfs_prerequisite_paths(t0_view: View, tool: str, path: str | None, ar
     for cand in dict.fromkeys(candidates):
         if tool == "vfs.search":
             reqs.update(_search_budget_prereqs(t0_view, live_view, cand, args, output))
-            if cand == vfs_names.ROOT:
-                continue
         if cand == vfs_names.ROOT:
             continue
         reqs.add(cand)
@@ -669,13 +635,9 @@ def _dir_is_nonempty(dir_path: str, all_dir_listings: dict[str, tuple[tuple[str,
     return False
 
 
-def check_partial_write_conflicts(
-    paths,
-    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]],
-    write_post: dict[str, str | None],
-    deleted_paths=(),
-    patch_text: str | None = None,
-) -> None:
+def check_partial_write_conflicts(paths, partial_dir_listings: dict[str, tuple[tuple[str, str], ...]],
+                                  write_post: dict[str, str | None], deleted_paths=(),
+                                  patch_text: str | None = None) -> None:
     """Reject writes onto captured dirs, beneath live files, existing patch creates, or case conflicts."""
     proj_wp = {**write_post, **{p: None for p in deleted_paths}} if deleted_paths else write_post
     live_files: set[str] = set()
@@ -713,12 +675,8 @@ def check_partial_write_conflicts(
                 raise vfs_names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
 
 
-def partial_dir_absent_at_t0(
-    canon: str,
-    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
-    t0_view: View,
-    known_absent: frozenset[str] = frozenset(),
-) -> bool:
+def partial_dir_absent_at_t0(canon: str, partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
+                             t0_view: View, known_absent: frozenset[str] = frozenset()) -> bool:
     """Return True if ``canon`` (non-root) is proven to have had no directory entries at t0."""
     if canon == vfs_names.ROOT:
         return False
@@ -735,11 +693,8 @@ def partial_dir_absent_at_t0(
     return False
 
 
-def overlay_partial_dir_listing(
-    canon: str,
-    all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
-    write_post: dict[str, str | None],
-) -> tuple[tuple[str, str], ...]:
+def overlay_partial_dir_listing(canon: str, all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
+                                write_post: dict[str, str | None]) -> tuple[tuple[str, str], ...]:
     """Overlay live session writes/deletes onto captured partial t0 listings, pruning emptied dirs."""
     merged = dict(all_dir_listings[canon])
     prefix = "/" if canon == "/" else f"{canon}/"

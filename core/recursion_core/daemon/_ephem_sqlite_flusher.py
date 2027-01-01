@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -46,6 +47,9 @@ class _FrozenMetaRow:
 _Entry = tuple[str, _Record | _FrozenMetaRow, _Record | _FrozenRunJson | None]
 _RunRow = tuple[str, str, float]
 _DATA_ERRORS = (TypeError, ValueError, OverflowError)
+_JSON_DUMPS = json.dumps
+_ENCODE = json.JSONEncoder(sort_keys=True).encode
+_JCS_TEXT_LIMIT = (256 << 10) - 2  # canonical byte limit less the two quotes
 
 _RUN_UPSERT = (
     "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
@@ -107,14 +111,49 @@ def _validate_exit_codes(obs: _Record | None, exit_code: int | None) -> None:
 def _sqlite_text(value: Any, field: str) -> str:
     if type(value) is not str:  # SQLite binds what a subclass's ``__conform__`` answers, not the text checked here
         raise TypeError(field)
-    value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
+    if not value.isascii():
+        value.encode("utf-8")  # Reject lone surrogates before SQLite tries to bind them.
     return value
+
+
+def _native_string(text: str) -> str | None:
+    # JCS and ensure_ascii agree on ASCII strings except DEL. The wheel releases
+    # the GIL above 16 KiB and limits canonical output to 256 KiB.
+    if not text.isascii() or os.environ.get("RECURSION_NATIVE", "").strip() == "0" or "\x7f" in text:
+        return None
+    # Skip likely overflow and prefixes that expand by more than 1/8 under escaping.
+    sample = len(_ENCODE(text[:256])) - 2
+    if sample > 288 or sample * len(text) > 256 * _JCS_TEXT_LIMIT:
+        return None
+    try:
+        from recursion_core.plugin_security import _native_dispatch as nd
+        encode = nd.impl("jcs_canonicalize")
+        if encode is not nd._canonicalize:
+            raw = encode(text, profile=nd.V0)
+            if type(raw) is bytes and len(raw) >= len(text) + 2 and raw.startswith(b'"') and raw.endswith(b'"'):
+                return raw.decode("ascii")
+    except (ImportError, RuntimeError, ValueError):
+        pass  # An unavailable wheel or oversized escaped string is still a valid SQLite value.
+    return None
+
+
+def _encode_json(value: Any) -> str:
+    if json.dumps is not _JSON_DUMPS:
+        return json.dumps(value, sort_keys=True)
+    # Only quote the large leaf. Object separators and key escaping belong to json.dumps.
+    if type(value) is dict and len(value) == 1:
+        key, text = next(iter(value.items()), (None, None))
+        if type(key) is str and type(text) is str and 16384 < len(text) <= _JCS_TEXT_LIMIT:
+            quoted = _native_string(text)
+            if quoted is not None:
+                return f"{{{_ENCODE(key)}: {quoted}}}"
+    return _ENCODE(value)
 
 
 def _record_json(rec: Any) -> str:
     """``rec`` as stored. Nesting past the encoder is the record's own error, so it holds up no other run's row."""
     try:
-        return json.dumps(rec, sort_keys=True)
+        return _encode_json(rec)
     except RecursionError:
         raise ValueError("record nested too deeply") from None
 
@@ -144,7 +183,7 @@ def _prepare_observation(
     obs = _copy_record(observed)
     _validate_exit_codes(obs, exit_code)
     res = _copy_record(result) if result is not None else None
-    return obs, res, json.dumps(obs, sort_keys=True), json.dumps(res, sort_keys=True) if res is not None else None
+    return obs, res, _encode_json(obs), _encode_json(res) if res is not None else None
 
 
 @contextlib.contextmanager
@@ -268,14 +307,18 @@ def _meta_row_args(run_id: str, cur: dict[str, Any], obs_s: str | None = None, r
     if members or clean or job:
         pairs = []
         for member in members or ():
-            if not isinstance(member, (list, tuple)) or len(member) != 2:
+            plain_tuple = type(member) is tuple
+            if not (plain_tuple or isinstance(member, (list, tuple))) or len(member) != 2:
                 raise TypeError("member_pids")
             pid, ct = member
-            pairs.append([_int64(pid, "member_pid"), _sqlite_text(ct, "member_create_time")])
+            pid, ct = _int64(pid, "member_pid"), _sqlite_text(ct, "member_create_time")
+            pairs.append(member if plain_tuple and member[0] is pid and member[1] is ct else [pid, ct])
         payload: dict[str, Any] = {"clean_shutdown": bool(clean), "members": pairs}
+        if json.dumps is not _JSON_DUMPS:
+            payload["members"] = [list(pair) for pair in pairs]
         if job:
             payload["job_name"] = job
-        mem_s = json.dumps(payload, sort_keys=True)
+        mem_s = _encode_json(payload)
     return (run_id, cur.get("pid"), cur.get("process_create_time"), cur.get("pgid"), cur.get("cgroup"),
             obs_s, res_s, cur.get("exit_code"), mem_s, time.time())
 
@@ -287,7 +330,7 @@ def _freeze_meta_row(run_id: str, cur: dict[str, Any], obs_s: str | None = None,
 
 
 def _meta_args(rid: str, cur: _Record | _FrozenMetaRow, now: float) -> tuple:
-    return (*cur.prefix, now) if isinstance(cur, _FrozenMetaRow) else _meta_row_args(rid, cur)
+    return tuple(cur.prefix) + (now,) if isinstance(cur, _FrozenMetaRow) else _meta_row_args(rid, cur)
 
 
 @contextlib.contextmanager
@@ -304,13 +347,22 @@ def _nonblocking_sqlite(conn: sqlite3.Connection | None):
                 conn.execute(f"PRAGMA busy_timeout={timeout}")
 
 
+def _run_rows(batch: list[_Entry], now: float):
+    for rid, _, run in batch:
+        if run is not None:
+            yield rid, _run_record_json(rid, run), now
+
+
+def _meta_rows(batch: list[_Entry], now: float):
+    for rid, cur, _ in batch:
+        yield _meta_args(rid, cur, now)
+
+
 def _write_rows(conn: sqlite3.Connection, batch: list[_Entry], *, background: bool) -> None:
     with _nonblocking_sqlite(conn if background else None):
         now = time.time()
-        conn.executemany(_RUN_UPSERT, (
-            (rid, _run_record_json(rid, run), now) for rid, _, run in batch if run is not None
-        ))
-        conn.executemany(_META_UPSERT, (_meta_args(rid, cur, now) for rid, cur, _ in batch))
+        conn.executemany(_RUN_UPSERT, _run_rows(batch, now))
+        conn.executemany(_META_UPSERT, _meta_rows(batch, now))
 
 
 def _wait_seconds(value: Any, field: str) -> float:
@@ -499,8 +551,8 @@ class EphemeralSqliteFlusher:
                 if threading.current_thread() is self._worker and (
                         self._closed or self._dead or self._delay_locked() > 0):
                     return
-                pending, self._pending = self._pending, {}
-                popped_durable, self._durable_ids = self._durable_ids, set()
+                pending, self._pending = self._pending, pending
+                popped_durable, self._durable_ids = self._durable_ids, popped_durable
             effective_relax = relax and not popped_durable
             self._write_or_isolate(pending, effective_relax, popped_durable)
         except BaseException as exc:

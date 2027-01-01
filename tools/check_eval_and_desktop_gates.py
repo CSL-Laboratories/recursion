@@ -21,6 +21,7 @@ import platform
 import py_compile
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,8 @@ if os.name == "nt":
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_OUTPUT_BYTES = 262_144
+MAX_FROZEN_BYTES = 16 * 1024 * 1024
+MAX_TIMEOUT_S = 86400
 _LOG_CHUNK_BYTES = 65_536
 _LINE_SCAN_LIMIT = 256
 _RAN_POSITIVE_RE = re.compile(r"^Ran [1-9][0-9]* tests? in ")
@@ -101,8 +104,18 @@ def python_command() -> list[str]:
 
 
 def discover(root: Path, gate: str) -> list[str]:
-    return sorted(p.relative_to(root).as_posix() for pattern in PATTERNS[gate]
-                  for p in root.glob(pattern) if p.is_file())
+    """List the gate's files. A match it cannot run is an error, never a silent omission."""
+    found, base = [], root.resolve()
+    for pattern in PATTERNS[gate]:
+        for path in root.glob(pattern):
+            rel = path.relative_to(root).as_posix()
+            if path.is_file():
+                if not path.resolve().is_relative_to(base):
+                    raise OSError(f"{rel}: resolves outside the checkout")
+                found.append(rel)
+            elif not path.is_dir():
+                raise OSError(f"{rel}: broken link or not a regular file")
+    return sorted(found)
 
 
 def result(path, status, start=None, **details):
@@ -110,14 +123,31 @@ def result(path, status, start=None, **details):
     return dict(path=path, status=status, duration_s=duration, **details)
 
 
+def read_frozen(root, rel):
+    """Read one regular file under eval/, never through a link, a FIFO or a device."""
+    path = root / rel
+    if not path.resolve().is_relative_to(root.resolve() / "eval"):
+        raise ValueError("path outside eval")
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError("not a regular file")
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, name, 0)
+    with open(os.open(path, flags), "rb") as handle:
+        # The name may have been replaced since lstat.
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        raw = handle.read(MAX_FROZEN_BYTES + 1)
+    if len(raw) > MAX_FROZEN_BYTES:
+        raise ValueError(f"larger than {MAX_FROZEN_BYTES} bytes")
+    return raw
+
+
 def verify_file(root, manifest, name, expected, strict):
     start = time.perf_counter()
     rel = "eval/" + name
-    path = root / rel
     try:
-        if not path.resolve().is_relative_to((root / "eval").resolve()):
-            raise ValueError("path outside eval")
-        raw = path.read_bytes()
+        raw = read_frozen(root, rel)
     except (OSError, ValueError, RuntimeError) as exc:
         return result(rel, "failed", start, manifest=manifest, reason=str(exc))
     raw_hash = hashlib.sha256(raw).hexdigest()
@@ -137,8 +167,8 @@ def verify_frozen(root: Path, strict: bool = False) -> list[dict]:
     rows = []
     for manifest, required in MANIFESTS.items():
         try:
-            lines = (root / manifest).read_bytes().decode("ascii").splitlines()
-        except (OSError, UnicodeError) as exc:
+            lines = read_frozen(root, manifest).decode("ascii").splitlines()
+        except (OSError, ValueError, RuntimeError) as exc:
             rows.append(result(manifest, "failed", reason=str(exc)))
             continue
         seen = set()
@@ -364,6 +394,20 @@ def _stop_posix_group(proc):
         raise TimeoutError(f"process group {proc.pid} still present 5s after SIGKILL")
 
 
+def _kill_now(proc):
+    """End the group at once, without a grace period, when its orderly stop was interrupted."""
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def stop_tree(proc, job=None):
     """Stop the group, allowing POSIX tests a short grace period to exit."""
     try:
@@ -383,6 +427,9 @@ def stop_tree(proc, job=None):
                 orig = str(exc) or type(exc).__name__
                 fb = str(fallback_exc) or type(fallback_exc).__name__
                 raise RuntimeError(f"{orig}; fallback cleanup failed: {fb}") from exc
+        raise
+    except BaseException:
+        _kill_now(proc)
         raise
 
 
@@ -469,6 +516,12 @@ def _read_log_and_scan_collection(log, *, scan_collection: bool) -> tuple[str, b
     return output, truncated, (saw_positive and not saw_zero)
 
 
+def check_timeout(timeout):
+    """Refuse a bound that cannot end a wait: every comparison with NaN is false."""
+    if type(timeout) is not int and type(timeout) is not float or not 0 < timeout <= MAX_TIMEOUT_S:
+        raise ValueError(f"timeout must be a positive number of at most {MAX_TIMEOUT_S} seconds")
+
+
 def run_file(root, gate, path, timeout):
     start = time.perf_counter()
     spawn = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
@@ -477,6 +530,7 @@ def run_file(root, gate, path, timeout):
     reason = cleanup_error = output = ""
     truncated = collected_ok = False
     try:
+        check_timeout(timeout)
         argv = python_command() + child_args(root, gate, path)
         # Keep AF_UNIX socket paths short and collect even unremoved mkdtemp
         # directories left by the desktop checks. Never mutate os.environ.
@@ -507,11 +561,13 @@ def run_file(root, gate, path, timeout):
                             kernel32.CloseHandle(job)
                 need_scan = gate in ("eval", "desktop") and not reason and not proc.returncode
                 output, truncated, collected_ok = _read_log_and_scan_collection(log, scan_collection=need_scan)
-    except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
+    except (OSError, subprocess.SubprocessError, SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        # Source nested too deeply to parse raises the last two. It fails its own row only.
+        words = str(exc) or type(exc).__name__
         if reason:
-            cleanup_error = f"{cleanup_error}; {exc}" if cleanup_error else str(exc)
+            cleanup_error = f"{cleanup_error}; {words}" if cleanup_error else words
         else:
-            reason = str(exc)
+            reason = words
     returncode = proc.returncode if proc is not None else None
     if returncode and not reason:
         reason = f"exit {returncode}"
@@ -525,6 +581,8 @@ def run_file(root, gate, path, timeout):
 def eval_skip(path, filters, platform_safe):
     """Determine exclusions before launch. Never reclassify a failed process."""
     name = Path(path).name
+    if isinstance(filters, str):  # one filter, not a list of its characters
+        filters = [filters]
     if filters and not any(f in name or fnmatch.fnmatchcase(name, f) for f in filters):
         return "excluded by --eval-filter"
     if platform_safe:
@@ -630,8 +688,8 @@ def main(argv=None, *, root=ROOT, stdout=None):
         parser.error("eval options require --eval or --all")
     if args.strict_raw_lf and not (args.frozen or args.all):
         parser.error("--strict-raw-lf requires --frozen or --all")
-    if not 0 < args.timeout <= 86400:
-        parser.error("--timeout must be positive and at most 86400 seconds")
+    if not 0 < args.timeout <= MAX_TIMEOUT_S:
+        parser.error(f"--timeout must be positive and at most {MAX_TIMEOUT_S} seconds")
     summary = report(root, args)
     output = json.dumps(summary, sort_keys=True) if args.json else "\n".join(format_report(summary))
     print(output, file=stdout)

@@ -145,7 +145,7 @@ jobs:
               "csl-ring-verus": 1880,
               "csl-ffi-kani": 1000,
               "csl-crypto-jcs": 2200,
-              "csl-recursion-native": 1350,
+              "csl-recursion-native": 1800,
           }
           limits = {
               "csl-ring-verus": {
@@ -161,7 +161,8 @@ jobs:
                   "bao_iblt.rs": 480, "dsse_multisig.rs": 420,
               },
               "csl-recursion-native": {
-                  "lib.rs": 120, "py_ring.rs": 320, "py_jcs.rs": 380, "py_crypto.rs": 260, "alloc_guard.rs": 140,
+                  "lib.rs": 150, "py_ring.rs": 320, "py_jcs.rs": 460, "py_crypto.rs": 260,
+                  "alloc_guard.rs": 140, "py_batch.rs": 200, "py_mesh.rs": 220, "turn_lz4.rs": 120,
               },
           }
           subtotals = dict.fromkeys(crate_limits, 0)

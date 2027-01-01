@@ -3,17 +3,12 @@
 Recursion separates its pure-Python core from its optional Rust accelerator:
 
 - **`csl-recursion` (`v0.1.0b1`, pure Python):** zero-dependency core package
-  (`dependencies = []` in the root `pyproject.toml`). JCS canonicalization,
-  masked Castagnoli CRC32C, bounded LZ4, and the shared-memory ring operate in
-  pure Python with no third-party packages. Cryptographic operations outside
-  that set enforce explicit backend requirements rather than silently skipping
-  checks: `ed25519_verify_strict` requires `cryptography` (optional `[plugins]`
-  extra; otherwise refuses `signature_backend_unavailable`), `mldsa65_verify`
-  requires a post-quantum signature backend (`pqc_backend_unavailable`),
-  standalone `blake3_hash` requires the `blake3` package or the native wheel
-  (`E_NATIVE_REQUIRED`), and `cbor_canonicalize` is exposed directly as
-  `csl_recursion_native.cbor_canonicalize` by the native wheel (calling
-  `_native_dispatch.impl("cbor_canonicalize")` raises `E_NATIVE_UNKNOWN_OP`).
+  (`dependencies = []` in the root `pyproject.toml`). JCS, deterministic CBOR,
+  BLAKE3 (including keyed, derive-key and XOF modes), Bao/IBLT, the RSL fence,
+  masked Castagnoli CRC32C, bounded LZ4 and the unkeyed shared-memory ring
+  have Python implementations. Signature checks still require a backend.
+  `ed25519_verify_strict` uses the optional `cryptography` package and
+  `mldsa65_verify` requires a post-quantum signature backend.
 - **`csl-recursion-native` (`native/pyproject.toml`, optional companion):**
   PyO3 native wheel accelerating byte-level cryptographic, canonical encoding,
   and shared-memory ring hot paths. Companion native wheels are planned as a
@@ -29,7 +24,7 @@ Workspace manifest: `native/Cargo.toml` (Rust edition 2021, MSRV `1.85`,
 | `csl-crypto-jcs` | `native/crates/csl-crypto-jcs/` | Strict RFC 8785 JCS (`jcs.rs`), canonical CBOR (`cbor.rs`), BLAKE3 and masked Castagnoli CRC32C (`blake3_crc32c.rs`), strict Ed25519 and ML-DSA-65 verification (`ed25519_strict.rs`), Bao/IBLT sync primitives (`bao_iblt.rs`), and DSSE quorum verification (`dsse_multisig.rs`). |
 | `csl-ffi-kani` | `native/crates/csl-ffi-kani/` | Shared-memory slice views (`shm_view.rs`), panic-free frame header decoding (`frame_codec.rs`), and bounded LZ4 compression/decompression (`lz4_bounded.rs`). Checked directly by Kani harnesses and Miri Tree Borrows tests in `verification/kani/`. |
 | `csl-ring-verus` | `native/crates/csl-ring-verus/` | Verus-free Rust models for lock-free SPSC ring cursor bounds (`ring_state.rs`), capability attenuation lattice (`capability_lattice.rs`), escrow conservation ledger (`escrow_ledger.rs`), and wire record bounds (`wire_bounds.rs`), linked against Verus model proofs and executable refinement tests in `verification/verus/`; plus `rsl_fence.rs`, which holds an inline `cfg(verus_keep_ghost)` Verus proof block (`vstd`) alongside a separate compiled `cfg(not(verus_keep_ghost)) mod runtime` checked by `.github/workflows/wave3b-w32c-mesh.yml`. |
-| `csl-recursion-native` | `native/crates/csl-recursion-native/` | PyO3 extension (`#[pymodule(gil_used = false)]`, module `csl_recursion_native`) exposing `NativeSpscRing`, `NativeLease`, JCS/CBOR codecs, strict Ed25519/ML-DSA-65, BLAKE3, masked CRC32C, and bounded LZ4, with a POSIX fork-poison guard (`alloc_guard.rs`) and `BUILD_TAG` / version metadata. |
+| `csl-recursion-native` | `native/crates/csl-recursion-native/` | PyO3 extension (`#[pymodule(gil_used = false)]`, module `csl_recursion_native`) exposing `NativeSpscRing`, `NativeLease`, JCS/CBOR codecs, strict Ed25519/ML-DSA-65, BLAKE3, Bao/IBLT, Merkle, RSL, masked CRC32C, and bounded LZ4, with a POSIX fork-poison guard (`alloc_guard.rs`) and `BUILD_TAG` / version metadata. |
 
 Honest binding note: `csl-recursion-native/src/py_ring.rs` imports `Counters`,
 `RingState`, and `KIND_PAD` from `csl-ring-verus`, and `csl-recursion-native/src/lib.rs`
@@ -64,6 +59,30 @@ Native probing lives in `core/recursion_core/_native.py` and admission lives in
 - `RECURSION_NATIVE_SHADOW=1`: runs differential shadow comparisons against the
   pure-Python reference oracle and disables native dispatch on any divergence
   (`E_NATIVE_SHADOW_DIVERGENCE`).
+
+### Value types at the wheel boundary
+
+Use `_native_dispatch.impl(name)` for either backend. The wheel exports the
+same functions directly. `cbor_canonicalize(obj)` encodes null, booleans,
+safe integers, Unicode text, lists, tuples and string-keyed dicts. It sorts
+map keys by their encoded CBOR bytes and rejects floats and lone surrogates.
+
+The mesh functions take plain values so the companion can run independently.
+Sequences may be lists or tuples. Results use tuples and exact `bytes` digests.
+
+- `bao_create_outboard(data)` returns `(root, outboard)`. The range functions
+  `bao_encode_range` and `bao_verify_range` use half-open byte ranges within
+  a payload of at most 1 MiB.
+- `iblt_encode(keys, symbol_count=24)` returns rows of
+  `(count, key_xor, hash_xor)`. `iblt_decode(local_sketch, peer_sketch)`
+  returns `(local_only, peer_only)`. Inventories and sketches are bounded
+  at 65,536 items. Verify reconciliation hints against authenticated roots.
+- `merkle_root_keys` returns a digest. `merkle_walk_diff` returns
+  `((local_only, peer_only), local_root, peer_root)`.
+- `rsl_entry_digest`, `rsl_fence_check` and `rsl_verify_chain` take entries in
+  `(seq, epoch, ref_name_hash, target_oid, prev_digest)` order. Chain inputs
+  are bounded to 1 MiB of 112-byte entries. Each operation returns the final
+  entry digest.
 
 ## Building Locally (`CSL_BUILD_TAG` and `CARGO_TARGET_DIR`)
 

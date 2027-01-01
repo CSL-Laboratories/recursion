@@ -16,6 +16,7 @@ report exits 1.
 """
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import re
@@ -33,6 +34,11 @@ from perf_bench import BenchError, HARNESS_ROOT, run_paired, run_suite
 GIT = ["git", "-c", "core.longpaths=true", "-c", "core.quotePath=false"]
 DEFAULT_RATIO = perf_compare.DEFAULT_RATIO_LIMIT
 TREE_PREFIX = "perf-base-"
+# Loaded by path: the tests load this file without tools/ on sys.path.
+_SPEC = importlib.util.spec_from_file_location("_perf_ci_parallel", Path(__file__).with_name("_ci_parallel.py"))
+_TREES = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_TREES)
+_DEFAULT_RUN = subprocess.run
 
 
 class PerfCIError(RuntimeError):
@@ -49,7 +55,8 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        value = float(raw)
+        # float() alone reads the typo 1_1 as 11, a limit no regression reaches.
+        value = float("" if "_" in raw or not raw.isascii() else raw)
     except ValueError as exc:
         raise PerfCIError(f"{name}={raw!r} is not a number") from exc
     if not math.isfinite(value):
@@ -72,16 +79,21 @@ def _absolute_floor() -> float:
 
 
 def _run(cmd: list[str], *, cwd: Path, timeout: int = 10) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        timeout=timeout,
-        check=False,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
+    """Run git. On a timeout its helpers end too, so none still writes to a tree being removed."""
+    if subprocess.run is not _DEFAULT_RUN:  # a caller's own runner, as in tools/_ci_parallel.py
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            timeout=timeout,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
+    done = _TREES.run_captured_tree(cmd, timeout=timeout, cwd=cwd)
+    out, err = (raw.decode("utf-8", "replace") for raw in (done.stdout, done.stderr))
+    return subprocess.CompletedProcess(cmd, done.returncode, out, err)
 
 
 def _worktree(sha: str) -> Path:
@@ -98,10 +110,18 @@ def _worktree(sha: str) -> Path:
         added = _run([*GIT, "worktree", "add", "--detach", "--", str(path), sha], cwd=HARNESS_ROOT)
         if added.returncode != 0:
             raise PerfCIError(f"git worktree add failed for {sha[:12]}: {added.stderr.strip()}")
-    except BaseException:
-        _remove_worktree(path, partial=True)
+    except BaseException as exc:
+        _remove_after(path, exc, partial=True)
         raise
     return path
+
+
+def _remove_after(path: Path, exc: BaseException, *, partial: bool = False) -> None:
+    """Remove the tree after exc. A failed removal is noted on exc and never replaces it."""
+    try:
+        _remove_worktree(path, partial=partial)
+    except Exception as cleanup:  # noqa: BLE001 - an interrupt must stay an interrupt
+        exc.add_note(f"base tree cleanup also failed: {cleanup}")
 
 
 def _remove_worktree(path: Path | None, *, partial: bool = False) -> None:
@@ -127,7 +147,14 @@ def _command_text(text: str) -> str:
 
 
 def _summary_opener(path: str, flags: int) -> int:
-    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # replaced since the lstat in _emit
+            raise PerfCIError("GITHUB_STEP_SUMMARY must be a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _emit(report: dict, *, baseline_label: str, candidate_label: str) -> None:
@@ -186,8 +213,10 @@ def main() -> int:
         tree = _worktree(base_sha)
         try:
             baseline, head = run_paired(tree, HARNESS_ROOT)
-        finally:
-            _remove_worktree(tree)
+        except BaseException as exc:
+            _remove_after(tree, exc)
+            raise
+        _remove_worktree(tree)
         report = perf_compare.compare_reports(
             baseline, head, ratio_limit=limit, absolute_floor_s=floor,
         )

@@ -126,6 +126,8 @@ class PublishTests(TreeCase):
         self.assertEqual((result.written, result.verified), (("/dir/f",), False))
 
     def test_link_seen_after_staging_is_refused_before_open(self):
+        from types import SimpleNamespace
+
         target = write(self.root, "f", b"before")
         mount = overlay.Mount(capture.capture_tree(self.root))
         mount.main.commit({"/f": b"after"}, 0)
@@ -142,7 +144,11 @@ class PublishTests(TreeCase):
         def swapped(path, **kwargs):
             info = lstat(path, **kwargs)
             if staged and path == target:
-                return os.stat_result((stat.S_IFLNK,) + info[1:])
+                return SimpleNamespace(
+                    st_mode=stat.S_IFLNK, st_dev=info.st_dev, st_ino=info.st_ino,
+                    st_nlink=info.st_nlink, st_size=info.st_size,
+                    st_file_attributes=0, st_reparse_tag=0,
+                )
             return info
 
         def guarded_open(path, *args, **kwargs):

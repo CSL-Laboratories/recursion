@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""A client of the published control records that knows nothing but the schemas, their fixtures and
-their vectors.
-
-Reads JSON Schemas under ``schemas/control/v1`` and ``schemas/plugin/v1`` alongside their fixtures
-(``fixtures/index.json``) and rule vectors (``vectors/index.json``), using only the standard library,
-``jsonschema`` (Draft 2020-12), ``referencing``, and sibling ``rules.py``.
-
-    python -m unittest discover -s conformance   # everything, the consistency checks included
-    python conformance/wire_client.py            # the fixtures and the vectors only, one line each
-"""
+"""Check published schemas, fixtures and vectors. Run unittest discover -s conformance for full checks."""
 from __future__ import annotations
 
 import copy
@@ -43,7 +34,7 @@ _RULE_LOCK = threading.RLock()
 _MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 _POSIX_DIR_FD = os.name != "nt" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in getattr(os, "supports_dir_fd", ())
 _WIN_FINAL = None
-if os.name == "nt":
+if os.name == "nt" and hasattr(sys, "getwindowsversion"):
     import ctypes as _ctypes
     import msvcrt as _msvcrt
     _WIN_FINAL = _ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
@@ -101,8 +92,7 @@ class _CachedResolver:
     def in_subresource(self, subresource):
         nxt = self._inner.in_subresource(subresource)
         return self if nxt is self._inner else _CachedResolver(nxt, self._cache, self._lock, self._registry)
-    def __getattr__(self, name: str):
-        return getattr(self._inner, name)
+    def __getattr__(self, name: str): return getattr(self._inner, name)
 
 class _LockedValidator:
     """Synchronizes validation with ``Rule.taken_away`` on the owning ``SchemaSet``."""
@@ -120,8 +110,7 @@ class _LockedValidator:
         with self._lock: return iter(list(self._inner.descend(*args, **kwargs)))
     def evolve(self, **changes: Any) -> _LockedValidator:
         with self._lock: return _LockedValidator(self._inner.evolve(**changes), self._lock)
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+    def __getattr__(self, name: str) -> Any: return getattr(self._inner, name)
 
 def _stat_is_link(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or (_MOUNT_POINT is not None and getattr(st, "st_reparse_tag", 0) == _MOUNT_POINT)
@@ -141,18 +130,22 @@ def _rel_under(target: Path, root: Path, *, checked: set[Path] | None = None) ->
     if checked is None or root not in checked:
         if _is_link(root): raise ConformanceError(f"{root}: symlink or junction is not allowed")
         if checked is not None: checked.add(root)
-    if any(part == "" or (part not in (".", "..") and part.endswith((".", " "))) for part in target.parts[1 if target.anchor else 0:]):
+    if any(part != ".." and part.endswith((".", " ")) for part in target.parts):
         raise ConformanceError(f"{target}: invalid relative path")
     try:
         rel = target.relative_to(root)
     except ValueError:
         try:
             clean = (lambda p: Path(_win_strip(str(p)))) if _WIN_FINAL is not None else (lambda p: p)
-            rr, tn = clean(root.resolve()), clean(target)
-            rel = tn.relative_to(rr) if tn.is_relative_to(rr) else clean(target.resolve()).relative_to(rr)
-        except (OSError, RuntimeError, ValueError):
+            # Resolve only ancestors above the boundary. Resolving the leaf
+            # here would silently erase a symlink inside the schema folder.
+            rr, tn = clean(root.resolve()), clean(target.absolute())
+            parent = next(p for p in tn.parents if Path(p.name) == Path(rr.name)
+                          and clean(p.resolve()) == rr and not _is_link(p))
+            rel = tn.relative_to(parent)
+        except (OSError, RuntimeError, ValueError, StopIteration):
             raise ConformanceError(f"{target}: path escapes {root}") from None
-    if any(part in ("", ".", "..") or part.endswith((".", " ")) for part in rel.parts):
+    if any(part == ".." or ":" in part or "\0" in part for part in rel.parts):
         raise ConformanceError(f"{target}: invalid relative path")
     return rel
 
@@ -191,11 +184,17 @@ def _open_contained(root: Path, rel: Path, flags: int) -> int:
         for part in rel.parts[:-1]:
             old, dfd = dfd, os.open(part, dflags, dir_fd=dfd)
             os.close(old)
-        return os.open(rel.parts[-1], flags, dir_fd=dfd)
-    finally:
+        fd = os.open(rel.parts[-1], flags, dir_fd=dfd)
+    except BaseException:
         os.close(dfd)
+        raise
+    try: os.close(dfd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
-def _check_json_syntax(path: Path, raw: bytes) -> Any:
+def _check_json_syntax(path: Path, raw: bytes | bytearray) -> Any:
     def no_duplicates(pairs):
         seen = {}
         for k, v in pairs:
@@ -214,9 +213,12 @@ def _is_stdlib_read_text(fn: Any) -> bool:
             and {getattr(fn, "__module__", None), fn.__globals__.get("__name__")} <= {"pathlib", "pathlib._local"})
 
 def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON_BYTES) -> Any:
-    path = path if issubclass(type(path), Path) else Path(path)
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0: raise ConformanceError(f"{path}: invalid max_bytes")
-    root_path, rel = (Path(root), None) if root is not None else (None, None)
+    try:
+        path = path if issubclass(type(path), Path) else Path(path)
+        root_path = Path(root) if root is not None else None
+    except (TypeError, ValueError):
+        raise ConformanceError("invalid JSON path") from None
+    if type(max_bytes) is not int or max_bytes <= 0: raise ConformanceError(f"{path}: invalid max_bytes")
     if root_path is not None:
         rel = _rel_under(path, root_path)
         if not rel.parts: raise ConformanceError(f"{path}: not a regular file")
@@ -246,47 +248,46 @@ def read_json(path: Path, *, root: Path | None = None, max_bytes: int = MAX_JSON
                 lst = os.lstat(path)
                 if _stat_is_link(lst) or not os.path.samestat(st, lst): raise ConformanceError(f"{path}: file changed during open")
             if st.st_size > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
-            chunks, total = [], 0
-            while chunk := os.read(fd, min(65536, max_bytes - total + 1)):
-                if (total := total + len(chunk)) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
-                chunks.append(chunk)
+            raw = bytearray()
+            while chunk := os.read(fd, min(65536, max_bytes - len(raw) + 1)):
+                raw.extend(chunk)
+                if len(raw) > max_bytes: raise ConformanceError(f"{path}: JSON exceeds {max_bytes} bytes")
         finally: os.close(fd)
-        return _check_json_syntax(path, b"".join(chunks))
-    except ConformanceError: raise
+        return _check_json_syntax(path, raw)
     except RecursionError: raise ConformanceError(f"{path}: JSON nesting too deep") from None
     except OSError as exc: raise ConformanceError(f"{path}: cannot read JSON ({type(exc).__name__})") from None
     except ValueError as exc: raise ConformanceError(f"{path}: {exc}") from None
 
 
 class SchemaSet:
-    """Every ``*.json`` schema of one folder, each registered under its own ``$id`` (its file name)."""
     def __init__(self, folder: Path, *, _schemas: dict[str, dict] | None = None) -> None:
         self.folder, self._lock, self._validators, self._ref_cache = Path(folder), threading.RLock(), {}, {}
         if _schemas is None:
-            if _is_link(self.folder):
-                raise ConformanceError(f"{self.folder}: symlink or junction is not allowed")
+            if _is_link(self.folder): raise ConformanceError(f"{self.folder}: symlink or junction is not allowed")
             self.schemas: dict[str, dict] = {}
-            for path in sorted(self.folder.glob("*.json")):
+            try: paths = sorted(p for p in self.folder.iterdir() if p.match("*.json"))
+            except OSError as exc: raise ConformanceError(f"{self.folder}: cannot list schemas") from exc
+            for path in paths:
                 schema = read_json(path, root=self.folder)
-                if not isinstance(schema, dict) or "$schema" not in schema:
-                    continue
+                if not isinstance(schema, dict) or "$schema" not in schema: continue
                 if schema.get("$schema") != DIALECT:
                     raise ConformanceError(f"{path}: $schema must be {DIALECT}")
                 if schema.get("$id") != path.name:
                     raise ConformanceError(f"{path}: $id must be the file name")
                 try:
                     Draft202012Validator.check_schema(schema)
+                except RecursionError: raise ConformanceError(f"{path}: schema nesting too deep") from None
                 except SchemaError as exc:
                     raise ConformanceError(f"{path}: not a valid schema: {exc.message}") from None
                 self.schemas[path.name] = schema
         else:
-            self.schemas = _schemas
+            self.schemas = copy.deepcopy(_schemas)
         self.registry = Registry().with_resources(
             (name, Resource(contents=schema, specification=DRAFT202012)) for name, schema in self.schemas.items()
         ).crawl()
     def _clone(self) -> SchemaSet:
         with self._lock:
-            return SchemaSet(self.folder, _schemas=copy.deepcopy(self.schemas))
+            return SchemaSet(self.folder, _schemas=self.schemas)
     def resolve(self, ref: str, base: str = "") -> Any:
         """The schema a ``$ref`` names, or raise ``ConformanceError``."""
         with self._lock:
@@ -307,18 +308,9 @@ class SchemaSet:
             return cached
     def refs(self) -> Iterator[tuple[str, str]]:
         """Every ``(file, $ref)`` written anywhere in the folder's schemas."""
-        def walk(node):
-            if isinstance(node, dict):
-                for key, value in node.items():
-                    yield value if (key == "$ref" and isinstance(value, str)) else None
-                    if not (key == "$ref" and isinstance(value, str)):
-                        yield from walk(value)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from walk(item)
         with self._lock:
-            found = [(name, ref) for name, schema in self.schemas.items() for ref in walk(schema) if ref is not None]
-        return iter(found)
+            return iter([(name, node["$ref"]) for name, schema in self.schemas.items()
+                         for node in _walk_dicts(schema, lambda d: isinstance(d.get("$ref"), str))])
 
 def location_of(error) -> str:
     """Where in the fixture an error is, as a JSON Pointer ('' for the whole value)."""
@@ -326,13 +318,12 @@ def location_of(error) -> str:
 
 def error_objects(validator: Draft202012Validator, instance: Any) -> list:
     """Every error the validator reports, including those inside anyOf and oneOf."""
-    found: list = []
-    def visit(error):
-        found.append(error)
-        for inner in error.context or ():
-            visit(inner)
+    found = []
     for error in validator.iter_errors(instance):
-        visit(error)
+        stack = [error]
+        while stack:
+            found.append(current := stack.pop())
+            stack.extend(reversed(current.context or ()))
     return found
 
 def leaf_errors(validator: Draft202012Validator, instance: Any) -> list[tuple[str, str, str]]:
@@ -358,13 +349,10 @@ class Rule:
         """The rule is gone from the loaded schema inside the ``with`` block and back afterwards."""
         with self._lock:
             saved = self.node[self.kind]
-            if self.kind == "additionalProperties":
-                self.node[self.kind] = True
-            elif self.kind == "required":
-                self.node[self.kind] = [name for name in saved if name != self.name]
-            else:
-                del self.node[self.kind]
             try:
+                if self.kind == "additionalProperties": self.node[self.kind] = True
+                elif self.kind == "required": self.node[self.kind] = [name for name in saved if name != self.name]
+                else: del self.node[self.kind]
                 yield
             finally:
                 self.node[self.kind] = saved
@@ -422,12 +410,9 @@ def proofs_of(schemas: SchemaSet, rules: list[Rule]) -> dict:
 def _data_file_notices_on(schemas: SchemaSet, rule: Rule) -> bool:
     for data_name, schema_name in DATA_FILES.items():
         path = schemas.folder / data_name
-        if rule.file != schema_name or rule.pointer:
-            continue
-        if _is_link(path):
-            raise ConformanceError(f"{path}: symlink or junction is not allowed")
-        if not path.is_file():
-            continue
+        if rule.file != schema_name or rule.pointer: continue
+        if _is_link(path): raise ConformanceError(f"{path}: symlink or junction is not allowed")
+        if not path.is_file(): continue
         spoiled = read_json(path, root=schemas.folder)
         if not isinstance(spoiled, dict):
             raise ConformanceError(f"{path}: data file must be a JSON object")
@@ -446,8 +431,7 @@ def _data_file_notices_on(schemas: SchemaSet, rule: Rule) -> bool:
 
 def data_file_notices(schemas: SchemaSet, rule: Rule) -> bool:
     """Whether a data file of the folder proves a rule at the root of the schema that describes it."""
-    if rule.pointer or rule.file not in DATA_FILES.values():
-        return False
+    if rule.pointer or rule.file not in DATA_FILES.values(): return False
     isolated = schemas._clone()
     node = isolated.schemas.get(rule.file)
     return isinstance(node, dict) and rule.kind in node and _data_file_notices_on(
@@ -467,21 +451,33 @@ def unproved_rules(schemas: SchemaSet) -> list[Rule]:
             unproved.append(orig_rule)
     return unproved
 
+def _entries(folder: Path, name: str) -> list[dict]:
+    root, checked, seen = folder / name, set(), set()
+    path = root / "index.json"
+    _check_under(path, folder)
+    if name == "vectors":
+        try: path.lstat()
+        except FileNotFoundError: return []
+        except OSError as exc: raise ConformanceError(f"{path}: cannot inspect index") from exc
+    index = read_json(path, root=folder)
+    entries = index.get(name) if isinstance(index, dict) else None
+    if not isinstance(entries, list): raise ConformanceError(f"{path}: no '{name}' list")
+    for entry in entries:
+        if not isinstance(entry, dict): raise ConformanceError(f"{path}: invalid entry")
+        file = entry.get("file")
+        _safe_rel(root, file, root=folder, checked=checked)
+        if file in seen: raise ConformanceError(f"{path}: duplicate file {file!r}")
+        seen.add(file)
+    return entries
+
 def load_index(folder: Path) -> list[dict]:
     folder, checked = Path(folder), set()
     fixtures_root = folder / "fixtures"
-    if _is_link(folder) or _is_link(fixtures_root):
-        raise ConformanceError(f"{fixtures_root}: symlink or junction is not allowed")
-    index = read_json(fixtures_root / "index.json", root=folder)
-    entries = index.get("fixtures") if isinstance(index, dict) else None
-    if not isinstance(entries, list):
-        raise ConformanceError(f"{folder}/fixtures/index.json: no 'fixtures' list")
+    entries = _entries(folder, "fixtures")
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str) or not isinstance(entry.get("schema"), str):
+        if not isinstance(entry.get("schema"), str) or not entry["schema"]:
             raise ConformanceError(f"{folder}/fixtures/index.json: an entry needs 'file' and 'schema'")
-        _safe_rel(fixtures_root, entry["file"], root=folder, checked=checked)
-        if "/" not in entry["file"]:
-            raise ConformanceError(f"{entry['file']}: fixtures live under good/ or bad/")
+        if "/" not in entry["file"]: raise ConformanceError(f"{entry['file']}: fixtures live under good/ or bad/")
         if "of" in entry:
             if not isinstance(entry["of"], list):
                 raise ConformanceError(f"{entry['file']}: 'of' must be a list of fixture paths")
@@ -500,10 +496,30 @@ def load_index(folder: Path) -> list[dict]:
             raise ConformanceError(f"{entry['file']}: fixtures live under good/ or bad/")
     return entries
 
+def _inventory(folder: Path, name: str, starts: tuple[str, ...]) -> set[str]:
+    root, found = folder / name, set()
+    pending = [_check_under(root / start, folder) for start in starts]
+    try:
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as scan: entries = list(scan)
+            except FileNotFoundError:
+                if directory in (root / start for start in starts): continue
+                raise
+            for entry in entries:
+                path, st = Path(entry.path), entry.stat(follow_symlinks=False)
+                if _stat_is_link(st): raise ConformanceError(f"{path}: symlink or junction is not allowed")
+                if path.name.endswith(".json"):
+                    if not stat.S_ISREG(st.st_mode): raise ConformanceError(f"{path}: not a regular file")
+                    found.add(path.relative_to(root).as_posix())
+                elif stat.S_ISDIR(st.st_mode): pending.append(path)
+    except OSError as exc:
+        raise ConformanceError(f"{root}: cannot inventory files ({type(exc).__name__})") from None
+    return found
+
 def fixture_files(folder: Path) -> set[str]:
-    folder, root = Path(folder), Path(folder) / "fixtures"
-    if _is_link(folder) or _is_link(root): raise ConformanceError(f"{root}: symlink or junction is not allowed")
-    return {path.relative_to(root).as_posix() for kind in ("good", "bad") for path in (root / kind).rglob("*.json")}
+    return _inventory(Path(folder), "fixtures", ("good", "bad"))
 
 def check_entry(schemas: SchemaSet, entry: dict) -> str | None:
     """None when the fixture behaves as the index says, else what went wrong."""
@@ -530,39 +546,32 @@ VECTOR_RULES = ("call.profile", "approval.binding", "approval.lifecycle", "trans
 
 def load_vectors(folder: Path) -> list[dict]:
     """The vectors of a folder (``vectors/index.json``), or none when the folder has no vectors."""
-    folder, checked = Path(folder), set()
-    vectors_root = folder / "vectors"
-    path = vectors_root / "index.json"
-    if _is_link(folder) or _is_link(vectors_root) or _is_link(path):
-        raise ConformanceError(f"{path}: symlink or junction is not allowed")
-    if not path.is_file():
-        return []
-    index = read_json(path, root=folder)
-    entries = index.get("vectors") if isinstance(index, dict) else None
-    if not isinstance(entries, list):
-        raise ConformanceError(f"{path}: no 'vectors' list")
+    entries = _entries(Path(folder), "vectors")
     for entry in entries:
-        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in ("file", "rule", "shows")):
-            raise ConformanceError(f"{path}: an entry needs 'file', 'rule' and 'shows'")
-        _safe_rel(vectors_root, entry["file"], root=folder, checked=checked)
+        if not all(isinstance(entry.get(k), str) and entry[k] for k in ("rule", "shows")):
+            raise ConformanceError("a vector needs 'file', 'rule' and 'shows'")
         if entry["rule"] not in VECTOR_RULES:
             raise ConformanceError(f"{entry['file']}: no rule named {entry['rule']!r}")
     return entries
 
 def vector_files(folder: Path) -> set[str]:
-    folder, root = Path(folder), Path(folder) / "vectors"
-    if _is_link(folder) or _is_link(root): raise ConformanceError(f"{root}: symlink or junction is not allowed")
-    return {path.relative_to(root).as_posix() for path in root.rglob("*.json") if path.name != "index.json"} if root.is_dir() else set()
+    return _inventory(Path(folder), "vectors", ("",)) - {"index.json"}
 
 def _walk_dicts(value: Any, match) -> Iterator[dict]:
-    if isinstance(value, dict):
-        if match(value):
-            yield value
-        for item in value.values():
-            yield from _walk_dicts(item, match)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _walk_dicts(item, match)
+    # A stack of child iterators keeps memory proportional to depth, even for wide arrays.
+    stack, active = [(None, iter((value,)))], set()
+    while stack:
+        parent, children = stack[-1]
+        try: node = next(children)
+        except StopIteration:
+            active.discard(parent)
+            stack.pop()
+            continue
+        if not isinstance(node, (dict, list)): continue
+        if id(node) in active: raise ConformanceError("cyclic record")
+        active.add(id(node))
+        if isinstance(node, dict) and match(node): yield node
+        stack.append((id(node), iter(node.values() if isinstance(node, dict) else node)))
 
 def approvals_in(value: Any) -> Iterator[dict]:
     """Every approval record inside a JSON value: on its own, in an event's payload, in a method's answer."""
@@ -755,16 +764,8 @@ def judge_vector(schemas: SchemaSet, rule: str, vector: dict) -> str | None:
     return f"no rule named {rule!r}"
 
 def folders() -> list[Path]:
-    found = []
-    for name in SCHEMA_FOLDERS:
-        cur = REPO
-        for part in PurePosixPath(name).parts:
-            cur = cur / part
-            if _is_link(cur):
-                raise ConformanceError(f"{cur}: symlink or junction is not allowed")
-        if cur.is_dir():
-            found.append(cur)
-    return found
+    # REPO itself may be a linked ancestor. Check every component below it.
+    return [path for name in SCHEMA_FOLDERS if (path := _safe_rel(REPO, name, checked={REPO})).is_dir()]
 
 def main() -> int:
     """One line for every fixture and vector (full checks run via unittest discover -s conformance)."""

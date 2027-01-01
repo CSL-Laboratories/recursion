@@ -41,5 +41,10 @@ class SweBenchFixture(FixtureAdapter):
         data = snapshot.get(expected["path"])
         if data is None:
             return False
-        text = data.decode("utf-8", "replace")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False  # not a source file; replacement characters must not hide that
+        if "\0" in text:
+            return False
         return all(s in text for s in expected["contains"]) and not any(s in text for s in expected["absent"])

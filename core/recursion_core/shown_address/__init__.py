@@ -77,11 +77,12 @@ _UNREADABLE = "<an address that could not be read; the address is not shown>"
 # chooses.
 _PLAIN_PATH = frozenset(string.ascii_letters + string.digits + "/-_.")
 _PLAIN_NAME = frozenset(string.ascii_letters + string.digits + "-_.")
-_ASCII_LETTERS = frozenset(string.ascii_letters)
-_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
 _IPV6 = frozenset(string.hexdigits + ":.")
 # Where an authority starts: ``scheme://`` or ``//`` at the front of the text.
 _AUTHORITY_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+# urllib's shared LRU would retain complete sign-ins even after redaction.
+_split = getattr(urlsplit, "__wrapped__", urlsplit)
 # The URL library deletes these wherever they stand, so they alone make no user name.
 _DELETED_BY_THE_LIBRARY = ("\t", "\r", "\n")
 # The URL library strips these (the C0 controls and space) from the front before it reads a scheme.
@@ -126,7 +127,7 @@ def holds_sign_in(value: object) -> bool:
     try:
         if not isinstance(value, str):
             return False
-        text = value.strip().strip(_STRIPPED_BY_THE_LIBRARY)
+        text = str.strip(value).strip(_STRIPPED_BY_THE_LIBRARY)
         for ch in _DELETED_BY_THE_LIBRARY:
             text = text.replace(ch, "")
         front = _AUTHORITY_START.match(text)
@@ -182,17 +183,20 @@ def shown_address(value: object, *, schemes: Iterable[str] | None = None, plain_
     is shown. ``plain_path`` shows a plain path; without it no path is shown. Never raises."""
 
     try:
-        schemes_t = None if schemes is None else tuple(schemes)
+        schemes_t = None
+        if schemes is not None:
+            schemes_t = (schemes,) if isinstance(schemes, str) else tuple(schemes)
+            for name in schemes_t:
+                if type(name) is not str or (name not in ("http", "https") and not _SCHEME.fullmatch(name)):
+                    return _UNREADABLE
         pp = plain_path is True
-        if (type(value) is str and len(value) <= 256 and schemes_t is not None
-                and all(type(s) is str for s in schemes_t)):
+        if type(value) is str and len(value) <= 256 and schemes_t is not None:
             # Keys retain the original text. Only cache allowed origins and explicitly shown paths.
             scheme, sep, rest = value.partition("://")
-            if (sep and scheme and scheme[0] in _ASCII_LETTERS and _SCHEME_CHARS.issuperset(scheme)
-                    and scheme.lower() in schemes_t):
+            if sep and scheme.isascii() and (lower := scheme.lower()) in schemes_t:
                 authority, _, tail = rest.partition("/")
                 if _cacheable_authority(authority) and (not tail or (pp and _PLAIN_PATH.issuperset(tail))):
-                    return _shown_plain_cached(value, schemes_t, pp)
+                    return _shown_plain_cached(value, (lower,), pp)
         return _shown(value, schemes_t, pp)
     except Exception:  # never raises: an odd value is described, never shown
         return _UNREADABLE
@@ -230,14 +234,19 @@ def _path(path: str, plain_path: bool) -> tuple[str, list[str]]:
 
 def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> str:
     if not isinstance(value, str):
-        return f"<a value of type {type(value).__name__}, not an address text>"
+        name = type(value).__name__
+        if type(name) is not str or not name.isascii() or not name.isidentifier():
+            return _UNREADABLE
+        return f"<a value of type {name}, not an address text>"
     text = value.strip()
+    if type(value) is not str and (type(text) is not str or text != str.strip(value)):
+        return _UNREADABLE
     if not text:
         return "<an empty address>"
     if _odd(text):  # on the text as given, before the URL library deletes or strips any of it
         return _not_shown("white space or a character that cannot be printed inside it")
     try:
-        parts = urlsplit(text)
+        parts = _split(text)
     except ValueError as exc:
         return _not_shown(_unparsed(exc))
     if text.startswith("//"):
@@ -257,6 +266,8 @@ def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> 
         return _not_shown("no host")
     try:
         port = parts.port
+        if port is None and parts.netloc.endswith(":"):
+            return _not_shown("a port that is not a number from 0 to 65535")
     except ValueError:
         return _not_shown("a port that is not a number from 0 to 65535")
     host = _host(parts.netloc.rpartition("@")[2])

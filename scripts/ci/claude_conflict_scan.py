@@ -12,6 +12,7 @@ GITHUB_OUTPUT. Import select() from tests.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -19,9 +20,11 @@ import time
 from typing import Any, Callable
 
 WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
-SAFE_REF_RE = re.compile(r"^(?!.*\.\.)(?!/)(?!.*//)[A-Za-z0-9._/-]{1,200}$")
+SAFE_REF_RE = re.compile(r"^(?!.*\.\.)(?![/-])(?!.*//)[A-Za-z0-9._/-]{1,200}$")
 SAFE_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 SAFE_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+SAFE_PR_RE = re.compile(r"^[1-9][0-9]{0,9}$")  # ASCII only; str.isdigit() also takes superscripts
+SAFE_PERMISSION_RE = re.compile(r"^[a-z]{1,20}$")
 PROTECTED_REFS = frozenset({"master", "main", "HEAD"})
 PROTECTED_PREFIXES = ("release/", "releases/", "hotfix/")
 SKIP_LABEL = "needs-decision"
@@ -35,6 +38,7 @@ MAX_RETRY_REQUESTS = 100
 MAX_DETAIL_PRS = 200  # per scan; the window rotates every scan so no PR starves
 ROTATION_SECONDS = 7200
 MAX_RUN_PAGES = 5
+GH_TIMEOUT_SECONDS = 60
 FIXER_EVENTS = frozenset(
     {
         "issue_comment",
@@ -45,8 +49,36 @@ FIXER_EVENTS = frozenset(
     }
 )
 WORKFLOW_FILE = "claude.yml"
+# A failed or malformed read: the scan then selects nothing.
+READ_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
 
 PermissionLookup = Callable[[str], str]
+
+
+def _pairs(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return value
+
+
+def _number(text):
+    value = float(text)  # NaN, Infinity and an overflowing 1e999 all arrive here
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def strict_json(text):
+    """json.loads where a repeated key, a non-finite number or runaway nesting is a ValueError."""
+    try:
+        return json.loads(text, object_pairs_hook=_pairs, parse_float=_number, parse_constant=_number)
+    except RecursionError as error:
+        raise ValueError("JSON nesting is too deep") from error
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def is_conflicted(pr: dict[str, Any]) -> bool:
@@ -56,7 +88,7 @@ def is_conflicted(pr: dict[str, Any]) -> bool:
 def open_bases(prs: list[dict[str, Any]]) -> set[str]:
     """Base branches targeted by any open PR (stacked review branches)."""
     return {
-        str(((pr or {}).get("base") or {}).get("ref") or "")
+        str(_dict(pr.get("base")).get("ref") or "")
         for pr in prs
         if isinstance(pr, dict) and str(pr.get("state") or "open") == "open"
     }
@@ -84,24 +116,29 @@ def select(
     review_bases: set[str] | None = None,
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Return (matrix entries, audit lines)."""
+    if type(max_prs) is not int or max_prs < 0:
+        raise ValueError("max_prs must be a non-negative integer")  # NaN would lift the cap
     chosen: list[dict[str, str]] = []
     audit: list[str] = []
     cache: dict[str, str] = {}
     if review_bases is None:
         review_bases = open_bases(prs)
     for pr in prs:
-        number = str(pr.get("number") or "")
-        head = pr.get("head") or {}
-        base = pr.get("base") or {}
+        pr = _dict(pr)
+        number = str(pr["number"]) if type(pr.get("number")) is int else ""
+        if not SAFE_PR_RE.fullmatch(number):
+            audit.append("conflict-scan: pr=? skip=bad-number")
+            continue
+        head, base = _dict(pr.get("head")), _dict(pr.get("base"))
         head_ref = _ref(head.get("ref"))
         base_ref = _ref(base.get("ref"))
         head_sha = str(head.get("sha") or "").lower()
-        same_repo = ((head.get("repo") or {}).get("full_name") or "") == repository
+        same_repo = (_dict(head.get("repo")).get("full_name") or "") == repository
         raw_labels = pr.get("labels")
         # Unreadable labels fail closed: a hold must not be missed.
         readable = isinstance(raw_labels, list) and all(isinstance(lb, dict) for lb in raw_labels)
         labels = {str(lb.get("name") or "").lower() for lb in raw_labels} if readable else set()
-        author = str((pr.get("user") or {}).get("login") or "")
+        author = str(_dict(pr.get("user")).get("login") or "")
         reason = ""
         if str(pr.get("state") or "") != "open":
             reason = "not-open"
@@ -124,7 +161,9 @@ def select(
         if not reason:
             if author not in cache:
                 try:
-                    cache[author] = str((permission_lookup or (lambda _l: "none"))(author) or "none")
+                    level = str((permission_lookup or (lambda _l: "none"))(author) or "none")
+                    # The audit line prints it: a newline could forge a workflow command.
+                    cache[author] = level if SAFE_PERMISSION_RE.fullmatch(level) else "unreadable"
                 except Exception:
                     cache[author] = "error"
             if cache[author] not in WRITE_PERMISSIONS:
@@ -142,8 +181,10 @@ def select(
 
 
 def _gh_json(path: str) -> Any:
-    raw = subprocess.check_output(["gh", "api", path], text=True, stderr=subprocess.DEVNULL)
-    return json.loads(raw)
+    raw = subprocess.check_output(
+        ["gh", "api", path], text=True, stderr=subprocess.DEVNULL, timeout=GH_TIMEOUT_SECONDS
+    )
+    return strict_json(raw)
 
 
 def _list_open_prs_status(
@@ -242,8 +283,10 @@ def list_open_numbers(
 
 def rotate_window(numbers: list[str], epoch: float, size: int = MAX_DETAIL_PRS) -> list[str]:
     """Bounded slice of numbers whose start advances by `size` every ROTATION_SECONDS."""
+    if type(size) is not int or size < 1:
+        raise ValueError("window size must be positive")
     if len(numbers) <= size:
-        return numbers
+        return list(numbers)
     start = (int(epoch // ROTATION_SECONDS) * size) % len(numbers)
     return (numbers[start:] + numbers[:start])[:size]
 
@@ -279,7 +322,7 @@ def fetch_prs(
     retries = 0
     details: list[dict[str, Any]] = []
     for number in numbers:
-        if not number.isdigit():
+        if not SAFE_PR_RE.fullmatch(number):
             continue
         pr: dict[str, Any] = {}
         for attempt in range(MERGEABLE_ATTEMPTS):
@@ -322,17 +365,19 @@ def fixer_busy(
                 if not isinstance(runs, list):
                     return True
                 for run in runs:
-                    if not isinstance(run, dict):
+                    run = _dict(run)
+                    run_id, event = run.get("id"), run.get("event")
+                    if type(run_id) is not int or not isinstance(event, str) or not event:
+                        return True  # an unreadable run may be a fixer
+                    if str(run_id) == current_run_id:
                         continue
-                    if str(run.get("id") or "") == current_run_id:
-                        continue
-                    if str(run.get("event") or "") in FIXER_EVENTS:
+                    if event in FIXER_EVENTS:
                         return True
                 if len(runs) < 100:
                     break
             else:
                 return True  # more pages than we inspect: fail closed
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except READ_ERRORS:
         return True
     return False
 
@@ -360,7 +405,7 @@ def emit(chosen: list[dict[str, str]], audit: list[str]) -> None:
 def main() -> int:
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     only = os.environ.get("PR_NUMBER", "").strip()
-    if not repository or (only and not only.isdigit()):
+    if not repository or (only and not SAFE_PR_RE.fullmatch(only)):
         emit([], ["conflict-scan: bad-input"])
         return 0
     if os.environ.get("CLAUDE_FIXER_PAUSE") == "true":
@@ -371,7 +416,7 @@ def main() -> int:
             emit([], ["conflict-scan: skip=fixer-busy (an event-driven Claude run is active; next scan retries)"])
             return 0
         prs, bases = fetch_prs(repository, only, strict=True)
-    except (OSError, ValueError, subprocess.CalledProcessError):
+    except READ_ERRORS:
         emit([], ["conflict-scan: fetch-failed"])
         return 0
     chosen, audit = select(prs, repository, gh_permission(repository), review_bases=bases)

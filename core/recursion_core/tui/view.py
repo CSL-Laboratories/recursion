@@ -210,9 +210,11 @@ def clip_prompt_row(
 def _row(text: str, style: str | None, color: bool, *, erase_end: bool = True, clear_before: bool = False) -> str:
     text = inert(text)
     code = _SGR.get(style or "") if color else None
-    body = f"\x1b[{code}m{text}\x1b[0m" if code else text
     prefix = "\x1b[K" if clear_before else ""
-    return f"{prefix}{body}\x1b[K" if erase_end else f"{prefix}{body}"
+    suffix = "\x1b[K" if erase_end else ""
+    if code:
+        return f"{prefix}\x1b[{code}m{text}\x1b[0m{suffix}"
+    return f"{prefix}{text}{suffix}" if prefix or suffix else text
 
 
 def to_ansi(
@@ -225,26 +227,29 @@ def to_ansi(
     """Alternate screen: home the cursor and repaint every row. Rows are already sanitized and clipped. Rows past
     ``height`` are not written: each would scroll the first ones away."""
     frame, width, height = checked_rows(frame), _size(width), _size(height)
-    if height is not None:
+    if height is not None and len(frame) > height:
         frame = frame[:height]
     if not frame:
         return "\x1b[H\x1b[J"
-    last_width = _row_width(frame[-1][0])
-    last_uncertain = has_uncertain_width(frame[-1][0])
-    if width is None or (height is None and (last_width >= width or last_uncertain)):
+    last = frame[-1][0]
+    if width is None or (height is None and (_row_width(last) >= width or has_uncertain_width(last))):
         return "\x1b[H\x1b[J" + "\r\n".join(_row(text, style, color, erase_end=False) for text, style in frame)
-    rows_out = []
+    parts = ["\x1b[H"]
     for text, style in frame:
-        rw = _row_width(text)
-        uncertain = has_uncertain_width(text)
-        pre_clear = uncertain or (rw >= width and not text.isascii())
-        rows_out.append(_row(text, style, color, erase_end=rw < width and not uncertain, clear_before=pre_clear))
-    body = "\x1b[H" + "\r\n".join(rows_out)
-    if last_width < width and not last_uncertain:
-        return body + "\x1b[J"
-    if len(frame) < height:
-        return body + "\r\n\x1b[J"
-    return body
+        if text.isascii():
+            erase, pre_clear = len(text) < width, False
+        else:
+            erase = not has_uncertain_width(text) and _row_width(text) < width
+            pre_clear = not erase
+        parts.append(_row(text, style, color, erase_end=erase, clear_before=pre_clear))
+        parts.append("\r\n")
+    if erase:
+        parts[-1] = "\x1b[J"
+    elif height is not None and len(frame) < height:
+        parts.append("\x1b[J")
+    else:
+        parts.pop()
+    return "".join(parts)
 
 
 class InlinePainter:

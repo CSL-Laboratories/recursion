@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 from collections import defaultdict, deque
@@ -168,8 +169,14 @@ class WinDevDriveRefsPoolBackend:
                                reason_code=getattr(exc, "code", "E_COW_TIER_UNAVAILABLE"))
 
     def _make(self, src, n_files):
-        if src.is_symlink() or not src.is_dir():
-            raise CowRefused("E_COW_ESCAPE")
+        # An empty source never reaches the per-entry checks in resolve_confined.
+        try:
+            info = src.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or os.path.isjunction(src)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise CowRefused("E_COW_ESCAPE")
+        except OSError as exc:
+            raise CowRefused("E_COW_ESCAPE") from exc
         root = Path(tempfile.mkdtemp(dir=self._root or src.parent))
         try:
             if root.resolve().is_relative_to(src.resolve()):

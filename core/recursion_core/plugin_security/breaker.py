@@ -30,6 +30,7 @@ This is the domain-neutral half; any consumer's own breakers stay with the consu
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import re
@@ -73,22 +74,25 @@ def _check_model(value: object) -> str:
 
 
 def create_breaker_store(path: str) -> None:
-    """Installer step: create the breaker store. Refuses if it exists."""
+    """Installer step: create the breaker store. Refuses if it exists; one that cannot be finished is removed."""
     refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    db = sqlite3.connect(path, isolation_level=None)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, connection TEXT NOT NULL,"
-                   " plugin_id TEXT NOT NULL, provider TEXT NOT NULL, model_version TEXT NOT NULL)")
-        db.execute("CREATE TABLE faulted (run_id TEXT PRIMARY KEY)")
-        db.execute("CREATE TABLE tripped (connection TEXT PRIMARY KEY, event_type TEXT NOT NULL)")
-        db.execute(_PROBES)
-        db.execute("INSERT INTO meta VALUES ('magic', ?)", (_STORE_MAGIC,))
-    finally:
-        db.close()
+        os.close(fd)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            db.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, connection TEXT NOT NULL,"
+                       " plugin_id TEXT NOT NULL, provider TEXT NOT NULL, model_version TEXT NOT NULL)")
+            db.execute("CREATE TABLE faulted (run_id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE tripped (connection TEXT PRIMARY KEY, event_type TEXT NOT NULL)")
+            db.execute(_PROBES)
+            db.execute("INSERT INTO meta VALUES ('magic', ?)", (_STORE_MAGIC,))
+    except BaseException:
+        # A half-made store would refuse every later create and every open.
+        with contextlib.suppress(OSError):  # the error that ended the create is the one raised
+            os.unlink(path)
+        raise
 
 
 class ConnectionBreaker:
@@ -141,8 +145,9 @@ class ConnectionBreaker:
                _check_id(plugin_id, "invalid_plugin_id"), _check_id(provider, "invalid_provider"),
                _check_model(model_version))
         with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
             try:
+                # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
+                self._db.execute("BEGIN IMMEDIATE")
                 bound = self._db.execute("SELECT run_id, connection, plugin_id, provider, model_version"
                                          " FROM runs WHERE run_id=?", (row[0],)).fetchone()
                 if bound is None:

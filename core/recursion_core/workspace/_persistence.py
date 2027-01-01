@@ -9,12 +9,13 @@ persistence to ``workspace._dwpd`` (re-exported here for callers), and handles:
 * Bounded cold-start reconstruction (``reconstruct_bundle_from_turns``) filtering by
   inline ``run_id`` before hydrating any target-run blob.
 
-Python standard library only; pure 7-bit ASCII, zero external network calls.
+The optional native JSON path is loaded only for large state maps.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import hashlib
 import os
@@ -26,26 +27,11 @@ from recursion_core.events import turn_codec
 from recursion_core.events.turnlog import TurnLog, TurnLogRefusal
 from recursion_core.vfs.capture import make_blob, tree_digest
 from recursion_core.workspace._dwpd import (
-    DWPD_LEDGER_SCHEMA,
-    DWPD_SIDECAR_SUFFIX,
-    WalState,
-    combined_physical_writes,
-    db_file_mtime_ns,
-    dwpd_sidecar_path,
-    load_dwpd_ledger,
-    load_dwpd_state,
-    newly_backfilled_page_bytes,
-    physical_turnlog_bytes,
-    physical_turnlog_sizes,
-    physical_write_delta,
-    read_wal_state,
-    save_dwpd_ledger,
-    snapshot_db_page_hashes,
-    utc_date_for_day,
-    validate_dwpd_budget,
-    wal_checksum,
-    wal_committed_page_bytes,
-    wal_write_bytes,
+    DWPD_LEDGER_SCHEMA, DWPD_SIDECAR_SUFFIX, WalState, combined_physical_writes,
+    db_file_mtime_ns, dwpd_sidecar_path, load_dwpd_ledger, load_dwpd_state,
+    newly_backfilled_page_bytes, physical_turnlog_bytes, physical_turnlog_sizes,
+    physical_write_delta, read_wal_state, save_dwpd_ledger, snapshot_db_page_hashes,
+    utc_date_for_day, validate_dwpd_budget, wal_checksum, wal_committed_page_bytes, wal_write_bytes,
 )
 from recursion_core.workspace._flight_workspace_capture import deserialize_provenance_envelope
 from recursion_core.workspace._types import (
@@ -59,41 +45,21 @@ from recursion_core.workspace._types import (
 )
 
 __all__ = [
-    "DWPD_LEDGER_SCHEMA",
-    "DWPD_SIDECAR_SUFFIX",
-    "WalState",
-    "build_tbw1_turns",
-    "canonical_json",
-    "combined_physical_writes",
-    "compute_touched_tree_digest",
-    "db_file_mtime_ns",
-    "dwpd_sidecar_path",
-    "encode_file_payload",
-    "estimate_tbw1_bytes",
-    "export_zdr_bundle",
-    "load_dwpd_ledger",
-    "load_dwpd_state",
-    "materialize_boundary_files",
-    "newly_backfilled_page_bytes",
-    "physical_turnlog_bytes",
-    "physical_turnlog_sizes",
-    "physical_write_delta",
-    "read_wal_state",
-    "reconstruct_bundle_from_turns",
-    "sanitize_turn_id",
-    "save_dwpd_ledger",
-    "snapshot_db_page_hashes",
-    "utc_date_for_day",
-    "validate_dwpd_budget",
-    "wal_checksum",
-    "wal_committed_page_bytes",
-    "wal_write_bytes",
+    "DWPD_LEDGER_SCHEMA", "DWPD_SIDECAR_SUFFIX", "WalState", "build_tbw1_turns",
+    "canonical_json", "combined_physical_writes", "compute_touched_tree_digest",
+    "db_file_mtime_ns", "dwpd_sidecar_path", "encode_file_payload", "estimate_tbw1_bytes",
+    "export_zdr_bundle", "load_dwpd_ledger", "load_dwpd_state", "materialize_boundary_files",
+    "newly_backfilled_page_bytes", "physical_turnlog_bytes", "physical_turnlog_sizes",
+    "physical_write_delta", "read_wal_state", "reconstruct_bundle_from_turns",
+    "sanitize_turn_id", "save_dwpd_ledger", "snapshot_db_page_hashes", "utc_date_for_day",
+    "validate_dwpd_budget", "wal_checksum", "wal_committed_page_bytes", "wal_write_bytes",
 ]
 
 _SAFE_TURN_CHAR = re.compile(r"[^A-Za-z0-9_-]+")
 _URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
 _RAW_BLOB_CHUNK_BYTES = 8 * 1024 * 1024
 _MAX_STR_FIELD_BYTES = 15 * 1024 * 1024
+_CANONICAL_JSON, _STRICT_JSON, _B64DECODE = canonical_json, strict_json, base64.b64decode
 
 
 def sanitize_turn_id(run_id: str, suffix: str) -> str:
@@ -161,7 +127,28 @@ def compute_touched_tree_digest(
 ) -> str:
     """Canonical ``vfs.capture.tree_digest`` over captured ReadSet/WriteSet + provenance content files."""
     files = materialize_boundary_files(path_sha_map, content_blobs, dir_listings, provenance=provenance)
-    return tree_digest([(name, make_blob(data)) for name, data in sorted(files.items())])
+    # A claimed SHA is untrusted. Only identical immutable buffers can share a verified blob.
+    verified = {}
+    items = []
+    for name in sorted(files) if provenance is not None else files:
+        data = files[name]
+        blob = verified.get(id(data))
+        if blob is None:
+            blob = make_blob(data)
+            if type(data) is bytes:
+                verified[id(data)] = blob
+        items.append((name, blob))
+    return tree_digest(items)
+
+
+def _ascii_sha256(text: str) -> str:
+    block = 64 * 1024
+    if len(text) <= block:
+        return hashlib.sha256(text.encode("ascii")).hexdigest()
+    digest = hashlib.sha256()
+    for start in range(0, len(text), block):
+        digest.update(text[start:start + block].encode("ascii"))
+    return digest.hexdigest()
 
 
 def estimate_tbw1_bytes(
@@ -170,18 +157,22 @@ def estimate_tbw1_bytes(
     persisted_blobs: set[str],
 ) -> tuple[int, set[str]]:
     """Estimate logical TBW1 turn and side-blob bytes accounting for SHA-256 deduplication."""
-    total, new_blobs = 0, set()
+    total, new_blobs, seen = 0, set(), {}
     for turn in turns:
         payload = turn["payload"]
         inline_bytes = 96 + len(turn["turn_id"]) + len(turn["kind"])
         for key, value in payload.items():
             if isinstance(value, str):
-                encoded = value.encode("utf-8")
+                ascii_text = type(value) is str and value.isascii()
+                encoded = value if ascii_text else value.encode("utf-8")
                 if len(encoded) >= inline_threshold:
-                    digest = hashlib.sha256(encoded).hexdigest()
-                    if digest not in persisted_blobs and digest not in new_blobs:
-                        new_blobs.add(digest)
-                        total += len(encoded) + 64
+                    if id(value) not in seen:
+                        digest = _ascii_sha256(value) if ascii_text else hashlib.sha256(encoded).hexdigest()
+                        if digest not in persisted_blobs and digest not in new_blobs:
+                            new_blobs.add(digest)
+                            total += len(encoded) + 64
+                        if type(value) is str:
+                            seen[id(value)] = value
                     inline_bytes += len(key) + 96
                     continue
             inline_bytes += len(key) + len(canonical_json(value))
@@ -194,19 +185,21 @@ def _append_chunked_turn(turns: list[dict], run_id: str, turn_id: str, kind: str
     oversized = []
     for k, v in payload.items():
         if isinstance(v, str) and k not in ("record_kind", "run_id") and len(v) * 4 > _MAX_STR_FIELD_BYTES:
-            enc = v.encode("utf-8")
+            enc = v if type(v) is str and v.isascii() else v.encode("utf-8")
             if len(enc) > _MAX_STR_FIELD_BYTES:
-                oversized.append((k, enc))
+                oversized.append((k, enc if type(enc) is str else memoryview(enc)))
     if not oversized:
         turns.append({"turn_id": turn_id, "kind": kind, "payload": payload})
         return
     out = dict(payload)
     chunked_keys: list[str] = []
     for key, raw_utf8 in sorted(oversized):
-        full_sha = hashlib.sha256(raw_utf8).hexdigest()
+        full_sha = _ascii_sha256(raw_utf8) if type(raw_utf8) is str else hashlib.sha256(raw_utf8).hexdigest()
         total_chunks = (len(raw_utf8) + _RAW_BLOB_CHUNK_BYTES - 1) // _RAW_BLOB_CHUNK_BYTES
         for idx in range(total_chunks):
             piece = raw_utf8[idx * _RAW_BLOB_CHUNK_BYTES : (idx + 1) * _RAW_BLOB_CHUNK_BYTES]
+            if type(piece) is str:
+                piece = piece.encode("ascii")
             turns.append({
                 "turn_id": sanitize_turn_id(run_id, f"fld-{turn_id}-{key}-c{idx}"),
                 "kind": "turn",
@@ -266,6 +259,35 @@ def _restore_chunked_fields(turn_id: str, payload: dict, assembled_fields: dict)
     return out
 
 
+def _native_state_map(value, *, decode: bool):
+    """V0 admits canonical ASCII without floats. DEL has a different spelling in TBW1."""
+    if os.environ.get("RECURSION_NATIVE") == "0":
+        return None
+    try:
+        from recursion_core.plugin_security import _native_dispatch as nd
+    except ImportError:
+        return None
+    name = "jcs_parse_strict" if decode else "jcs_canonicalize"
+    try:
+        fn = nd.impl(name)
+        if fn is nd._PURE[name]:
+            return None
+        if decode:
+            return fn(value.encode("ascii"), profile=nd.V0)
+        raw = fn(value, profile=nd.V0)
+        return raw.decode("ascii") if b"\x7f" not in raw else None
+    except (ValueError, nd.NativeDispatchError):
+        return None
+
+
+def _state_json(values: dict) -> str:
+    if canonical_json is _CANONICAL_JSON and type(values) is dict and 128 <= len(values) <= 2048:
+        text = _native_state_map(values, decode=False)
+        if text is not None:
+            return text
+    return canonical_json(values)
+
+
 def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
     """Serialize steps, ReadSet/WriteSet + provenance blobs, dir listings, and boundary metadata into TBW1."""
     turns: list[dict] = []
@@ -276,7 +298,9 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
     if prov is not None:
         for sha, raw in prov.known_blobs:
             all_blobs.setdefault(sha, raw)
-    for sha, raw in sorted(all_blobs.items()):
+    ordered = sorted(all_blobs)
+    for sha in ordered:
+        raw = all_blobs[sha]
         if len(raw) <= _RAW_BLOB_CHUNK_BYTES:
             turns.append({
                 "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha[:16]}"),
@@ -291,8 +315,9 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
             })
         else:
             total_chunks = (len(raw) + _RAW_BLOB_CHUNK_BYTES - 1) // _RAW_BLOB_CHUNK_BYTES
+            source = memoryview(raw) if type(raw) is bytes else raw
             for idx in range(total_chunks):
-                piece = raw[idx * _RAW_BLOB_CHUNK_BYTES : (idx + 1) * _RAW_BLOB_CHUNK_BYTES]
+                piece = source[idx * _RAW_BLOB_CHUNK_BYTES : (idx + 1) * _RAW_BLOB_CHUNK_BYTES]
                 turns.append({
                     "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha}-c{idx}"),
                     "kind": "turn",
@@ -332,22 +357,22 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
         "total_workspace_files": b.total_workspace_files,
         "read_set": list(b.read_set),
         "write_set": list(b.write_set),
-        "read_pre_json": canonical_json(b.read_pre_values),
-        "write_pre_json": canonical_json(b.write_pre_values),
-        "write_post_json": canonical_json(b.write_post_values),
+        "read_pre_json": _state_json(b.read_pre_values),
+        "write_pre_json": _state_json(b.write_pre_values),
+        "write_post_json": _state_json(b.write_post_values),
         "dir_listings_json": dl_json,
         "dir_listings_digest": hashlib.sha256(dl_json.encode("ascii")).hexdigest(),
         "ambient_json": canonical_json(bundle.ambient_boundary.to_dict(redact_env_secrets=False)),
         "ambient_digest": bundle.ambient_boundary.digest(),
         "assistant_claim": bundle.assistant_claim,
         "cot_trace": bundle.cot_trace,
-        "blob_shas": sorted(b.content_blobs),
+        "blob_shas": ordered.copy() if prov is None else sorted(b.content_blobs),
         "step_count": len(bundle.steps),
     }
     if bundle.partial_workspace or prov is not None:
         boundary_record["partial_workspace"] = bool(bundle.partial_workspace)
         boundary_record["provenance_json"] = prov_json
-        boundary_record["all_blob_shas"] = sorted(all_blobs)
+        boundary_record["all_blob_shas"] = ordered
     _append_chunked_turn(turns, bundle.run_id, sanitize_turn_id(bundle.run_id, "boundary"), "effect", boundary_record)
     return turns
 
@@ -368,7 +393,13 @@ def _typed_names(payload: dict, key: str) -> list[str]:
 
 
 def _typed_json(payload: dict, key: str) -> dict:
-    doc = strict_json(_typed(payload, key, str))
+    text = _typed(payload, key, str)
+    doc = None
+    if (strict_json is _STRICT_JSON and 16384 <= len(text) <= 262144 and text.isascii()
+            and key in ("read_pre_json", "write_pre_json", "write_post_json")):
+        doc = _native_state_map(text, decode=True)
+    if doc is None:
+        doc = strict_json(text)
     if type(doc) is not dict:
         raise ValueError(f"causal_field_invalid:{key}")
     return doc
@@ -386,6 +417,13 @@ def _listing_entries(entries) -> tuple[tuple[str, str], ...]:
             type(e) is not list or len(e) != 2 or type(e[0]) is not str or type(e[1]) is not str for e in entries):
         raise ValueError("causal_field_invalid:dir_listings_json")
     return tuple((name, kind) for name, kind in entries)
+
+
+def _decode_data(payload: dict) -> bytes:
+    text = _typed(payload, "data_b64", str)
+    if text.isascii() and base64.b64decode is _B64DECODE:
+        return binascii.a2b_base64(text)
+    return base64.b64decode(text.encode("ascii"))
 
 
 def _ro_sqlite_uri(path: str) -> str:
@@ -485,31 +523,34 @@ def reconstruct_bundle_from_turns(
                 matched_seqs.append(row_seq)
                 rkind = payload.get("record_kind")
                 if rkind == "causal_blob":
-                    raw = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
+                    raw = _decode_data(payload)
                     sha = payload["blob_sha256"]
                     if hashlib.sha256(raw).hexdigest() != sha or len(raw) != _typed(payload, "byte_size", int):
                         raise ValueError(f"causal_blob_digest_mismatch:{sha}")
                     blobs[sha] = raw
                 elif rkind == "causal_blob_chunk":
-                    piece = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
+                    piece = _decode_data(payload)
                     _record_chunk(
                         blob_chunks, _typed(payload, "blob_sha256", str), _typed(payload, "chunk_index", int),
                         _typed(payload, "chunk_count", int), _typed(payload, "byte_size", int), payload["blob_sha256"],
                         piece, str(payload["chunk_sha256"]), "causal_blob",
                     )
+                    del piece
                 elif rkind == "causal_field_chunk":
-                    piece = base64.b64decode(_typed(payload, "data_b64", str).encode("ascii"))
+                    piece = _decode_data(payload)
                     _record_chunk(
                         field_chunks, (_typed(payload, "parent_turn_id", str), _typed(payload, "field_name", str)),
                         _typed(payload, "chunk_index", int), _typed(payload, "chunk_count", int),
                         _typed(payload, "byte_size", int), str(payload["full_sha256"]),
                         piece, str(payload["chunk_sha256"]), "causal_field",
                     )
+                    del piece
                 elif rkind == "causal_boundary":
                     boundary_turn_id = turn_id
                     boundary_payload = payload
                 elif "step_index" in payload and "tool" in payload:
                     raw_steps.append((turn_id, payload))
+                del payload
         except sqlite3.Error as exc:
             raise TurnLogRefusal("not_a_turn_log") from exc
         finally:
@@ -522,9 +563,12 @@ def reconstruct_bundle_from_turns(
         if sha in blobs:
             raise ValueError(f"causal_blob_conflict:{sha}")
         blobs[sha] = raw
+    del blob_chunks
     assembled_fields = _reassemble_chunks(field_chunks, "causal_field")
+    del field_chunks
     boundary_payload = _restore_chunked_fields(boundary_turn_id or "", boundary_payload, assembled_fields)
     raw_steps = [(tid, _restore_chunked_fields(tid, p, assembled_fields)) for tid, p in raw_steps]
+    del assembled_fields
     blob_shas = _typed_names(boundary_payload, "blob_shas")
     all_shas = _typed_names(boundary_payload, "all_blob_shas") if "all_blob_shas" in boundary_payload else blob_shas
     for required_sha in all_shas:

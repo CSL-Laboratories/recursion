@@ -358,6 +358,14 @@ def _validate_line(line):
 
 
 def _compute_seal(data):
+    if type(data) is bytes and len(data) >= 4096 and os.environ.get("RECURSION_NATIVE") != "0":
+        from . import _compliance_seal_native
+        if (summary := _compliance_seal_native.try_seal(data, _SCAI)) is not None:
+            return summary
+    return _compute_seal_py(data)
+
+
+def _compute_seal_py(data, *, compact_only=False):
     # The LF is part of the sealed bytes. Validate each DSSE frame, but only
     # the aggregate needs threshold signature verification.
     _check(b"\r" not in data and b"\0" not in data, "invalid JSONL framing")
@@ -383,6 +391,9 @@ def _compute_seal(data):
     for i in range(count):
         end = buffer.find(data, b"\n", start) + 1
         line = get_slice(data, slice(start, end))
+        # Mirror the native recognizer's fixed scratch space for key IDs.
+        if compact_only and (not _FRAME_RE.fullmatch(line) or line.count(b'"keyid":') > 64):
+            return None
         _validate_line(line)
         digest = first if i == 0 else last if i == last_index else _sha(line)
         seal.update((b',"' if i else b'"') + digest.encode("ascii") + b'"')

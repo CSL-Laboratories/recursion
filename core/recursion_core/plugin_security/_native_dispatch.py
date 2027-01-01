@@ -14,7 +14,7 @@ from ._native_pure_ops import (
     _cbor_batch, _cbor_canonicalize, _cbor_header, _cbor_text, _checked, _compress, _compress_batch,
     _crc, _crc_batch, _decode, _decompress, _decompress_batch, _ed25519, _hash, _hash_batch, _i64,
     _jcs_batch, _limit, _mldsa, _parse, _parse_strict, _profile, _ring, _snap_buf, _snap_call,
-    _snap_obj, _text, _verify_and_hash,
+    _snap_obj, _text, _verify_and_hash, _compliance_seal_jsonl, _dsse_p256_verify,
 )
 from .errors import Refused
 
@@ -291,6 +291,7 @@ _BATCH = {"canonicalize_jcs_batch": _jcs_batch, "canonicalize_cbor_batch": _cbor
 
 
 _PURE = {**_BATCH, **_native_mesh.OPS, "cbor_canonicalize": _cbor_canonicalize,
+         "compliance_seal_jsonl": _compliance_seal_jsonl, "dsse_p256_verify": _dsse_p256_verify,
          "jcs_verify_and_hash": _verify_and_hash, "jcs_canonicalize": _canonicalize, "jcs_parse_strict": _parse_strict,
          "ed25519_verify_strict": _ed25519, "mldsa65_verify": _mldsa, "crc32c_masked": _crc, "blake3_hash": _hash,
          "spsc_ring": _ring, "lz4_compress_bounded": _compress, "lz4_decompress_bounded": _decompress}
@@ -337,6 +338,10 @@ def _resolve_op(name, pure, module, mode):
                     if type(result) is not bytes or fault or decoded != bytes(data) or len(result) > mo: _diverge(module, name, s_args, s_kwargs, fault, err)
                     return result
         expected, other = _outcome(pure, s_args, s_kwargs)
+        if pure is _dsse_p256_verify and getattr(other, "code", None) == "E_MULTISIG_BACKEND_UNAVAILABLE":
+            # A missing optional oracle cannot contradict a native verdict.
+            if err is not None: raise err
+            return result
         if not isinstance(other, _OracleDepthError) and (getattr(err, "code", type(err)) != getattr(other, "code", type(other)) or not _same(result, expected)):
             _diverge(module, name, s_args, s_kwargs, other, err)
         if err is not None: raise err

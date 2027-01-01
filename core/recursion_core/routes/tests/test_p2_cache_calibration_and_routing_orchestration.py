@@ -5,6 +5,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -341,7 +342,17 @@ class ExplainTests(unittest.TestCase):
         self.assertEqual(denied["detail"], planner.SPOOFED_CLIENT_HEADER_REFUSED)
         self.assertNotIn("sk-ant-oat", json.dumps(denied))
 
-    def test_composition_is_read_only_and_explains_routing_and_profile(self):
+    def test_subscription_diagnostics_include_profile(self):
+        from recursion_core.routing.hooks import RoutingExplainService
+
+        answer = RoutingExplainService().explain(fixtures.config(), fixtures.SENTRY, {"task_kind": "review"})
+        self.assertEqual(answer["code"], "ok")
+        self.assertEqual(answer["decision"]["chosen"]["model"], "codex-model-b")
+        self.assertEqual(answer["posture"]["lane"], "subscription")
+        self.assertEqual(answer["cache"], {"profile_id": "openai_responses_v1", "cache_mode": "implicit_chunk",
+                                           "min_tokens": 1024, "cache_ttl_s": 600})
+
+    def _check_wire_answers(self):
         composed = hooks.compose()
         self.assertIn("route.explain", composed.methods.registered())
         self.assertIs(composed.start_on, False)
@@ -356,24 +367,44 @@ class ExplainTests(unittest.TestCase):
             self.assertEqual(method, "key.list")
             return {"code": "unsupported", "detail": "not_implemented"}
 
+        answer = composed.methods.dispatch("route.explain", {"task_kind": "review"}, None, call)
+        self.assertEqual(set(answer), {"code", "decision"})
+        self.assertEqual(answer["code"], "ok")
+        self.assertEqual(answer["decision"]["chosen"]["model"], "codex-model-b")
+        json.dumps(answer)
+        row["breaker"]["state"] = "open"
+        refused = composed.methods.dispatch("route.explain", {"engine": "codex"}, None, call)
+        self.assertEqual(refused, {"code": "unavailable", "detail": "hand_pick_engine_unavailable"})
+
+    def _routing_config(self):
+        return {"version": 1, "default": {"engine": "codex"}, "rules": fixtures.CONFIG["rules"][:1],
+                "logins": fixtures.CONFIG["logins"][1:2]}
+
+    def test_explain_with_patched_loaders(self):
+        with patch("recursion_core.routing.config.read_routing_file", return_value=self._routing_config()), \
+                patch("recursion_core.daemon.control_adapter.load_routes", return_value={"codex": fixtures.ROUTES["codex"]}):
+            self._check_wire_answers()
+
+    def test_explain_unsupported_platform(self):
+        from recursion_core.daemon.launcher import PlatformUnsupported
+
+        call = Mock(return_value={"code": "ok", "routes": []})
+        with patch("recursion_core.routing.config.read_routing_file", return_value=self._routing_config()), \
+                patch("recursion_core.daemon.control_adapter.load_routes", side_effect=PlatformUnsupported):
+            answer = hooks.compose().methods.dispatch("route.explain", {}, None, call)
+        self.assertEqual(answer, {"code": "unavailable", "detail": "platform_unsupported"})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "load_routes requires the Linux launcher")
+    def test_explain_with_operator_files(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CONFIG_HOME=folder):
             root = Path(folder) / "recursion"
             root.mkdir()
-            routing = {"version": 1, "default": {"engine": "codex"}, "rules": fixtures.CONFIG["rules"][:1],
-                       "logins": fixtures.CONFIG["logins"][1:2]}
             routes = {"routes": {"codex": dict(fixtures.ROUTES["codex"]["route"], deadline_s=60)}}
-            (root / "routing.json").write_text(json.dumps(routing), encoding="ascii")
+            (root / "routing.json").write_text(json.dumps(self._routing_config()), encoding="ascii")
+            os.chmod(root / "routing.json", 0o600)
             (root / "routes.json").write_text(json.dumps(routes), encoding="ascii")
-            answer = composed.methods.dispatch("route.explain", {"task_kind": "review"}, None, call)
-            self.assertEqual(answer["code"], "ok")
-            self.assertEqual(answer["decision"]["chosen"]["model"], "codex-model-b")
-            self.assertEqual(answer["posture"]["lane"], "subscription")
-            self.assertEqual(answer["cache"], {"profile_id": "openai_responses_v1", "cache_mode": "implicit_chunk",
-                                               "min_tokens": 1024, "cache_ttl_s": 600})
-            json.dumps(answer)
-            row["breaker"]["state"] = "open"
-            refused = composed.methods.dispatch("route.explain", {"engine": "codex"}, None, call)
-            self.assertEqual(refused["code"], "unavailable")
+            os.chmod(root / "routes.json", 0o600)
+            self._check_wire_answers()
 
     def test_explain_does_not_trust_request_supplied_detection(self):
         composed = hooks.compose()

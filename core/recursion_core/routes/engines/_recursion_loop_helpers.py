@@ -110,8 +110,9 @@ def local_preflight(rt, session, events):
     from recursion_core.subscription_routes.orchestration import evaluate_lane_posture
 
     cfg = session._config
-    route = {"engine": rt.ENGINE, "lane": "local", "endpoint": session._endpoint,
-             "tools": session._tools, "serving_profile": session.profile.profile_id}
+    route = {"engine": rt.ENGINE, "lane": "local", "tools": session._tools,
+             "serving_profile": session.profile.profile_id}
+    route["endpoint"] = session._endpoint
     if cfg.local_engine is not None:
         route["local_engine"] = cfg.local_engine
     decision = evaluate_lane_posture(route, local_serving=cfg.local_serving_config)

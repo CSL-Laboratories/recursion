@@ -30,6 +30,7 @@ class RoutingExplainService:
             return {"code": "request_invalid", "detail": "params"}
         try:
             from recursion_core.daemon.control_adapter import ROUTES_FILE, RoutesUnreadable, load_routes
+            from recursion_core.daemon.launcher import PlatformUnsupported
         except ImportError:
             return {"code": "unavailable", "detail": "routes_unavailable"}
         try:
@@ -45,13 +46,18 @@ class RoutingExplainService:
             keys = _key_catalog(ctx.call("key.list", {}))
             loaded = config.load_config(raw, routes, keys)
             detection = _detection(rows, routes)
+        except PlatformUnsupported:
+            return {"code": "unavailable", "detail": "platform_unsupported"}
         except config.ConfigError as exc:
             return {"code": "unavailable", "detail": exc.code}
         except (config.RoutingUnreadable, RoutesUnreadable, OSError):
             return {"code": "unavailable", "detail": "routing_unreadable"}
         except (AttributeError, KeyError, TypeError, ValueError):
             return {"code": "unavailable", "detail": "detection_malformed"}
-        return self.explain(loaded, detection, task)
+        out = self.explain(loaded, detection, task)
+        if out["code"] == "ok":
+            return {"code": "ok", "decision": out["decision"]}
+        return {"code": out["code"], "detail": out["detail"]}
 
     def explain(self, config, detection, task):
         """Explain a validated snapshot without scheduling or trying another lane."""

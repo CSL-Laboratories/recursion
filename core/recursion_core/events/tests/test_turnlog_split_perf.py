@@ -28,6 +28,7 @@ def peak_bytes(call, *args):
             tracemalloc.stop()
 
 
+@unittest.skipIf(T.fcntl is None and T.msvcrt is None, 'needs POSIX fcntl or Windows msvcrt file locking')
 class TurnLogSplitTests(unittest.TestCase):
     def test_wire_chain_snapshot_and_retry(self):
         log, tmp = S.open_log(self, k=2, inline_threshold=4, clock=lambda: 0.125)

@@ -9,6 +9,31 @@ reports `stopped` only after the kernel shows the unit's control group empty or 
 Its byte-level hot paths are specified as a small Rust kernel checked with Verus, Kani,
 Miri and TLA+.
 
+## Platform & Verification At-a-Glance
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Runtime | systemd user daemon (`recursiond up`) or foreground `local-serve` | Foreground `local-serve` | Foreground `local-serve` |
+| Local control | Unix socket, `SO_PEERCRED` UID, PID and cgroup checks | Unix socket, `LOCAL_PEERCRED` UID check | authenticated loopback TCP (`127.0.0.1`, mutual HMAC-SHA256) |
+| Confirmed Stop | cgroup v2, for systemd-launched units | No cgroup confirmation | No cgroup confirmation |
+| `recursion-control` | Yes | Yes | `--help` and `--version` only |
+| Beta status | Full daemon and local runtime | Local runtime, not yet tested on macOS hardware | Local runtime |
+
+| Layer | What you install | How it is checked |
+|---|---|---|
+| Runtime | `csl-recursion`, a pure-Python wheel with zero mandatory dependencies | Unit, conformance, crash-recovery and packaging tests |
+| Accelerator | `csl-recursion-native`, an optional Rust micro-kernel planned for a later beta | Verus model proofs, Kani and Miri on the Rust kernel, TLA+ on the lease protocol, and parity tests against Python |
+
+The formal checks cover the Rust kernel and the lease model, not the whole Python runtime.
+
+Read next: [architecture and assurance matrix](https://github.com/CSL-Laboratories/recursion/blob/master/docs/ARCHITECTURE.md),
+[install guide](https://github.com/CSL-Laboratories/recursion/blob/master/docs/BETA-INSTALL.md),
+[documentation index](https://github.com/CSL-Laboratories/recursion/blob/master/docs/README.md),
+[native workspace](https://github.com/CSL-Laboratories/recursion/blob/master/native/README.md),
+[formal verification](https://github.com/CSL-Laboratories/recursion/blob/master/verification/README.md),
+[security policy](https://github.com/CSL-Laboratories/recursion/blob/master/SECURITY.md) and
+[changelog](https://github.com/CSL-Laboratories/recursion/blob/master/CHANGELOG.md).
+
 ## Architecture
 
 - **`csl-recursion` (pure Python, `dependencies = []`)** is the complete reference runtime:

@@ -314,16 +314,30 @@ def metadata_parity(archives, project, repo):
     _require({key.lower() for key in headers} <= allowed, "unexpected metadata header")
     for key, values in expected.items():
         _require(sorted(headers.get_all(key, [])) == sorted(values), f"invalid {key}")
-    pairs = []
-    for value in headers.get_all("Project-URL", []):
-        label, sep, url = value.partition(",")
-        _require(sep, "invalid Project-URL")
-        pairs.append((label.strip(), url.strip()))
-    _require(sorted(pairs) == sorted(project["urls"].items()) and URL in [u for _, u in pairs],
-             "invalid Project-URL")
+    pairs = [tuple(map(str.strip, value.partition(",")[::2])) for value in headers.get_all("Project-URL", [])]
+    _require(sorted(pairs) == sorted(project["urls"].items()) and URL in dict(pairs).values(), "invalid Project-URL")
     deps = project["dependencies"] + [f"{dep}; extra == '{k}'" for k, items in extras.items() for dep in items]
     _require(sorted(map(_requirement, headers.get_all("Requires-Dist", []))) == sorted(map(_requirement, deps)),
              "invalid Requires-Dist")
+
+
+def native_companion_metadata(repo, project):
+    """Compare the optional Rust companion's sources with the root project. Cargo spells 0.1.0b1 as 0.1.0-beta.1."""
+    native, cargo = (tomllib.loads((repo / "native" / name).read_text(encoding="utf-8"))
+                     for name in ("pyproject.toml", "Cargo.toml"))
+    companion, version, found = native["project"], project["version"], native["project"]["classifiers"]
+    semver = re.sub(r"(a|b|rc)(\d+)$", lambda m: f"-{dict(a='alpha', b='beta', rc='rc')[m[1]]}.{m[2]}", version)
+    shared = {c for c in project["classifiers"] if c.startswith("Operating System ::") or "Free Threading ::" in c}
+    for field, ok in (
+        ("companion name", companion["name"] == project["name"] + "-native"),
+        ("companion version", companion["version"] == version and cargo["workspace"]["package"]["version"] == semver),
+        ("companion license", companion["license"] == project["license"] == "Apache-2.0"),
+        ("companion dependencies", companion["dependencies"] == []),
+        ("companion classifiers", len(shared) == 4 and shared <= set(found) and "License ::" not in str(found)),
+        ("console scripts", project["scripts"] == SCRIPTS),
+    ):
+        _require(ok, f"{field} mismatch between native/, the root project and the beta policy")
+    return {"version": version}
 
 
 # These runtime detectors contain literal prefix strings. Match only their exact declarations
@@ -638,9 +652,8 @@ def _run(argv, cwd, env, *, check=True):
 
 
 def _executable(tmp, name):
-    if os.name == "nt":
-        return tmp / "venv" / "Scripts" / (name + ".exe")
-    return tmp / "venv" / "bin" / name
+    folder, suffix = ("Scripts", ".exe") if os.name == "nt" else ("bin", "")
+    return tmp / "venv" / folder / (name + suffix)
 
 
 def _install(wheel, tmp, cwd, env):
@@ -665,12 +678,10 @@ def isolated_venv_smoke(wheel, tmp, cwd, version):
         script = _executable(tmp, name)
         _require(script.is_file() and os.access(script, os.X_OK), f"missing executable: {name}")
         help_text = _run([script, "--help"], cwd, env).stdout
-        if name == "recursion-control":
-            _require("usage: recursion-control" in help_text, "unexpected control help")
-        else:
-            _require("install" in help_text and "serve" in help_text, f"unexpected {name} help")
-            answer = _run([script, "--version"], cwd, env)
-            _require((answer.stdout, answer.stderr) == (version + "\n", ""), f"unexpected {name} version")
+        words = ("usage: recursion-control",) if name == "recursion-control" else ("install", "serve")
+        _require(all(word in help_text for word in words), f"unexpected {name} help")
+        answer = _run([script, "--version"], cwd, env)
+        _require((answer.stdout, answer.stderr) == (version + "\n", ""), f"unexpected {name} version")
 
     python = _executable(tmp, "python")
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -734,29 +745,24 @@ def run_checks(repo_dir=REPO, dist_dir=None, uv=None, require_uv=False):
         tmp = Path(directory).resolve()
         archives, reach = _acquire(repo, config, tmp, dist_dir, uv, require_uv)
 
-        def check_contents():
-            report = reach.result() if reach is not None else None
-            return wheel_contents_and_reachability(archives, repo, config, report)
-
         checks = {
             "metadata_parity": _check(metadata_parity, archives, project, repo),
-            "wheel_contents_and_reachability": _check(check_contents),
+            "wheel_contents_and_reachability": _check(
+                lambda: wheel_contents_and_reachability(archives, repo, config, reach and reach.result())),
         }
         # Never install an artifact that failed static checks.
         cwd = tmp / "empty"
         cwd.mkdir()
-        if all(item["ok"] for item in checks.values()):
-            smoke = _check(isolated_venv_smoke, archives.wheel, tmp, cwd, project["version"])
-        else:
-            smoke = {"ok": False, "skipped": "archive validation failed"}
-        checks["isolated_venv_smoke"] = smoke
-        if smoke["ok"]:
-            network = _check(zero_outbound_network, tmp, cwd, project["version"])
-        else:
-            network = {"ok": False, "skipped": "isolated environment unavailable"}
-        checks["zero_outbound_network"] = network
-        return {"ok": all(item["ok"] for item in checks.values()), "builder": archives.builder,
-                "version": project["version"], "checks": checks}
+        checks["isolated_venv_smoke"] = smoke = (
+            {"ok": False, "skipped": "archive validation failed"} if not all(item["ok"] for item in checks.values())
+            else _check(isolated_venv_smoke, archives.wheel, tmp, cwd, project["version"]))
+        checks["zero_outbound_network"] = (
+            _check(zero_outbound_network, tmp, cwd, project["version"]) if smoke["ok"]
+            else {"ok": False, "skipped": "isolated environment unavailable"})
+        # Beside the archive checks, as no archive holds the companion.
+        companion = _check(native_companion_metadata, repo, project)
+        return {"ok": companion["ok"] and all(item["ok"] for item in checks.values()), "builder": archives.builder,
+                "version": project["version"], "checks": checks, "native_companion_metadata": companion}
 
 
 def main(argv=None):
@@ -783,7 +789,7 @@ def main(argv=None):
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))
     else:
         print(f"Beta packaging {'PASS' if report['ok'] else 'FAIL'} ({report['builder']})")
-        for name, result in report["checks"].items():
+        for name, result in (report["checks"] | {k: v for k, v in report.items() if k.startswith("native_")}).items():
             detail = result.get("error") or result.get("skipped", "")
             detail = detail.encode("ascii", "backslashreplace").decode("ascii")
             print(f"  {name}: {'PASS' if result['ok'] else 'FAIL'} {detail}".rstrip())

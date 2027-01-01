@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import re
 
 SCOPE = "#workspace"
@@ -65,14 +66,15 @@ def stamp_index(value, path="timestamp") -> int:
     match = _STAMP.fullmatch(value) if type(value) is str else None
     if match is None:
         raise AdmissionError(f"{path}: invalid timestamp syntax")
-    year, month, day, hour, minute, second = map(int, match.groups()[:6])
+    groups = match.groups()
+    year, month, day, hour, minute, second = map(int, groups[:6])
     if hour > 23 or minute > 59 or second > 59:
         raise AdmissionError(f"{path}: time outside the S1 profile")
     try:
         date = datetime.date(year, month, day)
     except ValueError:
         raise AdmissionError(f"{path}: no such calendar date") from None
-    fraction, zone = match.groups()[6:]
+    fraction, zone = groups[6:]
     offset = 0
     if zone != "Z":
         h, m = int(zone[1:3]), int(zone[4:])
@@ -148,15 +150,18 @@ _CHANNELS = tuple(map(_linear, range(256)))
 def relative_luminance(color) -> float:
     if type(color) is not str or not _COLOR.fullmatch(color):
         raise AdmissionError("color: expected opaque #RRGGBB")
-    r = _CHANNELS[int(color[1:3], 16)]
-    g = _CHANNELS[int(color[3:5], 16)]
-    b = _CHANNELS[int(color[5:7], 16)]
+    rgb = int(color[1:], 16)
+    r = _CHANNELS[rgb >> 16]
+    g = _CHANNELS[(rgb >> 8) & 255]
+    b = _CHANNELS[rgb & 255]
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
 def contrast_ratio(a, b) -> float:
     """Unrounded WCAG contrast ratio; compare it to the floor as is."""
-    lo, hi = sorted((relative_luminance(a), relative_luminance(b)))
+    lo, hi = relative_luminance(a), relative_luminance(b)
+    if lo > hi:
+        lo, hi = hi, lo
     return (hi + 0.05) / (lo + 0.05)
 
 
@@ -204,6 +209,11 @@ ARCHETYPES = tuple(_EXTRA)
 
 def _budget(value, depth, counters):
     """Bound the work before any encoding. Exact JSON types only; cycles end at the depth limit."""
+    _walk(value, depth, counters, False, -MAX_INT)
+
+
+def _walk(value, depth, counters, jcs, min_int):
+    """Charge values after their children in input order, tracking V0 eligibility."""
     if depth > MAX_DEPTH:
         raise AdmissionError("document: nesting deeper than the S1 limit")
     t = type(value)
@@ -211,45 +221,106 @@ def _budget(value, depth, counters):
         counters[0] += 1
         if counters[0] > MAX_NODES or len(value) > MAX_BYTES:
             raise AdmissionError("document: more nodes than the S1 limit")
+        depth += 1
+        inline = depth <= MAX_DEPTH and _budget is _ORIGINAL_BUDGET
         if t is dict:
             for key, item in value.items():
                 if type(key) is not str:
                     raise AdmissionError("document: a key that is not exact text")
-                counters[1] += len(key)
-                _budget(item, depth + 1, counters)
+                if not inline:
+                    counters[1] += len(key)
+                    _budget(item, depth, counters)
+                    continue
+                if jcs:
+                    jcs = key.isascii()
+                kind = type(item)
+                if kind is str:
+                    counters[1] += len(key) + len(item) + 1
+                    if jcs:
+                        jcs = item.isascii()
+                elif item is None or kind is bool or (kind is int and min_int <= item <= MAX_INT):
+                    counters[1] += len(key) + 1
+                else:
+                    counters[1] += len(key)
+                    jcs = _walk(item, depth, counters, jcs, min_int)
+                    continue
+                if counters[1] > MAX_BYTES:
+                    raise AdmissionError("document: larger than the S1 byte limit")
+        elif not inline:
+            for item in value:
+                _budget(item, depth, counters)
         else:
             for item in value:
-                _budget(item, depth + 1, counters)
+                kind = type(item)
+                if item is None or kind is bool or (kind is int and min_int <= item <= MAX_INT):
+                    counters[1] += 1
+                elif kind is str:
+                    counters[1] += len(item) + 1
+                    if jcs:
+                        jcs = item.isascii()
+                else:
+                    jcs = _walk(item, depth, counters, jcs, min_int)
+                    continue
+                if counters[1] > MAX_BYTES:
+                    raise AdmissionError("document: larger than the S1 byte limit")
     elif t is str:
         counters[1] += len(value)
+        jcs = jcs and value.isascii()
     elif t is int:
-        if abs(value) > MAX_INT:
+        if not min_int <= value <= MAX_INT:
             raise AdmissionError("document: integer outside the exact JSON range")
     elif t is float:
         if not math.isfinite(value):
             raise AdmissionError("document: non-finite number")
+        jcs = False
     elif value is not None and t is not bool:
         raise AdmissionError("document: a value that is not an exact JSON type")
     counters[1] += 1
     if counters[1] > MAX_BYTES:
         raise AdmissionError("document: larger than the S1 byte limit")
+    return jcs
 
 
 _encode = json.JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False,
                            separators=(",", ":")).encode
+_ORIGINAL_BUDGET, _ORIGINAL_ENCODE = _budget, _encode
+
+
+def _native_bytes(doc):
+    from recursion_core.plugin_security import _native_dispatch as dispatch
+
+    encode = dispatch.impl("jcs_canonicalize")
+    if encode is dispatch._canonicalize:
+        return None
+    try:
+        return encode(doc, profile=dispatch.V0)
+    except (ValueError, dispatch.NativeDispatchError) as exc:
+        # A list of wide integers can exceed the wheel's output cap before our byte check.
+        if getattr(exc, "code", None) != "E_JCS_SIZE":
+            raise
+        raise AdmissionError("document: larger than the S1 byte limit") from None
 
 
 def _canonical(doc, *, as_bytes):
-    _budget(doc, 1, [0, 0])
+    # V0 and S1 agree on ASCII trees without floats. Other keys may sort
+    # differently under UTF-16, and JCS changes spellings such as -0.0.
+    if (_budget is not _ORIGINAL_BUDGET or _encode is not _ORIGINAL_ENCODE
+            or os.environ.get("RECURSION_NATIVE", "").strip() == "0"):
+        _budget(doc, 1, [0, 0])
+    elif _walk(doc, 1, [0, 0], True, -MAX_INT):
+        data = _native_bytes(doc)
+        if data is not None:
+            if len(data) > MAX_BYTES:
+                raise AdmissionError("document: larger than the S1 byte limit")
+            return data if as_bytes else data.decode("ascii")
     try:
         text = _encode(doc)
-        data = text.encode("utf-8")
+        data = text if not as_bytes and text.isascii() else text.encode("utf-8")
     except UnicodeEncodeError:
         # Only a lone surrogate (valid JSON as an escape) has no UTF-8 form.
         raise AdmissionError("document: a lone surrogate, not Unicode text") from None
     if len(data) > MAX_BYTES:
         raise AdmissionError("document: larger than the S1 byte limit")
-    # Admission can parse the original text once the exact UTF-8 size is known.
     return data if as_bytes else text
 
 

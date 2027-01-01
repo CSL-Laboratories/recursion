@@ -15,9 +15,12 @@ import argparse
 import gc
 import json
 import math
+import os
 import socket
+import stat
 import sys
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -77,6 +80,9 @@ def install_network_guard() -> None:
         def sendto(self, data, *args):  # noqa: ANN001
             raise RuntimeError("perf benchmarks must not open network connections")
 
+        def sendmsg(self, *args):  # noqa: ANN001 - takes an address, like sendto
+            raise RuntimeError("perf benchmarks must not open network connections")
+
     def blocked(*args, **kwargs):  # noqa: ANN002, ANN003
         raise RuntimeError("perf benchmarks must not open network connections")
 
@@ -89,6 +95,17 @@ def _drop_imported_product() -> None:
     for name in list(sys.modules):
         if name == "scripts" or name.startswith("scripts."):
             del sys.modules[name]
+
+
+@contextmanager
+def _restored_sys_path():
+    """Drop the measured trees from sys.path. A base tree is temporary and precedes the stdlib there."""
+    path, entries = sys.path, list(sys.path)
+    try:
+        yield
+    finally:
+        path[:] = entries
+        sys.path = path
 
 
 def load_product(root: Path):
@@ -220,11 +237,49 @@ def _replay_stream(product, count: int = REPLAY_EVENTS):
     return state, events
 
 
+def _duration(value: object, label: str, *, zero_ok: bool = False) -> float:
+    """Refuse a duration that cannot bound a loop: every comparison with NaN is false."""
+    if type(value) is not int and type(value) is not float:
+        raise BenchError(f"{label} must be an int or a float")
+    if not 0 <= value <= MAX_DURATION_MS / 1000 or not (value or zero_ok):
+        raise BenchError(f"{label} must be {'at least 0' if zero_ok else 'positive'} "
+                         f"and at most {MAX_DURATION_MS // 1000} seconds")
+    return value
+
+
+def _count(value: object, label: str) -> int:
+    if type(value) is not int or value < 1:
+        raise BenchError(f"{label} must be >= 1")
+    return value
+
+
+def _strict_json(text: str) -> object:
+    """json.loads that refuses a repeated key (the last would hide the others), NaN and infinities."""
+    def pairs(items):
+        out = dict(items)
+        if len(out) != len(items):
+            raise ValueError("a JSON object repeats a key")
+        return out
+
+    def constant(token):
+        raise ValueError(f"{token} is not a JSON number")
+
+    def number(token):
+        value = float(token)
+        return value if math.isfinite(value) else constant(token)
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant, parse_float=number)
+
+
 def load_workload() -> dict:
     try:
-        payload = json.loads(WORKLOAD_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if not stat.S_ISREG(os.lstat(WORKLOAD_PATH).st_mode):
+            raise OSError("not a regular file")
+        payload = _strict_json(WORKLOAD_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise BenchError(f"cannot read {WORKLOAD_PATH.name}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise BenchError("workload is not a JSON object")
     if not isinstance(payload.get("command_json"), str) or not payload["command_json"]:
         raise BenchError("workload command_json is missing")
     policies = payload.get("policies")
@@ -285,9 +340,10 @@ def _warmup(fn, warmup_s: float) -> None:
 def _positive_median(samples: list[float]) -> float:
     if not samples:
         raise BenchError("median requires at least one sample")
-    if any(isinstance(sample, bool) or not isinstance(sample, (int, float)) or not math.isfinite(sample)
-           for sample in samples):
-        raise BenchError("median requires finite samples")
+    for sample in samples:
+        # An int beyond every float makes math.isfinite raise, so bound it by comparison.
+        if (type(sample) is not int and type(sample) is not float) or not abs(sample) <= sys.float_info.max:
+            raise BenchError("median requires finite samples")
     ordered = sorted(samples)
     mid = len(ordered) // 2
     median = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
@@ -325,8 +381,9 @@ def _timed_call(fn, iterations: int) -> float:
 
 def measure(fn, *, rounds: int, round_s: float, warmup_s: float) -> dict:
     """Median seconds per call. Warmup and GC pauses sit outside the samples."""
-    if rounds < 1:
-        raise BenchError("rounds must be >= 1")
+    _count(rounds, "rounds")
+    _duration(round_s, "round_s")
+    _duration(warmup_s, "warmup_s", zero_ok=True)
     _warmup(fn, warmup_s)
     iterations = _calibrate_iterations(fn, round_s)
     samples: list[float] = []
@@ -364,10 +421,11 @@ def measure_pair(
     repeats: int = PAIRED_REPEATS,
 ) -> tuple[dict, dict]:
     """Interleave both sides. The reported time is the median of repeat medians."""
-    if rounds < 2 or rounds % 2:
+    if type(rounds) is not int or rounds < 2 or rounds % 2:
         raise BenchError("paired rounds must be an even number >= 2")
-    if repeats < 1:
-        raise BenchError("repeats must be >= 1")
+    _count(repeats, "repeats")
+    _duration(round_s, "round_s")
+    _duration(warmup_s, "warmup_s", zero_ok=True)
     for fn in (base_fn, head_fn):
         _warmup(fn, warmup_s)
     for _ in range(8):
@@ -424,10 +482,25 @@ def _check_cases(cases: list[tuple[str, object]]) -> None:
     for name, fn in cases:
         try:
             fn()
-        except Exception as exc:  # noqa: BLE001 - surface the kernel error and stop
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - surface the kernel error and stop
             raise BenchError(f"{name} failed before timing: {exc}") from exc
 
 
+def _load_cases(root: Path, workload: dict) -> list[tuple[str, object]]:
+    """Import one tree's kernel and try each case once.
+
+    The kernel is the code under test: a sys.exit(0) in it must read as a failed
+    measurement, not end the harness with a green exit.
+    """
+    try:
+        cases = build_cases(load_product(root), workload)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        raise BenchError(f"cannot load the planning kernel: {type(exc).__name__}: {exc}") from exc
+    _check_cases(cases)
+    return cases
+
+
+@_restored_sys_path()
 def run_paired(
     baseline_root: Path,
     candidate_root: Path,
@@ -443,6 +516,7 @@ def run_paired(
     Separate processes on a noisy host false-flag identical code. Alternating
     rounds keeps both kernels on the same CPU window.
     """
+    _duration(deadline_s, "deadline_s")
     install_network_guard()
     started = time.perf_counter()
     baseline_root = baseline_root.resolve()
@@ -452,10 +526,8 @@ def run_paired(
             raise BenchError(f"{root} has no M1A planning kernel")
     workload = load_workload()
     # Capture baseline callables before the candidate import replaces sys.modules.
-    baseline_cases = build_cases(load_product(baseline_root), workload)
-    _check_cases(baseline_cases)
-    candidate_cases = build_cases(load_product(candidate_root), workload)
-    _check_cases(candidate_cases)
+    baseline_cases = _load_cases(baseline_root, workload)
+    candidate_cases = _load_cases(candidate_root, workload)
     if [name for name, _fn in baseline_cases] != [name for name, _fn in candidate_cases]:
         raise BenchError("baseline and candidate benchmark names differ")
     base_rows = []
@@ -470,13 +542,14 @@ def run_paired(
             )
         except BenchError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             raise BenchError(f"{name} failed during timing: {exc}") from exc
         base_rows.append({"name": name, "unit": "s/op", **base_sample})
         head_rows.append({"name": name, "unit": "s/op", **head_sample})
     return _report(baseline_root, base_rows), _report(candidate_root, head_rows)
 
 
+@_restored_sys_path()
 def run_suite(
     root: Path,
     *,
@@ -488,20 +561,38 @@ def run_suite(
     root = root.resolve()
     if not (root / "scripts" / "v3" / "planning" / "validation" / "canonical.py").is_file():
         raise BenchError(f"{root} has no M1A planning kernel")
-    product = load_product(root)
-    workload = load_workload()
-    cases = build_cases(product, workload)
-    _check_cases(cases)
+    cases = _load_cases(root, load_workload())
     benchmarks = []
     for name, fn in cases:
         try:
             sample = measure(fn, rounds=rounds, round_s=round_s, warmup_s=warmup_s)
         except BenchError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
             raise BenchError(f"{name} failed during timing: {exc}") from exc
         benchmarks.append({"name": name, "unit": "s/op", **sample})
     return _report(root, benchmarks)
+
+
+def write_report(path: Path, text: str) -> None:
+    """Replace path in one step: a reader sees the old report or the new one, never a part."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):  # a link's target, a FIFO or a device is not ours to replace
+            raise OSError(f"{path} is not a regular file")
+    pending = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
+    try:
+        with open(pending, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(pending, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(pending)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -525,10 +616,9 @@ def main(argv: list[str] | None = None) -> int:
     except BenchError as exc:
         print(f"PERF_BENCH_FAIL: {exc}", file=sys.stderr)
         return 1
-    text = json.dumps(report, indent=2) + "\n"
+    text = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(text, encoding="utf-8")
+        write_report(args.out, text)
     else:
         sys.stdout.write(text)
     for row in report["benchmarks"]:

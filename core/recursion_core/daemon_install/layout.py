@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass
 
 from .errors import InstallRefused
-from .unit import STATE_HOME, UNIT_NAME
+from .unit import MAX_SERVICE_BYTES, STATE_HOME, UNIT_NAME
 
 # Where the daemon opens its stores, under its state folder (tests/test_daemon_install.py holds these
 # to the daemon's own names): daemon/__main__.py's "recursion", daemon/breaker.py's STORE_DIR and
@@ -80,12 +80,13 @@ class Owned:
 def owned_paths(roots: Roots) -> Owned:
     if type(roots) is not Roots:
         raise InstallRefused("roots")
-    if roots.state_home is not None and type(roots.state_home) is not str:
+    value = roots.state_home
+    if value is not None and type(value) is not str:
         raise InstallRefused("roots")
     home = _directory_root(roots.home)
     unit_dir = os.path.join(home, ".config", "systemd", "user")
-    chosen = chosen_state_home(home, roots.state_home)
-    base = state_home(home, roots.state_home)
+    chosen = chosen_state_home(home, value)
+    base = _real_folder(chosen) if chosen is not None else default_state_home(home)
     state = os.path.join(base, STATE_FOLDER)
     store_dir = os.path.join(state, STORE_FOLDER)
     config = os.path.join(home, ".config", CONFIG_FOLDER)
@@ -113,6 +114,7 @@ def owned_paths(roots: Roots) -> Owned:
 def default_state_home(home: str) -> str:
     """``<home>/.local/state``: the standard's default for ``XDG_STATE_HOME``."""
 
+    _check_path_text(home, "root")
     return os.path.join(home, *STATE_HOME.split("/"))
 
 
@@ -124,8 +126,11 @@ def chosen_state_home(home: str, value: str | None) -> str | None:
     a folder relative to wherever a process starts, so the stores could be made in one place and the
     daemon look in another. The text names the value and the way out."""
 
+    if value is not None and type(value) is not str:
+        raise InstallRefused("roots")
     if not value:
         return None
+    _check_path_text(value, "state_home_invalid")
     default = default_state_home(home)
     if not os.path.isabs(value):
         raise InstallRefused(
@@ -156,11 +161,12 @@ def _real_folder(path: str) -> str:
     while not os.path.lexists(nearest) and os.path.dirname(nearest) != nearest:
         nearest = os.path.dirname(nearest)
     real = _directory_root(nearest)
-    rest = os.path.relpath(path, nearest)
-    if rest != "." and ".." in rest.split(os.sep):
+    # relpath would cancel a missing component against '..' before we can reject it.
+    rest = path[len(nearest):].lstrip(os.sep)
+    if ".." in rest.split(os.sep):
         raise InstallRefused("folder_untrusted", f"{path} climbs out of {nearest}, the nearest folder there, "
                              "through folders that are not there yet; name the folder without '..'")
-    return real if rest == "." else os.path.normpath(os.path.join(real, rest))
+    return os.path.normpath(os.path.join(real, rest))
 
 
 def state_folder(home: str, value: str | None) -> str:
@@ -219,6 +225,19 @@ def _refuse_without_geteuid() -> None:
     )
 
 
+def _check_path_text(path: str, kind: str) -> None:
+    detail = "a path must be text without a NUL byte"
+    if type(path) is not str:
+        raise InstallRefused(kind, detail)
+    if "\x00" in path:
+        raise InstallRefused(kind, detail)
+    if not path.isascii():
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            raise InstallRefused(kind, "a path must be encodable as UTF-8") from None
+
+
 def _directory_root(path: object) -> str:
     """The home, resolved, after checking that no other user can change what it names.
 
@@ -232,12 +251,12 @@ def _directory_root(path: object) -> str:
     _refuse_without_geteuid()
     if type(path) is not str or not os.path.isabs(path):
         raise InstallRefused("relative_path", "a root is an absolute path")
-    if "\x00" in path:  # os.lstat answers this with a ValueError, not an OSError
-        raise InstallRefused("root", "a root path holds a NUL byte, which names no folder")
+    _check_path_text(path, "root")
     trusted = (0, os.geteuid())
     names = [name for name in path.split("/") if name]
     current, links = "/", 0
-    _trusted_folder("/", os.lstat("/"), trusted)
+    root_info = walked = os.lstat("/")
+    _trusted_folder("/", root_info, trusted)
     while names:
         candidate = os.path.join(current, names.pop(0))
         try:
@@ -258,13 +277,20 @@ def _directory_root(path: object) -> str:
                 raise InstallRefused("folder_untrusted", f"{candidate}: {type(exc).__name__}") from None
             if target.startswith("/"):
                 current = "/"
+                walked = root_info
             names[:0] = [part for part in target.split("/") if part]
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise InstallRefused("root", f"{path} is not a folder")
         _trusted_folder(candidate, info, trusted)
+        walked = info
         current = candidate
-    home = os.lstat(current)
+    try:
+        home = os.lstat(current)
+    except OSError as exc:
+        raise InstallRefused("folder_untrusted", f"{current}: {type(exc).__name__}") from None
+    if not stat.S_ISDIR(home.st_mode) or (home.st_dev, home.st_ino) != (walked.st_dev, walked.st_ino):
+        raise InstallRefused("folder_untrusted", f"{current} changed during the folder walk")
     if home.st_uid != os.geteuid():
         raise InstallRefused("folder_untrusted", f"{current} is owned by another user")
     if home.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
@@ -290,6 +316,8 @@ def ensure_dir(root: str, path: str, *, mode: int = 0o700) -> bool:
     on the way is refused instead of being used.
     """
 
+    if type(mode) is not int or not 0 <= mode <= 0o7777:
+        raise InstallRefused("folder_untrusted", "invalid directory mode")
     created = False
     for cur in _folders_below(root, path):
         if _existing_folder(cur):
@@ -297,7 +325,8 @@ def ensure_dir(root: str, path: str, *, mode: int = 0o700) -> bool:
         try:
             os.mkdir(cur, mode)
         except FileExistsError:  # another caller made it since the look above: the same rule holds for it
-            _existing_folder(cur)
+            if not _existing_folder(cur):
+                raise InstallRefused("folder_untrusted", f"{cur} is not there after creation; run the command again")
             continue
         created = True
     return created
@@ -325,6 +354,7 @@ def check_private_dir(root: str, path: str, *, required: bool = False) -> None:
             raise InstallRefused("folder_untrusted", f"{path} is not there: it was removed after it was made; "
                                  "run the command again") from None
         return
+    _check_folder(path, info)
     if info.st_mode & 0o077:
         raise InstallRefused("folder_untrusted", f"{path} is open to group or world; route homes need it owner-only: `chmod 700` it")
     if (info.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
@@ -332,7 +362,15 @@ def check_private_dir(root: str, path: str, *, required: bool = False) -> None:
 
 
 def _folders_below(root: str, path: str) -> list[str]:
-    rel = os.path.relpath(path, root)
+    _check_path_text(root, "path_escapes")
+    _check_path_text(path, "path_escapes")
+    spelling = path.replace("/", os.sep)
+    if ".." in spelling.split(os.sep):
+        raise InstallRefused("path_escapes", path)
+    try:
+        rel = os.path.relpath(path, root)
+    except ValueError:  # different drives on Windows, or an empty path
+        raise InstallRefused("path_escapes", path) from None
     if rel in (".", "..") or rel.startswith(".." + os.sep) or os.path.isabs(rel):
         raise InstallRefused("path_escapes", path)
     folders, cur = [], root
@@ -355,6 +393,11 @@ def _existing_folder(path: str) -> bool:
         info = os.lstat(path)
     except FileNotFoundError:
         return False
+    _check_folder(path, info)
+    return True
+
+
+def _check_folder(path: str, info: os.stat_result) -> None:
     if stat.S_ISLNK(info.st_mode):
         raise InstallRefused("symlink_refused", path)
     if not stat.S_ISDIR(info.st_mode):
@@ -363,7 +406,6 @@ def _existing_folder(path: str) -> bool:
         raise InstallRefused("folder_untrusted", f"{path} is owned by another user")
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise InstallRefused("folder_untrusted", f"{path} can be written by group or world; `chmod go-w` it")
-    return True
 
 
 def read_regular(path: str) -> bytes:
@@ -396,6 +438,9 @@ def held_regular(path: str):
     the unit) meets the file read unless another file was put at the name since that lookup: no
     call by name can close that last window, which this keeps to the few statements in the block."""
 
+    _check_path_text(path, "not_regular")
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise InstallRefused("platform_unsupported", "the file reader needs O_NOFOLLOW and O_NONBLOCK")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:  # not there (a concurrent uninstall removed it since the caller looked)
@@ -413,11 +458,14 @@ def held_regular(path: str):
             raise InstallRefused("not_regular", path)
         chunks, size = [], 0
         while True:
-            block = os.read(fd, 1 << 16)
+            try:
+                block = os.read(fd, min(1 << 16, MAX_SERVICE_BYTES + 1 - size))
+            except InterruptedError:
+                continue
             if not block:
                 break
             size += len(block)
-            if size > 1 << 20:
+            if size > MAX_SERVICE_BYTES:
                 raise InstallRefused("too_large", path)
             chunks.append(block)
         still_names(path, info)  # while the descriptor is open: the inode is not free to be reused
@@ -442,7 +490,10 @@ def still_holds(path: str, read: _Held) -> None:
     data = read[0]
     offset = 0
     while True:
-        block = os.pread(read.fd, len(data) + 1 - offset, offset)
+        try:
+            block = os.pread(read.fd, min(1 << 16, len(data) + 1 - offset), offset)
+        except InterruptedError:
+            continue
         if not block:
             if offset == len(data):
                 return
@@ -465,6 +516,10 @@ def still_names(path: str, info: os.stat_result) -> None:
         raise InstallRefused("unit_missing", f"{path} was removed while it was read; run the command again") from None
     if (now.st_dev, now.st_ino) != (info.st_dev, info.st_ino):
         raise InstallRefused("unit_changed", f"{path} was replaced while it was read; run the command again")
+    if now.st_uid != info.st_uid and now.st_uid != os.geteuid():
+        raise InstallRefused("unit_changed", f"{path} changed owner while it was read")
+    if (now.st_mode & ~info.st_mode) & (stat.S_IWGRP | stat.S_IWOTH):
+        raise InstallRefused("unit_changed", f"{path} became writable by others while it was read")
 
 
 def file_untrusted(path: str, info: os.stat_result) -> str:
@@ -499,61 +554,72 @@ def write_exclusive(path: str, data: bytes, mode: int, published=None) -> None:
     ``published(path)``, if given, is called once the file is at its name, before the temporary name is removed
     and the folder synced: a failure after that call leaves the new file in place."""
 
-    tmp = _write_temp(path, data, mode)
-    mine = None
-    calling_published = False
-    try:
-        with contextlib.suppress(OSError):
-            info = os.lstat(tmp)
-            mine = (info.st_dev, info.st_ino)
-        try:
-            os.link(tmp, path, follow_symlinks=False)
-        except FileExistsError:
-            raise InstallRefused("already_present", path) from None
-        if published is not None:
-            calling_published = True
-            published(path)
-    except BaseException:
-        if not calling_published and mine is not None:
-            _reconcile_published(path, mine, published)
-        raise
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-    _fsync_dir(os.path.dirname(path))
+    _publish(path, data, mode, published, replace=False)
 
 
-def replace_regular(path: str, data: bytes, mode: int, published=None) -> None:
+def replace_regular(path: str, data: bytes, mode: int, published=None, *, expected: _Held | None = None) -> None:
     """Replace a regular file with ``data``. One lookup decides: nothing there (a concurrent
     ``uninstall``) is ``unit_missing``; a link (refused, not followed) or anything but a regular file
     is ``not_regular``; a regular file is replaced (one removed after the lookup is written anew).
     ``published(path)``, if given, is called once the new file is at its name, before the folder is synced:
-    a failure after that call leaves the new file in place and the old one gone."""
+    a failure after that call leaves the new file in place and the old one gone. With a held
+    ``expected``, verify the old file again after staging the new one."""
 
+    _check_path_text(path, "not_regular")
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         raise InstallRefused("unit_missing", f"{path} is not there; run the command again") from None
     if not stat.S_ISREG(info.st_mode):
         raise InstallRefused("not_regular", path)
+    _publish(path, data, mode, published, replace=True, expected=expected)
+
+
+def _discard_temp(tmp: str, mine: tuple[int, int] | None) -> None:
+    """A temporary name reused by another writer is theirs to clean up."""
+
+    with contextlib.suppress(FileNotFoundError):
+        if mine is not None:
+            info = os.lstat(tmp)
+            if (info.st_dev, info.st_ino) != mine:
+                return
+        os.unlink(tmp)
+
+
+def _publish(path: str, data: bytes, mode: int, published, *, replace: bool, expected=None) -> None:
+    """Track the staged inode before publishing, including when a system call is interrupted."""
+
     tmp = _write_temp(path, data, mode)
     mine = None
-    calling_published = False
+    landed = False
+    cleanup = True
     try:
-        with contextlib.suppress(OSError):
-            tinfo = os.lstat(tmp)
-            mine = (tinfo.st_dev, tinfo.st_ino)
-        os.replace(tmp, path)
+        info = os.lstat(tmp)
+        if not stat.S_ISREG(info.st_mode):
+            cleanup = False  # our temporary file was regular, so this entry belongs to someone else
+            raise InstallRefused("not_regular", tmp)
+        mine = (info.st_dev, info.st_ino)
+        if replace:
+            if expected is not None:
+                still_holds(path, expected)
+                still_names(path, expected[1])
+            os.replace(tmp, path)
+        else:
+            try:
+                os.link(tmp, path, follow_symlinks=False)
+            except FileExistsError:
+                raise InstallRefused("already_present", path) from None
+        landed = True
         if published is not None:
-            calling_published = True
             published(path)
     except BaseException:
-        landed = calling_published or (mine is not None and _reconcile_published(path, mine, published))
-        if not landed:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(tmp)
+        if not landed and mine is not None:
+            landed = _reconcile_published(path, mine, published)
         raise
-    _fsync_dir(os.path.dirname(path))
+    finally:
+        if cleanup and (not replace or not landed):
+            _discard_temp(tmp, mine)
+    _fsync_dir(os.path.dirname(path) or ".")
 
 
 def _take_away(fd: int, name: str, mine: tuple[int, int]) -> tuple[str, str]:
@@ -599,29 +665,38 @@ def unlink_regular(path: str) -> bool:
     """Remove the regular file at ``path``. Missing is not an error (False), also when another caller
     removed it between this function's one lookup and its unlink; a link or folder is refused."""
 
+    _check_path_text(path, "not_regular")
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         return False
     if not stat.S_ISREG(info.st_mode):
         raise InstallRefused("not_regular", path)
+    if not hasattr(os, "O_DIRECTORY"):
+        raise InstallRefused("platform_unsupported", "syncing the folder after removal needs O_DIRECTORY")
     try:
         os.unlink(path)
     except FileNotFoundError:  # removed by another caller since the lookup above
         return False
-    _fsync_dir(os.path.dirname(path))
+    _fsync_dir(os.path.dirname(path) or ".")
     return True
 
 
 def write_all_fd(fd: int, data: bytes | bytearray | memoryview) -> None:
     """Write the entire buffer, advancing by bytes even for a typed memoryview."""
 
-    view = memoryview(data).cast("B")
+    # A readonly view may still reference a mutable exporter. Keep the bytes path zero-copy.
+    if type(data) is not bytes:
+        with memoryview(data) as source:
+            data = source.tobytes()
+    view = memoryview(data)
     while view:
         try:
             written = os.write(fd, view)
         except InterruptedError:
             continue
+        if type(written) is not int or written > len(view):
+            raise OSError(errno.EIO, "invalid write count")
         if written <= 0:
             raise OSError(errno.EIO, "short write made zero progress")
         view = view[written:]
@@ -630,17 +705,26 @@ def write_all_fd(fd: int, data: bytes | bytearray | memoryview) -> None:
 def _write_temp(path: str, data: bytes, mode: int) -> str:
     """Write ``data`` to a new file with a fresh name beside ``path``; fsynced, mode exactly ``mode``."""
 
+    _check_path_text(path, "not_regular")
+    if type(mode) is not int or not 0 <= mode <= 0o7777:
+        raise InstallRefused("unit_untrusted", "invalid file mode")
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise InstallRefused("platform_unsupported", "the file writer needs O_NOFOLLOW")
     tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    mine = None
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         try:
+            info = os.lstat(tmp)
+            mine = (info.st_dev, info.st_ino)
             os.fchmod(fd, mode)
             write_all_fd(fd, data)
             os.fsync(fd)
+            still_names(tmp, os.fstat(fd))
         finally:
             os.close(fd)
     except BaseException:
-        os.unlink(tmp)
+        _discard_temp(tmp, mine)
         raise
     return tmp
 

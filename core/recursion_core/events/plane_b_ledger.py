@@ -1,23 +1,23 @@
 """Append-only local DSSE log with a FULL-synchronous SQLite index and offline seals."""
 from __future__ import annotations
 
-import base64, enum, errno, hashlib, importlib, json, os, re, sqlite3, threading, time
+import base64, binascii, enum, errno, hashlib, importlib, json, os, re, sqlite3, threading, time
 from contextlib import AbstractContextManager, ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from recursion_core.events import _plane_b_ledger_jcs as _jcs
+from recursion_core.events._plane_b_ledger_jcs import (_BUNDLE_KEYS, _ENCODER, _ENTRY_KEYS, _ENTRY_LINE, _ENVELOPE_KEYS,
+                                                       _ESCAPES, _MAX_ENVELOPE, _MAX_LINE, _SEAL_KEYS, _SIG_KEYS)
 from recursion_core.events.db import sqlite_wal_affected
 from recursion_core.plugin_security import signing
 
 E_PLANE_B_SQLITE_WAL_AFFECTED = "E_PLANE_B_SQLITE_WAL_AFFECTED"
-E_PLANE_B_IMMUTABLE = "E_PLANE_B_IMMUTABLE"
-E_PLANE_B_THRESHOLD = "E_PLANE_B_THRESHOLD"
+E_PLANE_B_IMMUTABLE, E_PLANE_B_THRESHOLD = "E_PLANE_B_IMMUTABLE", "E_PLANE_B_THRESHOLD"
 E_PLANE_B_SEQ, E_LEDGER_SEQ = "E_PLANE_B_SEQ", "E_LEDGER_SEQ"
-E_PLANE_B_TRUNCATED = "E_PLANE_B_TRUNCATED"
-E_LEDGER_SEAL_BROKEN = "E_LEDGER_SEAL_BROKEN"
-E_DIO_TAINTED_EIO = "E_DIO_TAINTED_EIO"
-E_PLANE_B_OVERSIZE = "E_PLANE_B_OVERSIZE"
+E_PLANE_B_TRUNCATED, E_LEDGER_SEAL_BROKEN = "E_PLANE_B_TRUNCATED", "E_LEDGER_SEAL_BROKEN"
+E_DIO_TAINTED_EIO, E_PLANE_B_OVERSIZE = "E_DIO_TAINTED_EIO", "E_PLANE_B_OVERSIZE"
 TAINT_ERRNOS, TAINT_WINERRORS = frozenset({errno.EIO, errno.ENOSPC, errno.EDQUOT}), frozenset({1117})
 _SQLITE_TAINT_CODES = frozenset({10, 13, 22})  # IOERR, FULL, NOLFS
 IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
@@ -25,11 +25,6 @@ SCAI_PREDICATE_TYPE = "https://in-toto.io/attestation/scai/attribute-report/v0.3
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 NONHUMAN_PRINCIPAL_RE = re.compile(r"^(?:agent|host):[a-z0-9][a-z0-9._-]{0,63}$")
 _ZERO = bytes(32)
-# A line is the envelope and the fields around it. A seal line is far shorter.
-_MAX_ENVELOPE, _MAX_LINE = 262144, 262144 + 4096
-_ENTRY_KEYS = {"kind", "seq", "prev_sha256", "created_ms", "dsse"}
-_SEAL_KEYS = {"kind", "seal_seq", "first_seq", "last_seq", "line_count", "lines_sha256", "bundle_v03"}
-_BUNDLE_KEYS = {"mediaType", "verificationMaterial", "dsseEnvelope"}
 _SCHEMA = """
 PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS pb_entry(seq INTEGER PRIMARY KEY CHECK (seq >= 1),
@@ -119,8 +114,8 @@ def _b64(raw):
 
 
 def _decode(text):
-    raw = base64.b64decode(text, validate=True)
-    if _b64(raw) != text:
+    fast = type(text) is str and _b64 is _B64 and base64.b64encode is _ENCODE64 and base64.b64decode is _DECODE64
+    if (raw := _jcs.decode(text, _b64, base64.b64decode, binascii.a2b_base64 if fast else None)) is None:
         raise PlaneBError(E_PLANE_B_THRESHOLD, "noncanonical encoding")
     return raw
 
@@ -135,28 +130,25 @@ def sign_dsse_envelope(payload_type: str, payload: bytes, signers: Sequence[tupl
     return {"payloadType": payload_type, "payload": _b64(payload), "signatures": sigs}
 
 
+def _has_keys(obj, keys):
+    return (type(obj) is dict or isinstance(obj, Mapping)) and set(obj.keys()) == keys
+
+
 def verify_dsse_threshold(envelope: Mapping[str, object], key_registry: Mapping[str, str], *,
                           expected_payload_type: str = IN_TOTO_PAYLOAD_TYPE) -> tuple[str, str, bytes]:
-    if not isinstance(envelope, Mapping) or set(envelope.keys()) != {"payloadType", "payload", "signatures"}:
+    if not _has_keys(envelope, _ENVELOPE_KEYS):
         raise _EnvelopeShapeError("unexpected envelope keys")
     try:
-        # Read each field once: the caller can change its containers between a check and a use.
-        payload_type, text, sigs = envelope["payloadType"], envelope["payload"], envelope["signatures"]
-        if (type(payload_type) is not str or payload_type != expected_payload_type or type(text) is not str
-                or not isinstance(sigs, list) or len(sigs := list(sigs)) != 2):
+        if not (fields := _jcs.unpack(envelope, expected_payload_type, _has_keys, _SIG_KEYS, _EnvelopeShapeError)):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        votes = [(sig["keyid"], sig["sig"]) if isinstance(sig, Mapping) and set(sig.keys()) == {"keyid", "sig"}
-                 else (None, None) for sig in sigs]
-        if any(type(field) is not str for vote in votes for field in vote):
-            raise _EnvelopeShapeError("unexpected signature keys")
+        text, a, sa, b, sb = fields
         msg = dsse_pae(expected_payload_type, payload := _decode(text))
-        a, b = (name for name, _ in votes)
-        if a == b or not all(NONHUMAN_PRINCIPAL_RE.fullmatch(p) for p in (a, b)):
+        if a == b or not NONHUMAN_PRINCIPAL_RE.fullmatch(a) or not NONHUMAN_PRINCIPAL_RE.fullmatch(b):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
-        keys = key_registry[a], key_registry[b]
-        if signing.key_id(keys[0]) == signing.key_id(keys[1]):
+        ka, kb = key_registry[a], key_registry[b]
+        if signing.key_id(ka) == signing.key_id(kb):
             raise PlaneBError(E_PLANE_B_THRESHOLD, "one key cannot supply two votes")
-        if not all(signing.verify(key, _decode(raw).hex(), msg) for key, (_, raw) in zip(keys, votes)):
+        if not signing.verify(ka, _decode(sa).hex(), msg) or not signing.verify(kb, _decode(sb).hex(), msg):
             raise PlaneBError(E_PLANE_B_THRESHOLD)
         return a, b, payload
     except (KeyError, ValueError, TypeError, signing.Refused) as err:
@@ -195,7 +187,7 @@ class LedgerVerificationReport:
 
 
 def _encode(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    return _jcs.encode(value, _ENCODER, _ESCAPES, _ENVELOPE_KEYS, json.dumps, _DUMPS, os)
 
 
 def _broken(detail):
@@ -207,9 +199,8 @@ def _target(first, last, digest):
 
 
 def _statement(target):
-    return _encode({"_type": "https://in-toto.io/Statement/v1", "predicateType": SCAI_PREDICATE_TYPE,
-                    "subject": [{"name": "ledger.intoto.jsonl", "digest": {"sha256": target["lines_sha256"]}}],
-                    "predicate": {"attributes": [{"attribute": "csl.ledger.closed", "target": target}]}})
+    encoder = _ENCODER if _encode is _ENCODE and json.dumps is _DUMPS else None
+    return _jcs.statement(target, SCAI_PREDICATE_TYPE, _encode, encoder, json)
 
 
 def _bundle(envelope, key_registry):
@@ -219,8 +210,7 @@ def _bundle(envelope, key_registry):
 
 
 def _unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
+    if len(obj := dict(pairs)) != len(pairs):
         raise ValueError("duplicate key")
     return obj
 
@@ -308,6 +298,10 @@ def _offline_verdict(bundles, trusted_root_path, key_registry):
         # A missing optional backend, unreadable root or verifier error is
         # never evidence of trust.
         return "UNVERIFIED"
+
+
+_B64, _ENCODE64, _DECODE64 = _b64, base64.b64encode, base64.b64decode
+_DUMPS, _LOADS, _ENCODE, _OFFLINE_VERDICT = json.dumps, json.loads, _encode, _offline_verdict
 
 
 class PlaneBLedger(AbstractContextManager):
@@ -399,6 +393,7 @@ class PlaneBLedger(AbstractContextManager):
         except (TypeError, ValueError, RecursionError, RuntimeError) as err:
             raise PlaneBError(E_PLANE_B_THRESHOLD) from err
         a, b, _ = verify_dsse_threshold(envelope, self._keys)
+        del _
         if len(encoded) > _MAX_ENVELOPE:
             raise PlaneBError(E_PLANE_B_OVERSIZE)
         ts = time.time_ns() // 1_000_000 if created_ms is None else created_ms
@@ -408,7 +403,8 @@ class PlaneBLedger(AbstractContextManager):
             with self._latch, self._conn as conn:
                 entry, seal, size, batch = self._begin_write()
                 seq, prev = (entry[0] + 1, entry[2]) if entry else (1, _ZERO)
-                line = _encode(dict(kind="entry", seq=seq, prev_sha256=prev.hex(), created_ms=ts, dsse=envelope)) + b"\n"
+                fast = _encode is _ENCODE and json.dumps is _DUMPS and json.loads is _LOADS
+                line = _jcs.entry_line(ts, seq, prev, envelope, encoded, _encode, _ENTRY_LINE if fast else None)
                 digest = hashlib.sha256(line).digest()
                 batch.update(line)
                 self._append(line, size)
@@ -448,9 +444,8 @@ class PlaneBLedger(AbstractContextManager):
         self._conn.execute("BEGIN IMMEDIATE")
         expected_size = self._length()
         if force_audit or expected_size < self._size:
-            entry = seal = None
-            last = count = size = 0
-            first, prev, batch = 1, _ZERO, hashlib.sha256()
+            entry, seal, size, batch = None, None, 0, hashlib.sha256()
+            last, count, first, prev = 0, 0, 1, _ZERO
             entries = self._conn.execute("SELECT * FROM pb_entry ORDER BY seq")
             seals = self._conn.execute("SELECT * FROM pb_seal ORDER BY seal_seq")
         else:
@@ -468,10 +463,11 @@ class PlaneBLedger(AbstractContextManager):
             if (entry and next(entries, None) != entry) or (seal and next(seals, None) != seal):
                 raise _broken("checkpoint index row changed")
         gap = damaged = invalid_signature = False
+        decoder = json.JSONDecoder(object_pairs_hook=_unique_object)
         try:
             for raw in self._lines(size):
                 size += len(raw)
-                row = json.loads(raw, object_pairs_hook=_unique_object)
+                row = _jcs.read_row(raw, decoder, _unique_object, json.loads, _LOADS)
                 if row["kind"] == "entry":
                     if row.keys() != _ENTRY_KEYS or (entry := next(entries, None)) is None:
                         raise _broken("unexpected entry keys or missing index row")
@@ -479,18 +475,20 @@ class PlaneBLedger(AbstractContextManager):
                         raise PlaneBError(E_PLANE_B_SEQ, E_LEDGER_SEQ)
                     gap |= seq != last + 1
                     digest = hashlib.sha256(raw).digest()
-                    # true and 1.0 equal the index's 1, so the tuple comparison below cannot tell them apart.
-                    ts = row["created_ms"]
-                    damaged |= row["prev_sha256"] != prev.hex() or _encode(row) + b"\n" != raw or type(ts) is not int
+                    template = _ENTRY_LINE if _encode is _ENCODE and json.dumps is _DUMPS else None
+                    ts, encoded, changed = _jcs.check_entry(row, raw, seq, prev, entry, _encode, template)
+                    damaged |= changed
                     try:
                         a, b, _ = verify_dsse_threshold(row["dsse"], self._keys)
-                        damaged |= entry != (seq, prev, digest, _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE, a, b, ts)
+                        del _
+                        damaged |= entry != (seq, prev, digest, encoded or _encode(row["dsse"]), IN_TOTO_PAYLOAD_TYPE, a, b, ts)
                     except _EnvelopeShapeError:
                         raise
                     except PlaneBError:
                         # Defer classification until the matching seal. An
                         # altered sealed line also breaks its signed range.
                         invalid_signature = True
+                    del encoded, row
                     batch.update(raw)
                     last, prev = seq, digest
                 elif row["kind"] == "seal":
@@ -528,7 +526,7 @@ class PlaneBLedger(AbstractContextManager):
         return entry, seal, size, batch
 
     def verify_ledger(self, *, trusted_root_path: Path | None = None) -> LedgerVerificationReport:
-        bundles = []
+        bundles = [] if trusted_root_path is not None or _offline_verdict is not _OFFLINE_VERDICT else None
         # Reserve the writer slot without consulting the write latch during recovery.
         with self._lock:
             with self._conn:

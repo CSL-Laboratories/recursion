@@ -20,6 +20,10 @@ from recursion_core.control._lazy_log import lazy_logger
 from recursion_core.control._lazy_record import lazy_dataclass
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested, _copy_record
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
+from recursion_core.daemon._crossos_registry_helpers import (
+    adopt_posix as _adopt_posix, adopt_win32 as _adopt_win32, copy_members as _copy_members,
+    immutable_members as _immutable_members, reserve_cgroups as _reserve_cgroups,
+)
 from recursion_core.daemon._crossos_store import RUNS_DB_FILE, _open_runs_sqlite
 from recursion_core.daemon._ephem_sqlite_flusher import (
     EphemeralSqliteFlusher, _Entry, _META_UPSERT, _RUN_UPSERT, _decode_meta_row, _flush_deferred_close,
@@ -47,6 +51,28 @@ def __getattr__(name):
     return globals().setdefault(name, getattr(_crossos_proc, name))
 
 log = lazy_logger(__name__)
+_LIST_RUNS = InMemoryRunRegistry.list
+_COPY_RECORD = _copy_record
+_DUMPS, _LOADS = json.dumps, json.loads
+_ENCODER = json.JSONEncoder(sort_keys=True)
+
+def _encode(value):
+    if json.dumps is _DUMPS and json.JSONEncoder is type(_ENCODER):
+        return _ENCODER.encode(value)
+    return json.dumps(value, sort_keys=True)
+
+def _copy_field(value):
+    t = type(value)
+    if value is None or t is str or t is int or t is float or t is bool: return value
+    if t is list and _immutable_members(value): return value.copy()
+    return _copy_record(value) if t is dict else copy.deepcopy(value)
+
+def _copy_meta(item):
+    # A PID tuple makes _copy_record fall back to deepcopy. Seed its memo with the isolated list.
+    members = item.get("member_pids")
+    if _copy_record is _COPY_RECORD and type(members) is list and members and _immutable_members(members):
+        return copy.deepcopy(item, {id(members): members.copy()})
+    return _copy_record(item)
 
 @lazy_dataclass(frozen=True)
 class CrossOSObservedRow:
@@ -87,97 +113,16 @@ def adopt_persisted_process(
     clean_shutdown: bool = False, job_name: str | None = None,
     on_exit: Callable[[], None] | None = None,
 ) -> tuple[TrackedRun | None, bool]:
-    """Verify kernel identity and adopt surviving process tree after daemon restart.
-
-    Returns ``(tracked_run, verified_gone)``: on Windows, reopens the authoritative named Job
-    Object via ``OpenJobObjectW`` (covering mid-downtime grandchildren across both restarts and
-    crashes). When the Job name is absent, ``verified_gone`` is True ONLY when clean shutdown
-    already proved ``ActiveProcesses == 0`` before close; never from a stale PID snapshot alone.
+    """Return (tracked_run, verified_gone). Without a named Windows Job, only an empty,
+    clean shutdown proves the tree gone. A stale PID snapshot cannot prove it.
     """
     if type(pid) is not int or pid <= 0 or not isinstance(create_time, str) or not create_time:
         return None, False
     if is_native_win32():
-        reopened_job = _proc.open_win32_job(job_name)
-        if reopened_job is not None:
-            active = _proc.win32_job_active_processes(reopened_job)
-            if active is None:
-                _proc.close_win32_job(reopened_job)
-                return None, False
-            if active == 0:
-                _proc.close_win32_job(reopened_job)
-                return None, True
-            leader_h = _proc.win32_open_verified_job_leader(pid, create_time, reopened_job)
-            handles = [leader_h] if leader_h is not None else []
-            return TrackedRun(
-                run_id=run_id, cgroup=cgroup, job_handle=reopened_job, job_name=job_name,
-                adopted_win32_handles=handles, adopted_leader_handle=leader_h,
-                crash_unverified_tree=False, create_time=create_time, on_exit=on_exit,
-            ), False
-        if clean_shutdown and not member_pids:
-            return None, True
-        seeds: list[tuple[int, str]] = [(pid, create_time)]
-        for mpid, mct in member_pids or ():
-            if type(mpid) is int and mpid > 0 and isinstance(mct, str) and mct:
-                seeds.append((mpid, mct))
-        verified, _all_seeds_gone = _proc.win32_open_verified_tree_handles(seeds)
-        if not verified:
-            return None, False
-        handles = [h for _p, h, _ct in verified]
-        leader_h = next((h for p, h, _ct in verified if p == pid), None)
-        return TrackedRun(
-            run_id=run_id, cgroup=cgroup, job_handle=None,
-            adopted_win32_handles=handles, adopted_leader_handle=leader_h,
-            crash_unverified_tree=True, create_time=create_time, on_exit=on_exit,
-        ), False
-
+        return _adopt_win32(_proc, TrackedRun, run_id, cgroup, pid, create_time,
+                            member_pids, clean_shutdown, job_name, on_exit)
     if os.name != "nt" and hasattr(os, "getpgid") and hasattr(os, "killpg"):
-        parsed_linux = _proc.parse_linux_create_time(create_time)
-        if parsed_linux is not None:
-            cur_boot = _proc.linux_boot_id()
-            if cur_boot is not None and parsed_linux[0] != cur_boot:
-                return None, True  # Kernel boot_id changed: host rebooted, run is provably gone!
-        non_leader = tuple((m, c) for m, c in (member_pids or ())
-                           if type(m) is int and m > 0 and m != pid and isinstance(c, str) and c)
-
-        def adopted() -> TrackedRun:
-            return TrackedRun(run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
-                              adopted_posix=True, adopted_posix_members=non_leader, on_exit=on_exit)
-
-        actual_ct = _proc.read_process_create_time(pid)
-        if actual_ct == create_time:
-            try:
-                actual_pgid: int | None = os.getpgid(pid)
-            except OSError:
-                actual_pgid = None
-            if (actual_pgid == pid and (pgid is None or pgid == pid)
-                    and (not hasattr(os, "getpgrp") or actual_pgid != os.getpgrp())):
-                return adopted(), False
-            if actual_pgid is not None:
-                return None, False
-        # Leader gone (or exited between create_time and getpgid): check verified descendants or zombie leader.
-        if (actual_ct is None or actual_ct == create_time) and (pgid is None or pgid == pid):
-            members = non_leader or None
-            if _proc.linux_pgroup_has_verified_descendant(pid, create_time, member_pids=members):
-                return adopted(), False
-            if sys.platform == "darwin" and _proc.darwin_pgroup_has_verified_descendant(
-                pid, create_time, member_pids=members
-            ):
-                return adopted(), False
-            if _proc.read_process_zombie_create_time(pid) == create_time:
-                try:
-                    if os.getpgid(pid) == pid:
-                        return adopted(), False
-                except OSError:
-                    pass
-            try:
-                os.killpg(pid, 0)
-            except ProcessLookupError:
-                return None, True  # Group genuinely empty.
-            except OSError:
-                return None, False
-        if actual_ct is not None and actual_ct != create_time:
-            return None, True  # Original process died and PID was reused by another process.
-        return None, False
+        return _adopt_posix(_proc, TrackedRun, os, sys, run_id, cgroup, pid, create_time, pgid, member_pids, on_exit)
     return None, False
 
 class DurableLocalRunRegistry(InMemoryRunRegistry):
@@ -185,10 +130,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def __init__(self, state_dir: str | os.PathLike[str], *, processes: Callable[[int], bool] | None = None,
                  defer_ephemeral_runs: bool = False) -> None:
-        self._db_lock = threading.RLock()
-        self._state_lock = threading.RLock()
-        self._closed = False
-        self._store_dead = False
+        self._db_lock, self._state_lock = threading.RLock(), threading.RLock()
+        self._closed = self._store_dead = False
+        self._pending_stops: set[str] | None = set()
         self._shutdown_writes = 0
         timing = (dict(idle_window_s=0.04, max_defer_s=0.45, batch_size=128)
                   if defer_ephemeral_runs and is_native_win32() else {})
@@ -201,10 +145,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         self._committing_meta: set[str] = set()
         self._durable_inproc_runs: set[str] = set()
         self._defer_ephemeral_runs = bool(defer_ephemeral_runs)
-        conn, db_path = _open_runs_sqlite(state_dir)
-        self._db_path = db_path
+        conn, self._db_path = _open_runs_sqlite(state_dir)
         try:
             records: list[dict[str, Any]] = []
+            copy_rows = []
             for run_id, text in conn.execute("SELECT run_id, record_json FROM crossos_runs ORDER BY run_id"):
                 try:
                     rec = json.loads(text)
@@ -212,15 +156,23 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                     raise events_db.StoreError("store_corrupt", f"invalid_run_json:{run_id}") from None
                 if not isinstance(rec, dict) or rec.get("run_id") != run_id:
                     raise events_db.StoreError("store_corrupt", f"invalid_run_record:{run_id}")
+                # Retain deepcopy's recursion errors for potentially deep records and isolation for custom decoders.
+                if json.loads is not _LOADS or type(text) is not str or text.count("[") + text.count("{") > 64:
+                    copy_rows.append(len(records))
                 records.append(rec)
             for row in conn.execute(
                 "SELECT run_id, pid, process_create_time, pgid, cgroup, observed_json, result_json, exit_code, member_pids_json "
                 "FROM crossos_run_meta"
             ):
                 self._meta[row[0]] = _decode_meta_row(row)
-            super().__init__(records, processes=processes)
-            self._conn = conn
-            self._initialized = True
+            super().__init__(processes=processes)
+            # Fresh JSON trees are private. Keep the base registry's copy, marker and validation order.
+            for i in copy_rows: records[i] = copy.deepcopy(records[i])
+            for rec in records: self._reserve_marker(rec.get("cgroup_marker"))
+            for rec in records:
+                self._load_record(rec)
+                self._store(rec)
+            self._conn, self._initialized = conn, True
         except BaseException:
             conn.close()
             raise
@@ -234,10 +186,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         """Allow WAL ``synchronous=NORMAL`` for daemon-ephemeral in-process ``starting``/``running`` writes."""
         depth = getattr(self._ephemeral_sync_tls, "depth", 0)
         self._ephemeral_sync_tls.depth = depth + 1
-        try:
-            yield
-        finally:
-            self._ephemeral_sync_tls.depth = depth
+        try: yield
+        finally: self._ephemeral_sync_tls.depth = depth
 
     def _commit_with_sync_locked(self, *, relax: bool, err_prefix: str, write_fn: Callable[[], None]) -> None:
         if self._conn is None:
@@ -275,7 +225,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         # Fence this id before draining so no stale snapshot can follow the write.
         with self._db_lock:
             with self._state_lock:
-                cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+                item = self._meta.get(run_id)
+                cur = item.copy() if item else {"run_id": run_id}
                 self._committing_meta.add(run_id)
             try:
                 self._drain_ephemeral_locked(relax=False)
@@ -284,9 +235,22 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 with self._state_lock:
                     self._committing_meta.discard(run_id)
 
+    def _publish(self, rec: dict) -> None:
+        # Under _lock or at startup. An interrupted publication must fall back to a scan.
+        pending, self._pending_stops = self._pending_stops, None
+        super()._store(rec)
+        if pending is None: return
+        if type(rec) is not dict or type(rec["run_id"]) is not str or type(rec.get("state")) is not str:
+            return  # Custom equality requires the original scan.
+        if rec["state"] == "stop_pending":
+            pending.add(rec["run_id"])
+        elif pending:
+            pending.discard(rec["run_id"])
+        self._pending_stops = pending
+
     def _store(self, rec: dict) -> None:
         if not self._initialized:
-            return super()._store(rec)
+            return self._publish(rec)
         rid, state = rec["run_id"], rec.get("state")
         active = is_in_process_engine(rec.get("engine")) and state in ("starting", "running")
         ephemeral = active and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0)
@@ -299,8 +263,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                     frozen = _freeze_run_record(rid, rec)  # validated and serialized exactly once
                     if state == "running": self._deferred_runs[rid] = frozen
                     else: self._deferred_runs.pop(rid, None)
-                    return super()._store(rec)
-        payload = json.dumps(rec, sort_keys=True)
+                    return self._publish(rec)
+        payload = _encode(rec)
         with self._durable_write(rid) as cur:
             def _write_run() -> None:
                 self._conn.execute(_RUN_UPSERT, (rid, payload, time.time()))
@@ -319,9 +283,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 self._deferred_runs.pop(rid, None)
                 if active and not ephemeral: self._durable_inproc_runs.add(rid)
                 else: self._durable_inproc_runs.discard(rid)
-                if state == "stopped":
-                    self._meta[rid] = cur
-        super()._store(rec)
+                if state == "stopped": self._meta[rid] = cur
+        self._publish(rec)
 
     def save_process_meta(
         self, run_id: str, *, pid: int | None, process_create_time: str | None, pgid: int | None,
@@ -330,21 +293,19 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     ) -> None:
         with self._durable_write(run_id) as cur:
             cur.update(pid=pid, process_create_time=process_create_time, pgid=pgid, cgroup=cgroup)
-            cur_obs = cur.get("observed")
             is_pf = isinstance(observed, dict) and observed.get("detail") == "result_publish_failed"
-            if observed is not None and (is_pf or not _terminal_observation(cur_obs)):
+            if observed is not None and (is_pf or not _terminal_observation(cur.get("observed"))):
                 cur["observed"] = _copy_record(observed)
             if member_pids is not None:
-                cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(list(member_pids)), False
-            if job_name is not None:
-                cur["job_name"] = job_name
+                cur["member_pids"], cur["clean_shutdown"] = _copy_members(list(member_pids)), False
+            if job_name is not None: cur["job_name"] = job_name
             self._persist_meta_locked(run_id, cur)
 
     def save_member_pids(self, run_id: str, member_pids: list[tuple[int, str]], *, clean_shutdown: bool = False) -> None:
         with self._durable_write(run_id) as cur:
             norm, clean = list(member_pids), bool(clean_shutdown)
             if cur.get("member_pids") == norm and bool(cur.get("clean_shutdown")) == clean: return
-            cur["member_pids"], cur["clean_shutdown"] = copy.deepcopy(norm), clean
+            cur["member_pids"], cur["clean_shutdown"] = _copy_members(norm), clean
             self._persist_meta_locked(run_id, cur)
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
         with self._durable_write(run_id) as cur:
@@ -356,16 +317,14 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         obs = _copy_record(observed) if observed is not None else None
         _validate_exit_codes(obs, exit_code)
         res = _copy_record(result) if result is not None else None
-        obs_s = json.dumps(obs, sort_keys=True) if obs is not None else None
-        res_s = json.dumps(res, sort_keys=True) if res is not None else None
+        obs_s = _encode(obs) if obs is not None else None
+        res_s = _encode(res) if res is not None else None
         with self._durable_write(run_id) as cur:
             if obs is None and not isinstance(cur.get("observed"), dict): return
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
             cur_pf = isinstance(cur.get("observed"), dict) and cur["observed"].get("detail") == "result_publish_failed"
-            if obs is not None and (not cur_pf or obs.get("detail") == "result_publish_failed"):
-                cur["observed"] = obs
-            else:
-                obs_s = None
+            if obs is not None and (not cur_pf or obs.get("detail") == "result_publish_failed"): cur["observed"] = obs
+            else: obs_s = None
             if res is not None: cur["result"] = res
             if exit_code is not None: cur["exit_code"] = exit_code
             self._persist_meta_locked(run_id, cur, obs_s=obs_s, res_s=res_s)
@@ -420,7 +379,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             must_sync = not self._defer_ephemeral_runs or run_id in self._durable_inproc_runs
             if not shutdown and (must_sync or run_id in self._committing_meta):
                 return False
-            cur = dict(self._meta.get(run_id) or {"run_id": run_id})
+            item = self._meta.get(run_id)
+            cur = item.copy() if item else {"run_id": run_id}
             if cgroup is not None and not cur.get("cgroup"): cur["cgroup"] = cgroup
             cur_obs = cur.get("observed")
             cur_pf = isinstance(cur_obs, dict) and cur_obs.get("detail") == "result_publish_failed"
@@ -445,12 +405,12 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def get_meta_field(self, run_id: str, field: str, default: Any = None) -> Any:
         return self.get_meta_fields(run_id, (field,), default)[0]
     def get_meta_fields(self, run_id: str, fields: tuple[str, ...] | list[str], default: Any = None) -> tuple[Any, ...]:
-        def safe_copy(value: Any) -> Any:
-            if value is None or (t := type(value)) is str or t is int or t is float or t is bool: return value
-            return _copy_record(value) if t is dict else copy.deepcopy(value)
         with self._state_lock:
-            item = self._meta.get(run_id, {})
-            return tuple(safe_copy(item[field]) if field in item else default for field in fields)
+            item = self._meta.get(run_id) or {}
+            if type(fields) is tuple and len(fields) == 1:
+                field = fields[0]
+                return (_copy_field(item[field]) if field in item else default,)
+            return tuple([_copy_field(item[field]) if field in item else default for field in fields])
     def has_meta_field(self, run_id: str, field: str) -> bool:
         with self._state_lock:
             item = self._meta.get(run_id)
@@ -473,13 +433,21 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._state_lock:
             item = self._meta.get(run_id)
-            return _copy_record(item) if item is not None else None
+            return _copy_meta(item) if item is not None else None
     def all_meta(self) -> dict[str, dict[str, Any]]:
         with self._state_lock:
-            return {k: _copy_record(v) for k, v in self._meta.items()}
+            return {k: _copy_meta(v) for k, v in self._meta.items()}
     def has_stop_pending(self) -> bool:
         with self._lock:
+            if self._pending_stops is not None: return bool(self._pending_stops)
             return any(rec.get("state") == "stop_pending" for rec in self._runs.values())
+
+    def _pending_records(self):
+        if type(self).list is not _LIST_RUNS or "list" in vars(self): return self.list()
+        with self._lock:
+            ids = self._pending_stops
+            records = [self._runs[rid] for rid in sorted(ids)] if ids is not None else None
+        return self.list() if records is None else [_copy_record(rec) for rec in records]
 
     @contextlib.contextmanager
     def _shutdown_write(self):
@@ -561,32 +529,17 @@ class CrossOSExitReconciler:
         for run_id, meta in all_meta.items():
             if isinstance(meta.get("result"), dict):
                 self._starter.restore_persisted_result(run_id, meta["result"])
-        # Reserve live non-terminated runs first so a legacy duplicate row never blocks live adoption.
-        for active_pass in (True, False):
-            for rec in all_recs:
-                rmeta = all_meta.get(rec["run_id"]) or {}
-                robs = rmeta.get("observed")
-                is_live = rec.get("state") in ("starting", "running", "stop_pending") and not (
-                    isinstance(robs, dict) and robs.get("state") in ("terminated", "lost_reboot")
-                )
-                cg_all = rec.get("cgroup") or rmeta.get("cgroup")
-                if is_live == active_pass and isinstance(cg_all, str) and cg_all:
-                    self._kill_tree.reserve_cgroup_owner(cg_all, rec["run_id"])
-        for run_id, meta in all_meta.items():
-            if isinstance(meta.get("cgroup"), str) and meta["cgroup"]:
-                self._kill_tree.reserve_cgroup_owner(meta["cgroup"], run_id)
+        _reserve_cgroups(self._kill_tree, all_recs, all_meta)
         for rec in all_recs:
             run_id, state = rec["run_id"], rec.get("state")
-            if state not in ("starting", "running", "stop_pending"):
-                continue
+            if state not in ("starting", "running", "stop_pending"): continue
             meta = self._registry.get_meta(run_id)
             if state == "starting" and meta is None:
                 with contextlib.suppress(StaleGeneration, events_db.StoreError):
                     self._registry.put({**rec, "state": "start_failed"})
                 continue
             if meta is None:
-                if in_process_run_id(rec.get("cgroup")) is None:
-                    continue
+                if in_process_run_id(rec.get("cgroup")) is None: continue
                 meta = {}
             obs = meta.get("observed")
             cg = rec.get("cgroup") or meta.get("cgroup")
@@ -601,19 +554,19 @@ class CrossOSExitReconciler:
                 entry, verified_gone = adopt_persisted_process(
                     run_id=run_id, cgroup=cg, pid=pid, create_time=ct,
                     pgid=meta.get("pgid"), member_pids=meta.get("member_pids"),
-                    clean_shutdown=bool(meta.get("clean_shutdown")),
-                    job_name=meta.get("job_name"),
+                    clean_shutdown=bool(meta.get("clean_shutdown")), job_name=meta.get("job_name"),
                     on_exit=lambda p=pid: self._starter.release_pid(p),
                 )
                 if state == "starting":
                     with contextlib.suppress(StaleGeneration, events_db.StoreError):
                         rec = self._registry.put({**rec, "state": "running", "cgroup": cg})
+                if (entry is not None and state == "stop_pending"
+                        and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested")):
+                    entry.stop_requested = True
+                    entry.stop_escalate_at = time.monotonic()
+                with contextlib.suppress(events_db.StoreError):
+                    self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                 if entry is not None:
-                    if state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested"):
-                        entry.stop_requested = True
-                        entry.stop_escalate_at = time.monotonic()
-                    with contextlib.suppress(events_db.StoreError):
-                        self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                     try:
                         self._kill_tree.register(entry)
                     except (ValueError, RuntimeError):
@@ -625,8 +578,6 @@ class CrossOSExitReconciler:
                     self._starter.track_active_pid(pid)
                     adopted_count += 1
                 else:
-                    with contextlib.suppress(events_db.StoreError):
-                        self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                     lost_obs = {
                         "state": "lost_reboot", "detail": "process unavailable across restart",
                         "unit": cg, "stop_requested": bool(rec.get("stop")), "verified_gone": bool(verified_gone),
@@ -637,7 +588,8 @@ class CrossOSExitReconciler:
                     if verified_gone:
                         stop_req = bool(state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested"))
                         with contextlib.suppress(ValueError, RuntimeError):
-                            self._kill_tree.register(TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True, stop_requested=stop_req))
+                            self._kill_tree.register(TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True,
+                                                              stop_requested=stop_req))
             elif isinstance(cg, str) and cg:
                 # In-process callback handles cannot survive daemon restart: report unknown honestly.
                 unk = {"state": "unknown", "detail": "callback handle lost across restart",
@@ -645,14 +597,15 @@ class CrossOSExitReconciler:
                 self._registry.save_process_meta(run_id, pid=None, process_create_time=None, pgid=None, cgroup=cg, observed=unk)
         return adopted_count
 
+    def _skip_exit(self, run_id, states):
+        rec = self._registry.get(run_id)
+        if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None: return True
+        obs = _read_observed(self._registry, run_id)
+        return obs is not None and obs.state in states
+
     def _record_unverified_exit(self, run_id: str, cgroup: str) -> None:
         with self._lock:
-            rec = self._registry.get(run_id)
-            if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None:
-                return
-            obs_existing = _read_observed(self._registry, run_id)
-            if obs_existing is not None and obs_existing.state in ("terminated", "lost_reboot", "unknown"):
-                return
+            if self._skip_exit(run_id, ("terminated", "lost_reboot", "unknown")): return
             unk_obs = {"state": "unknown", "detail": "known handles exited; unverified tree", "unit": cgroup, "stop_requested": False}
             unk_res = {"status": "unknown", "detail": "known handles exited; unverified tree"}
             self._registry.save_observation(run_id, observed=unk_obs, result=unk_res)
@@ -661,12 +614,7 @@ class CrossOSExitReconciler:
     def _record_natural_exit(self, run_id: str, cgroup: str, exit_code: int | None) -> None:
         from ._crossos_daemon import enrich_natural_exit_result
         with self._lock:
-            rec = self._registry.get(run_id)
-            if rec is None or rec.get("state") in ("stopped", "stop_pending") or rec.get("stop") is not None:
-                return
-            obs_existing = _read_observed(self._registry, run_id)
-            if obs_existing is not None and obs_existing.state in ("terminated", "lost_reboot"):
-                return
+            if self._skip_exit(run_id, ("terminated", "lost_reboot")): return
             code = "unknown" if exit_code is None else str(exit_code)
             observed = {"state": "terminated", "detail": f"exited:{code}", "unit": cgroup,
                         "stop_requested": False, "exit_code": exit_code}
@@ -698,23 +646,17 @@ class CrossOSExitReconciler:
         self._starter.record_result_and_notify(run_id, result)
 
     def _settle_pending_stop(self, run_id: str, cgroup: str, exit_code: int | None) -> bool:
-        settled = False
-        cb: Callable[[str], None] | None = None
         with self._lock:
             for _ in range(3):
                 rec = self._registry.get(run_id)
-                if rec is None or rec.get("state") != "stop_pending":
-                    return False
-                if rec.get("cgroup") != cgroup or "generation" not in rec:
-                    return False
+                if rec is None or rec.get("state") != "stop_pending": return False
+                if rec.get("cgroup") != cgroup or "generation" not in rec: return False
                 stop_info = rec.get("stop")
-                if not isinstance(stop_info, dict) or not stop_info.get("requested"):
-                    return False
+                if not isinstance(stop_info, dict) or not stop_info.get("requested"): return False
                 if (stop_info.get("cgroup"), stop_info.get("cgroup_marker")) != (rec.get("cgroup"), rec.get("cgroup_marker")):
                     return False
                 new_stop = dict(stop_info)
-                new_stop["checks"] = int(new_stop.get("checks", 0)) + 1
-                new_stop["reason"] = None
+                new_stop["checks"], new_stop["reason"] = int(new_stop.get("checks", 0)) + 1, None
                 members = rec.get("members") or []
                 proof = {"proof": "empty", "cgroup": rec.get("cgroup"), "cgroup_marker": rec.get("cgroup_marker"),
                          "member_ids": sorted(m["member_id"] for m in members), "generation": rec["generation"]}
@@ -730,13 +672,13 @@ class CrossOSExitReconciler:
                            "stop_requested": True, "exit_code": exit_code}
                     with contextlib.suppress(events_db.StoreError):
                         self._registry.save_observation(run_id, observed=obs, exit_code=exit_code)
-                settled = True
                 cb = self._on_stop_settled
                 break
-        if settled and cb is not None:
-            with contextlib.suppress(Exception):
-                cb(run_id)
-        return settled
+            else:
+                return False
+        if cb is not None:
+            with contextlib.suppress(Exception): cb(run_id)
+        return True
 
     def _reconcile_pending_record(self, rec: dict[str, Any] | None) -> bool:
         if not isinstance(rec, dict) or rec.get("state") != "stop_pending": return False
@@ -755,7 +697,8 @@ class CrossOSExitReconciler:
     def reconcile_all(self) -> None:
         self._kill_tree.poll_all_natural_exits()
         if not self._registry.has_stop_pending(): return
-        for rec in self._registry.list():
+        reg = self._registry
+        for rec in reg._pending_records() if type(reg) is DurableLocalRunRegistry else reg.list():
             if rec.get("state") == "stop_pending": self._reconcile_pending_record(rec)
 
     def start(self) -> None:

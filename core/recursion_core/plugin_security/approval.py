@@ -1,102 +1,32 @@
-"""Core approval gate (O11, grill Q24): the core draws every approval for any effect.
+"""Core approval gate for plugin effects (O11, grill Q24).
 
-Domain-neutral. An effect (``csl-effect/vNext``) is a canonical object naming its kind,
-the plugin, the run and connection it came from, its scope (account, venue, contract
-family, adapter and environment, so paper and live differ in the digest), its amount in integer minor
-units and an opaque ``payload``. The gate never interprets the payload.
+An effect names its kind, plugin, run, connection, scope, currency and amount in minor
+units. Its payload is opaque. The scope binds account, venue, contract family, adapter
+and environment, so a paper effect and a live one have different digests.
 
-* ``request`` stores the effect's canonical bytes (immutable) and hands the core-owned
-  ``draw`` callback the approval id, the SHA-256 digest and those same bytes. The
-  plugin supplies no display text, so what is drawn is exactly what is approved.
-* ``decide`` accepts only a credential the injected authenticator maps to the
-  ``operator_ui`` principal. Plugin and agent tokens map to other principals and are
-  refused; the authenticator is the core's UI adapter, never a plugin. The decision must
-  name the digest that was drawn.
-* ``take`` (called by the core service on the effect owner's behalf) recomputes the
-  digest from the effect presented, requires an approved, unexpired, unused approval for
-  exactly that digest, and consumes it. A second use is refused (replay).
+* request captures canonical bytes once. The core draws those bytes with the approval
+  id and SHA-256 digest after storage. A plugin supplies no separate display text.
+* decide requires the drawn digest and a credential the core authenticator maps to
+  operator_ui. A veto is final for that digest (CSL-743), including other pending or
+  approved requests. Retrying requires a different intent.
+* take checks the presented effect against the approval and consumes it once.
+* run_state reports waiting_approval or stalled for the newest request of a run.
+  Insertion order breaks ties within a second. The earlier of the deadline and stall
+  time ends an approval. A clock rollback cannot revive an observed expiry.
 
-The clock answers an exact ``int`` (with a store, one a record can write as a time), else ``clock_invalid``: nothing done.
-Without a store, a deadline any ``request``, ``decide``, ``take`` or ``run_state`` found passed ends that approval for
-good, whichever approval the call was about: a clock set back later revives none.
+In memory, a sweep retires due approvals from an expiry heap. Terminal entries drop
+their bytes and leave at most max_retained tombstones. An evicted id still requires
+approval. Vetoes live separately, one digest per operator-vetoed intent, until restart.
 
-A veto is final for that intent (CSL-743; the owner's decision on csl-research #1161 item
-5): once the operator vetoes an approval, ``request`` refuses the same effect digest
-with ``approval_vetoed``, without drawing it or storing anything. A still-pending
-approval for that digest can no longer be approved, and one approved earlier can no
-longer be taken; both refuse ``approval_vetoed``. A retry must be a new intent, which
-is a different effect and so a different digest. Only a veto blocks a digest: an
-expired, used or still-undecided approval leaves its effect requestable again.
+With an event store, plugin_effect records in the approval queue survive restarts,
+including vetoes made through the queue. The gate reads its clock inside the write
+transaction and declares its end on the store. The shortest declared end applies to
+all consumers through store.end_of and store.consume_in. The queue can still answer
+until the stored expires_at, but an earlier end prevents consumption. Expiring an
+approved record clears its answer and preserves the original approval.answered event.
+After commit, the gate wakes the queue's waiters for each settled approval.
 
-Given the event store (``store``, the one the approval queue writes to), the gate keeps
-every approval as an ``approval.v1`` record of source ``plugin_effect`` in the queue's own
-table, written and committed before it is drawn, and a gate made again on the same store
-(a restart) reads each one back in the state it had. A pending one whose deadline passed,
-the daemon running or not, is written ``expired`` when it is next read and is refused
-``approval_expired``. An approved one is taken once: the take writes it ``consumed`` in
-the same transaction, and a second take, after a restart too, is ``approval_replayed``.
-The take consumes through the approval queue's own ``store.consume_in``, the one place every
-consumer of the store goes through: the deadline and the veto are read there, inside the
-transaction that marks the record consumed. Every call of a gate on the store reads the gate's clock inside
-its transaction, once the store's write lock is held, so a call that waited for another writer meets the deadline
-as it stands when it reads and writes the record, never as it stood before it waited. The deadline read there is the end every gate and
-every consumer of the store enforces (``store.end_of``): a gate given a store declares its own end there
-(``store.declare_end``) for as long as it lives, so a shorter deadline or stall time of any
-gate on the store ends a record for the queue's ``consume`` exactly as for a gate's ``take``,
-and the two refuse alike, whichever comes first. An approval covers exactly the effect it was drawn for:
-another effect presented with it is ``approval_digest_mismatch``. An approved one found past its deadline, by a take or
-any other read, is written ``expired`` in the same transaction and stays so for good,
-whatever the clock says later; approval.v1 keeps no answer on an expired record, so the
-record drops it, and the ``approval.answered`` event written when it was approved still
-says who approved it. A veto is final for every gate on the same store and across a
-restart: ``request``, ``decide`` and ``take`` look for a refused record of the same digest
-(vetoed through a gate, or denied through the approval queue) inside the same
-transaction. A record that cannot be read (a torn write), or an effect the approval
-record cannot hold, is refused ``record_invalid`` (its detail names the rule) and never
-approved; a store that cannot be written is refused ``store_unavailable``, and nothing
-was done; a store that has failed (it refuses every use until it is opened again) is refused
-``store_failed``. The operator's answer is kept as the principal ``OPERATOR_PRINCIPAL``
-(approval.v1 names an owner or a device as the one who answered, and nothing else).
-
-A decision, a veto or an expiry the gate writes wakes, once it commits, the waiters an approval
-queue attached to the same store in this process holds for that approval.
-
-The daemon does not yet give its gate the store: until that join, the product's
-approvals still live only in memory, do not last across a restart and reach no person.
-
-Without a store, approvals live only in memory, as before: a restart drops every pending
-or unused approval, so a restart can only ask again, never approve, and it forgets every
-veto.
-
-``run_state(run_id)`` says where a run that met an approval stands (its newest approval is the
-one requested last; two requested in the same second go by the order they were made, with a
-store or without one): ``waiting_approval`` while its newest approval is unanswered, and ``stalled`` once that approval is still
-unanswered at its stall time (by default the deadline). An approval ends at the earlier
-of its deadline and its stall time: from then on it can be neither answered nor taken,
-so a stalled run never proceeds. With a store, the end is the shortest one declared on the store when the
-record is read or consumed (``store.end_of``): a gate made with a shorter deadline or stall time ends a
-record at its request time plus the shorter figure, for every gate and every consumer of that store, and a
-longer figure never makes an ended approval live again. The approval queue's own answer path reads the
-record's stored ``expires_at``, not that end: an answer given there after a gate's shorter end is still
-taken, and the record is then refused by both consumers. Every code the gate
-answers has its sentence in the one table ``SAYS``: what happened, and the one thing to do.
-
-State is bounded (without a store). A terminal approval (used, vetoed or expired) drops its effect bytes
-and keeps only its digest and state as a replay tombstone; at most ``max_retained``
-tombstones are kept, oldest evicted first. An evicted id is unknown, which ``take``
-still refuses (``approval_required``). Each ``request`` sweeps expired pending or
-approved entries into tombstones from an expiry heap (only due entries are touched), so
-live entries are bounded by request rate times TTL. The heap itself is compacted when
-stale tuples exceed ``max(max_retained, live_count)``, so the heap is at least about
-half garbage (or past the retention cap when few entries are live). Early use or veto
-cannot grow heap storage unbounded, and total rebuild work stays linear instead of
-rescanning every pending approval on every other veto.
-
-Without a store, the vetoed digests are the one structure ``max_retained`` does not bound. They are kept
-apart from the tombstones, so a burst of other approvals cannot evict a veto and undo
-its finality. Each entry is one SHA-256 hex digest (no effect bytes), and the set grows
-only by one per distinct digest the operator vetoes: only the ``operator_ui`` principal
-can add to it, never a plugin request.
+SAYS holds the operator-facing text for gate states and refusals.
 """
 
 from __future__ import annotations
@@ -128,6 +58,10 @@ _ID_FIELDS = ("plugin_id", "run_id", "connection")
 _KIND, _CURRENCY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+"), re.compile(r"[A-Z]{3}")
 _CANON_MOD = sys.modules["recursion_core.plugin_security.canonical"]
 _DEFAULT_CANONICAL, _DEFAULT_PARSE, _DEFAULT_DISPATCH = canonical, parse, _CANON_MOD._dispatch
+_DEFAULT_AS_WRITTEN = _CANON_MOD._as_written
+# _snapshot produces a private, acyclic ASCII tree. Write DEL literally on the first pass.
+_ENCODE_SNAPSHOT = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                    allow_nan=False, check_circular=False).encode
 OPERATOR = "operator_ui"
 # The principal an approval record keeps for the operator's answer: approval.v1 names an owner or a
 # device as the one who answered (``approvals.record.APPROVER_KINDS``), and nothing else.
@@ -188,11 +122,8 @@ def words_for(code: str) -> str | None:
 def _durable():
     """The approval queue's store, record and time helpers, imported when a gate is given a store (they import
     this package's canonical form, so they are not imported while this package loads)."""
-    from recursion_core.approvals import model
-    from recursion_core.approvals import store as rows
-    from recursion_core.approvals.queue import _OUTCOME_UNKNOWN, timestamp_of
-    from recursion_core.approvals.record import milliseconds
-    return rows, model, timestamp_of, milliseconds, _OUTCOME_UNKNOWN
+    from recursion_core.approvals import model, store as rows, queue, record
+    return rows, model, queue.timestamp_of, record.milliseconds, queue._OUTCOME_UNKNOWN
 
 
 def _waker():
@@ -227,30 +158,43 @@ def _check_effect_parsed(effect: object) -> tuple[bytes, dict]:
     except Refused:
         raise Refused("effect_noncanonical") from None
     except (TypeError, ValueError, RecursionError, RuntimeError):
-        if not fast: raise
+        if not fast:
+            raise
         raise Refused("effect_noncanonical") from None
     if (type(parsed) is not dict or len(parsed) != _FIELD_COUNT or not _FIELDS.issuperset(parsed)
-            or parsed["schema"] != EFFECT_SCHEMA
-            or any(type(parsed[f]) is not str or not parsed[f] for f in _ID_FIELDS)):
+            or parsed["schema"] != EFFECT_SCHEMA):
         raise Refused("effect_fields")
-    if type(parsed["kind"]) is not str or not _KIND.fullmatch(parsed["kind"]):
+    for field in _ID_FIELDS:
+        value = parsed[field]
+        if type(value) is not str or not value:
+            raise Refused("effect_fields")
+    kind = parsed["kind"]
+    if type(kind) is not str or not _KIND.fullmatch(kind):
         raise Refused("effect_kind")
     scope = parsed["scope"]
-    if (type(scope) is not dict or len(scope) != _SCOPE_FIELD_COUNT
-            or not SCOPE_FIELDS.issuperset(scope) or any(type(v) is not str or not v for v in scope.values())):
+    if type(scope) is not dict or len(scope) != _SCOPE_FIELD_COUNT or not SCOPE_FIELDS.issuperset(scope):
         raise Refused("effect_scope")
-    if type(parsed["amount_minor"]) is not int or parsed["amount_minor"] < 0:
+    for value in scope.values():
+        if type(value) is not str or not value:
+            raise Refused("effect_scope")
+    amount = parsed["amount_minor"]
+    if type(amount) is not int or amount < 0:
         raise Refused("effect_amount")
-    if type(parsed["currency"]) is not str or not _CURRENCY.fullmatch(parsed["currency"]):
+    currency = parsed["currency"]
+    if type(currency) is not str or not _CURRENCY.fullmatch(currency):
         raise Refused("effect_currency")
     if type(parsed["payload"]) is not dict:
         raise Refused("effect_payload")
     if raw is None:
         try:
-            raw = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                             allow_nan=False).encode("ascii")
-            if _CANON_MOD._BACKSLASH in raw and raw.find(_CANON_MOD._DEL_ESCAPE) >= 0:
-                raw = _CANON_MOD._as_written(parsed)
+            if fast and json is _CANON_MOD.json and _CANON_MOD._as_written is _DEFAULT_AS_WRITTEN:
+                raw = _ENCODE_SNAPSHOT(parsed).encode("ascii")
+            else:
+                # A replaced DEL writer sees only the values that needed the original second pass.
+                raw = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                                 allow_nan=False).encode("ascii")
+                if _CANON_MOD._BACKSLASH in raw and raw.find(_CANON_MOD._DEL_ESCAPE) >= 0:
+                    raw = _CANON_MOD._as_written(parsed)
         except (TypeError, ValueError, RecursionError, RuntimeError):
             raise Refused("effect_noncanonical") from None
     return raw, parsed
@@ -354,7 +298,9 @@ class ApprovalGate:
         """The clock as an exact int: no deadline ever comes for one that reads NaN."""
         try:
             now = self._clock()
-            if self._store is not None and type(now) is int: _durable()[3](_durable()[2](now))  # a time a record holds
+            if self._store is not None and type(now) is int:
+                _, _, timestamp_of, milliseconds, _ = _durable()
+                milliseconds(timestamp_of(now))
         except Exception:
             raise Refused("clock_invalid") from None
         if type(now) is not int:
@@ -419,23 +365,12 @@ class ApprovalGate:
         self._compact_expiry_if_needed()
 
     def _compact_expiry_if_needed(self) -> None:
-        """Rebuild the expiry heap only when stale tuples are a large fraction.
-
-        Compact when stale > max(max_retained, live) so the heap is at least
-        about half garbage, or past the retention cap when few entries are
-        live. That keeps total rebuild work linear in the number of terminal
-        operations instead of rescanning every pending approval on every
-        other veto. Lock held.
-        """
+        """Rebuild under the lock only when stale entries outnumber both live entries and the retention cap."""
         stale = len(self._expiry) - self._live
         if stale <= max(self._max_retained, self._live):
             return
-        kept: list[tuple[int, str]] = []
-        for expires_at, approval_id in self._expiry:
-            item = self._approvals.get(approval_id)
-            if item is not None and item.state not in _TERMINAL:
-                kept.append((expires_at, approval_id))
-        self._expiry = kept
+        self._expiry = [entry for entry in self._expiry
+                        if (item := self._approvals.get(entry[1])) is not None and item.state not in _TERMINAL]
         heapq.heapify(self._expiry)
 
     def _sweep(self, now: int) -> None:
@@ -468,7 +403,7 @@ class ApprovalGate:
             self._approvals[approval_id] = entry
             self._index_run(run_id, approval_id, now, self._seq)
             self._live += 1
-            heapq.heappush(self._expiry, (now + self._end, approval_id))
+            heapq.heappush(self._expiry, (entry.expires_at, approval_id))
         # Drawn from the stored bytes, after storage: the caller cannot alter either.
         # Roll back an unsettled pending entry if draw raises so the run never stalls on an orphan.
         try:

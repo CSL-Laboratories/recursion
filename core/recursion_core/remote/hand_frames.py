@@ -20,13 +20,15 @@ their ``kind``, in the one canonical byte form (sorted keys, no spaces, ``allow_
 most ``MAX_CONTROL_BYTES`` bytes. A duplicate key, an unknown or missing field, a wrong type, NaN or
 Infinity, invalid UTF-8 and any spelling other than the canonical one are refused.
 
-Pure: nothing here opens a socket, reads a file, the clock or the environment.
+The optional canonicalizer follows RECURSION_NATIVE. No network or clock is needed.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 import zlib
 from dataclasses import dataclass
 
@@ -34,6 +36,7 @@ from recursion_core.plugin_host.polyglot_abi import HEADER, MAGIC, MAX_FRAME_BYT
 
 SNAPSHOT_SLOTS = 1
 CRC_MASK = 0xFFFFFFFF
+_CRC32 = zlib.crc32
 MAX_CONTROL_BYTES = 2048
 CONTROL_VERSION = 1
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -90,11 +93,12 @@ def encode_snapshot(epoch, seq, body) -> bytes:
     _whole(seq, 0, U64 - 1, "seq")
     if type(body) is not bytes:
         raise FrameRefused("bad_value", "a body is bytes")
-    if len(body) > MAX_FRAME_BYTES:
+    length = len(body)
+    if length > MAX_FRAME_BYTES:
         raise FrameRefused("bad_length", f"a body is at most {MAX_FRAME_BYTES} bytes")
-    header = HEADER.pack(MAGIC, epoch, seq + 1, seq, SNAPSHOT_SLOTS, len(body))
-    slot = SLOT.pack(epoch, seq, len(body), zlib.crc32(body) & CRC_MASK)
-    return header + slot + body
+    header = HEADER.pack(MAGIC, epoch, seq + 1, seq, SNAPSHOT_SLOTS, length)
+    slot = SLOT.pack(epoch, seq, length, zlib.crc32(body) & CRC_MASK)
+    return b"".join((header, slot, body))
 
 
 def decode_snapshot(frame, *, epoch=None) -> Snapshot:
@@ -124,15 +128,73 @@ def decode_snapshot(frame, *, epoch=None) -> Snapshot:
         raise FrameRefused("bad_length", "cap is not the number of body bytes (none may follow the body)")
     if length != cap:
         raise FrameRefused("bad_length", "the slot's length is not the body's")
-    body = bytes(frame[at:at + length])
+    # Check a large immutable frame in place before paying for the private copy.
+    body = memoryview(frame)[at:] if length >= 16384 and zlib.crc32 is _CRC32 else frame[at:]
     if (zlib.crc32(body) & CRC_MASK) != crc:
         raise FrameRefused("bad_crc", "the body does not match its CRC32")
+    if type(body) is memoryview:
+        body = body.tobytes()
     return Snapshot(epoch=head_epoch, seq=seq, body=body)
+
+
+_DUMPS, _LOADS = json.dumps, json.loads
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+_NATIVE_TEXT = 1536
+_NATIVE_ITEMS = 64
+
+
+def _worth_dispatch(value):
+    # Resolving a backend costs more than writing short controls. Inspect
+    # a snapshot of the values without comparing untrusted keys to "detail".
+    kind = type(value)
+    if kind is str:
+        return len(value) >= _NATIVE_TEXT and value.isascii()
+    if kind is dict and len(value) < _NATIVE_ITEMS:
+        for item in value.copy().values():
+            if type(item) is str and len(item) >= _NATIVE_TEXT and item.isascii():
+                return True
+        return False
+    return (kind is dict or kind is list or kind is tuple) and len(value) >= _NATIVE_ITEMS
+
+
+def _dispatcher():
+    mode = os.environ.get("RECURSION_NATIVE", "").strip()
+    if mode == "0":
+        return None
+    nd = sys.modules.get("recursion_core.plugin_security._native_dispatch")
+    if nd is not None and hasattr(nd, "impl"):
+        return nd
+    try:
+        import recursion_core.plugin_security._native_dispatch as nd
+    except ImportError:
+        if mode == "1":
+            raise
+        return None
+    return nd
+
+
+def _encode_json(value):
+    if _worth_dispatch(value) and (nd := _dispatcher()) is not None:
+        write = nd.impl("jcs_canonicalize")
+        if write is not nd._canonicalize:
+            # V0 rejects non-ASCII text and floats. RFC 8785 alone would
+            # change float spelling and Unicode key order on this wire.
+            try:
+                raw = write(value, profile=nd.V0)
+            except (ValueError, nd.NativeDispatchError) as error:
+                if not getattr(error, "code", "").startswith("E_JCS_"):
+                    raise
+            else:
+                if type(raw) is bytes and raw:
+                    return raw
+    return _ENCODER.encode(value).encode("utf-8")
 
 
 def canonical_json(value) -> bytes:
     """The one canonical byte form: sorted keys, no spaces, no NaN or Infinity, UTF-8."""
     try:
+        if json.dumps is _DUMPS and json.JSONEncoder is type(_ENCODER):
+            return _encode_json(value)
         text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         return text.encode("utf-8")
     except (TypeError, ValueError, RecursionError) as error:  # a lone surrogate's error is a ValueError
@@ -142,18 +204,40 @@ def canonical_json(value) -> bytes:
 def holds_exactly(body: dict, fields) -> bool:
     """Whether the keys of ``body`` are exactly ``fields``, each an exact ``str``: a subclass could equal a
     field it does not spell."""
-    return all(type(key) is str for key in body) and set(body) == set(fields)
+    for key in body:
+        if type(key) is not str:
+            return False
+    if type(body) is not dict:
+        return set(body) == set(fields)
+    if type(fields) is not set and type(fields) is not frozenset:
+        fields = set(fields)
+    return body.keys() == fields
 
 
 def _pairs(pairs):
-    keys = [key for key, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise FrameRefused("duplicate_key", "a key is written twice")
-    return dict(pairs)
+    if type(pairs) is list:
+        result = dict(pairs)
+        if len(result) == len(pairs):
+            return result
+    else:
+        keys = [key for key, _ in pairs]
+        if len(set(keys)) == len(keys):
+            return dict(pairs)
+    raise FrameRefused("duplicate_key", "a key is written twice")
 
 
 def _no_constant(name):
     raise FrameRefused("bad_control", f"{name} is not a JSON value")
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_pairs, parse_constant=_no_constant)
+
+
+def _decode_json(text):
+    if (json.loads is _LOADS and json.JSONDecoder is type(_DECODER)
+            and _pairs is _DECODER.object_pairs_hook and _no_constant is _DECODER.parse_constant):
+        return _DECODER.decode(text)
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
 
 
 def _field(kind: str, value, what: str):
@@ -185,9 +269,10 @@ def _field(kind: str, value, what: str):
 def _checked(message) -> dict:
     if type(message) is not dict:
         raise FrameRefused("bad_control", "a control message is one JSON object")
-    message = dict(message)
-    if not all(type(key) is str for key in message):
-        raise FrameRefused("bad_fields", "a control message's field names are strings")
+    message = message.copy()
+    for key in message:
+        if type(key) is not str:
+            raise FrameRefused("bad_fields", "a control message's field names are strings")
     kind = message.get("kind")
     if type(kind) is not str or kind not in CONTROL_SCHEMAS:
         raise FrameRefused("unknown_kind", "the control message's kind is not one this codec knows")
@@ -220,7 +305,7 @@ def decode_control(raw) -> dict:
     except UnicodeDecodeError:
         raise FrameRefused("bad_utf8", "a control message is UTF-8") from None
     try:
-        message = json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
+        message = _decode_json(text)
     except FrameRefused:
         raise
     except (ValueError, RecursionError) as error:

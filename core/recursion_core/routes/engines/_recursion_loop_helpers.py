@@ -91,4 +91,46 @@ def plan_and_guard(rt, session, turn_prompt, outbound_headers, events, inter_tur
         "request_bytes": plan.request_bytes, "reused_bytes": reused_bytes,
         "live_tokens": session._display.live_tokens, "marks": len(plan.marks),
     }))
-    return plan, list(session._history)
+    return plan, list(session._history), reused_bytes, gap_s
+
+
+def configured_local_engine(cfg):
+    if cfg.local_engine is not None or cfg.local_serving_config is None:
+        return cfg.local_engine
+    from collections.abc import Mapping
+
+    config = cfg.local_serving_config
+    runtime = config.get("runtime") if isinstance(config, Mapping) else getattr(config, "runtime", None)
+    if runtime in ("sglang", "vllm", "vllm-metal"):
+        return "sglang" if runtime == "sglang" else "vllm"
+    return None  # Let the serving guard name the refusal.
+
+
+def local_preflight(rt, session, events):
+    from recursion_core.subscription_routes.orchestration import evaluate_lane_posture
+
+    cfg = session._config
+    route = {"engine": rt.ENGINE, "lane": "local", "endpoint": session._endpoint,
+             "tools": session._tools, "serving_profile": session.profile.profile_id}
+    if cfg.local_engine is not None:
+        route["local_engine"] = cfg.local_engine
+    decision = evaluate_lane_posture(route, local_serving=cfg.local_serving_config)
+    if not decision.ok:
+        return decision.code
+    if decision.strategy:
+        events.append(rt.c.event("two_pass", f"{rt.ENGINE}.local_serving_guard", {"strategy": decision.strategy}))
+    return None
+
+
+def emit_turn(rt, session, usage_acc, estimate, events, unread_if_empty=False):
+    before = len(events)
+    usage_acc.emit_turn(events, unread_if_empty=unread_if_empty)
+    if not estimate.request_bytes:
+        return
+    turn = events[-1]["data"]["spans"]["turn"] if len(events) > before else {}
+    report = session.cache_calibration.reconcile(estimate, turn)
+    source = f"{rt.ENGINE}.cache_calibration"
+    if session._config.cache_calibrator is not None:
+        events.append(rt.c.event("cache_calibration", source, report))
+    if report["cache_collapse"]:
+        events.append(rt.c.event("cache_collapse", source, dict(report, reason=report["collapse_reason"])))

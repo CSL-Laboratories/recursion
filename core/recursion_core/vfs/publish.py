@@ -1,38 +1,13 @@
 """Write-back to the host checkout, only through an explicit, one-use host approval.
 
-Three steps, each refusing with ``PublishRefused`` (``ApprovalRefused`` for the token):
+Show the host the plan's ordered ASCII approval lines. Their SHA-256 binds the root, branch,
+generation, tree digests and changes. Materialization consumes the token before checking the
+branch, host identity, base digest and directory budget. Recheck each file at the swap.
 
-1. ``prepare_publish(mount, branch, root)`` builds an immutable ``PublishPlan``: the root, the branch and
-   its generation, the base and target tree digests, every change (``add``, ``modify``, ``delete`` with
-   the old and new digests), the blob set of new contents, a summary and the ordered ASCII approval lines
-   the host shows. ``digest`` is the SHA-256 of those lines.
-2. ``issue_approval(plan, approved=...)`` takes the host's answer. Only the literal ``bool`` ``True``
-   approves: ``1``, ``"yes"`` and every other truthy value are refused. The token it returns names the
-   plan digest, the branch and the generation, and is good for one ``materialize`` only.
-3. ``materialize(plan, token)`` consumes the token first (a replayed, unknown or mismatched token is
-   refused, and consumed), checks the branch is still at the plan's generation, refuses a Windows
-   publish of more than one file before any byte is written, then reads the checkout again and refuses
-   (``host_changed``) unless the root has the same identity and the tree has the captured base digest.
-   It also refuses (``too_many_dirs``), on every platform and before any byte is written, when the
-   directories on the host and those the plan adds together exceed ``capture.MAX_DIRS``: the published
-   checkout could not be captured again. Each file is checked once more just before its swap.
-
-How files land:
-
-* POSIX, any number of files: one sibling staging directory inside the root, made ``0o700`` and
-  ``fchmod``-ed so, holds each new content as a ``0o600`` file (a modified file then takes the mode it had);
-  a umask such as ``002`` cannot widen either. Every step runs relative to directory descriptors opened
-  with ``O_NOFOLLOW``. A modified file is swapped with ``renameat2(RENAME_EXCHANGE)`` where the kernel has
-  it, else retained in staging before a non-clobbering link. Added files use ``RENAME_NOREPLACE`` or a link.
-  a removed file moves into the staging directory. New directories are made ``0o700``. Any failure rolls
-  every landed step back in reverse order using the actual displaced files and removes the
-  staging directory; the error then names ``rolled_back`` or, if a step could not be undone,
-  ``rollback_incomplete``. An incomplete rollback preserves staging and reports its recovery path.
-* Windows (``platform == "nt"``): a multi-file publish is refused (``windows_multi_file``) before anything
-  is written, since NTFS offers no exchange and no directory handles to Python. A single file is checked,
-  staged beside its target and moved in with ``os.rename``, which never replaces on Windows. A modified file
-  keeps its read-only attribute. A parent directory the host spells otherwise is refused (``case_conflict``).
-  A failure undoes every step, new directories included, or names what is left (``rollback_incomplete``).
+POSIX stages under the root and uses no-follow directory descriptors, exchanging files where
+available and otherwise retaining originals before linking without replacement. Windows stages
+one file beside its target under a PathGuard and uses non-replacing rename. Rollback restores
+displaced originals in reverse order or reports recovery paths with ``rollback_incomplete``.
 
 After a publish the mount's base no longer matches the host: capture again for further work.
 """
@@ -48,7 +23,8 @@ import sys
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
-from recursion_core.vfs import names
+from recursion_core.vfs import names, overlay as _overlay
+from recursion_core.vfs._publish_helpers import stage_files as _stage_files, write_staged as _write_staged
 from recursion_core.vfs.guard import PathGuard, discard, identity, plain_path, same_file
 from recursion_core.vfs.capture import CaptureRefused, capture_tree, MAX_DIRS
 from recursion_core.vfs.overlay import Branch, Mount
@@ -124,37 +100,43 @@ def prepare_publish(mount, branch, root) -> PublishPlan:
     if type(mount.base.root) is not str or type(root) is not str or os.path.abspath(root) != mount.base.root:
         raise PublishRefused("wrong_root", "the plan's root is the root the mount was captured from")
     view = branch.view()
-    base = mount.base.files
-    visible = dict(view.items())
-    base_dirs = {part for name in base for part in names.ancestors(name)}
-    target_dirs = {part for name in visible for part in names.ancestors(name)}
-    if set(visible) & base_dirs or set(base) & target_dirs:
-        raise PublishRefused("directory_transition", "file/directory transitions are not supported")
-    excluded = frozenset(item.lower() for item in mount.base.exclude)
-    changes = []
-    blobs = {}
-    for name in sorted(set(base) | set(visible)):
-        old, new = base.get(name), visible.get(name)
-        if old is not None and new is not None and old.sha256 == new.sha256:
+    base = view.base
+    changes, blobs = [], {}
+    counts = {"add": 0, "modify": 0, "delete": 0}
+    # Only an overlay addition can put a file where the other tree has a directory.
+    # For a non-file, an exact match in the base case index means an implied directory.
+    for name, new in _overlay.avl_items(view.head.root, names.ROOT):
+        old = base.files.get(name)
+        if new is _overlay.WHITEOUT:
+            if old is None:
+                continue
+            new = None
+        elif old is None:
+            if base.case_index.get(name.lower()) == name or any(p in base.files for p in names.ancestors(name)):
+                raise PublishRefused("directory_transition", "file/directory transitions are not supported")
+        elif old.sha256 == new.sha256:
             continue
-        if names.components(name)[0].lower() in excluded:
-            raise PublishRefused("excluded_path", "%s is beneath an excluded top-level name" % name)
         action = "add" if old is None else ("delete" if new is None else "modify")
+        counts[action] += 1
         changes.append(Change(name, action, old.sha256 if old else None, new.sha256 if new else None))
         if new is not None:
             blobs[new.sha256] = new
-    target = view.tree_digest()
-    counts = {action: sum(1 for c in changes if c.action == action) for action in ("add", "modify", "delete")}
-    summary = "add=%d modify=%d delete=%d" % (counts["add"], counts["modify"], counts["delete"])
-    lines = [LINES_VERSION, "root=%s" % _shown_root(mount.base.root), "branch=%d" % branch.id,
-             "generation=%d" % view.generation, "base=%s" % mount.base.tree_digest, "target=%s" % target,
-             "summary=%s" % summary]
+    excluded = frozenset(item.lower() for item in base.exclude)
     for change in changes:
-        lines.append("change=%s %s %s %s" % (change.action, change.name, change.old_sha256 or "-",
-                                             change.new_sha256 or "-"))
-    digest = hashlib.sha256("\n".join(lines).encode("ascii")).hexdigest()
-    return PublishPlan(mount.base.root, branch.id, view.generation, mount.base.tree_digest, target,
-                       tuple(changes), summary, MappingProxyType(blobs), tuple(lines), digest, mount)
+        if names.components(change.name)[0].lower() in excluded:
+            raise PublishRefused("excluded_path", "%s is beneath an excluded top-level name" % change.name)
+    target = view.tree_digest()
+    summary = "add=%d modify=%d delete=%d" % (counts["add"], counts["modify"], counts["delete"])
+    lines = [LINES_VERSION, "root=%s" % _shown_root(base.root), "branch=%d" % branch.id,
+             "generation=%d" % view.generation, "base=%s" % base.tree_digest, "target=%s" % target,
+             "summary=%s" % summary]
+    digest = hashlib.sha256("\n".join(lines).encode("ascii"))
+    for change in changes:
+        line = f"change={change.action} {change.name} {change.old_sha256 or '-'} {change.new_sha256 or '-'}"
+        lines.append(line)
+        digest.update(b"\n" + line.encode("ascii"))
+    return PublishPlan(base.root, branch.id, view.generation, base.tree_digest, target,
+                       tuple(changes), summary, MappingProxyType(blobs), tuple(lines), digest.hexdigest(), mount)
 
 
 def _binding(plan):
@@ -198,8 +180,7 @@ def materialize(plan, token, *, platform=None) -> PublishResult:
         if blob.sha256 != digest or hashlib.sha256(blob.data).hexdigest() != digest:
             raise ApprovalRefused("mismatch", "blob content does not match its approved digest")
     mount = plan.mount
-    branch = mount.branch(plan.branch_id)
-    view = branch.view()
+    view = mount.branch(plan.branch_id).view()
     if view.generation != plan.generation or view.tree_digest() != plan.target_digest:
         raise PublishRefused("stale_generation", "the branch moved on after the plan was approved")
     platform = os.name if platform is None else platform
@@ -242,7 +223,8 @@ def _verify_host(plan: PublishPlan) -> None:
     # Folded like ``now.dirs``: a directory the host already has, even an empty one, is not made again.
     needed = {part.lower() for change in plan.changes if change.action == "add"
               for part in names.ancestors(change.name)}
-    projected = len(now.dirs | needed)
+    needed.difference_update(now.dirs)
+    projected = len(now.dirs) + len(needed)
     if projected > MAX_DIRS:
         raise PublishRefused("too_many_dirs", "the checkout would hold %d directories, over %d"
                              % (projected, MAX_DIRS))
@@ -260,11 +242,10 @@ def _by_fd_supported() -> bool:
 
 def _sha_of_fd(fd: int) -> str:
     digest = hashlib.sha256()
-    while True:
-        block = os.read(fd, 1 << 20)
-        if not block:
-            return digest.hexdigest()
+    while block := os.read(fd, 1 << 16):
         digest.update(block)
+        del block  # Release this buffer before the next read allocates another.
+    return digest.hexdigest()
 
 
 # -- POSIX: everything relative to held directory descriptors ---------------------------------------------------
@@ -302,14 +283,13 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
     read_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec
     write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec
     exchange = _rename2_fn()
-    used = {"exchange": False, "replace": False}
+    method = "rename"
     root_fd = os.open(plan.root, dir_flags)
     fds = [root_fd]
     undo = []
     stage = STAGE_PREFIX + nonce
-    stage_made = False
+    stage_made = preserve_stage = False
     stage_fd = None
-    preserve_stage = False
     try:
         held = os.fstat(root_fd)
         if (held.st_dev, held.st_ino) != plan.mount.base.identity:
@@ -321,20 +301,11 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
         os.fchmod(stage_fd, STAGE_DIR_MODE)
         root_id = plan.mount.base.identity
         dir_ids = {"": root_id}
-        held_parents = {}
-        held_order = []
-        max_held_parents = 16
+        held_parents, held_order = {}, []
 
         def cache_parent(parts: tuple, fd: int) -> None:
-            if not parts:
-                return
-            if parts in held_parents:
-                held_order.remove(parts)
-                held_order.append(parts)
-                return
-            while len(held_order) >= max_held_parents:
-                evicted = held_order.pop(0)
-                evicted_fd = held_parents.pop(evicted)
+            if len(held_order) >= 16:
+                evicted_fd = held_parents.pop(held_order.pop(0))
                 try:
                     os.fsync(evicted_fd)
                 finally:
@@ -349,11 +320,11 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 held_order.remove(parts)
                 held_order.append(parts)
                 return held_parents[parts], dir_ids["/".join(parts)]
-            current = root_fd
-            cur_id = root_id
+            current, cur_id = root_fd, root_id
+            key = ""
             try:
                 for depth, part in enumerate(parts):
-                    key = "/".join(parts[:depth + 1])
+                    key = key + "/" + part if depth else part
                     created = False
                     try:
                         child = os.open(part, dir_flags, dir_fd=current)
@@ -367,17 +338,14 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                     info = os.fstat(child)
                     child_id = (info.st_dev, info.st_ino)
                     if created:
-                        dir_ids[key] = child_id
                         undo.append(("mkdir", parts[:depth], cur_id, part, child_id))
                     elif key in dir_ids and dir_ids[key] != child_id:
                         os.close(child)
                         raise PublishRefused("host_changed", "parent directory moved")
-                    else:
-                        dir_ids[key] = child_id
+                    dir_ids[key] = child_id
                     if current != root_fd:
                         os.close(current)
-                    current = child
-                    cur_id = child_id
+                    current, cur_id = child, child_id
                 cache_parent(parts, current)
                 return current, cur_id
             except BaseException:
@@ -385,9 +353,10 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                     os.close(current)
                 raise
 
-        checked_ids = {}
+        checked_id = None
 
         def check_leaf(parent: int, leaf: str, change: Change) -> int:
+            nonlocal checked_id
             if change.action == "add":
                 try:
                     os.stat(leaf, dir_fd=parent, follow_symlinks=False)
@@ -402,7 +371,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _sha_of_fd(fd) != change.old_sha256:
                     raise PublishRefused("host_changed", "%s changed on the host during review" % change.name)
-                checked_ids[change.name] = (info.st_dev, info.st_ino)
+                checked_id = (info.st_dev, info.st_ino)
                 return stat.S_IMODE(info.st_mode)
             finally:
                 os.close(fd)
@@ -413,7 +382,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _sha_of_fd(fd) != change.old_sha256:
                     raise PublishRefused("host_changed", "displaced content changed before swap")
-                if (info.st_dev, info.st_ino) != checked_ids[change.name]:
+                if (info.st_dev, info.st_ino) != checked_id:
                     raise PublishRefused("host_changed", "displaced identity changed before swap")
             finally:
                 os.close(fd)
@@ -447,61 +416,42 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             finally:
                 os.close(now_root)
 
-        staged = {}
-        staged_ids = {}
+        staged = _stage_files(os, plan, stage_fd, write_flags, STAGE_FILE_MODE)
         for index, change in enumerate(plan.changes):
-            if change.action == "delete":
-                continue
-            entry = "f%d" % index
-            fd = os.open(entry, write_flags, STAGE_FILE_MODE, dir_fd=stage_fd)
-            try:
-                os.fchmod(fd, STAGE_FILE_MODE)
-                data = plan.blobs[change.new_sha256].data
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-                sinfo = os.fstat(fd)
-                staged_ids[change.name] = (sinfo.st_dev, sinfo.st_ino)
-            finally:
-                os.close(fd)
-            staged[change.name] = entry
-        for index, change in enumerate(plan.changes):
-            parts = tuple(names.components(change.name)[:-1])
-            leaf = names.components(change.name)[-1]
+            path = names.components(change.name)
+            parts, leaf = path[:-1], path[-1]
             parent, parent_id = open_parent(parts, change.action == "add", change.name)
             mode = check_leaf(parent, leaf, change)
             verify_confined(("/".join(parts),) if parts else ())
-            if change.action == "modify":
-                entry = staged[change.name]
-                os.chmod(entry, mode, dir_fd=stage_fd)
-                if _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_EXCHANGE):
-                    used["exchange"] = True
-                    undo.append(("exchanged", parts, parent_id, leaf,
-                                 (entry, staged_ids[change.name], change.new_sha256)))
-                    verify_displaced(entry, change)
-                else:
-                    backup = "b%d" % index
-                    os.rename(leaf, backup, src_dir_fd=parent, dst_dir_fd=stage_fd)
-                    undo.append(("displaced", parts, parent_id, leaf, (backup, mode)))
-                    verify_displaced(backup, change)
-                    os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                    undo.append(("added", parts, parent_id, leaf, (staged_ids[change.name], change.new_sha256)))
-                    os.unlink(entry, dir_fd=stage_fd)
-                    used["replace"] = True
-            elif change.action == "add":
-                entry = staged[change.name]
-                renamed = _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_NOREPLACE)
-                if not renamed:
-                    os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                undo.append(("added", parts, parent_id, leaf, (staged_ids[change.name], change.new_sha256)))
-                if not renamed:
-                    os.unlink(entry, dir_fd=stage_fd)
-            else:
+            if change.action not in ("modify", "add"):
                 gone = "d%d" % index
                 os.rename(leaf, gone, src_dir_fd=parent, dst_dir_fd=stage_fd)
                 undo.append(("deleted", parts, parent_id, leaf, gone))
                 verify_displaced(gone, change)
+                continue
+            entry, staged_id = staged[change.name]
+            if change.action == "modify":
+                os.chmod(entry, mode, dir_fd=stage_fd)
+                if _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_EXCHANGE):
+                    method = "exchange"
+                    undo.append(("exchanged", parts, parent_id, leaf, (entry, staged_id, change.new_sha256)))
+                    verify_displaced(entry, change)
+                    continue
+                backup = "b%d" % index
+                os.rename(leaf, backup, src_dir_fd=parent, dst_dir_fd=stage_fd)
+                undo.append(("displaced", parts, parent_id, leaf, (backup, mode)))
+                verify_displaced(backup, change)
+                if method != "exchange":
+                    method = "replace"
+                renamed = False
+            else:
+                renamed = _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_NOREPLACE)
+            if not renamed:
+                os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
+            undo.append(("added", parts, parent_id, leaf, (staged_id, change.new_sha256)))
+            if not renamed:
+                os.unlink(entry, dir_fd=stage_fd)
+        staged.clear()
         for fd in list(held_parents.values()) + fds:
             os.fsync(fd)
         verify_confined()
@@ -531,14 +481,12 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             if stage_made and not preserve_stage:
                 os.rmdir(stage, dir_fd=root_fd)
         finally:
-            for fd in reversed(list(held_parents.values())):
+            for fd in reversed(held_parents.values()):
                 os.close(fd)
             held_parents.clear()
             for fd in reversed(fds):
                 os.close(fd)
-    if used["exchange"]:
-        return "exchange"
-    return "replace" if used["replace"] else "rename"
+    return method
 
 
 def _open_undo_parent(root_fd: int, parts: tuple, expected_id: tuple, dir_flags: int) -> int:
@@ -576,14 +524,10 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
                   | getattr(os, "O_NONBLOCK", 0))
     failed = []
     for kind, parts, parent_id, leaf, extra in reversed(undo):
-        parent = None
         owned = False
         try:
-            if not parts:
-                parent = root_fd
-            elif parts in held_parents:
-                parent = held_parents[parts]
-            else:
+            parent = held_parents.get(parts) if parts else root_fd
+            if parent is None:
                 parent = _open_undo_parent(root_fd, parts, parent_id, dir_flags)
                 owned = True
             if kind == "exchanged":
@@ -626,7 +570,7 @@ def _check_spelling(parent, part) -> None:
     """Refuse ``part`` when ``parent`` lists it in another case, or only under another (8.3) name."""
     found = os.listdir(parent)
     if part not in found and (os.path.lexists(os.path.join(parent, part))
-                              or part.lower() in {entry.lower() for entry in found}):
+                              or part.lower() in map(str.lower, found)):
         raise PublishRefused("case_conflict", "the host spells the directory %s otherwise" % part)
 
 
@@ -679,10 +623,8 @@ def _publish_path_guarded(plan, nonce, guard):
                 guard.verify_fd(fd)
                 held = os.fstat(fd)
                 ident = (held.st_dev, held.st_ino)
-                same = ident == (info.st_dev, info.st_ino)
-                if expected_id is not None and ident != expected_id:
-                    same = False
-                if not same or _sha_of_fd(fd) != sha:
+                if (ident != (info.st_dev, info.st_ino) or (expected_id is not None and ident != expected_id)
+                        or _sha_of_fd(fd) != sha):
                     raise PublishRefused("host_changed", "%s changed on the host during review" % change.name)
                 return ident
             finally:
@@ -728,10 +670,7 @@ def _publish_path_guarded(plan, nonce, guard):
             info = os.fstat(fd)
             staged = info.st_dev, info.st_ino
             guard.verify_fd(fd)
-            data = memoryview(plan.blobs[change.new_sha256].data)
-            while data:
-                data = data[os.write(fd, data):]
-            os.fsync(fd)
+            _write_staged(os, fd, plan.blobs[change.new_sha256].data)
         finally:
             os.close(fd)
         expected_id = check()

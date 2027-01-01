@@ -110,6 +110,12 @@ ID_FORMATS = {"sha1": (40, hashlib.sha1), "sha256": (64, hashlib.sha256)}
 # keeps; they make the commit's header the one this program writes.
 GIT_FIXED = ["--no-replace-objects", "-c", "i18n.commitEncoding=UTF-8"]
 
+# Variables that would make git read another repository, index or history than the one of this folder.
+GIT_REPO_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
+})
+
 # The header lines of a release commit, in order: step one writes these and nothing else.
 HEADER_KINDS = ["tree", "author", "committer"]
 
@@ -127,6 +133,11 @@ class Refusal(Exception):
 def blob_id(data: bytes, hasher) -> str:
     """git's id of a file with exactly these bytes, made here without git and without any filter."""
     return hasher(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def shown_line(text: str) -> str:
+    """TEXT with its control characters in words, so that a file's own bytes cannot hide a printed line."""
+    return "".join(char if char.isprintable() or char == "\t" else ascii(char)[1:-1] for char in text)
 
 
 def readable_date(value: str) -> str:
@@ -156,13 +167,14 @@ class Release:
         self.ref = f"refs/heads/{args.release_branch}"
         self.id_length, self.hasher = ID_FORMATS["sha1"]
         self.message = args.message + "\n"
+        self.env = {key: value for key, value in os.environ.items() if key.upper() not in GIT_REPO_ENV}
 
     # -- git ---------------------------------------------------------------------------------
 
     def git(self, *args: str, ok: tuple = (0,), stdin: bytes | None = None) -> subprocess.CompletedProcess:
         """git ARGS; a status not in OK means the check could not be made, which is a refusal."""
         try:
-            result = subprocess.run([self.git_exe, *GIT_FIXED, *args], cwd=self.top, input=stdin,
+            result = subprocess.run([self.git_exe, *GIT_FIXED, *args], cwd=self.top, input=stdin, env=self.env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         except OSError as error:
             raise Refusal(f"git could not be started ({error}), so the checks could not be made")
@@ -191,7 +203,7 @@ class Release:
             raise Refusal("git was not found on PATH, so the checks could not be made: "
                           "install git or put it on PATH and run the command again")
         here = Path.cwd()
-        result = subprocess.run([self.git_exe, "rev-parse", "--show-toplevel"], cwd=here,
+        result = subprocess.run([self.git_exe, "rev-parse", "--show-toplevel"], cwd=here, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if result.returncode != 0:  # guard: the working directory is inside a working tree
             said = result.stderr.decode("utf-8", "replace").strip().replace("\n", " / ")
@@ -373,8 +385,7 @@ class Release:
             gate = Path(tmp) / SCOPE_GATE
             gate.parent.mkdir(parents=True)
             gate.write_bytes(data)
-            env = dict(os.environ, GIT_DIR=git_dir, GIT_NO_REPLACE_OBJECTS="1")
-            env.pop("GIT_WORK_TREE", None)
+            env = dict(self.env, GIT_DIR=git_dir, GIT_NO_REPLACE_OBJECTS="1")
             try:
                 result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-B", str(gate),
                                          "--rev", release], cwd=tmp, env=env,
@@ -398,12 +409,13 @@ class Release:
                       "step one again when the gate can run")
 
     def secret_scan(self, release: str) -> None:
-        result = self.git("grep", "-inIE", SECRET_PATTERN, release, "--", ok=(0, 1))
-        hits = result.stdout.decode("utf-8", "replace").splitlines()
+        # --text: git would pass over a file with a NUL byte or a binary attribute without a word.
+        result = self.git("grep", "-inE", "--text", SECRET_PATTERN, release, "--", ok=(0, 1))
+        hits = result.stdout.decode("utf-8", "replace").removesuffix("\n").split("\n") if result.stdout else []
         print(f"secret scan of the release commit: {len(hits)} lines have the shape of a key; read "
               "each one (nothing stops on them):", flush=True)
         for hit in hits:
-            print(f"  {hit}")
+            print(f"  {shown_line(hit)}")
 
     def warning(self) -> list[str]:
         """The paths of the working tree that differ from the source commit, as a warning."""
@@ -472,11 +484,13 @@ class Release:
             self.run_scope_gate(release)
             self.secret_scan(release)
             warning = self.warning()
-        except Refusal as refusal:
+        except BaseException as error:  # also Ctrl-C and a full disk: no unchecked release stays
             gone = self.git("update-ref", "-d", self.ref, release, ok=(0, 1, 128)).returncode == 0  # guard: a failed release is removed
+            if not isinstance(error, (Refusal, OSError, ValueError)):
+                raise
             if gone:
-                raise Refusal(f"{refusal}. The release branch this run made was removed again", "kept")
-            raise Refusal(f"{refusal}. The release branch {self.branch} this run made could not "
+                raise Refusal(f"{error}. The release branch this run made was removed again", "kept")
+            raise Refusal(f"{error}. The release branch {self.branch} this run made could not "
                           f"be removed: remove it with git branch -D {self.branch}", "left")
         self.describe(release, tree, files, header)
         command = ["python", "-I", SELF_PATH, "check", self.source, "--confirm",
@@ -532,8 +546,9 @@ class Parser(argparse.ArgumentParser):
 
 
 def length(value: str) -> int:
-    if not value.isdigit() or int(value) < 1:
-        raise argparse.ArgumentTypeError(f"'{value}' is not a count of characters (1 or more)")
+    longest = max(size for size, _ in ID_FORMATS.values())
+    if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= longest:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a count of characters (1 to {longest})")
     return int(value)
 
 
@@ -570,7 +585,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     release = Release(args)
     try:
-        return release.prepare() if args.step == "prepare" else release.check()
+        try:
+            return release.prepare() if args.step == "prepare" else release.check()
+        except (OSError, ValueError) as error:  # a file or an option the system cannot take
+            raise Refusal(f"the checks could not be made ({type(error).__name__}: {error})") from error
     except Refusal as refusal:
         made = {"made": "nothing was made", "kept": "nothing was kept",
                 "left": "the release branch was left made"}[refusal.state]

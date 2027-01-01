@@ -122,7 +122,6 @@ def propose(tasks: Iterable[StudioTask], *, proposition_id: str, claim: str, mod
 class Endpoint:
     host: str
     port: int
-    netloc: str
     path: str
 
     @classmethod
@@ -143,7 +142,7 @@ class Endpoint:
                                                        bind_host=host, host_header=parts.netloc))
         if not decision.ok:
             raise KernelError(decision.code, decision.detail)
-        return cls(host, port, parts.netloc, parts.path.rstrip("/") + "/chat/completions")
+        return cls(host, port, parts.path.rstrip("/") + "/chat/completions")
 
 
 def _deltas(sock, response, deadline: float):
@@ -180,7 +179,7 @@ def ask(endpoint: Endpoint, model_id: str, prompt: str, seed: int, timeout_s: fl
         sock = connection.sock  # getresponse may drop the connection's own reference
         if not ipaddress.ip_address(sock.getpeername()[0]).is_loopback:
             raise _ReplyError("peer_not_loopback")  # the name resolved elsewhere, and nothing was sent
-        connection.request("POST", endpoint.path, body, {"Content-Type": "application/json", "Host": endpoint.netloc})
+        connection.request("POST", endpoint.path, body, {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
             raise _ReplyError(f"http_{response.status}")
@@ -328,7 +327,7 @@ class StubModelServer(ThreadingHTTPServer):
     def __init__(self, respond: Callable[[dict], ScriptedReply]) -> None:
         self.respond, self.closing = respond, threading.Event()
         super().__init__(("127.0.0.1", 0), _StubHandler)
-        self.base_url = f"http://127.0.0.1:{self.server_address[1]}/v1"
+        self.base_url = f"http://127.0.0.1:{self.server_port}/v1"
         self._thread = threading.Thread(target=self.serve_forever, args=(0.02,), name="studio-stub", daemon=True)
 
     def server_bind(self) -> None:

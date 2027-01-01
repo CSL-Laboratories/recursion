@@ -34,65 +34,26 @@ _MAX_ROUTES_BYTES = 262144
 
 def _read_win32_verified_routes_bytes(path: Path) -> bytes:
     """Open and read a Windows routes file via kernel handle with strict owner-SID + protected DACL verification."""
-    import msvcrt
-    from recursion_core.control_transport.errors import InsecureSocketPath, PlatformNotSupported
-    from recursion_core.win32 import _api as wapi, paths as wpaths
-    from ._local_endpoint import validate_single_name, win32_allowed_owners, win32_open_verified_dir
-
-    full = os.path.abspath(os.fspath(path))
-    directory = os.path.dirname(full)
-    try:
-        leaf = validate_single_name(os.path.basename(full))
-        real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False)
-    except (InsecureSocketPath, PlatformNotSupported, wpaths.Win32Refused) as exc:
-        if str(exc) == "endpoint_dir_missing":
-            raise RoutesUnreadable("routes_missing") from None
-        raise RoutesUnreadable("routes_permissions_refused") from None
-    allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
-    file_h: object | None = None
-    try:
-        status, fh = wapi._nt_open(
-            dir_h, leaf, wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
-            wapi.FILE_OPEN, wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
-            share=wapi.FILE_SHARE_ALL)
-        if fh is None:
-            if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
-                raise RoutesUnreadable("routes_missing")
-            if status == wapi.STATUS_FILE_IS_A_DIRECTORY:
-                raise RoutesUnreadable("routes_not_regular")
-            raise RoutesUnreadable("routes_permissions_refused")
-        file_h = fh
-        seen = real.describe(file_h)
-        if seen.is_reparse:
-            raise RoutesUnreadable("routes_permissions_refused")
-        if seen.is_dir:
-            raise RoutesUnreadable("routes_not_regular")
-        if ((seen.owner or "").upper() not in allowed_owners or real.links(file_h) != 1
-                or not real.local_volume(file_h) or not wpaths.user_only_dacl(seen.dacl, sid)):
-            raise RoutesUnreadable("routes_permissions_refused")
-        fd = msvcrt.open_osfhandle(file_h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-        file_h = None
-        with os.fdopen(fd, "rb") as stream:
-            if os.fstat(stream.fileno()).st_size > _MAX_ROUTES_BYTES:
-                raise RoutesUnreadable("routes_too_large")
-            raw = stream.read(_MAX_ROUTES_BYTES + 1)
-        if len(raw) > _MAX_ROUTES_BYTES:
-            raise RoutesUnreadable("routes_too_large")
-        return raw
-    except wpaths.Win32Refused:
-        raise RoutesUnreadable("routes_permissions_refused") from None
-    finally:
-        if file_h is not None:
-            real.release_handle(file_h)
-        real.release_handle(dir_h)
+    from ._crossos_routes_helpers import read_win32_routes
+    return read_win32_routes(path, os, _MAX_ROUTES_BYTES, RoutesUnreadable)
 
 def _fallback_engines(route):
     limits = route.get("limits")
-    items = limits.get("fallback", []) if isinstance(limits, Mapping) else []
-    if not isinstance(items, list) or not all(isinstance(f, Mapping) and isinstance(f.get("engine"), str)
-                                              and f["engine"].strip() for f in items):
+    if limits is None:
+        return []
+    items = limits.get("fallback", []) if type(limits) is dict or isinstance(limits, Mapping) else []
+    if not isinstance(items, list):
         raise RoutesUnreadable("invalid_fallback")
-    return [f["engine"] for f in items]
+    names = []
+    for item in items:
+        if type(item) is dict:
+            name = item.get("engine")
+        else:
+            name = item["engine"] if isinstance(item, Mapping) and isinstance(item.get("engine"), str) else None
+        if not isinstance(name, str) or not name.strip():
+            raise RoutesUnreadable("invalid_fallback")
+        names.append(name)
+    return names
 
 def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[str, dict[str, Any]]:
     path = Path(path)
@@ -100,21 +61,8 @@ def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[st
         if is_native_win32():
             raw = _read_win32_verified_routes_bytes(path)
         elif hasattr(os, "geteuid"):
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or getattr(info, "st_reparse_tag", 0):
-                raise RoutesUnreadable("routes_not_regular")
-            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise RoutesUnreadable("routes_permissions_refused")
-            if info.st_size > _MAX_ROUTES_BYTES:
-                raise RoutesUnreadable("routes_too_large")
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-            with os.fdopen(os.open(path, flags), "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise RoutesUnreadable("routes_changed")
-                raw = stream.read(_MAX_ROUTES_BYTES + 1)
-            if len(raw) > _MAX_ROUTES_BYTES:
-                raise RoutesUnreadable("routes_too_large")
+            from ._crossos_routes_helpers import read_posix_routes
+            raw = read_posix_routes(path, os, stat, _MAX_ROUTES_BYTES, RoutesUnreadable)
         else:
             raise RoutesUnreadable("routes_permissions_refused")
         if path.suffix.lower() == ".toml":
@@ -145,15 +93,16 @@ def resolve_routes_config_path(state_dir: Path, routes_config: str | os.PathLike
 def ensure_default_recursion_loop_route(parsed_routes, *, environ=None):
     env = os.environ if environ is None else environ
     entry = parsed_routes.get("recursion_loop")
-    if isinstance(entry, Mapping) and callable(entry.get("starter")):
+    mapped = entry is not None and (type(entry) is dict or isinstance(entry, Mapping))
+    if mapped and callable(entry.get("starter")):
         return parsed_routes
     route = {"engine": "recursion_loop", "model": env.get("RECURSION_LOOP_MODEL") or "local-default",
              "connection": {"kind": "subscription", "id": "local:recursion_loop"}, "inject_mcp": True}
-    for key in ("endpoint", "local_engine", "serving_profile"):
-        val = env.get("RECURSION_LOOP_" + key.upper())
-        if val:
+    for key, source in (("endpoint", "RECURSION_LOOP_ENDPOINT"), ("local_engine", "RECURSION_LOOP_LOCAL_ENGINE"),
+                        ("serving_profile", "RECURSION_LOOP_SERVING_PROFILE")):
+        if val := env.get(source):
             route[key] = val
-    if isinstance(entry, Mapping) and isinstance(entry.get("route"), Mapping):
+    if mapped and isinstance(entry.get("route"), Mapping):
         route.update(entry["route"])
     parsed_routes["recursion_loop"] = {"route": route, "deadline_s": (entry or {}).get("deadline_s", 120.0)}
     return parsed_routes
@@ -228,9 +177,8 @@ class _LazyRouteAdapter:
                 if not self._closed:
                     self._adapter = built
                     return built
-                discard = built
         # close() won the race while building: never publish; close the orphan outside all locks.
-        close_fn = getattr(discard, "close", None)
+        close_fn = getattr(built, "close", None)
         if callable(close_fn):
             close_fn()
         raise RuntimeError("route_adapter_closed")
@@ -242,14 +190,11 @@ class _LazyRouteAdapter:
         with self._lock:
             self._closed = True
             adapter, self._adapter = self._adapter, None
-        if adapter is None:
-            return
         close_fn = getattr(adapter, "close", None)
         if callable(close_fn):
             close_fn()
 
     def __getattr__(self, name: str) -> Any:
-        # Only reached for names not set in __init__ or defined on the class.
         if name.startswith("__") or (name == "prepare_run" and not self._supports_prepare):
             raise AttributeError(name)
         return getattr(self._ensure(), name)
@@ -272,16 +217,15 @@ class _BoundScopedMcpAPI:
 class _ScopedMcpAPI:
     """Local MCP capabilities with daemon-authoritative per-run grant lineage enforcement."""
 
-    def __init__(self, control, *, lineage: Any = None,
-                 grants: RunCallerGrantStore | None = None) -> None:
+    def __init__(self, control, *, lineage: Any = None, grants: RunCallerGrantStore | None = None) -> None:
         self._control, self._grants, self._initial_lineage = control, grants, lineage
         self._handler, self._lock = None, threading.Lock()
 
     @property
     def _engine_handler(self):
-        from ._mcp_endpoint import EngineMcpHandler, RunLineageStore
         with self._lock:
             if self._handler is None:
+                from ._mcp_endpoint import EngineMcpHandler, RunLineageStore
                 lineage = self._initial_lineage
                 if lineage is None:
                     lineage = RunLineageStore(grants=self._grants)
@@ -300,31 +244,32 @@ class _ScopedMcpAPI:
         return _BoundScopedMcpAPI(self, run_id)
 
     def call(self, method, params=None):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
-        if method not in ENGINE_MCP_ALLOWED_METHODS or requires_caller_grant(method, params := dict(params or {})):
+        from recursion_core.daemon._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
+        if method not in ENGINE_MCP_ALLOWED_METHODS or requires_caller_grant(method, params := dict(params) if params else {}):
             return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
         return self._control._answer(method, params, 0, control_hooks.OWNER)
 
     def call_as(self, caller_run_id: str, method: str, params=None) -> dict[str, Any]:
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
+        from recursion_core.daemon._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS
         if type(caller_run_id) is not str or not caller_run_id:
             return {"code": "scope_refused", "detail": "caller_lineage_unavailable"}
         if self._grants is not None and not self._grants.is_active(caller_run_id):
             return {"code": "scope_refused", "detail": "caller_grant_revoked"}
         if method not in ENGINE_MCP_ALLOWED_METHODS:
             return {"code": "scope_refused", "detail": "method_not_admitted_on_engine_mcp_socket"}
-        resp = self._engine_handler._handle_run_scoped(caller_run_id, method, dict(params or {}), 0)
+        resp = self._engine_handler._handle_run_scoped(caller_run_id, method, dict(params) if params else {}, 0)
         if resp.get("ok"):
             return resp["result"]
         detail = str((resp.get("error") or {}).get("detail") or "scope_refused")
         return {"code": "scope_refused", "detail": detail}
 
     def handle(self, message, _conn):
-        from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
-        if not isinstance(message, Mapping) or message.get("op") != "control" or "relayed_for" in message:
+        from recursion_core.daemon._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, requires_caller_grant
+        if ((type(message) is not dict and not isinstance(message, Mapping))
+                or message.get("op") != "control" or "relayed_for" in message):
             return {"ok": False, "error": {"code": "scope_refused"}}
         method, params = message.get("method"), message.get("params")
-        if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
+        if not isinstance(method, str) or (params is not None and not isinstance(params, dict)):
             return {"ok": False, "error": {"code": "request_invalid"}}
         raw_grant = message.get("caller_grant")
         if raw_grant is not None:
@@ -341,12 +286,12 @@ class _ScopedMcpAPI:
 
 def _clone_json_value(value: Any) -> Any:
     t = type(value)
+    if t is dict:
+        return {k: v if type(v) is str else _clone_json_value(v) for k, v in value.items()}
+    if t is list:
+        return [v if type(v) is str else _clone_json_value(v) for v in value]
     if t is str or t is int or t is float or t is bool or value is None:
         return value
-    if t is dict:
-        return {k: _clone_json_value(v) for k, v in value.items()}
-    if t is list:
-        return [_clone_json_value(item) for item in value]
     return json.loads(json.dumps(value))
 
 class _WorkerSlot:
@@ -478,11 +423,12 @@ class _CrossOSRouteStarter(RouteStarter):
         return self._wait_for_launch(ctx, getattr(self._inproc_launcher, "discard_pre_prep", None))
 
     def __call__(self, params):
-        rid = params.get("run_id") if isinstance(params, Mapping) else None
+        mapped = type(params) is dict or isinstance(params, Mapping)
+        rid = params.get("run_id") if mapped else None
         if isinstance(rid, str) and rid and self.active(rid):
             raise self._refuse(rid, "start_in_flight", "")
         try:
-            if isinstance(params, Mapping) and is_in_process_engine(params.get("engine")):
+            if mapped and is_in_process_engine(params.get("engine")):
                 return self._start_in_process(params)
             return super().__call__(params)
         except BaseException:
@@ -493,10 +439,10 @@ class _CrossOSRouteStarter(RouteStarter):
     def is_inproc_publishing(self, run_id: str) -> bool:
         with self._lock:
             ctx = self._active.get(run_id)
-        if ctx is None or bool(getattr(ctx, "_publish_failed_marked", False)):
+        if ctx is None or getattr(ctx, "_publish_failed_marked", False):
             return False
         proc = getattr(ctx, "process", None)
-        return isinstance(proc, InProcessHandle) and not bool(getattr(proc, "_result_written", False))
+        return isinstance(proc, InProcessHandle) and not getattr(proc, "_result_written", False)
 
     def _query_durable_inproc(self, run_id) -> bool:
         try:
@@ -534,7 +480,7 @@ class _CrossOSRouteStarter(RouteStarter):
                     pass
                 except Exception:
                     log.exception("registry could not mark publication failure for %s", run_id)
-            if marked:
+            else:
                 with self._lock:
                     ctx = self._active.get(run_id)
                 if ctx is not None:
@@ -552,11 +498,14 @@ class _CrossOSRouteStarter(RouteStarter):
         try:
             lookup = getattr(getattr(control, "registry", None), "get", None)
             if callable(lookup):
-                run.update(lookup(run_id) or {})
+                run |= lookup(run_id) or {}
         except Exception:
             log.debug("control record unavailable for %s", run_id, exc_info=True)
         run["state"] = "ended"
-        run["observed"] = dict(run.get("observed") or {}, state="terminated", detail="result_publish_failed")
+        prior = run.get("observed")
+        observed = prior.copy() if type(prior) is dict else dict(prior or {})
+        observed["state"], observed["detail"] = "terminated", "result_publish_failed"
+        run["observed"] = observed
         run.pop("result", None)
         run.pop("output", None)
         # The lazy workspace service skips status events before its first run.start.
@@ -702,7 +651,6 @@ class _CrossOSRouteStarter(RouteStarter):
 
 def _lazy_grok_build_factory(launcher, clock, credentials, environ, **options):
     from recursion_core.routes import driver_hooks
-
     return driver_hooks._make_cli_fleet_factory("grok_build")(launcher, clock, credentials, environ, **options)
 
 def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config, environ, credentials,
@@ -710,7 +658,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     env = dict(os.environ if environ is None else environ)
     path = resolve_routes_config_path(Path(state_dir), routes_config)
     parsed = load_crossos_routes(path) if path is not None else {}
-    parsed.update(dict(routes or {}))
+    if routes:
+        parsed.update(routes)
     ensure_default_recursion_loop_route(parsed, environ=env)
     configured = {k: v for k, v in parsed.items()
                   if isinstance(v, dict) and isinstance(v.get("route"), dict)
@@ -726,32 +675,25 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
             def credentials(_connection, _name):
                 raise KeyError("credential_not_supplied")
         engines = hooks.engines
-        factories = dict(getattr(engines, "iter_raw_items", engines.items)())
+        factories = engines.copy() if type(engines) is dict else dict(getattr(engines, "iter_raw_items", engines.items)())
         factories["grok_build"] = _lazy_grok_build_factory
-        for engine, entry in configured.items():
-            for name in (engine, *_fallback_engines(entry["route"])):
-                if name not in factories:
-                    raise RoutesUnreadable(f"engine_not_wired:{name}")
-        adapters, inproc_launcher = {}, None
         if configured:
-            from ._fleet_compose import _entry_option
+            from ._crossos_routes_helpers import process_options, validate_wiring
+            validate_wiring(configured, factories, _fallback_engines, RoutesUnreadable)
+            from ._fleet_compose import _entry_option, _in_process_options
+        # Replace values in the private snapshot, retaining the registry's order.
+        adapters, inproc_launcher = factories, None
         for engine, factory in factories.items():
             entry = configured.get(engine)
             if engine == "recursion_loop":
-                launcher = InProcessLoopLauncher(engine, daemon=daemon, manager=daemon.manager, state_dir=state_dir,
-                                                 cache_runs_handle=True)
-                inproc_launcher = launcher
-                options = {k: _entry_option(entry, k) for k in ("endpoint", "local_engine", "serving_profile", "max_turns")
-                           if _entry_option(entry, k) is not None} if isinstance(entry, Mapping) else {}
+                inproc_launcher = launcher = InProcessLoopLauncher(
+                    engine, daemon=daemon, manager=daemon.manager, state_dir=state_dir, cache_runs_handle=True)
+                options = _in_process_options(entry) if entry is not None else {}
                 eager = bool(options)
                 options.update(mcp_api=scoped_api, mcp_socket=socket_path)
             else:
                 launcher = None
-                options = {"binary": entry["binary"]} if isinstance(entry, Mapping) and entry.get("binary") else {}
-                keys = {"pi": ("wrapper",), "hermes": ("wrapper",), "cursor": ("wrapper", "pin"),
-                        "antigravity": ("antigravity_pin", "pin")}.get(engine)
-                if entry and keys and (value := _entry_option(entry, *keys)) is not None:
-                    options[keys[-1]] = value
+                options = process_options(engine, entry, _entry_option) if entry is not None else {}
                 eager = bool(options)
 
             def _make_adapter(engine=engine, factory=factory, launcher=launcher, options=options):
@@ -764,10 +706,8 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 return factory(launcher, clock, credentials, env, **options)
 
             # Validate operator options eagerly. Only the daemon MCP defaults are free.
-            if eager:
-                adapters[engine] = _make_adapter()
-            else:
-                adapters[engine] = _LazyRouteAdapter(_make_adapter, supports_prepare=(engine == "recursion_loop"))
+            adapters[engine] = _make_adapter() if eager else _LazyRouteAdapter(
+                _make_adapter, supports_prepare=(engine == "recursion_loop"))
         service = RouteService(adapters, ConnectionBreaker(clock), clock)
         route_starter = _CrossOSRouteStarter(
             service, configured, daemon, state_dir, environ=env, grants=grants, inproc_launcher=inproc_launcher, control=control,

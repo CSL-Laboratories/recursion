@@ -33,6 +33,32 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(image).hexdigest(),
                          "1fb3d2e86fc50cc5e7b6beade40f67cd27442bdd154fd5c2ab1b05bceaff6730")
 
+    @patch.dict(p.os.environ, RECURSION_NATIVE=" 0 ")
+    @patch("recursion_core.plugin_security._native_dispatch.impl")
+    def test_padded_zero_bypasses_native_dispatch(self, resolve):
+        values = {str(i): "a" * 64 for i in range(256)}
+        text = json.dumps(values, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(p._state_json(values), text)
+        self.assertEqual(p._typed_state_map({"read_pre_json": text}, "read_pre_json"), values)
+        resolve.assert_not_called()
+
+    @patch.dict(p.os.environ, RECURSION_NATIVE="1")
+    def test_shadow_divergence_and_strict_admission_errors_propagate(self):
+        from recursion_core.plugin_security import _native_dispatch as nd
+
+        values = {str(i): "a" * 64 for i in range(256)}
+        text = json.dumps(values, sort_keys=True, separators=(",", ":"))
+        with patch.object(nd, "impl") as resolve:
+            resolve.return_value.side_effect = nd.NativeDispatchError("E_JCS_SIZE")
+            self.assertEqual(p._state_json(values), text)
+            resolve.return_value.side_effect = nd.NativeDispatchError(nd.E_NATIVE_SHADOW_DIVERGENCE)
+            with self.assertRaisesRegex(nd.NativeDispatchError, "^E_NATIVE_SHADOW_DIVERGENCE$"):
+                p._state_json(values)
+            for code in ("E_NATIVE_REQUIRED", nd.E_NATIVE_UNAVAILABLE):
+                resolve.side_effect = nd.NativeDispatchError(code)
+                with self.subTest(code=code), self.assertRaisesRegex(nd.NativeDispatchError, f"^{code}$"):
+                    p._typed_state_map({"read_pre_json": text}, "read_pre_json")
+
     def test_large_state_maps_keep_ascii_escapes_and_strict_types(self):
         bundle = self.bundle()
         values = {f"/p{i:04}": "f" * 64 for i in reversed(range(300))}

@@ -261,7 +261,7 @@ def _restore_chunked_fields(turn_id: str, payload: dict, assembled_fields: dict)
 
 def _native_state_map(value, *, decode: bool):
     """V0 admits canonical ASCII without floats. DEL has a different spelling in TBW1."""
-    if os.environ.get("RECURSION_NATIVE") == "0":
+    if os.environ.get("RECURSION_NATIVE", "").strip() == "0":
         return None
     try:
         from recursion_core.plugin_security import _native_dispatch as nd
@@ -276,7 +276,11 @@ def _native_state_map(value, *, decode: bool):
             return fn(value.encode("ascii"), profile=nd.V0)
         raw = fn(value, profile=nd.V0)
         return raw.decode("ascii") if b"\x7f" not in raw else None
-    except (ValueError, nd.NativeDispatchError):
+    except ValueError:
+        return None
+    except nd.NativeDispatchError as exc:
+        if not exc.code.startswith("E_JCS_"):
+            raise
         return None
 
 

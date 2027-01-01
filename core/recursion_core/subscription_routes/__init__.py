@@ -43,6 +43,8 @@ __all__ = [
 
 def __getattr__(name: str):
     """Resolve the public names on first access (PEP 562) to keep package import light."""
+    if type(name) is not str:
+        raise AttributeError("expected a plain attribute name")
     if name in {
         "COPILOT_STRIP_ENV", "COPILOT_TOKEN_ENV", "NOUS_ADAPTER", "OwnLoopDecision", "OwnLoopRouteRefused",
         "check_copilot_own_loop", "check_nous_own_loop", "nous_proxy_doctor", "spawn_copilot_own_loop",

@@ -1,27 +1,10 @@
-"""Daemon-owned loopback socket for the shared GUI. No remote bind or auth bypass.
+"""Daemon-owned loopback GUI. Only the control adapter supplies the transport and device door.
 
-The control transport and device door are injected by the control-API adapter
-(``control_adapter.compose_control`` in the running daemon). Constructed without
-them, authentication refuses every request and the fallback transport reports
-unavailable, never an invented empty route inventory.
-
-Any local uid can connect to 127.0.0.1, and the Host and token checks run only after the
-headers arrive. So each connection gets its own thread, the request line and headers must
-arrive within ``HEADER_DEADLINE_S`` of the accept however the bytes are spaced, and the
-number of threads is bounded: when every one is taken, the connection that has been sending
-headers longest is closed to make room (ADV1-3). One slow client cannot hold the page or
-its Stop.
-
-Stop has capacity of its own (ADV2-3): when every request thread is busy answering (a slow
-operator plugin, say), up to ``STOP_RESERVED_THREADS`` more connections are still read, and
-only a Stop (``POST /stop``, or the workspace's ``POST /api/workspace/stop``) is answered on
-them; any other request there gets 503. So busy read
-threads never refuse a Stop (PRODUCT.md d84cdd26, 3.4 S6: Stop on every surface).
-
-A Stop that had already arrived when its connection was closed to make room is carried out
-all the same, under that same allowance; only its answer is lost. Any other request on such a
-connection is dropped. A request body that ends before its ``Content-Length`` is refused by
-the page (``gui.surface``), so a Stop cut short this way names no run at all.
+Any local uid can connect before the Host and device checks. Bound the live threads and the
+time to receive all headers, evicting the oldest reader under load. Reserve extra capacity
+for Stop even when all ordinary requests are busy (ADV1-3, ADV2-3). A complete Stop on an
+evicted connection still runs under that allowance, though its answer is lost. The page
+refuses a short body so a truncated Stop cannot name another run.
 """
 from collections.abc import Mapping
 import io
@@ -44,11 +27,7 @@ def _unpaired(_):
 
 
 def _snapshot(plugin):
-    """Materialise one plugin's panels and required subjects once.
-
-    Validation at construction and the served application at bind must see the same
-    declarations, so one-shot iterables (generators) are read exactly once here.
-    """
+    """Consume one-shot panel and subject iterables once for validation and serving."""
     if not isinstance(plugin, Mapping):
         raise ValueError("plugin must be a mapping")
     snapshot = dict(plugin)
@@ -99,13 +78,9 @@ class _DeadlineReader(io.RawIOBase):
 
 
 def _drain_after_answer(sock, deadline, cap=DRAIN_CAP_BYTES):
-    """RFC 9112 section 9.6: end the write side, then read and drop what the client still sends.
+    """Half-close, then drain within both bounds (RFC 9112 section 9.6).
 
-    The page answers a POST before it reads the body when it refuses the device, the Origin, the
-    method or the length. Letting go of the socket with those bytes unread aborts it: the host sends
-    a reset, and on Windows the reset also drops the answer the client has not read yet. Bounded by
-    ``cap`` bytes and an absolute ``deadline``, so a client that keeps sending cannot hold the thread.
-    Only this connection's own thread calls it, on its own socket.
+    Closing with an unread body can reset the connection and lose an early refusal on Windows.
     """
     try:
         sock.shutdown(socket.SHUT_WR)
@@ -166,16 +141,14 @@ class _AnswerWriter(io.BufferedIOBase):
         return True
 
     def write(self, data):
-        with memoryview(data) as view:
-            n = view.nbytes
-            if self._buffering:
-                self._buf += view
+        n = len(data) if type(data) in (bytes, bytearray) else memoryview(data).nbytes
         if self._buffering:
+            self._buf += data
             if len(self._buf) >= 65536:
                 self.flush()
-            return n
-        self._sock.sendall(data)
-        self.sent = True
+        else:
+            self._sock.sendall(data)
+            self.sent = True
         return n
 
     def flush(self):
@@ -184,8 +157,7 @@ class _AnswerWriter(io.BufferedIOBase):
 
     def flush_final(self):
         if self._buf:
-            payload = bytes(self._buf)
-            self._buf.clear()
+            payload, self._buf = self._buf, bytearray()
             self._sock.sendall(payload)
             self.sent = True
 
@@ -214,7 +186,7 @@ def _declared_body_length(headers):
 def _parse_raw_cl(raw):
     if raw is None:
         return 0
-    if type(raw) is str and raw.isascii() and raw.isdigit() and len(raw) <= 12:
+    if type(raw) is str and len(raw) <= 12 and raw.isascii() and raw.isdigit():
         return int(raw)
     return None
 
@@ -227,12 +199,10 @@ def _parse_http11_headers(rfile):
         if not line:
             return ("eof", 0, "", None)
         if line in (b"\r\n", b"\n"):
-            if "host" not in headers:
-                conn_close = True
             body_len = _parse_raw_cl(headers.get("content-length"))
             if body_len is None:
                 return ("error", 400, "Invalid Content-Length", None)
-            return ("ok", headers, conn_close, body_len)
+            return ("ok", headers, conn_close or "host" not in headers, body_len)
         if len(line) > 65536:
             return ("error", 431, "Header line too long", None)
         total_bytes += len(line)
@@ -241,42 +211,39 @@ def _parse_http11_headers(rfile):
         count += 1
         if count > _MAX_HEADERS:
             return ("error", 431, "Too many headers", None)
-        if line.endswith(b"\r\n"):
-            raw = line[:-2]
-        elif line.endswith(b"\n"):
-            raw = line[:-1]
-        else:
+        # Validate in place, excluding exactly one LF or CRLF. The value regex rejects any other CR.
+        if line[-1] != 10:
             return ("error", 400, "Malformed header line", None)
-        colon = raw.find(b":")
+        end = len(line) - (2 if line[-2] == 13 else 1)
+        colon = line.find(b":")
         if colon <= 0:
             return ("error", 400, "Malformed header", None)
-        name_b = raw[:colon]
-        if not _TCHAR_BYTES.issuperset(name_b):
+        name = line[:colon]
+        if not _TCHAR_BYTES.issuperset(name):
             return ("error", 400, "Invalid header name", None)
-        val_b = raw[colon + 1:]
-        if _BAD_HDR_VAL_RE.search(val_b) is not None or b"\r" in val_b:
+        if _BAD_HDR_VAL_RE.search(line, colon + 1, end):
             return ("error", 400, "Invalid header value", None)
-        lname = name_b.decode("ascii").lower()
-        val = val_b.decode("iso-8859-1").strip(" \t")
-        if lname == "transfer-encoding":
+        lname = name.decode("ascii").lower()
+        prev = headers.get(lname)
+        if lname == "transfer-encoding" or (lname == "content-length" and prev is not None):
             return ("error", 400, "ambiguous request length", None)
-        if lname == "content-length":
-            if "content-length" in headers:
-                return ("error", 400, "ambiguous request length", None)
-            headers["content-length"] = val
-        elif lname == "host":
-            if "host" in headers:
-                conn_close = True
-                headers["host"] = f"{headers['host']},{val}"
-            else:
-                headers["host"] = val
-        else:
-            if lname == "connection":
-                for item in val.split(","):
-                    if item.strip().lower() == "close":
-                        conn_close = True
-            prev = headers.get(lname)
-            headers[lname] = val if prev is None else f"{prev},{val}"
+        val = line[colon + 1:end].decode("iso-8859-1").strip(" \t")
+        if lname == "host" and prev is not None:
+            conn_close = True
+        elif lname == "connection" and not conn_close:
+            for item in val.split(","):
+                if item.strip().lower() == "close":
+                    conn_close = True
+                    break
+        headers[lname] = val if prev is None else f"{prev},{val}"
+
+
+def _keepalive_status(status):
+    try:
+        code = int(status.partition(" ")[0])
+    except (AttributeError, ValueError, IndexError):
+        return False
+    return 200 <= code < 400 and code not in (204, 304)
 
 
 _WSGI_LOCK = Lock()
@@ -300,6 +267,12 @@ def _ensure_wsgi():
             return
         from socketserver import TCPServer, ThreadingMixIn
         from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
+
+        http_keys = {name: "HTTP_" + name.replace("-", "_").upper() for name in (
+            "host", "origin", "sec-fetch-site", "connection", "user-agent", "cookie", "referer",
+            "accept", "accept-language", "accept-encoding",
+        )}
+
         class _WsgiHandler(ServerHandler):
             """WSGI handler that coalesces headers+body and negotiates RFC 9112 HTTP/1.1 keep-alive."""
 
@@ -312,12 +285,8 @@ def _ensure_wsgi():
                 super().cleanup_headers()
                 if not self._want_keepalive:
                     return
-                try:
-                    code = int(self.status.split(" ", 1)[0])
-                except (AttributeError, ValueError, IndexError):
-                    code = 500
                 body_done = self._body_input is not None and self._body_input.remaining == 0
-                allowed = bool(200 <= code < 400 and code not in (204, 304) and "Content-Length" in self.headers
+                allowed = bool(_keepalive_status(self.status) and "Content-Length" in self.headers
                                and body_done and (self._can_keepalive is None or self._can_keepalive()))
                 self.headers["Connection"], self.keep_alive = ("keep-alive" if allowed else "close"), allowed
 
@@ -344,21 +313,18 @@ def _ensure_wsgi():
                 """Strict fast-path HTTP/1.1 GET/POST parser + single-write WSGI dispatch."""
                 self.command, self.path, self.request_version = command, path, "HTTP/1.1"
                 self.requestline = f"{command} {path} HTTP/1.1"
-                kind, payload, conn_close, body_len = _parse_http11_headers(self.rfile)
+                kind, headers, conn_close, body_len = _parse_http11_headers(self.rfile)
                 if kind == "eof":
                     return False
                 if kind == "error":
-                    self.send_error(payload, conn_close)
+                    self.send_error(headers, conn_close)
                     return False
-                headers = payload
                 self._reader.deadline = time.monotonic() + BODY_DEADLINE_S
                 if not self.server.headers_read(self.connection, command, path):
                     self.send_error(503, "GUI busy: every request thread is answering; only Stop is taken now")
                     return False
                 want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and not conn_close
-                cl_raw = headers.get("content-length")
                 body_input = _BoundedInput(self.rfile, body_len) if body_len is not None else None
-                wsgi_in = body_input if body_input is not None else self.rfile
                 raw_path, _, query = path.partition("?")
                 env = {
                     "REQUEST_METHOD": command, "SCRIPT_NAME": "", "PATH_INFO": unquote(raw_path, "iso-8859-1"),
@@ -366,30 +332,36 @@ def _ensure_wsgi():
                     "SERVER_PORT": str(self.server.server_port), "SERVER_PROTOCOL": "HTTP/1.1",
                     "SERVER_SOFTWARE": self.server_version, "GATEWAY_INTERFACE": "CGI/1.1",
                     "REMOTE_ADDR": self.address_string(), "REMOTE_HOST": "",
-                    "CONTENT_TYPE": headers.get("content-type", "text/plain"), "CONTENT_LENGTH": cl_raw if cl_raw else "",
-                    "wsgi.version": (1, 0), "wsgi.url_scheme": "http", "wsgi.input": wsgi_in,
+                    "CONTENT_TYPE": headers.get("content-type", "text/plain"),
+                    "CONTENT_LENGTH": headers.get("content-length") or "",
+                    "wsgi.version": (1, 0), "wsgi.url_scheme": "http",
+                    "wsgi.input": body_input if body_input is not None else self.rfile,
                     "wsgi.errors": self.get_stderr(), "wsgi.multithread": True,
                     "wsgi.multiprocess": False, "wsgi.run_once": False,
                 }
                 for lname, val in headers.items():
-                    norm = lname.replace("-", "_").upper()
-                    if norm in ("CONTENT_TYPE", "CONTENT_LENGTH"):
-                        continue
-                    key = "HTTP_" + norm
+                    key = http_keys.get(lname)
+                    if key is None:
+                        norm = lname.replace("-", "_").upper()
+                        if norm in ("CONTENT_TYPE", "CONTENT_LENGTH"):
+                            continue
+                        key = "HTTP_" + norm
                     prev_val = env.get(key)
                     env[key] = val if prev_val is None else (prev_val + "," + val)
+                del headers
 
-                status_box, resp_headers_box = [None], [None]
+                response_status, resp_headers = None, ()
                 extra_chunks = []
 
                 def start_response(status, response_headers, exc_info=None):
+                    nonlocal response_status, resp_headers
                     if exc_info is not None:
                         try:
                             if self._answer.sent:
                                 raise exc_info[1].with_traceback(exc_info[2])
                         finally:
                             exc_info = None
-                    elif status_box[0] is not None:
+                    elif response_status is not None:
                         raise AssertionError("Headers already set!")
                     if "\r" in status or "\n" in status:
                         raise ValueError("invalid WSGI status line")
@@ -397,13 +369,15 @@ def _ensure_wsgi():
                     for k, v in hdrs:
                         if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
                             raise ValueError("invalid WSGI header")
-                    status_box[0], resp_headers_box[0] = status, hdrs
+                    response_status, resp_headers = status, hdrs
                     return extra_chunks.append
 
                 result = None
                 try:
                     result = self.server.get_app()(env, start_response)
-                    chunks = extra_chunks + [bytes(c) for c in result if c]
+                    chunks = [c if type(c) is bytes else bytes(c) for c in result if c]
+                    if extra_chunks:
+                        chunks[:0] = extra_chunks
                 except Exception:
                     if not self._answer.sent:
                         err_body = b"A server error occurred.  Please contact the administrator."
@@ -421,27 +395,23 @@ def _ensure_wsgi():
                     if callable(close_fn):
                         close_fn()
 
-                status = status_box[0] or "500 Internal Server Error"
-                resp_headers = resp_headers_box[0] or []
-                try:
-                    code = int(status.split(" ", 1)[0])
-                except (AttributeError, ValueError, IndexError):
-                    code = 500
-                has_cl = any(k.lower() == "content-length" for k, _ in resp_headers)
+                lines = ["HTTP/1.1 ", response_status or "500 Internal Server Error", "\r\n"]
+                has_cl = False
+                for k, v in resp_headers:
+                    name = k.lower()
+                    if name == "connection":
+                        continue
+                    if name == "content-length":
+                        has_cl = True
+                    lines.extend((k, ": ", v, "\r\n"))
                 if not has_cl and len(chunks) <= 1:
-                    total_len = sum(len(c) for c in chunks)
-                    resp_headers.append(("Content-Length", str(total_len)))
+                    lines.append(f"Content-Length: {len(chunks[0]) if chunks else 0}\r\n")
                     has_cl = True
                 body_done = body_input is not None and body_input.remaining == 0
-                keep_alive = (want_ka and 200 <= code < 400 and code not in (204, 304) and has_cl and body_done
+                keep_alive = (want_ka and has_cl and body_done and _keepalive_status(response_status)
                               and self.server.can_keepalive(self.connection))
-                out = bytearray()
-                out += b"HTTP/1.1 " + status.encode("iso-8859-1") + b"\r\n"
-                for k, v in resp_headers:
-                    if k.lower() == "connection":
-                        continue
-                    out += k.encode("iso-8859-1") + b": " + v.encode("iso-8859-1") + b"\r\n"
-                out += b"Connection: keep-alive\r\n\r\n" if keep_alive else b"Connection: close\r\n\r\n"
+                lines.append("Connection: keep-alive\r\n\r\n" if keep_alive else "Connection: close\r\n\r\n")
+                out = bytearray("".join(lines), "iso-8859-1")
                 for chunk in chunks:
                     out += chunk
                 self._answer._buffering = False
@@ -479,47 +449,37 @@ def _ensure_wsgi():
                             self.send_error(400, "Invalid control character in request line")
                             return
                         line_s = raw_line.decode("iso-8859-1")
-                        if (
-                            line_s.endswith(" HTTP/1.1")
-                            and (line_s.startswith("POST ") or line_s.startswith("GET "))
-                            and line_s.count(" ") == 2
-                        ):
-                            cmd, req_path, _ver = line_s.split(" ")
+                        parts = line_s.split(" ", 3)
+                        if len(parts) == 3 and parts[2] == "HTTP/1.1" and parts[0] in ("GET", "POST"):
+                            cmd, req_path, _ver = parts
                             if not req_path or (not req_path.startswith("/") and req_path != "*"):
                                 self.requestline, self.request_version, self.command = line_s, "HTTP/1.1", cmd
                                 self.send_error(400, "Invalid request target")
                                 return
                             keep_alive = self._handle_fast_http11(cmd, req_path, served)
-                            served += 1
-                            if not keep_alive:
+                        else:
+                            if not self.parse_request():
                                 return
-                            if not self.server.park_keepalive(self.connection):
-                                return
-                            self._reader.deadline = time.monotonic() + KEEPALIVE_IDLE_S
-                            continue
-                        if not self.parse_request():
-                            return
-                        want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and self._want_keepalive()
-                        body_len = _declared_body_length(self.headers) if want_ka else None
-                        body_input = _BoundedInput(self.rfile, body_len) if want_ka else None
-                        wsgi_in = body_input if body_input is not None else self.rfile
-                        handler = globals()["_WsgiHandler"](
-                            wsgi_in, self.wfile, self.get_stderr(), self.get_environ(),
-                            want_keepalive=want_ka,
-                            body_input=body_input,
-                            can_keepalive=lambda: self.server.can_keepalive(self.connection),
-                        )
-                        handler.request_handler = self
-                        self._answer._buffering = True
-                        try:
-                            handler.run(self.server.get_app())
-                            self.wfile.flush_final()
-                        finally:
-                            self._answer._buffering = False
+                            want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and self._want_keepalive()
+                            body_len = _declared_body_length(self.headers) if want_ka else None
+                            body_input = _BoundedInput(self.rfile, body_len) if want_ka else None
+                            wsgi_in = body_input if body_input is not None else self.rfile
+                            handler = globals()["_WsgiHandler"](
+                                wsgi_in, self.wfile, self.get_stderr(), self.get_environ(),
+                                want_keepalive=want_ka,
+                                body_input=body_input,
+                                can_keepalive=lambda: self.server.can_keepalive(self.connection),
+                            )
+                            handler.request_handler = self
+                            self._answer._buffering = True
+                            try:
+                                handler.run(self.server.get_app())
+                                self.wfile.flush_final()
+                            finally:
+                                self._answer._buffering = False
+                            keep_alive = handler.keep_alive
                         served += 1
-                        if not handler.keep_alive:
-                            return
-                        if not self.server.park_keepalive(self.connection):
+                        if not keep_alive or not self.server.park_keepalive(self.connection):
                             return
                         self._reader.deadline = time.monotonic() + KEEPALIVE_IDLE_S
                 except OSError:
@@ -539,7 +499,7 @@ def _ensure_wsgi():
                         if total_hdr_bytes > _MAX_HEADER_BYTES:
                             self.send_error(431, "Request Header Fields Too Large")
                             return False
-                        if _BAD_HDR_VAL_RE.search(hval.encode("iso-8859-1", "replace")) is not None or "\r" in hval:
+                        if _BAD_HDR_VAL_RE.search(hval.encode("iso-8859-1", "replace")) is not None:
                             self.send_error(400, "Invalid header value")
                             return False
                 if parsed and (len(self.headers.get_all("Content-Length", ())) > 1
@@ -569,16 +529,7 @@ def _ensure_wsgi():
                 pass
 
         class _Server(ThreadingMixIn, WSGIServer):
-            """One daemon thread per connection: ``MAX_REQUEST_THREADS``, plus ``STOP_RESERVED_THREADS`` for Stop.
-
-            Once an answer has gone out, its thread drains the connection (``_drain_after_answer``) outside
-            both of those: it gives up its slot first (``begin_drain``), and at most ``MAX_DRAIN_THREADS``
-            connections drain at once, each for at most ``DRAIN_DEADLINE_S`` and never past its own request
-            deadline. So the threads stay bounded (and still counted toward ``MAX_LIVE_THREADS`` until
-            ``_forget`` runs when the thread ends), and a client that keeps its connection open after the
-            answer holds nothing the page or its Stop needs. A connection that got no answer (a deadline, a
-            client gone) or was evicted to make room is not drained at all.
-            """
+            """Count live connection threads through _forget, including evicted readers and drains."""
             daemon_threads = True
             _shutting_down = False
             request_queue_size = LISTEN_BACKLOG
@@ -642,16 +593,9 @@ def _ensure_wsgi():
                     self._forget(request)
 
             def headers_read(self, request, method, path):
-                """Move a connection from reading to answering. False: no thread may answer it now.
-
-                A connection that was evicted while its request was already here is not answered, with one
-                exception: a Stop. A Stop the daemon has received is carried out, counted under Stop's own
-                allowance like any other Stop and tracked until it is done. Its connection was shut when it
-                was evicted, so its client sees a closed connection and no answer.
-                """
-                # Match wsgiref's PATH_INFO decoding before deciding whether Stop owns a slot.
-                path_info = unquote(path.split("?", 1)[0], encoding="iso-8859-1")
-                stop = method == "POST" and path_info in STOP_PATHS
+                """Admit only Stop to reserved slots, including a Stop already received on eviction."""
+                # Match wsgiref PATH_INFO for percent-encoded Stop paths.
+                stop = method == "POST" and unquote(path.partition("?")[0], encoding="iso-8859-1") in STOP_PATHS
                 with self._gate:
                     if (self._shutting_down or request not in self._reading) and not stop:
                         return False  # evicted: never dispatch a buffered GET/POST past the thread cap
@@ -673,14 +617,7 @@ def _ensure_wsgi():
                     self._gate.wait_for(lambda: not self._working, timeout=2.0)
 
             def begin_drain(self, request):
-                """The answer is out: give up the connection's slot. True: its thread may drain it now.
-
-                Its request thread (or its place in Stop's reserve) is free from here on, so a client that
-                keeps its connection open after the answer holds no slot the page or its Stop needs. Its
-                thread still counts toward ``_live`` until ``_forget`` runs when the thread ends. The drain
-                has its own bound: a connection evicted to make room, or one past ``MAX_DRAIN_THREADS``, is
-                let go at once with no drain.
-                """
+                """Release the working slot before draining. The thread still counts toward _live."""
                 with self._gate:
                     self._reading.pop(request, None)
                     self._release_working(request)
@@ -762,11 +699,10 @@ class LoopbackGUI:
         self.door = door if door is not None else _unpaired
         self.plugins, self.port = tuple(_snapshot(p) for p in plugins), port
         self.server = self.thread = None
-        # Validate plugin panels before any bind, so a bad registry fails at startup
-        # even when the port is occupied and the bind is retried later. Both compose()
-        # calls read the same snapshot, so generator-backed panels are not lost.
-        from recursion_core.gui import compose
-        compose(self.client, self.door, frozenset(), frozenset(), plugins=self.plugins)
+        # Reject bad declarations before bind, even if the port is occupied.
+        if self.plugins:
+            from recursion_core.gui import compose
+            compose(self.client, self.door, frozenset(), frozenset(), plugins=self.plugins)
 
     def __enter__(self):
         opt_out_win32_ecoqos()

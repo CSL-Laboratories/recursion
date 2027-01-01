@@ -18,11 +18,16 @@ unimplemented in default daemon boot and session.stop as unregistered in default
 compose(); install(hooks, orchestrator, include_lifecycle_methods=True) enables
 mounting session.start and session.stop on hooks.methods cleanly for full
 session control API compositions with zero HookError conflicts.
+
+session.steer, session.queue, session.interrupt, session.fork, queue.update and
+queue.cancel are always mounted, over the one SessionSteeringCoordinator of the
+composition (steering_of(hooks)).
 """
 
 from __future__ import annotations
 
 import threading
+import time
 import weakref
 from collections.abc import Callable, Mapping
 
@@ -33,6 +38,7 @@ if TYPE_CHECKING:
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 from recursion_core.sessions._session_budgets import StopTarget
+from recursion_core.sessions.steering import SessionSteeringCoordinator
 from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
 
 __all__ = [
@@ -43,12 +49,15 @@ __all__ = [
     "orchestrator_of",
     "register",
     "service_of",
+    "steering_handlers",
+    "steering_of",
 ]
 
 SERVICE_NAME = "sessions"
 
 _ORCHESTRATORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_STEERING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class SessionsService:
@@ -234,11 +243,79 @@ def handlers(orchestrator: CrossFamilyOrchestrator) -> dict[str, Callable]:
     }
 
 
+def _caller_origin(principal: object, claimed: object) -> object:
+    """The origin of a message principal sends. Only the owner and their devices may name one themselves.
+
+    A delegated session is a subagent, or the trigger it says it is. Anyone else, a plugin above all, is a
+    trigger whatever it says, so a schedule cannot pass its message off as a person's.
+    """
+
+    kind = getattr(principal, "kind", None)
+    in_run = getattr(principal, "in_run_unit", True) is not False
+    if kind in ("owner", "device") and not in_run:
+        return "human" if claimed is None else claimed
+    if kind in ("owner", "device", "session") and claimed != "trigger":
+        return "subagent"
+    return "trigger"
+
+
+def _observe(hooks, kind: str, latency_us: int) -> None:
+    from recursion_core.events.hooks import observability_of
+
+    loop = observability_of(hooks)
+    if loop is not None:
+        try:
+            loop.observe(kind, latency_us=latency_us)
+        except Exception:  # noqa: BLE001 - the command took effect; what observes it cannot undo its answer
+            pass
+
+
+def steering_handlers(steering: SessionSteeringCoordinator, hooks) -> dict[str, Callable]:
+    """Return MethodTable-compatible handlers of steering, timed for the observability bound to hooks, if any."""
+
+    owner = weakref.ref(hooks)
+
+    def adapt(kind: str, fn: Callable, *, with_origin: bool = False) -> Callable:
+        command = _command_adapter(fn)
+
+        def wrapped(ctx, params: dict[str, Any]) -> dict[str, Any]:
+            if with_origin:
+                params = {**params, "origin": _caller_origin(ctx.principal, params.get("origin"))}
+            began = time.perf_counter_ns()
+            answer = command(ctx, params)
+            _observe(owner(), kind, (time.perf_counter_ns() - began) // 1000)
+            return answer
+
+        return wrapped
+
+    return {
+        "session.steer": adapt("steer", steering.session_steer, with_origin=True),
+        "session.queue": adapt("queue", steering.session_queue, with_origin=True),
+        "session.interrupt": adapt("interrupt", steering.session_interrupt),
+        "session.fork": adapt("fork", steering.session_fork),
+        "queue.update": adapt("queue", steering.queue_update, with_origin=True),
+        "queue.cancel": adapt("queue", steering.queue_cancel),
+    }
+
+
+def _item_tenant(steering: SessionSteeringCoordinator, tenant_of: Callable) -> Callable:
+    """Derive the receipt tenant of a queue command from the session its item is queued for."""
+
+    def item_tenant_of(principal, params: Mapping[str, Any]) -> str:
+        sid = steering.item_session(params.get("item_id"))
+        if sid is None:
+            raise NotAccepted({"code": "item_unknown"})
+        return tenant_of(principal, {"session_id": sid})
+
+    return item_tenant_of
+
+
 def install(
     hooks,
     orchestrator: CrossFamilyOrchestrator | None = None,
     *,
     include_lifecycle_methods: bool = False,
+    capability_probe: Callable[[str], object] | None = None,
 ) -> SessionsService:
     """Register the sessions service and session handlers into hooks."""
 
@@ -250,12 +327,17 @@ def install(
     hooks.methods.register("session.list", table["session.list"])
     hooks.methods.register("session.status", table["session.status"])
     hooks.methods.register("session.turn", table["session.turn"], tenant=tenant_of)
+    steering = SessionSteeringCoordinator(orch, capability_probe=capability_probe)
+    item_tenant_of = _item_tenant(steering, tenant_of)
+    for name, handler in steering_handlers(steering, hooks).items():
+        hooks.methods.register(name, handler, tenant=tenant_of if name.startswith("session.") else item_tenant_of)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
         stop_tenant_of, stop = _stop_command(orch)
         hooks.methods.register("session.stop", stop, tenant=stop_tenant_of)
     _ORCHESTRATORS[hooks] = orch
     _SERVICES[hooks] = service
+    _STEERING[hooks] = steering
     return service
 
 
@@ -269,6 +351,12 @@ def service_of(hooks) -> SessionsService:
     """Return the SessionsService registered on hooks, or raise KeyError."""
 
     return _SERVICES[hooks]
+
+
+def steering_of(hooks) -> SessionSteeringCoordinator:
+    """Return the SessionSteeringCoordinator registered on hooks, or raise KeyError."""
+
+    return _STEERING[hooks]
 
 
 def register(hooks) -> None:

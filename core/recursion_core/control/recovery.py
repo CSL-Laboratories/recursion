@@ -1988,6 +1988,14 @@ CATALOGUE = {
             "say:Wait for the other one to finish, then run the command again.",
         ),
     ),
+    "p256_backend_unavailable": (
+        _O,
+        "The installed signature backend cannot check ECDSA P-256 signatures.",
+        (
+            "say:Install cryptography>=43 into the Python that runs Recursion for ECDSA P-256 verification.",
+            "K1",
+        ),
+    ),
     "pqc_backend_unavailable": (
         _O,
         "The installed signature backend cannot check post-quantum (ML-DSA) signatures.",

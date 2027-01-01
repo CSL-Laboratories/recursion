@@ -27,16 +27,41 @@ def _check_leaves(leaves: object) -> tuple:
 
 
 def _check_index(index: object, size: int) -> None:
-    if type(index) is not int or not 0 <= index < size:
+    if type(index) is not int or type(size) is not int or not 0 <= index < size:
         raise Refused("merkle_input_invalid", "index")
 
 
-def _path(levels: list[list[bytes]], index: int) -> tuple[bytes, ...]:
+class _Tree:
+    """Build levels only from checked leaves, never from caller-supplied lists of digests."""
+
+    __slots__ = ("size", "levels", "root")
+
+    def __init__(self, leaves: tuple[bytes, ...]):
+        self.size = len(leaves)
+        levels = []
+        level = list(map(_leaf_hash, leaves))
+        while len(level) > 1:
+            parents = [_node_hash(level[i], level[i + 1]) for i in range(0, len(level) - 1, 2)]
+            if len(level) & 1:
+                # The unpaired node rises unchanged. Pad only the lookup table
+                # so every validated index has a sibling slot on every level.
+                parents.append(level[-1])
+                level.append(None)
+            levels.append(tuple(level))
+            level = parents
+        self.levels = tuple(levels)
+        self.root = level[0] if level else sha256(b"").digest()
+
+
+def _path(tree: _Tree, index: int) -> tuple[bytes, ...]:
+    if type(tree) is not _Tree:
+        raise Refused("merkle_input_invalid")
+    _check_index(index, tree.size)
     path = []
-    for level in levels:
-        sibling = index ^ 1
-        if sibling < len(level):
-            path.append(level[sibling])
+    for level in tree.levels:
+        sibling = level[index ^ 1]
+        if sibling is not None:
+            path.append(sibling)
         index >>= 1
     return tuple(path)
 
@@ -56,17 +81,6 @@ def inclusion_proofs_batch(
         raise Refused("merkle_input_invalid", "indices")
     for index in indices:
         _check_index(index, len(leaves))
-    if not leaves:
-        return sha256(b"").digest(), ()
-
-    levels = []
-    level = list(map(_leaf_hash, leaves))
-    while len(level) > 1:
-        levels.append(level)
-        parents = [_node_hash(level[i], level[i + 1]) for i in range(0, len(level) - 1, 2)]
-        if len(level) & 1:
-            # The unpaired node rises unchanged and contributes no sibling at this level.
-            parents.append(level[-1])
-        level = parents
-    paths = {index: _path(levels, index) for index in set(indices)}
-    return level[0], tuple(paths[index] for index in indices)
+    tree = _Tree(leaves)
+    paths = {index: _path(tree, index) for index in set(indices)}
+    return tree.root, tuple(paths[index] for index in indices)

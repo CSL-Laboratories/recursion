@@ -233,10 +233,10 @@ def _file_record(data, digest):
 
 
 def _with_blake3(operation):
-    # Resolve once per manifest. In the stdlib lane even the first call to
-    # the selected function can report that BLAKE3 is unavailable.
+    # Keep the manifest's 64 KiB Python hashing budget even when dispatch
+    # can compute larger digests without an accelerator.
     try:
-        return operation(_native_dispatch.impl("blake3_hash"))
+        return operation(_native_dispatch.accelerated_blake3())
     except _native_dispatch.NativeDispatchError as exc:
         if exc.code != "E_NATIVE_REQUIRED":
             raise

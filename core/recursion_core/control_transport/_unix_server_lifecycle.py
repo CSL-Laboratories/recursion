@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 from .errors import InsecureSocketPath
+from .peercred import valid_id
 
 __all__ = [
     "acquire_server_lock",
@@ -55,6 +56,8 @@ def _has_terminal_dotdot(path: str) -> bool:
 
 def open_private_dir(directory: str) -> int:
     """The checked socket folder, held open: what bind, chmod and unlink act in."""
+    if type(directory) is not str or not directory.startswith("/") or "\0" in directory:
+        raise InsecureSocketPath("invalid socket directory")
     target = _normalize_dir_path(directory)
     if _has_terminal_dotdot(target):
         raise InsecureSocketPath(f"{directory} cannot end with a traversal component")
@@ -64,13 +67,31 @@ def open_private_dir(directory: str) -> int:
         raise InsecureSocketPath(f"{directory} cannot be held open: {type(exc).__name__}") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        uid = os.geteuid()
+        if (not stat.S_ISDIR(st.st_mode) or not valid_id(uid) or not valid_id(st.st_uid)
+                or st.st_uid != uid or st.st_mode & 0o077):
             raise InsecureSocketPath(f"{directory} changed after it was checked")
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
     return fd
+
+
+def _dispose(sock: socket.socket) -> None:
+    try:
+        sock.close()
+    except BaseException:
+        # Only detach a descriptor the socket still owns. Never retry a saved number.
+        if isinstance(sock, socket.SocketType):
+            fd = sock.detach()
+            if fd >= 0:
+                socket.close(fd)
+        raise
+
+
+def _component(name) -> bool:
+    return type(name) is str and name not in ("", ".", "..") and "/" not in name and "\0" not in name
 
 
 def rollback_server_start(
@@ -92,10 +113,10 @@ def rollback_server_start(
         try:
             if sock is not None:
                 with contextlib.suppress(OSError):
-                    sock.close()
+                    _dispose(sock)
         finally:
             try:
-                if bound:
+                if bound and _component(name):
                     with contextlib.suppress(OSError):
                         if dir_fd >= 0:
                             os.unlink(name, dir_fd=dir_fd)
@@ -164,12 +185,22 @@ def retire_server_thread(server: Any, conn: Any = None) -> None:
 def close_server(server: Any, *, release_lock: bool = True) -> None:
     """Drain the server. On timeout the last thread to retire completes the close."""
 
+    interrupted = None
+
+    def attempt(action, *args, **kwargs):
+        nonlocal interrupted
+        try:
+            action(*args, **kwargs)
+        except BaseException as exc:
+            if interrupted is None:
+                interrupted = exc
+
     me = threading.current_thread()
     with server._lock:
         server._stop.set()
         thread = server._thread
     if thread is not None and thread is not me and thread.ident is not None:
-        thread.join(timeout=5.0)
+        attempt(thread.join, timeout=5.0)
     with server._lock:
         accept_alive = thread is not None and server._thread is thread and thread.is_alive()
         workers = list(server._workers)
@@ -179,12 +210,16 @@ def close_server(server: Any, *, release_lock: bool = True) -> None:
             _defer(server, release_lock)
             if me in workers and own is None:
                 conns = []  # Cannot safely identify the handler's reply socket.
+
+    def wake(connection):
+        with contextlib.suppress(OSError):
+            connection.shutdown(socket.SHUT_RDWR)
+
     for conn in conns:
-        try:
-            conn.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        attempt(wake, conn)
     if accept_alive or me in workers:
+        if interrupted is not None:
+            raise interrupted
         return
     drain_budget = server._idle_timeout_s + 1.0
     drain_deadline: float | None = None
@@ -196,12 +231,15 @@ def close_server(server: Any, *, release_lock: bool = True) -> None:
             remaining = drain_budget
         else:
             remaining = max(0.0, drain_deadline - time.monotonic())
-        worker.join(timeout=remaining)
+        attempt(worker.join, timeout=remaining)
     with server._lock:
-        if any(worker.is_alive() for worker in server._workers):
+        deferred = any(worker.is_alive() for worker in server._workers)
+        if deferred:
             _defer(server, release_lock)
-            return
-    _finish_close(server, release_lock)
+    if not deferred:
+        _finish_close(server, release_lock)
+    if interrupted is not None:
+        raise interrupted
 
 
 _SUPPORTS_DIR_FD_CLEANUP = (
@@ -230,15 +268,11 @@ def _unlink_bound_socket(server: Any, bound: tuple[int, int] | None) -> None:
         return
     directory = getattr(server, "directory", None)
     name = getattr(server, "_name", None)
-    if (
-        isinstance(directory, str)
-        and directory
-        and isinstance(name, str)
-        and name
-        and "/" not in name
-        and name not in (".", "..")
-        and _can_use_dir_fd()
-    ):
+    if directory is not None or name is not None:
+        if (type(directory) is not str or not directory.startswith("/") or "\0" in directory
+                or not _component(name)):
+            raise OSError(errno.EINVAL, "invalid socket path")
+    if directory is not None and _can_use_dir_fd():
         target = _normalize_dir_path(directory)
         if _has_terminal_dotdot(target):
             raise OSError(errno.EINVAL, "socket directory ends with traversal component", directory)
@@ -250,21 +284,29 @@ def _unlink_bound_socket(server: Any, bound: tuple[int, int] | None) -> None:
                 raise OSError(errno.ENOTDIR, "socket directory changed", directory)
             geteuid = getattr(os, "geteuid", None)
             uid = geteuid() if callable(geteuid) else None
-            if uid is not None and (dst.st_uid != uid or (dst.st_mode & 0o022)):
+            if (not valid_id(uid) or not valid_id(dst.st_uid) or dst.st_uid != uid
+                    or dst.st_mode & 0o022):
                 raise PermissionError(errno.EPERM, "socket directory permissions changed", directory)
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
             if (
                 bound == (st.st_dev, st.st_ino)
                 and stat.S_ISSOCK(st.st_mode)
-                and (uid is None or st.st_uid == uid)
+                and valid_id(st.st_uid) and st.st_uid == uid
             ):
                 os.unlink(name, dir_fd=dfd)
         finally:
             os.close(dfd)
         return
     st = os.lstat(server._path)
-    if bound == (st.st_dev, st.st_ino):
-        os.unlink(server._path)
+    if bound != (st.st_dev, st.st_ino):
+        return
+    # Legacy path-only servers can supply just the bound device and inode.
+    if directory is not None or hasattr(st, "st_mode") or hasattr(st, "st_uid"):
+        uid = getattr(os, "geteuid", lambda: None)()
+        owner = getattr(st, "st_uid", None)
+        if not (stat.S_ISSOCK(getattr(st, "st_mode", 0)) and valid_id(uid) and valid_id(owner) and owner == uid):
+            return
+    os.unlink(server._path)
 
 
 def _finish_close(server: Any, release_lock: bool) -> None:
@@ -282,16 +324,17 @@ def _finish_close(server: Any, release_lock: bool) -> None:
         try:
             if sock is not None:
                 try:
-                    sock.close()
+                    _dispose(sock)
                 except OSError as exc:
                     cleanup_err = exc
-                try:
-                    _unlink_bound_socket(server, bound)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    if cleanup_err is None:
-                        cleanup_err = exc
+                finally:
+                    try:
+                        _unlink_bound_socket(server, bound)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        if cleanup_err is None:
+                            cleanup_err = exc
         finally:
             if lock_fd is not None:
                 os.close(lock_fd)

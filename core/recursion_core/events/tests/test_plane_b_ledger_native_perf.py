@@ -77,6 +77,10 @@ class WireTests(unittest.TestCase):
             native.side_effect = dispatch.NativeDispatchError("E_JCS_SIZE")
             self.assertEqual(ledger._encode(large), expected)
             self.assertEqual(native.call_count, 2)
+            native.side_effect = dispatch.NativeDispatchError(dispatch.E_NATIVE_SHADOW_DIVERGENCE)
+            with self.assertRaises(dispatch.NativeDispatchError) as caught:
+                ledger._encode(large)
+            self.assertIs(caught.exception, native.side_effect)
 
     def test_all_base64_pad_bits_and_excess_padding(self):
         for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/":

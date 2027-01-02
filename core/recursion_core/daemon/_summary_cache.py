@@ -120,6 +120,8 @@ def drop_if_that_fits(short, key, *, budget, wire_size_fn=wire_size):
 
 def status_result(result, *, budget, wire_size_fn, fit_chars, fit_items, drop):
     """Trim one field if possible. Otherwise reserve detail, limit, a text head, then events."""
+    if type(budget) is not int or budget < 2:
+        raise ValueError("status budget must hold a JSON object")
     if not isinstance(result, dict) or wire_size_fn(result) <= budget:
         return result
     keys = _STATUS_RESULT_KEYS if all(key in result for key in _STATUS_RESULT_KEYS) else _LIST_RESULT_KEYS
@@ -143,6 +145,13 @@ def status_result(result, *, budget, wire_size_fn, fit_chars, fit_items, drop):
                 short[key] = None
             if wire_size_fn(short) <= budget:
                 break
+        else:
+            # Even the field names exceed this budget. Keep the basic list fields that fit.
+            minimal = {}
+            for key in _LIST_RESULT_KEYS:
+                if key in short and wire_size_fn({**minimal, key: short[key]}) <= budget:
+                    minimal[key] = short[key]
+            return minimal
     if isinstance(result.get('detail'), str):
         short['detail'] = result['detail']
         fit_chars(short, 'detail', force=True)
@@ -174,24 +183,25 @@ def list_result(framed):
 
 def copy_summary(summary):
     """Copy scalar summaries directly; handle arbitrarily nested graphs iteratively."""
-    if not isinstance(summary, dict):
+    if isinstance(summary, dict):
+        out = dict.copy(summary)
+        if all(_is_scalar(item) for item in out.values()):
+            return out
+    elif isinstance(summary, (list, tuple)):
+        out = list(summary)
+    else:
         return clone_json_value(summary)
-    out = summary.copy()
-    if all(_is_scalar(item) for item in out.values()):
-        return out
     copies = {id(summary): out}
     pending = [out]
     while pending:
         node = pending.pop()
         for key, child in (node.items() if isinstance(node, dict) else enumerate(node)):
-            if isinstance(child, (dict, list)):
+            if isinstance(child, (dict, list, tuple)):
                 identity = id(child)
                 if identity not in copies:
-                    copies[identity] = child.copy()
+                    copies[identity] = dict.copy(child) if isinstance(child, dict) else list(child)
                     pending.append(copies[identity])
                 node[key] = copies[identity]
-            elif isinstance(child, tuple):
-                node[key] = clone_json_value(child)
     return out
 
 
@@ -199,6 +209,8 @@ class SummaryCache:
     """LRU bounded by both entry count and JSON bytes. Caller holds its lock for both caches."""
 
     def __init__(self, capacity, budget):
+        if type(capacity) is not int or capacity < 0 or type(budget) is not int or budget < 0:
+            raise ValueError("cache limits must be nonnegative integers")
         self.entries: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict, int]] = OrderedDict()
         self.capacity, self.budget, self.size = capacity, budget, 0
 
@@ -208,6 +220,11 @@ class SummaryCache:
             self.size -= old[2]
 
     def get(self, run_id, sig):
+        summary = self._lookup(run_id, sig)
+        return copy_summary(summary) if summary is not None else None
+
+    def _lookup(self, run_id, sig):
+        """Borrow a cache-owned snapshot. The polling path copies it after unlocking."""
         entry = self.entries.get(run_id)
         if entry is not None and entry[0] == sig:
             self.entries.move_to_end(run_id)
@@ -215,6 +232,14 @@ class SummaryCache:
         return None
 
     def put(self, run_id, sig, summary, size):
+        if type(size) is not int or size < 0:
+            raise ValueError("summary size must be a nonnegative integer")
+        if sig is not None and size <= self.budget:
+            summary = copy_summary(summary)
+        self._put_owned(run_id, sig, summary, size)
+
+    def _put_owned(self, run_id, sig, summary, size):
+        """Take ownership of an already private, measured disk summary."""
         self.discard(run_id)
         if sig is None or size > self.budget:
             return
@@ -228,11 +253,11 @@ def observe_cached_result(
     lstat_fn, read_fn, live_summary_fn,
 ):
     """Never hold the lock over I/O or replace an entry installed during a slow read."""
+    if type(run_id) is not str or not run_id_re.fullmatch(run_id):
+        return None
     kept = starter_results.get(run_id)
     if kept is not None:
         return live_summary_fn(kept, full)
-    if not run_id_re.fullmatch(run_id):
-        return None
     path = state_dir / 'runs' / run_id / 'result.json'
     caches = list_cache, status_cache
     with lock:
@@ -241,7 +266,7 @@ def observe_cached_result(
         sig = result_sig(lstat_fn(path))
         if sig is not None:
             with lock:
-                cached = (status_cache if full else list_cache).get(run_id, sig)
+                cached = (status_cache if full else list_cache)._lookup(run_id, sig)
             if cached is not None:
                 return copy_summary(cached)
         opened, brief, status = read_fn(path, sig)
@@ -256,5 +281,5 @@ def observe_cached_result(
             if opened is None:
                 cache.discard(run_id)
             else:
-                cache.put(run_id, opened, *pair)
+                cache._put_owned(run_id, opened, *pair)
     return copy_summary((status if full else brief)[0]) if brief is not None else None

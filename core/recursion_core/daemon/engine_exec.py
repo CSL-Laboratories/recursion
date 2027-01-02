@@ -44,25 +44,40 @@ def read_env(path):
         size = int(header)
         if size > MAX_ENV_BYTES:
             raise ValueError('environment size')
-        body = b''
+        body = bytearray()
         while len(body) < size:
             chunk = os.read(fd, size - len(body))
             if not chunk:
                 raise ValueError('environment truncated')
-            body += chunk
+            body.extend(chunk)
     finally:
         os.close(fd)
-    env = json.loads(body.decode('utf-8'), object_pairs_hook=_each_name_once)
+    try:
+        env = json.loads(body.decode('utf-8'), object_pairs_hook=_each_name_once)
+    except RecursionError:
+        raise ValueError('environment shape') from None
     if not isinstance(env, dict) or not all(
             isinstance(k, str) and isinstance(v, str) and k and '=' not in k and '\0' not in k + v
             for k, v in env.items()):
         raise ValueError('environment shape')
+    # execve sees bytes. Surrogate-escaped bytes can alias a different JSON name.
+    names = set()
+    for key, value in env.items():
+        encoded = os.fsencode(key)
+        if encoded in names:
+            raise ValueError('environment name given twice')
+        names.add(encoded)
+        os.fsencode(value)
     return env
 
 
 def main(argv):
     try:
-        if len(argv) < 4 or argv[2] != '--' or not os.path.isabs(argv[3]):
+        if not isinstance(argv, (list, tuple)):
+            raise ValueError('usage')
+        argv = list(argv)
+        if (len(argv) < 4 or not all(type(word) is str and '\0' not in word for word in argv)
+                or argv[2] != '--' or not os.path.isabs(argv[3])):
             raise ValueError('usage')
         env = read_env(argv[1])
         os.execve(argv[3], argv[3:], env)

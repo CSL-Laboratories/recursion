@@ -71,13 +71,29 @@ def _frame_scalar(value, *, surrogate=_SURROGATE):
     return _rewrite_frame_scalar(value, surrogate)
 
 
+def _wire_key(key):
+    """The spelling JSON gives a non-string key. Nonfinite numbers frame as null."""
+    if key is None:
+        return 'null'
+    if isinstance(key, bool):
+        return 'true' if key else 'false'
+    if isinstance(key, int):
+        return int.__repr__(key)
+    if isinstance(key, float):
+        return float.__repr__(key) if math.isfinite(key) else 'null'
+    return key
+
+
 def _rewrite_frame_scalar(value, surrogate):
     """Keep the regex closure and rewrite bookkeeping off the clean ASCII path."""
     def frame_text(text):
         if type(text) is str:
             return surrogate.sub('\ufffd', text)
-        if any('\ud800' <= char <= '\udfff' for char in text):
-            return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
+        # Propagate subclass __iter__ errors, but never trust its output or exhaust an unbounded iterator.
+        iter(text)
+        stored = str.__str__(text)
+        if _SURROGATE.search(stored):
+            return _SURROGATE.sub('\ufffd', stored)
         return text
 
     if isinstance(value, str):
@@ -123,21 +139,33 @@ def _rewrite_frame_scalar(value, surrogate):
         elif kind == 'dict':
             pending.discard(id(node))
             changed = False
+            renamed = {}
             for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
-                new_item = framed[id(item)]
-                if new_key is not key or new_item is not item:
+                if isinstance(key, str):
+                    if framed[id(key)] is not key:
+                        changed = True
+                else:
+                    name = _wire_key(key)
+                    if name is not key and (name in node or (isinstance(key, float) and not math.isfinite(key))):
+                        renamed[id(key)] = name
+                        changed = True
+                if framed[id(item)] is not item:
                     changed = True
-                    break
             if not changed:
                 framed[id(node)] = node
                 continue
             out = {}
-            kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
+            kept = set()
+            for key in node:
+                if isinstance(key, str):
+                    if framed[id(key)] is key:
+                        kept.add(key)
+                elif id(key) not in renamed:
+                    kept.add(_wire_key(key))
             # Plain string names only grow. Other key types retain the original comparison behavior.
             suffixes = {} if type(node) is dict and all(type(key) is str for key in node) else None
             for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
+                new_key = framed[id(key)] if isinstance(key, str) else renamed.get(id(key), key)
                 if new_key is not key:
                     base = new_key
                     count = suffixes.get(base, 1) if suffixes is not None else 1

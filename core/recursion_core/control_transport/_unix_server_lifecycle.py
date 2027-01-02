@@ -7,6 +7,7 @@ the transport lock and the hostos state-root lock held until every SQLite store 
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import errno
 import os
@@ -24,9 +25,12 @@ from .errors import InsecureSocketPath
 from .peercred import valid_id
 
 __all__ = [
+    "RefusalHistory",
     "acquire_server_lock",
     "close_server",
+    "open_lock_file",
     "open_private_dir",
+    "private_dir_path",
     "release_server_lock",
     "retire_server_thread",
     "rollback_server_start",
@@ -54,13 +58,49 @@ def _has_terminal_dotdot(path: str) -> bool:
     return path in (".", "..") or path.endswith("/..")
 
 
-def open_private_dir(directory: str) -> int:
-    """The checked socket folder, held open: what bind, chmod and unlink act in."""
-    if type(directory) is not str or not directory.startswith("/") or "\0" in directory:
-        raise InsecureSocketPath("invalid socket directory")
+def private_dir_path(directory: str) -> str:
+    """``directory`` by its bare name: with a trailing ``/`` or ``/.`` even ``lstat`` follows a link there."""
     target = _normalize_dir_path(directory)
     if _has_terminal_dotdot(target):
         raise InsecureSocketPath(f"{directory} cannot end with a traversal component")
+    return target
+
+
+class RefusalHistory:
+    """Why a server refused connections: the newest reasons, at most ``max_refused_history`` of them, and
+    ``refused_count``, how many there were in all. The server's ``_lock`` guards both."""
+
+    _max_refused_history = 4096
+
+    def _keep_refused(self, limit: int) -> None:
+        if type(limit) is not int or limit < 1:
+            raise ValueError(f"max_refused_history must be a whole number, 1 or more; found {limit!r}")
+        self._max_refused_history = limit
+        self.refused = []
+
+    @property
+    def refused(self) -> list[str]:
+        """The reasons kept, oldest first: the reader's own copy."""
+        with self._lock:
+            return list(self._refused)
+
+    @refused.setter
+    def refused(self, reasons: list[str]) -> None:
+        with self._lock:
+            self._refused = collections.deque(reasons, maxlen=self._max_refused_history)
+            self.refused_count = len(reasons)
+
+    def _refuse(self, reason: str) -> None:
+        with self._lock:
+            self._refused.append(reason)
+            self.refused_count += 1
+
+
+def open_private_dir(directory: str) -> int:
+    """The checked socket folder, held open: what the lock, bind, chmod and unlink act in."""
+    if type(directory) is not str or not directory.startswith("/") or "\0" in directory:
+        raise InsecureSocketPath("invalid socket directory")
+    target = private_dir_path(directory)
     try:
         fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
     except OSError as exc:
@@ -76,6 +116,13 @@ def open_private_dir(directory: str) -> int:
             os.close(fd)
         raise
     return fd
+
+
+def open_lock_file(path: str, flags: int, dir_fd: int) -> int:
+    """Open the lock file ``path`` names in the held folder ``dir_fd``, never through the folder's path again."""
+    if os.open in os.supports_dir_fd:
+        return os.open(os.path.basename(path), flags, 0o600, dir_fd=dir_fd)
+    return os.open(path, flags, 0o600)  # a host without openat; Linux and macOS have it
 
 
 def _dispose(sock: socket.socket) -> None:
@@ -139,7 +186,12 @@ def acquire_server_lock(server: Any, ensure_private_dir: Any, acquire_lock: Any)
         if server._lock_fd is not None:
             return
         ensure_private_dir(server.directory)
-        server._lock_fd = acquire_lock(server._path + ".lock")
+        dir_fd = open_private_dir(server.directory)
+        try:
+            server._lock_fd = acquire_lock(server._path + ".lock", dir_fd=dir_fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
 
 def release_server_lock(server: Any) -> None:

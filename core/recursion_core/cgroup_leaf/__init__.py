@@ -216,7 +216,7 @@ class Cgroup2:
     def make_leaf(self, leaf: Path):
         leaf = self._leaf(leaf)
         with _directory(leaf.parent) as parent:
-            os.mkdir(leaf, 0o755)
+            os.mkdir(leaf.name, 0o755, dir_fd=parent)
             made = os.stat(leaf.name, dir_fd=parent, follow_symlinks=False)
             _record_made(leaf, made)
 

@@ -50,8 +50,9 @@ except ImportError:  # pragma: no cover - Windows has no fcntl; it is the F40 st
 from .errors import (FrameError, InsecureSocketPath, PeerNotAdmitted, PeerRefused, PlatformNotSupported,
                      RemoteBindRefused, TransportBusy)
 from .framing import HEADER, MAX_FRAME_BYTES, _recv_exact, decode_body, encode_frame, read_frame, write_frame
-from ._unix_server_lifecycle import (acquire_server_lock, close_server, open_private_dir as _open_private_dir,
-                                     release_server_lock, retire_server_thread, rollback_server_start)
+from ._unix_server_lifecycle import (RefusalHistory, acquire_server_lock, close_server, private_dir_path,
+                                     open_lock_file, open_private_dir as _open_private_dir, release_server_lock,
+                                     retire_server_thread, rollback_server_start)
 from .handlers import Connection, Handler, Message
 from .peercred import PeerCred, get_peer_cred
 
@@ -217,6 +218,7 @@ def ensure_private_dir(directory: str) -> None:
     other bit is refused, not repaired: the caller picked the wrong place.
     """
     require_unix_transport()
+    directory = private_dir_path(directory)
     _check_socket_ancestors(directory)
     try:
         os.mkdir(directory, 0o700)
@@ -237,8 +239,7 @@ def _check_socket_ancestors(directory: str) -> None:
     followed (at most 40), with ``..`` stepped after symlinks as the kernel does. The rule
     ``plugin_security.stores`` holds a store's folders to."""
     trusted = (0, os.geteuid())
-    raw = directory if directory.startswith("/") else os.path.join(os.getcwd(), directory)
-    raw = raw.rstrip("/") or "/"
+    raw = private_dir_path(directory if directory.startswith("/") else os.path.join(os.getcwd(), directory))
     names = [name for name in os.path.dirname(raw).split("/") if name]
     current, links = "/", 0
     _trusted_parent("/", os.lstat("/"), trusted)
@@ -280,8 +281,8 @@ def _trusted_parent(path: str, info: os.stat_result, trusted: tuple) -> None:
         raise InsecureSocketPath(f"{path} can be written by group or others and is not sticky")
 
 
-def _acquire_lock(path: str) -> int:
-    """Take an exclusive ``flock`` on ``path`` (a regular file of ours) and return its fd.
+def _acquire_lock(path: str, *, dir_fd: int) -> int:
+    """Take an exclusive ``flock`` on ``path`` (a regular file of ours, in the held folder ``dir_fd``); its fd.
 
     Held for the server's lifetime, it serialises the stale-socket probe, unlink and bind:
     without it two servers starting on one stale socket can both bind, and the loser keeps
@@ -292,7 +293,7 @@ def _acquire_lock(path: str) -> int:
         raise InsecureSocketPath("no flock on this platform")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags, 0o600)
+        fd = open_lock_file(path, flags, dir_fd)
     except OSError as exc:
         raise InsecureSocketPath(f"{path} cannot be opened as our lock file: {exc}") from exc
     try:
@@ -392,7 +393,7 @@ def check_reserved_shares(total: int, local: int, per_peer: int | None) -> None:
                          f"({total}); a server is not made with arguments that do not fit together")
 
 
-class UnixControlServer:
+class UnixControlServer(RefusalHistory):
     """Owner-only AF_UNIX listener that hands each frame to ``handler`` and writes its reply.
 
     ``handler(request, connection)`` gets the peer's credentials and a per-connection
@@ -456,8 +457,9 @@ class UnixControlServer:
         reading_max: int = READING_MAX,
         reading_max_name: str = "reading_max",
         listen_backlog: int = LISTEN_BACKLOG,
+        max_refused_history: int = RefusalHistory._max_refused_history,
     ) -> None:
-        directory = refuse_remote_bind(directory)
+        directory = private_dir_path(refuse_remote_bind(directory))
         if not name or "/" in name or name in (".", ".."):
             raise InsecureSocketPath("socket name must be a single path component")
         if type(max_connections) is not int or max_connections < 1:
@@ -521,7 +523,7 @@ class UnixControlServer:
         self._worker_conns: dict[threading.Thread, socket.socket] = {}
         self._conns: set[socket.socket] = set()
         self._next_conn_id = 0
-        self.refused: list[str] = []
+        self._keep_refused(max_refused_history)
         self.accepted = 0
 
     @property
@@ -563,7 +565,7 @@ class UnixControlServer:
                 bound = started = False
                 try:
                     if lock_fd is None:
-                        lock_fd = _acquire_lock(self._path + ".lock")
+                        lock_fd = _acquire_lock(self._path + ".lock", dir_fd=dir_fd)
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     _clear_stale_socket(self._path, dir_fd=dir_fd)
                     # The 0700 directory keeps other uids out of bind-to-chmod; chmod avoids process-wide umask races.
@@ -615,10 +617,6 @@ class UnixControlServer:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
-
-    def _refuse(self, reason: str) -> None:
-        with self._lock:
-            self.refused.append(reason)
 
     def _accept_loop(self, selector: selectors.BaseSelector | None = None) -> None:
         """Stage first requests, polling at most until the oldest staged connection's deadline."""
@@ -1048,7 +1046,7 @@ def _first_request(conn: socket.socket, first: object, max_bytes: int) -> Messag
     if first.length > max_bytes:
         raise FrameError("frame_too_large")
     have = first.data[HEADER.size:]
-    rest = _recv_exact(conn, first.length - len(have), first.deadline)
+    rest = _recv_exact(conn, first.length - len(have), first.deadline, max_bytes=max_bytes)
     if rest is None:
         raise FrameError("frame_truncated")
     return decode_body(have + rest)

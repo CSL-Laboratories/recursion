@@ -5,22 +5,21 @@ format. An injected CAS client owns the authenticated etcd transaction.
 """
 from __future__ import annotations
 
-import hashlib, math, os, posixpath, re, shutil, subprocess, threading, time
+import contextvars, hashlib, math, operator, os, posixpath, re, shutil, subprocess, sys, threading, time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Never
 
 from recursion_core.mesh import (
-    E_CACHE_POISON_REFUSED,
-    E_MESH_OFFLINE_EGRESS,
-    E_RSL_FENCE_STALE,
-    E_STORM_MERGE_TREE_CONFLICT,
-    MeshError,
+    E_CACHE_POISON_REFUSED, E_MESH_OFFLINE_EGRESS, E_RSL_FENCE_STALE, E_STORM_MERGE_TREE_CONFLICT, MeshError,
 )
 
 RSL_DOMAIN_PREFIX = b"csl.rsl.v1\x00"
 _U64_MAX = (1 << 64) - 1
+# The wheel bounds one call to a 1 MiB frame of 112-byte rows.
+_MAX_NATIVE_RSL_ENTRIES, _MIN_NATIVE_RSL_ENTRIES = 1_048_576 // 112, 8
+_IN_REFERENCE = contextvars.ContextVar("_IN_REFERENCE", default=False)
 ALLOWED_INVARIANTS = frozenset({"api_stable", "schema_stable", "tests_monotone", "no_new_deps"})
 _CONTRACT_FIELDS = frozenset({
     "contract_id", "agent_principal", "base_commit", "paths", "symbols", "invariants", "expires_at_ms",
@@ -45,11 +44,9 @@ def _emit(sink, event: str, code: str = "", **fields) -> None:
 
 
 def _check_offline(egress_guard, sink, event: str) -> None:
-    if egress_guard is None:
-        return
+    if egress_guard is None: return
     try:
-        if not egress_guard():
-            return
+        if not egress_guard(): return
     except Exception:
         # An unavailable monitor cannot certify an offline verification.
         pass
@@ -68,17 +65,51 @@ class RslEntry:
 
 def rsl_entry_digest(entry: RslEntry) -> bytes:
     """Hash the Rust RSL v1 preimage. Genesis rules belong to the chain."""
-    if not isinstance(entry, RslEntry):
-        raise ValueError("invalid RSL entry")
+    if not isinstance(entry, RslEntry): raise ValueError("invalid RSL entry")
     if any(type(v) is not int or not 0 <= v <= _U64_MAX for v in (entry.seq, entry.epoch)):
         raise ValueError("RSL counters must be unsigned 64-bit integers")
-    if any(type(v) is not bytes or len(v) != 32
-           for v in (entry.ref_name_hash, entry.target_oid, entry.prev_digest)):
+    if any(type(v) is not bytes or len(v) != 32 for v in (entry.ref_name_hash, entry.target_oid, entry.prev_digest)):
         raise ValueError("RSL hashes must be 32 bytes")
     return hashlib.sha256(
         RSL_DOMAIN_PREFIX + entry.seq.to_bytes(8, "big") + entry.epoch.to_bytes(8, "big")
-        + entry.ref_name_hash + entry.target_oid + entry.prev_digest
-    ).digest()
+        + entry.ref_name_hash + entry.target_oid + entry.prev_digest).digest()
+
+
+_ORIG_SHA256, _ORIG_DIGEST = hashlib.sha256, rsl_entry_digest
+
+
+def _in_reference() -> bool:
+    # The shadow oracle sets the flag in two_store_sync. Never import that module here.
+    # Another thread may still be importing it, so the flag itself can be missing.
+    flag = getattr(sys.modules.get("recursion_core.mesh.two_store_sync"), "_REFERENCE_ONLY", None)
+    return _IN_REFERENCE.get() or (flag is not None and flag.get())
+
+
+def _native_switch() -> str: return os.environ.get("RECURSION_NATIVE", "").strip()
+
+
+def _native_rsl_op(name: str):
+    """Resolve one admitted export, or None for the Python path. Admission faults propagate."""
+    if (_in_reference() or _native_switch() == "0"
+            or hashlib.sha256 is not _ORIG_SHA256 or rsl_entry_digest is not _ORIG_DIGEST): return None
+    from recursion_core.plugin_security import _native_dispatch as nd
+    raw, mode = nd._raw_and_mode()
+    op = nd._native_or_none(name, mode, raw)
+    return None if op is nd._PURE[name] else op
+
+
+_rsl_row = operator.attrgetter("seq", "epoch", "ref_name_hash", "target_oid", "prev_digest")
+
+
+def _run_native(op, rows, sink, verify, *args) -> bytes:
+    """On a stale refusal, let the Python reference supply the exact detail and event."""
+    try: return op(*rows)
+    except (RuntimeError, ValueError) as exc:
+        if getattr(exc, "code", None) != E_RSL_FENCE_STALE: raise
+    token = _IN_REFERENCE.set(True)
+    try: verify(*args, plane_b_sink=sink)
+    finally: _IN_REFERENCE.reset(token)
+    _stale(sink, "native stale refusal")
 
 
 def _stale(sink, detail: str) -> Never:
@@ -87,24 +118,17 @@ def _stale(sink, detail: str) -> Never:
 
 
 def _genesis_digest(entry: RslEntry, sink) -> bytes:
-    try:
-        digest = rsl_entry_digest(entry)
-    except ValueError:
-        _stale(sink, "invalid genesis fields")
-    if entry.seq != 1 or entry.prev_digest != bytes(32):
-        _stale(sink, "invalid genesis link")
+    try: digest = rsl_entry_digest(entry)
+    except ValueError: _stale(sink, "invalid genesis fields")
+    if entry.seq != 1 or entry.prev_digest != bytes(32): _stale(sink, "invalid genesis link")
     return digest
 
 
 def _rsl_step(prev: RslEntry, nxt: RslEntry, previous: bytes, sink) -> bytes:
-    try:
-        digest = rsl_entry_digest(nxt)
-    except ValueError:
-        _stale(sink, "invalid entry fields")
-    if prev.seq in (0, _U64_MAX) or nxt.seq != prev.seq + 1:
-        _stale(sink, "sequence discontinuity")
-    if nxt.epoch < prev.epoch:
-        _stale(sink, "epoch rollback")
+    try: digest = rsl_entry_digest(nxt)
+    except ValueError: _stale(sink, "invalid entry fields")
+    if prev.seq in (0, _U64_MAX) or nxt.seq != prev.seq + 1: _stale(sink, "sequence discontinuity")
+    if nxt.epoch < prev.epoch: _stale(sink, "epoch rollback")
     if nxt.ref_name_hash != prev.ref_name_hash or nxt.prev_digest != previous:
         _stale(sink, "ref or predecessor mismatch")
     return digest
@@ -112,26 +136,30 @@ def _rsl_step(prev: RslEntry, nxt: RslEntry, previous: bytes, sink) -> bytes:
 
 def rsl_fence_check(prev: RslEntry, nxt: RslEntry, *, plane_b_sink=None) -> bytes:
     """Validate both wire entries and the monotonic link between them."""
-    try:
-        previous = rsl_entry_digest(prev)
-    except ValueError:
-        _stale(plane_b_sink, "invalid entry fields")
+    # One link does not repay a cold import, so only use a wheel that is loaded or required.
+    if ((sys.modules.get("csl_recursion_native") is not None or _native_switch() == "1")
+            and isinstance(prev, RslEntry) and isinstance(nxt, RslEntry)
+            and (op := _native_rsl_op("rsl_fence_check")) is not None):
+        return _run_native(op, (_rsl_row(prev), _rsl_row(nxt)), plane_b_sink, rsl_fence_check, prev, nxt)
+    try: previous = rsl_entry_digest(prev)
+    except ValueError: _stale(plane_b_sink, "invalid entry fields")
     return _rsl_step(prev, nxt, previous, plane_b_sink)
 
 
-def verify_rsl_chain_offline(
-    entries: Sequence[RslEntry], *, egress_guard=None, plane_b_sink=None,
-) -> bytes:
+def verify_rsl_chain_offline(entries: Sequence[RslEntry], *, egress_guard=None, plane_b_sink=None) -> bytes:
     _check_offline(egress_guard, plane_b_sink, "rsl_verify")
+    if (type(entries) in (list, tuple) and len(entries) <= _MAX_NATIVE_RSL_ENTRIES
+            and (len(entries) >= _MIN_NATIVE_RSL_ENTRIES or _native_switch() == "1")):
+        # Both backends must judge the same snapshot if another thread edits the list.
+        entries = tuple(entries)
+        if all([isinstance(e, RslEntry) for e in entries]) and (op := _native_rsl_op("rsl_verify_chain")) is not None:
+            return _run_native(op, (list(map(_rsl_row, entries)),), plane_b_sink, verify_rsl_chain_offline, entries)
     it = iter(entries)
     first = next(it, None)
-    if first is None:
-        _stale(plane_b_sink, "missing genesis")
-    digest = _genesis_digest(first, plane_b_sink)
-    prev = first
+    if first is None: _stale(plane_b_sink, "missing genesis")
+    prev, digest = first, _genesis_digest(first, plane_b_sink)
     for nxt in it:
-        digest = _rsl_step(prev, nxt, digest, plane_b_sink)
-        prev = nxt
+        prev, digest = nxt, _rsl_step(prev, nxt, digest, plane_b_sink)
     return digest
 
 
@@ -145,12 +173,10 @@ def validate_storm_contract(doc: Mapping[str, object]) -> dict[str, object]:
         if type(value) is not str or not pattern.fullmatch(value):
             raise ValueError("invalid contract identifier, principal or base")
     expiry = result["expires_at_ms"]
-    if type(expiry) is not int or not 1 <= expiry <= 9007199254740991:
-        raise ValueError("invalid contract expiry")
+    if type(expiry) is not int or not 1 <= expiry <= 9007199254740991: raise ValueError("invalid contract expiry")
     for name, minimum, maximum, width in (("paths", 1, 64, 512), ("symbols", 0, 128, 256)):
         items = result[name]
-        if type(items) is not list or not minimum <= len(items) <= maximum:
-            raise ValueError("invalid contract array")
+        if type(items) is not list or not minimum <= len(items) <= maximum: raise ValueError("invalid contract array")
         if not all(type(item) is str and 1 <= len(item) <= width for item in items):
             raise ValueError("invalid contract member")
         result[name] = items.copy()
@@ -169,23 +195,17 @@ _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 def _merge_tree_result(result) -> str | None:
     """Accept a CompletedProcess or (exit status, output[, diagnostics])."""
     if isinstance(result, tuple):
-        if len(result) not in (2, 3):
-            return None
+        if len(result) not in (2, 3): return None
         status, out = result[:2]
         diagnostics = result[2] if len(result) == 3 else ""
     else:
-        if getattr(result, "conflict", False) or getattr(result, "conflicts", False):
-            return None
+        if getattr(result, "conflict", False) or getattr(result, "conflicts", False): return None
         status, out = result.returncode, result.stdout
         diagnostics = getattr(result, "stderr", "")
-    if type(status) is not int or status != 0 or diagnostics is True:
-        return None
-    if isinstance(out, bytes):
-        out = out.decode("utf-8", "replace")
-    if not isinstance(out, str) or not out.strip():
-        return None
-    if "CONFLICT" in out.upper() or "CONFLICT" in str(diagnostics).upper():
-        return None
+    if type(status) is not int or status != 0 or diagnostics is True: return None
+    if isinstance(out, bytes): out = out.decode("utf-8", "replace")
+    if not isinstance(out, str) or not out.strip(): return None
+    if "CONFLICT" in out.upper() or "CONFLICT" in str(diagnostics).upper(): return None
     tree = out.removesuffix("\n").removesuffix("\r")
     return tree if _OID.fullmatch(tree) else None
 

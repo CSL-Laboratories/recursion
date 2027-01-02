@@ -23,13 +23,15 @@ CALL = dict(plugin_id="demo.plugin", artifact_sha256=sha256(PLUGIN_SOURCE).hexdi
             provider="fake-provider", model_version="fake-model-1", currency="USD")
 
 
-def setUpModule() -> None:
-    sqlite_wal_stub.setUpModule()
-    found = signing._resolve()
-    signing._resolved = replace(
-        found, refusal=None, mldsa65_refusal=None, verify=found.verify or (lambda k, s, m: ht.ed25519_verify(k, m, s)),
-        mldsa65=found.mldsa65 or (lambda k, s, m: ht.mldsa65_verify(k, m, s)))
-    unittest.addModuleCleanup(setattr, signing, "_resolved", found)
+class LifecycleCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:  # not setUpModule: unittest never calls that for a module missing in sys.modules
+        sqlite_wal_stub.setUpModule()
+        found = signing._resolve()
+        signing._resolved = replace(found, refusal=None, mldsa65_refusal=None,
+                                    verify=found.verify or (lambda k, s, m: ht.ed25519_verify(k, m, s)),
+                                    mldsa65=found.mldsa65 or (lambda k, s, m: ht.mldsa65_verify(k, m, s)))
+        cls.addClassCleanup(setattr, signing, "_resolved", found)
 
 
 @lru_cache(maxsize=None)
@@ -78,7 +80,7 @@ HYBRID = kl.RecoveryPolicy(replace(POLICY, publishers=keys("h0")), keys("y0", "y
 NEXT = replace(POLICY, publishers=keys("p7"), policy_epoch=2)
 
 
-class StoreTests(unittest.TestCase):
+class StoreTests(LifecycleCase):
     def setUp(self) -> None:
         self.clock = Clock(T0)
         self.start(RECOVERY)
@@ -186,6 +188,80 @@ class StoreTests(unittest.TestCase):
         self.refused("checkpoint_duplicate_witness", self.rotate, by=("w0", "w9"))
         self.refused("checkpoint_quorum", self.rotate, end=T0 + 200, by=("w0", "w1"), at=T0 + 101)  # w0 is retired
         self.assertEqual(self.rotate(end=T0 + 200, by=("w9", "w1")), 1)
+
+    def late(self, handle, code: str, call, *args, detail: str = "", fail=()) -> list:
+        """Refuse ``call`` after its BEGIN waited, past T0 + 100, for a real writer; return the statements it ran."""
+        real, waiting, ran = handle._db, threading.Event(), []
+        with closing(sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)) as writer:
+            def before(sql: str) -> None:
+                ran.append(sql.split()[0])
+                if sql == "BEGIN IMMEDIATE":
+                    writer.execute(sql)
+                    waiting.set()
+                if ran[-len(fail):] == [*fail]:
+                    raise sqlite3.OperationalError("disk I/O error")
+            disk = mock.Mock(wraps=real, execute=lambda sql, *args: before(sql) or real.execute(sql, *args))
+            type(disk).in_transaction = property(lambda _: real.in_transaction)
+            self.clock.now = T0 + 50
+            with mock.patch.object(handle, "_db", disk), ThreadPoolExecutor(1) as pool:
+                done = pool.submit(self.refused, code, call, *args, detail=detail)
+                self.assertTrue(waiting.wait(60))
+                self.clock.now = T0 + 101
+                writer.execute("COMMIT")
+                done.result(60)
+        return ran
+
+    def stored(self) -> tuple:  # as another connection finds it: the retired flags, then everything else
+        with closing(sqlite3.connect(self.path)) as db:
+            return ([x for x, in db.execute("SELECT retired FROM rotations")], [db.execute(sql).fetchall() for sql in (
+                "SELECT * FROM meta ORDER BY k", "SELECT * FROM revoked", "SELECT * FROM key_parts ORDER BY part",
+                "SELECT role, epoch, outgoing, overlap_until, policy_digest, body FROM rotations")])
+
+    def stays_over(self, label="p0", role="publisher") -> None:  # set back into the window, for a reopened handle
+        self.assertEqual(self.stored()[0], [1])
+        self.clock.now = T0 + 50
+        self.reopen()
+        self.refused("signer_key_revoked", self.manager.verify, role, b"x", signer(label).seal(role, b"x"),
+                     detail="retired")
+
+    def test_an_overlap_that_ends_while_a_use_waits_for_another_writer_stays_over(self) -> None:
+        for code, detail, fail in (("signer_key_revoked", "retired", ()), ("revocation_not_durable", "", ["COMMIT"])):
+            with self.subTest(code=code):
+                self.setUp()
+                self.rotate()
+                self.late(self.manager, code, self.uses, "p0", detail=detail, fail=fail)
+                self.stays_over()
+                self.assertTrue(self.uses("p1"))
+
+    def test_an_overlap_that_ends_while_a_refused_change_waits_stays_over_past_the_rollback(self) -> None:
+        witness = dict(role="witness", old="w0", new="w9", by=("w1", "w2"))
+        for handle, code, detail, call, first in (
+                ("manager", "checkpoint_quorum", "1 of 2", lambda: self.rotate(epoch=2, end=T0 + 200), witness),
+                ("log", "revocations_missing", "", lambda: self.log.check(signer("p1").key), {}),
+                ("log", "revocations_not_fresh", "", lambda: self.observe(1, issued=T0 + 102), {}),
+                ("ceremony", "signer_key_revoked", "new policy", lambda: self.execute(revoked=[signer("w1").id]), {})):
+            with self.subTest(code=code, handle=handle):
+                self.setUp()
+                self.rotate(**first)
+                flags, rest = self.stored()
+                self.late(getattr(self, handle), code, call, detail=detail)
+                self.assertEqual((flags, self.stored()), ([0], ([1], rest)))  # not p7, which the ceremony had claimed
+                self.stays_over(*(("w0", "witness") if first else ()))
+
+    def test_a_retirement_the_store_cannot_record_never_hides_the_refusal(self) -> None:
+        for fail, end in ((("ROLLBACK", "UPDATE"), ["ROLLBACK", "UPDATE"]),  # the disk fails after the rollback
+                          (("ROLLBACK",), ["SELECT", "ROLLBACK"])):  # still in the transaction: nothing is written
+            with self.subTest(fail=fail):
+                self.setUp()
+                self.rotate()
+                ran = self.late(self.log, "revocations_missing", self.log.check, signer("p1").key, fail=fail)
+                self.assertEqual((ran[-2:], self.stored()[0], self.log._db.in_transaction), (end, [0], len(fail) == 1))
+                if len(fail) == 1:  # the next use fails closed, and lets go of the store
+                    self.refused("revocation_not_durable", self.log.check, signer("p1").key)
+                self.refused("revocations_missing", self.log.check, signer("p1").key)  # and then it is recorded
+                self.stays_over()
+        self.manager.close()
+        self.refused("revocation_not_durable", self.uses, "p1")  # a closed store has no transaction to ask about
 
     def test_a_hybrid_role_needs_both_signatures_and_never_goes_back_to_classical(self) -> None:
         old = signer("h0")
@@ -381,7 +457,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(os.listdir(folder), ["keys.db"])
 
 
-class AnchorTests(unittest.TestCase):
+class AnchorTests(LifecycleCase):
     refused = StoreTests.refused
 
     def setUp(self) -> None:

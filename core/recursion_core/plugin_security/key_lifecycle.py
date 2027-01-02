@@ -292,6 +292,7 @@ CREATE TABLE revoked (item TEXT PRIMARY KEY, epoch INTEGER NOT NULL, offline INT
 CREATE TABLE key_parts (part TEXT PRIMARY KEY, role TEXT NOT NULL, retired INTEGER NOT NULL);
 CREATE TABLE rotations (role TEXT NOT NULL, epoch INTEGER NOT NULL, outgoing TEXT NOT NULL UNIQUE,
  overlap_until INTEGER NOT NULL, retired INTEGER NOT NULL, policy_digest TEXT NOT NULL, body TEXT NOT NULL);"""
+_RETIRE_SQL = "UPDATE rotations SET retired=1 WHERE retired=0 AND overlap_until<?"
 
 
 def create_lifecycle_store(db_path: str, policy: QuorumRevocationPolicy | RecoveryPolicy) -> None:
@@ -370,20 +371,32 @@ class _Ratchet:
 
     @contextlib.contextmanager
     def _transaction(self):
-        """Yield ``(now, active policy)``; commit on the way out, or roll everything back on any error."""
+        """Yield ``(now, active policy)``; commit on the way out, or roll the caller's change back on any error.
+
+        An overlap seen to be over is retired on record either way: a later clock set back must not reopen it."""
         with self._lock:
+            observed, committed = None, False
             try:
-                # A commit of its own, apart from the caller's change, which may refuse: a retired key stays retired.
-                self._db.execute("UPDATE rotations SET retired=1 WHERE retired=0 AND overlap_until<?", (self._now(),))
+                before = self._now()
+                self._db.execute(_RETIRE_SQL, (before,))  # a commit of its own: BEGIN below can fail
                 self._db.execute("BEGIN IMMEDIATE")
-                yield self._now(), self._current()  # the clock again: BEGIN can have waited for another handle
+                observed = self._now()  # the clock again: BEGIN can have waited for another handle
+                self._db.execute(_RETIRE_SQL, (observed,))
+                yield observed, self._current()
                 self._db.execute("COMMIT")
+                committed = True
             except BaseException as error:
                 with contextlib.suppress(sqlite3.Error):  # the error that ended the change is the one raised
-                    self._db.execute("ROLLBACK")
+                    if self._db.in_transaction:  # asked in here: on a closed connection, asking raises too
+                        self._db.execute("ROLLBACK")
                 if isinstance(error, sqlite3.Error):
                     raise Refused("revocation_not_durable", type(error).__name__) from None
                 raise
+            finally:
+                if not committed and observed is not None:  # the rollback undid the retirement: record it by itself
+                    with contextlib.suppress(sqlite3.Error):
+                        if not self._db.in_transaction:  # a failed rollback leaves the refused change pending
+                            self._db.execute(_RETIRE_SQL, (observed,))
 
     def _revoked(self, offline: bool = False) -> frozenset:
         """Every revoked id or, when ``offline``, only those the recovery keys revoked."""

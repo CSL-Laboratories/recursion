@@ -115,10 +115,11 @@ _ABSENT = object()   # nothing named grant declared, told apart from a declared 
 
 
 def _get(mapping, key):
-    """``mapping.get(key)`` for a dict; None for anything else, and None when the read raises (a dict subclass
-    can): a target that cannot be read is not shown to be owned."""
+    """``mapping.get(key)`` for exactly a dict; None for anything else, a dict subclass included: its ``get`` could
+    name one run here and its items another to whatever runs the call. None too when the read raises (a key's own
+    comparison can): a target that cannot be read is not shown to be owned."""
 
-    if not isinstance(mapping, dict):
+    if type(mapping) is not dict:
         return None
     try:
         return mapping.get(key)
@@ -366,9 +367,11 @@ class Authorizer:
             return None    # with run: any run, including one whose record names no principal
         if kind not in ("session", "plugin"):
             return (SCOPE_REFUSED, "stop_not_granted_to_kind")
-        run_id = _get(params, "run_id")   # each read of params, record and launch is guarded (round 5, DeepSeek F1)
+        # Each read of params, record and launch is guarded (round 5, DeepSeek F1). The id is exactly a str: one with
+        # its own hash found the record of the principal's own run while its text named another.
+        run_id = _exact(_get(params, "run_id"))
         record = None
-        if isinstance(run_id, str) and self._run_record is not None:
+        if run_id is not None and self._run_record is not None:
             try:
                 record = self._run_record(run_id)
             except Exception:  # noqa: BLE001 - a target that cannot be read is not shown to be owned

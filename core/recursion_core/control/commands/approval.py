@@ -26,13 +26,21 @@ _UNTRUSTED = "  | "  # the marker before a line that carries an engine's or a pl
 _TRUST_LEVELS = frozenset({"trusted", "untrusted"})
 _LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])")
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+# Every character the core never hands a surface raw (``approvals.effects`` ``_NOT_SHOWN_RAW``, which a test holds this
+# to): controls, and marks that reorder text or cannot be seen. A line with one was not drawn by the core.
+_CONTROL_CHARS = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202f"
+    r"\u205f-\u206f\u3164\ue000-\uf8ff\ufe00-\ufe0f\ufeff\uffa0\ufff0-\uffff\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a\U000e0000-\U0010ffff]")
+_REVISION = re.compile(r"-?[0-9]+")  # as 'open' printed it, however long: int() also takes 1_0, +7 and other scripts
 
 
 def _revision(value: str) -> int:
+    if _REVISION.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("revision must be a positive integer")
     try:
         revision = int(value)
-    except ValueError:
+    except ValueError:  # more digits than Python converts (sys.set_int_max_str_digits), so more than JSON carried here
         raise argparse.ArgumentTypeError("revision must be a positive integer") from None
     if revision < 1:
         raise argparse.ArgumentTypeError("revision must be positive")
@@ -67,7 +75,7 @@ def _has_unsafe_terminal_chars(text: str) -> bool:
 
 def _escape_char(match: re.Match[str]) -> str:
     code = ord(match.group(0))
-    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
 
 
 def _sanitize_segment(text: str) -> str:

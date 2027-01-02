@@ -149,6 +149,8 @@ class OwnerLockTable:
                 self._cv.notify_all()  # A sibling's pending request may now violate lock order.
 
     def release(self, owner: str, keys: list[str]) -> None:
+        if isinstance(keys, (str, bytes)):  # as in ``acquire``: its letters are not the key it names
+            raise ValueError("keys")
         with self._cv:
             ordered = sorted(set(keys))
             for key in ordered:  # the whole set must be owned before any key is dropped
@@ -300,9 +302,13 @@ class InMemoryRunRegistry:
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
         loaded = [copy.deepcopy(raw) for raw in records or []]
         for rec in loaded:  # all of them first: a marker given to one must not be another's
-            self._reserve_marker(rec.get("cgroup_marker"))
+            proof = rec.get("stop_attestation")
+            for holder in (rec, proof if isinstance(proof, dict) else {}):  # a row without one takes its proof's
+                self._reserve_marker(holder.get("cgroup_marker"))
         for rec in loaded:
             self._load_record(rec)
+            if rec["run_id"] in self._runs:  # the later row would replace the first, a stopped one included
+                raise ValueError("run_id")
             self._store(rec)
 
     def _load_record(self, rec: dict) -> None:
@@ -522,7 +528,8 @@ class InMemoryRunRegistry:
         """Drop members whose process is gone (``is_alive`` answered exactly False), and index ids that name no run.
 
         A reaped member bumps that run's generation and clears a stop attestation, so an in-flight
-        stop has to be proved again. Reaping does not itself record ``stopped``.
+        stop has to be proved again. Reaping does not itself record ``stopped``, and a run already
+        stopped keeps its proof: without it the row could not be updated, or loaded again.
         """
         reaped: list[dict] = []
         with self._lock:
@@ -539,7 +546,8 @@ class InMemoryRunRegistry:
                 updated = copy.deepcopy(rec)
                 updated["members"] = live
                 updated["generation"] = rec["generation"] + 1
-                updated["stop_attestation"] = None
+                if rec.get("state") != "stopped":
+                    updated["stop_attestation"] = None
                 self._store(updated)
                 reaped.extend({"run_id": run_id, "member_id": member["member_id"], "pid": member["pid"]}
                               for member in dead)
@@ -603,7 +611,8 @@ class InMemoryRunRegistry:
         previous_marker = current.get("cgroup_marker") if current else None
         supplied = stored.get("cgroup_marker")
         if path == previous_path and previous_marker:
-            stored["cgroup_marker"] = supplied or previous_marker
+            stored["cgroup_marker"] = supplied if isinstance(supplied, str) and supplied else previous_marker
+            self._reserve_marker(stored["cgroup_marker"])
             return
         if isinstance(supplied, str) and supplied and supplied != previous_marker:
             stored["cgroup_marker"] = supplied
@@ -665,7 +674,8 @@ class InMemoryRunRegistry:
             return False
         if attestation.get("cgroup_marker") != record.get("cgroup_marker"):
             return False
-        return attestation.get("member_ids") == sorted(member["member_id"] for member in members)
+        ids = attestation.get("member_ids")
+        return type(ids) is list and ids == sorted(member["member_id"] for member in members)
 
     def _member_refusal(self, members: list[dict]) -> str | None:
         """None when every member's process is shown to be gone, else the pending reason.
@@ -726,15 +736,29 @@ def _is_pid(pid: object) -> bool:
 
 
 def _check_run_id(record: dict) -> None:
-    """One id that is not a str cannot be ordered with the others, and every later listing would raise."""
+    """One id that is not a str cannot be ordered with the others, and every later listing would raise. The words a
+    stop is decided by are exact text: a ``str`` subclass could compare as one state or cgroup and be written out as
+    another, so a run read as stopped with no proof, or a stopped one as running."""
     if not isinstance(record["run_id"], str):
         raise ValueError("run_id")
+    state = record.get("state")
+    if state is not None and type(state) is not str:
+        raise ValueError("state")
+    for name in ("cgroup", "cgroup_marker"):
+        if not _plain_text(record.get(name)):
+            raise ValueError(name)
+
+
+def _plain_text(value: object) -> bool:
+    """False for a ``str`` subclass, which may compare equal to any text."""
+    return type(value) is str or not isinstance(value, str)
 
 
 def _attests(attestation: object, record: dict) -> bool:
     """An attestation whose proof is one of ``ATTESTED_PROOFS`` (exactly a str) and which names the record's cgroup."""
     return (isinstance(attestation, dict) and type(attestation.get("proof")) is str
-            and attestation["proof"] in ATTESTED_PROOFS and attestation.get("cgroup") == record.get("cgroup"))
+            and attestation["proof"] in ATTESTED_PROOFS and _plain_text(attestation.get("cgroup"))
+            and _plain_text(attestation.get("cgroup_marker")) and attestation.get("cgroup") == record.get("cgroup"))
 
 
 def _check_pids(record: dict) -> None:

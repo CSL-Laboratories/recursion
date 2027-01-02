@@ -58,6 +58,27 @@ impl<'py> InputRef<'py> {
     }
 }
 
+// Match the reference's exact bool check even for third-party scalar types.
+fn prehash_flag(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast_exact::<pyo3::types::PyBool>()?.is_true())
+}
+
+#[pyfunction(signature = (pubkey, message, sig, prehashed = false))]
+pub fn dsse_p256_verify(
+    py: Python<'_>, pubkey: &Bound<'_, PyAny>, message: &Bound<'_, PyAny>,
+    sig: &Bound<'_, PyAny>, #[pyo3(from_py_with = prehash_flag)] prehashed: bool,
+) -> PyResult<bool> {
+    ensure_not_forked(py)?;
+    // SEC1 compressed/uncompressed points and two DER INTEGERs with sign padding.
+    let key = InputRef::new(pubkey, 65, "E_SIG_LEN")?;
+    let data = InputRef::new(message, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let signature = InputRef::new(sig, 72, "E_SIG_LEN")?;
+    let (key, message, sig) = (key.as_bytes(), data.as_bytes(), signature.as_bytes());
+    let verify = || crypto::dsse_multisig::dsse_p256_verify(key, message, sig, prehashed);
+    (if message.len() >= 4096 { py.detach(verify) } else { verify() })
+        .map_err(|err| contract_err(py, err.code(), "DSSE P-256"))
+}
+
 #[pyfunction]
 pub fn ed25519_verify_strict(
     py: Python<'_>,

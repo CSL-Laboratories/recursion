@@ -6,7 +6,7 @@ import json, math, operator, os, re, struct, sys, threading, time, types
 
 import recursion_core
 from recursion_core import _native
-from . import _native_mesh
+from . import _native_mesh, _native_wave3_ops
 from .canonical import CANONICAL_PROFILE_JCS as RFC, CANONICAL_PROFILE_V0 as V0, MAX_INT, _canonical_py, _decoded_canonical
 from ._native_pure_ops import (
     _CBOR, _DERIVE_CONTEXT, _DERIVE_MATERIAL, _FRAME, _KEYED_HASH, _MAX_CANONICAL, _MAX_ITEMS, _MAX_OUTPUT,
@@ -290,11 +290,12 @@ def _diverge(module, name, args, kwargs, other, err):
 
 
 _BATCH = {"canonicalize_jcs_batch": _jcs_batch, "canonicalize_cbor_batch": _cbor_batch,
+          "sha256_batch": _native_wave3_ops._sha256_batch,
           "blake3_batch": _hash_batch, "crc32c_masked_batch": _crc_batch,
           "lz4_compress_batch": _compress_batch, "lz4_decompress_batch": _decompress_batch}
 
 
-_PURE = {**_BATCH, **_native_mesh.OPS, "cbor_canonicalize": _cbor_canonicalize,
+_PURE = {**_BATCH, **_native_mesh.OPS, **_native_wave3_ops.OPS, "cbor_canonicalize": _cbor_canonicalize,
          "compliance_seal_jsonl": _compliance_seal_jsonl, "dsse_p256_verify": _dsse_p256_verify,
          "jcs_verify_and_hash": _verify_and_hash, "jcs_canonicalize": _canonicalize, "jcs_parse_strict": _parse_strict,
          "ed25519_verify_strict": _ed25519, "mldsa65_verify": _mldsa, "crc32c_masked": _crc, "blake3_hash": _hash,

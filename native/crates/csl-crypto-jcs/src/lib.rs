@@ -6,6 +6,7 @@ pub mod cbor;
 pub mod dsse_multisig;
 pub mod ed25519_strict;
 pub mod jcs;
+pub mod wal_sha256;
 
 pub use bao_iblt::{BaoIbltError, IbltCell, IbltDiff, IbltSketch};
 pub use blake3_crc32c::{
@@ -22,6 +23,7 @@ pub use jcs::{
     canonicalize_value, cmp_utf16_be, parse_strict, validate_decimal_u64_id_field, JcsError,
     JcsProfile, JcsValue, MAX_SAFE_INT,
 };
+pub use wal_sha256::{sha256_bytes, vfs_tree_digest, wal_scan_frames, WalHashError, WalScanResult};
 
 pub const DEFAULT_MAX_BYTES: usize = 262_144;
 pub const DEFAULT_MAX_DEPTH: usize = 64;

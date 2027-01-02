@@ -6,6 +6,8 @@ from hashlib import sha256
 
 from .errors import Refused
 
+_ORIG_SHA256 = sha256
+
 
 def _leaf_hash(data: bytes) -> bytes:
     if type(data) is not bytes:  # a subclass can answer the join itself and drop the tag
@@ -39,9 +41,35 @@ class _Tree:
     def __init__(self, leaves: tuple[bytes, ...]):
         self.size = len(leaves)
         levels = []
-        level = list(map(_leaf_hash, leaves))
+        batch = None
+        if self.size >= 8 and sha256 is _ORIG_SHA256:
+            import os
+
+            if os.environ.get("RECURSION_NATIVE", "").strip() != "0":
+                from . import _native_dispatch as nd
+
+                digest = nd.impl("sha256_batch")
+                if digest is not nd._PURE["sha256_batch"]:
+                    batch = digest
+
+        # The original API has no per-leaf limit. Keep it for oversized inputs
+        # and bound tagged copies even if one large leaf is repeated many times.
+        if batch is None or (width := 1 + max(map(len, leaves))) > nd._FRAME + 64:
+            level = list(map(_leaf_hash, leaves))
+        else:
+            step = min(nd._MAX_ITEMS, (8 << 20) // width)
+            level = []
+            for start in range(0, self.size, step):
+                level.extend(batch([b"\x00" + leaf for leaf in leaves[start:start + step]], hex=False))
         while len(level) > 1:
-            parents = [_node_hash(level[i], level[i + 1]) for i in range(0, len(level) - 1, 2)]
+            if batch is not None and len(level) >= 16:
+                parents = []
+                for start in range(0, len(level) - 1, 2 * nd._MAX_ITEMS):
+                    stop = min(len(level) - 1, start + 2 * nd._MAX_ITEMS)
+                    parents.extend(batch([b"\x01" + level[i] + level[i + 1]
+                                          for i in range(start, stop, 2)], hex=False))
+            else:
+                parents = [_node_hash(level[i], level[i + 1]) for i in range(0, len(level) - 1, 2)]
             if len(level) & 1:
                 # The unpaired node rises unchanged. Pad only the lookup table
                 # so every validated index has a sibling slot on every level.

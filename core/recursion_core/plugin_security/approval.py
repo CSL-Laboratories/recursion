@@ -283,7 +283,7 @@ class ApprovalGate:
         if store is not None:
             rows = _durable()[0]
             if declare_tables:
-                store.register_tables(rows.LANE, rows.VERSION, rows.DDL)
+                rows.register(store)
             # This gate's end, declared on the store: the one consuming function ends a record there as well.
             rows.declare_end(store, self, "plugin_effect", self._end)
 

@@ -569,17 +569,41 @@ class EventStore(_writer.Writer, _storage.Storage):
 
     # -- tables of the lanes
 
-    def register_tables(self, lane: str, version: int, ddl: str) -> None:
+    SUPPORTS_LANE_MIGRATIONS = True      # register_tables takes ``migrations``; a stand-in store may not
+
+    def register_tables(self, lane: str, version: int, ddl: str, *, migrations: tuple = ()) -> None:
         """Declare a lane's tables, once per process, at composition: ``CREATE TABLE`` and ``CREATE INDEX`` on its
         own new tables and nothing else, all of it or none of it. A lane whose tables a previous run of the
         store declared declares again with the same version and text, which changes nothing; a changed
-        declaration is refused (``declaration_changed``): no migration exists yet."""
+        declaration is refused (``declaration_changed``) unless ``migrations`` leads to it.
+
+        ``migrations`` holds steps ``(from_version, from_ddl, to_version, migrate_sql)``. A file that keeps the
+        lane at a step's ``from_version``, declared with exactly ``from_ddl`` (by its SHA-256), is brought to
+        ``version`` in place, step after step, in ONE transaction: all of it or none of it, every row kept. A step
+        may make tables and indexes of the lane, drop its indexes and add columns to its tables; it writes no row
+        and touches nothing of another lane. A newer file, another text or a missing step is refused
+        (``declaration_changed``) before anything is written. A new file is made from ``ddl`` alone."""
         if not isinstance(lane, str) or not _LANE.fullmatch(lane):
             raise TypeError('a lane is named by lower-case letters, digits and _')
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise TypeError('a declaration has a version: a whole number from 1')
         if not isinstance(ddl, str) or not ddl.strip():
             raise TypeError('a declaration is SQL text')
+        if type(migrations) is not tuple:
+            raise TypeError('migrations are a tuple of steps')
+        plan_map: dict = {}                      # from_version -> (the SHA-256 of its text, to_version, the SQL)
+        for step in migrations:
+            if type(step) is not tuple or len(step) != 4:
+                raise TypeError('a migration is (from_version, from_ddl, to_version, migrate_sql)')
+            from_version, from_ddl, to_version, migrate_sql = step
+            if type(from_version) is not int or type(to_version) is not int \
+                    or not 1 <= from_version < to_version <= version:
+                raise TypeError('a migration goes from one whole version to a later one, up to the declared one')
+            if not all(isinstance(text, str) and _has_sql(text) for text in (from_ddl, migrate_sql)):
+                raise TypeError('a migration is SQL text, from SQL text')
+            if from_version in plan_map:
+                raise TypeError('one migration leads from a version')
+            plan_map[from_version] = (hashlib.sha256(from_ddl.encode('utf-8')).hexdigest(), to_version, migrate_sql)
         if in_transaction():
             raise StoreError('nested_transaction')
         self._check_lock_order()
@@ -591,7 +615,7 @@ class EventStore(_writer.Writer, _storage.Storage):
                     raise StoreError('declared_once')
             _HELD.store = self
             try:
-                tables = self._declare(lane, version, ddl, digest)
+                tables = self._declare(lane, version, ddl, digest, plan_map)
             finally:
                 _HELD.store = None
             self._declared[lane] = tables

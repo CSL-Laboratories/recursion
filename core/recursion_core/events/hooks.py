@@ -30,7 +30,7 @@ _TURNLOG_TYPES = frozenset(("EffectTicket", "Resumed", "TurnConflict", "TurnLog"
 
 
 def __dir__():
-    return sorted(set(globals()) | _TURNLOG_TYPES | {"turn_codec", "turnlog"})
+    return sorted(set(globals()) | _TURNLOG_TYPES | {"ObservabilityLoop", "turn_codec", "turnlog"})
 
 
 def __getattr__(name):
@@ -39,6 +39,8 @@ def __getattr__(name):
     elif name == "turnlog" or name in _TURNLOG_TYPES:
         from recursion_core.events import turnlog
         value = turnlog if name == "turnlog" else getattr(turnlog, name)
+    elif name == "ObservabilityLoop":
+        from recursion_core.events.observability_loop import ObservabilityLoop as value
     else:
         raise AttributeError(name)
     return globals().setdefault(name, value)
@@ -55,14 +57,17 @@ __all__ = [
     'TurnLog',
     'TurnLogRefusal',
     'append_flight_turn',
+    'bind_observability',
     'bind_turnlog',
     'decode_flight_frame',
     'encode_flight_frame',
     'export_compliance_bundle',
+    'observability_of',
     'open_store',
     'open_turnlog',
     'register',
     'turnlog_of',
+    'unbind_observability',
     'unbind_turnlog',
 ]
 
@@ -357,6 +362,49 @@ def unbind_turnlog(hooks) -> None:
             entry[0].close()
             _TURNLOGS.pop(owner, None)
             entry[1].detach()
+
+
+_OBSERVABILITY: dict = {}   # _HooksRef -> ObservabilityLoop; an entry leaves with its hooks object
+
+
+def bind_observability(hooks, plane_a=None, *, replace: bool = False, **options) -> _hooks.ObservabilityLoop:
+    """Attach an ``ObservabilityLoop`` to ``hooks``, over ``plane_a`` or else in memory only. Opens nothing."""
+    if hooks is None:
+        raise TypeError('hooks')
+    from recursion_core.events.observability_loop import ObservabilityLoop
+
+    owner = _HooksRef(hooks, lambda ref: _OBSERVABILITY.pop(ref, None))
+    with _TURNLOG_LOCK:
+        existing = _OBSERVABILITY.get(owner)
+        if existing is not None and not replace:
+            return existing
+        loop = ObservabilityLoop(plane_a, **options)
+        # A dict keeps its first key, whose callback alone would then drop the entry: replace both.
+        _OBSERVABILITY.pop(owner, None)
+        _OBSERVABILITY[owner] = loop
+        return loop
+
+
+def observability_of(hooks) -> _hooks.ObservabilityLoop | None:
+    """Return the ``ObservabilityLoop`` bound to ``hooks``, or None."""
+    if hooks is None:
+        return None
+    with _TURNLOG_LOCK:
+        try:
+            return _OBSERVABILITY.get(_HooksRef(hooks))
+        except TypeError:
+            return None
+
+
+def unbind_observability(hooks) -> None:
+    """Detach the ``ObservabilityLoop`` of ``hooks``. Whoever attached a store to it still owns and closes it."""
+    if hooks is None:
+        return
+    with _TURNLOG_LOCK:
+        try:
+            _OBSERVABILITY.pop(_HooksRef(hooks), None)
+        except TypeError:
+            return
 
 
 def append_flight_turn(

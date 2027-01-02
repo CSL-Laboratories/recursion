@@ -26,7 +26,8 @@ Every refusal is ``Refused(code, detail)`` with ``code`` one of, for the store's
     P_untrusted   a link; not a regular file (or not a folder); another owner; group or world write;
                   the same for an existing ``-wal``, ``-shm`` or ``-journal`` beside it; a folder
                   above the store's that another user could change (see below); a path that is not
-                  absolute; on Windows, a path with a name in it that Windows reads as another
+                  absolute, or names the store or its folder ``.`` or ``..``; on Windows, a path with
+                  a name in it that Windows reads as another
     P_invalid     it cannot be opened or read as that store (not SQLite, no ``meta``, another magic);
                   create only: the factory refused its input (the detail is the factory's code, such
                   as ``malformed_public_key`` for an anchor that is not a public key)
@@ -112,6 +113,10 @@ def _absolute(path: object, prefix: str) -> str:
         raise Refused(f"{prefix}_untrusted", "the path is not a file-system path") from None
     if type(text) is not str or not os.path.isabs(text):
         raise Refused(f"{prefix}_untrusted", "the path is not absolute")
+    # ``<link>/.`` is the folder the link leads to: the link would pass for the store's own folder. Further up, ``.``
+    # and ``..`` are followed as the kernel does (``_check_ancestors``).
+    if not {".", ".."}.isdisjoint((os.path.basename(text), os.path.basename(os.path.dirname(text)))):
+        raise Refused(f"{prefix}_untrusted", "the store or its folder is named '.' or '..'; name it by its own name")
     if "\0" in text:  # no file has one; os.lstat would raise ValueError, not a refusal
         raise Refused(f"{prefix}_untrusted", "the path has a NUL character in it")
     try:

@@ -10,6 +10,7 @@ Composes the full Control MCP tool surface for live stdio and in-process session
   - ``recursion_codemode_run_cell`` -> ``ext.codemode.run``
   - ``recursion_plugin_tool_call``  -> ``ext.plugin.call``
   - ``recursion_mcp_client_call``   -> ``ext.mcp.call``
+* Opt-in dynamic-widget tools (``recursion_surface_*`` -> ``ext.surface.*``)
 * Dynamic per-granted-plugin MCP tool descriptors exported by admitted plugins.
 
 All schemas adhere strictly to ``control/mcp/tools.py``'s supported JSON Schema subset so
@@ -47,6 +48,8 @@ __all__ = [
     "HOST_TOOLS_ENV",
     "PluginToolRegistry",
     "RegisteredPluginTool",
+    "SURFACE_TRANSLATOR_ENV",
+    "SURFACE_TRANSLATOR_TOOLS",
     "build_computer_use_effect",
     "cached_direct_loop_tool_bundle",
     "composed_extension_tool_table",
@@ -58,6 +61,7 @@ __all__ = [
     "host_extension_descriptors",
     "host_extension_tool_table",
     "make_dispatcher",
+    "surface_translator_tool_table",
 ]
 
 _LAZY_EXPORTS = {
@@ -91,6 +95,7 @@ def __dir__() -> list[str]:
 
 EXTENSIONS_ENV = "RECURSION_MCP_EXTENSIONS"
 HOST_TOOLS_ENV = "RECURSION_MCP_HOST_TOOLS"
+SURFACE_TRANSLATOR_ENV = "RECURSION_MCP_SURFACE_TRANSLATOR"
 _TRUSTED_MARKERS = ("gui-device-token", "mcp-extensions.json")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -259,29 +264,47 @@ HOST_EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
+
+def _surface_tool(verb: str, title: str, text: str, returns: str, **args: str) -> dict[str, Any]:
+    # Model-visible text of all four: at most 450 estimated tokens. The translator refuses unknown arguments.
+    required = [name for name in args if name in ("surface_id", "base_rev")]
+    return {
+        "name": "recursion_surface_" + verb, "method": "ext.surface." + verb, "title": title,
+        "description": f"{text} Returns {returns}", "returns": tuple(returns.split()),
+        "inputSchema": {"type": "object", "properties": {name: {"type": kind} for name, kind in args.items()},
+                        **({"required": required} if required else {})},
+        "annotations": mcp_tools.READ if verb in ("inspect", "read") else _EXT_LOCAL_ANNOTATIONS,
+    }
+
+
+SURFACE_TRANSLATOR_TOOLS: tuple[dict[str, Any], ...] = (
+    _surface_tool("inspect", "Inspect surfaces", "List surfaces.", "code surfaces limits catalog"),
+    _surface_tool("read", "Read a surface", "Read a surface.", "code document state_rev user_deltas", surface_id="string"),
+    _surface_tool("patch", "Create or patch a surface", "Create document at base_rev 0, or replace leaves by pointer.",
+                  "code status state_rev user_deltas", surface_id="string", base_rev="integer", document="object",
+                  changes="object"),
+    _surface_tool("pin_request", "Request a pin", "Ask the human to pin.", "code status pin_id",
+                  surface_id="string", base_rev="integer"),
+)
+
 _CORE_EXTENSION_NAMES = frozenset(entry["name"] for entry in EXTENSION_TOOLS)
+_SURFACE_NAMES = frozenset(entry["name"] for entry in SURFACE_TRANSLATOR_TOOLS)
 _HOST_EXTENSION_NAMES = frozenset(entry["name"] for entry in HOST_EXTENSION_TOOLS)
 _LEGACY_NAMES = frozenset(entry["name"] for entry in mcp_tools.TOOLS)
 _CROSS_NAMES = frozenset(entry["name"] for entry in mcp_hooks.CROSS_FAMILY_TOOLS)
 _REAL_CHECK_ARGUMENTS = check_arguments
 
 
+def _descriptors(entries: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    return [{"name": entry["name"], "title": entry["title"], "description": entry["description"],
+             "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
+             "annotations": {"title": entry["title"], **entry["annotations"]}} for entry in entries]
+
+
 def extension_descriptors() -> list[dict[str, Any]]:
     """Return tools/list descriptors for the three core harness extension tools."""
 
-    out: list[dict[str, Any]] = []
-    for entry in EXTENSION_TOOLS:
-        annotations = {"title": entry["title"], **entry["annotations"]}
-        out.append(
-            {
-                "name": entry["name"],
-                "title": entry["title"],
-                "description": entry["description"],
-                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
-                "annotations": annotations,
-            }
-        )
-    return out
+    return _descriptors(EXTENSION_TOOLS)
 
 
 def _build_static_templates(
@@ -314,19 +337,7 @@ def extension_tool_table() -> tuple[Tool, ...]:
 def host_extension_descriptors() -> list[dict[str, Any]]:
     """Return tools/list descriptors for the host persistence and computer-use tools."""
 
-    out: list[dict[str, Any]] = []
-    for entry in HOST_EXTENSION_TOOLS:
-        annotations = {"title": entry["title"], **entry["annotations"]}
-        out.append(
-            {
-                "name": entry["name"],
-                "title": entry["title"],
-                "description": entry["description"],
-                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
-                "annotations": annotations,
-            }
-        )
-    return out
+    return _descriptors(HOST_EXTENSION_TOOLS)
 
 
 _DEFAULT_HOST_EXT_TOOLS = HOST_EXTENSION_TOOLS
@@ -341,9 +352,16 @@ def host_extension_tool_table() -> tuple[Tool, ...]:
     return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(HOST_EXTENSION_TOOLS, host_extension_descriptors))
 
 
-def _host_tools_env_flag(environ: Mapping[str, str] | None) -> bool | None:
+def surface_translator_tool_table() -> tuple[Tool, ...]:
+    """Build and schema-validate Tool entries for the four opt-in dynamic-widget tools."""
+
+    return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(
+        SURFACE_TRANSLATOR_TOOLS, lambda: _descriptors(SURFACE_TRANSLATOR_TOOLS)))
+
+
+def _host_tools_env_flag(environ: Mapping[str, str] | None, name: str = HOST_TOOLS_ENV) -> bool | None:
     env = os.environ if environ is None else environ
-    raw = env.get(HOST_TOOLS_ENV)
+    raw = env.get(name)
     if type(raw) is str and raw.strip():
         low = raw.strip().lower()
         if low in _TRUTHY:
@@ -393,7 +411,7 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         return []
     out: list[Tool] = []
-    reserved = _LEGACY_NAMES | _CROSS_NAMES | _CORE_EXTENSION_NAMES | _HOST_EXTENSION_NAMES
+    reserved = _LEGACY_NAMES | _CROSS_NAMES | _CORE_EXTENSION_NAMES | _HOST_EXTENSION_NAMES | _SURFACE_NAMES
     for item in items:
         if isinstance(item, Tool):
             if type(item.name) is str and item.name not in reserved:
@@ -428,24 +446,34 @@ def composed_extension_tool_table(
     query_api: bool = False,
     include_host_tools: bool | None = None,
     environ: Mapping[str, str] | None = None,
+    include_surface_translator: bool | None = None,
 ) -> tuple[Tool, ...]:
-    """Return the full live tool table: legacy + cross-family + extensions + host/plugin tools."""
+    """Return the full live tool table: legacy + cross-family + extensions + host/surface/plugin tools."""
 
     base = list(mcp_hooks.composed_tool_table()) + list(extension_tool_table())
     seen = {tool.name for tool in base}
     dynamic: list[Tool] = []
     want_host = include_host_tools if include_host_tools is not None else _host_tools_env_flag(environ)
+    want_surface = include_surface_translator
+    if want_surface is None:
+        want_surface = _host_tools_env_flag(environ, SURFACE_TRANSLATOR_ENV)
     socket_host_names: set[str] | None = None
 
     if plugin_tools is not None:
         dynamic.extend(_tools_from_exported_dicts(plugin_tools))
     else:
         if runtime is None:
-            runtime = _peek_provider_runtime(_provider_for_api(api))
+            provider = _provider_for_api(api)
+            runtime = _peek_provider_runtime(provider)
+            if want_surface is None and runtime is None and provider is not None:
+                # A daemon that has not built its runtime yet: use the process flag that runtime will read.
+                want_surface = _host_tools_env_flag(None, SURFACE_TRANSLATOR_ENV)
         if runtime is not None:
             dynamic.extend(runtime.plugins.tool_descriptors())
             if want_host is None and runtime.host_tools_enabled:
                 want_host = True
+            if want_surface is None:
+                want_surface = getattr(runtime, "surface_tools_enabled", False)
         elif query_api and api is not None and callable(getattr(api, "call", None)):
             try:
                 answer = api.call("ext.tools.list", {})
@@ -453,10 +481,14 @@ def composed_extension_tool_table(
                 answer = None
             if isinstance(answer, Mapping) and answer.get("code") == "ok":
                 dynamic.extend(_tools_from_exported_dicts(answer.get("plugin_tools")))
+                if want_surface is None:
+                    want_surface = bool(answer.get("surface_tools"))
                 raw_host = answer.get("host_tools")
                 if want_host is None and isinstance(raw_host, Sequence) and not isinstance(raw_host, (str, bytes)):
                     socket_host_names = {item for item in raw_host if type(item) is str}
 
+    if want_surface:
+        dynamic = list(surface_translator_tool_table()) + dynamic
     if want_host is True:
         dynamic = list(host_extension_tool_table()) + dynamic
     elif want_host is None and socket_host_names:
@@ -471,7 +503,7 @@ def composed_extension_tool_table(
 
 _DIRECT_BRIDGE_CACHE_LOCK = threading.Lock()
 _DIRECT_BRIDGE_CACHE: dict[
-    tuple[bool, bool], tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]],
+    tuple[bool, bool, bool], tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]],
 ] = {}
 
 
@@ -499,19 +531,26 @@ def cached_direct_loop_tool_bundle(
 ) -> tuple[tuple[Tool, ...], tuple[dict[str, Any], ...], frozenset[str]]:
     """Return ``(raw_tools, openai_defs, tool_names)``, caching static tool sets; each caller owns its copy."""
     if not is_socket:
-        rt = _peek_provider_runtime(_provider_for_api(api)) if extensions_enabled else None
+        provider = _provider_for_api(api) if extensions_enabled else None
+        rt = _peek_provider_runtime(provider)
         has_dyn = bool(rt is not None and rt.plugins.tool_descriptors())
         if not has_dyn:
             want_host = _host_tools_env_flag(environ) if extensions_enabled else False
             if want_host is None and rt is not None and rt.host_tools_enabled:
                 want_host = True
-            key = (extensions_enabled, bool(want_host))
+            want_surface = _host_tools_env_flag(environ, SURFACE_TRANSLATOR_ENV) if extensions_enabled else False
+            if want_surface is None and rt is None and provider is not None:
+                want_surface = _host_tools_env_flag(None, SURFACE_TRANSLATOR_ENV)
+            elif want_surface is None:
+                want_surface = getattr(rt, "surface_tools_enabled", False)
+            key = (extensions_enabled, bool(want_host), bool(want_surface))
             with _DIRECT_BRIDGE_CACHE_LOCK:
                 cached = _DIRECT_BRIDGE_CACHE.get(key)
             if cached is not None:
                 return _own_bundle(cached)
             raw_tools = (
-                composed_extension_tool_table(api, query_api=False, include_host_tools=bool(want_host), environ=environ)
+                composed_extension_tool_table(api, query_api=False, include_host_tools=bool(want_host), environ=environ,
+                                              include_surface_translator=bool(want_surface))
                 if extensions_enabled
                 else mcp_table.tool_table()
             )
@@ -599,7 +638,7 @@ def make_dispatcher(
                 result = active_api.call(tool.method, payload)
             return _format_outcome(tool.method, result)
 
-        if name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
+        if name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES or name in _SURFACE_NAMES:
             if not use_api_only and runtime is not None:
                 result = runtime.dispatch(tool.method, payload)
             else:

@@ -72,6 +72,13 @@ USAGE = ("usage: recursion-tui [--plain | --screen-reader] [--no-alt-screen] [--
 KEYS_FILE = ("recursion", "tui-keys.toml")  # under $XDG_CONFIG_HOME, or ~/.config
 
 
+def export_accessibility_registry(keymap: Keymap | None = None):
+    """Expose terminal shortcuts to other surfaces without loading them at startup."""
+    from recursion_core.tui.accessibility_input import ShortcutBindingRegistry
+
+    return ShortcutBindingRegistry(keymap)
+
+
 def keys_path(environ: Mapping[str, str]) -> str | None:
     """Where the user's binding file is looked for when ``--keys`` is not given (it may not exist)."""
 

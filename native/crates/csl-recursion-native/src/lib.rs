@@ -7,6 +7,7 @@ mod turn_lz4;
 mod py_jcs;
 mod py_mesh;
 mod py_ring;
+mod py_wave3;
 
 use csl_ffi_kani as boundary;
 use pyo3::prelude::*;
@@ -88,7 +89,7 @@ macro_rules! statuses {
 }
 statuses!(
     boundary::ShmError, boundary::CodecError, boundary::Lz4Error,
-    csl_ring_verus::RingError, csl_crypto_jcs::HashError,
+    csl_ring_verus::RingError, csl_crypto_jcs::HashError, csl_crypto_jcs::WalHashError,
     csl_crypto_jcs::BaoIbltError, csl_ring_verus::RslFenceError,
     csl_crypto_jcs::SigError, csl_crypto_jcs::JcsError, csl_crypto_jcs::CborError
 );
@@ -114,6 +115,9 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_ring::NativeLease>()?;
     m.add_function(wrap_pyfunction!(py_jcs::canonicalize_jcs_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::canonicalize_cbor_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wave3::wal_scan_frames, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wave3::sha256_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wave3::vfs_tree_digest, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::blake3_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::compliance_seal_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::crc32c_masked_batch, m)?)?;

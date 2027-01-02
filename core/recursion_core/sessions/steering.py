@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     Ask = Callable[[dict[str, Any]], object]  # an injector, an interrupter or an approval
 
 from recursion_core.control.methods import payload_digest
+from recursion_core.sessions._session_budgets import StopTarget
 from recursion_core.sessions.store import TERMINAL_SESSION_STATUSES, SessionError, strict_text
 
 MAX_QUEUE_DEPTH = 64
@@ -525,12 +526,18 @@ class SessionSteeringCoordinator:
             self._ends.setdefault(rec.session_id, {})[turn_id] = (
                 state, max(rec.updated_at, turn["created_at"]), _turn_run(rec, turn))
 
-    def _bridge(self) -> Any:
-        """The daemon bridge that keeps interrupted runs aside, or None when nothing does."""
-        owners = (getattr(fn, "__self__", None) for fn in (self._orch._session_stopper, self._orch._refresh_hook))
+    def _bridge(self, target: StopTarget | None = None) -> Any:
+        """The daemon bridge that keeps interrupted runs aside, or None when nothing does.
+
+        With target, the one that was wired when target was read still counts after a detach.
+        """
+        wired = (self._orch._session_stopper, self._orch._refresh_hook, target and target.session_stopper)
+        owners = (getattr(fn, "__self__", None) for fn in wired)
         return next((owner for owner in owners if hasattr(owner, "set_runs_aside")), None)
 
-    def _view(self, rec: SessionRecord, pending_run: str | None = None) -> dict[str, Any]:
+    def _view(
+        self, rec: SessionRecord, pending_run: str | None = None, target: StopTarget | None = None,
+    ) -> dict[str, Any]:
         """rec as session.v1. pending_run is the run whose Stop is not confirmed, if there is one."""
         sid, ends = rec.session_id, self._turn_ends(rec)
         turns = [_wire_turn(n, turn, *ends[turn["turn_id"]]) for n, turn in enumerate(rec.turns)]
@@ -539,7 +546,7 @@ class SessionSteeringCoordinator:
             rec.status, "ended")
         run_id = None
         if state == "idle":  # its worker can outlive the turn, and only the daemon knows
-            bridge = self._bridge()
+            bridge = self._bridge(target)
             run_id = bridge.live_run(sid) if bridge is not None else None
         elif state != "ended":
             run_id = pending_run or (turns[-1]["run_id"] if turns else sid)
@@ -560,15 +567,17 @@ class SessionSteeringCoordinator:
     # -- session.interrupt ------------------------------------------------------------------------
     def session_interrupt(
         self, params: Mapping[str, Any] | None, *, requested_by: Mapping[str, Any] | None = None,
+        stop_target: StopTarget | None = None,
     ) -> dict[str, Any]:
         """Interrupt the turn in progress and leave the session idle, ready for its next turn.
 
         Only the turn is interrupted: subagents it started go on. A Stop that is not confirmed answers pending and
         leaves the session stopping; asking again settles it. requested_by is the principal the server derived for
-        the caller; one named in params is never read.
+        the caller; one named in params is never read. stop_target is the session params names, when the caller had
+        to refresh before this.
         """
         return self._command("session.interrupt", "session_id", params,
-                             lambda data: self._interrupt(data, _principal(requested_by)))
+                             lambda data: self._interrupt(data, _principal(requested_by), stop_target))
 
     def resume_cursor(self, session_id: str) -> int | None:
         """The index of the turn an interrupt ended, until a later turn has begun."""
@@ -578,35 +587,46 @@ class SessionSteeringCoordinator:
             mark["thread_id"], mark["turn_index"])
         return mark["turn_index"] if here else None
 
-    def _interrupt(self, data: dict[str, Any], asker: dict[str, str]) -> dict[str, Any]:
-        sid = self._session(data, live=False).session_id
+    def _interrupt(
+        self, data: dict[str, Any], asker: dict[str, str], stop_target: StopTarget | None = None,
+    ) -> dict[str, Any]:
+        sid = strict_text(data.get("session_id"), field="session_id")
+        # Read before anything here can wait: a detach meanwhile unwires the stopper, and no stopper confirms all.
+        target = stop_target if stop_target is not None else StopTarget(self._orch, session_id=sid)
+        self._session(data, live=False)
         with self._orch._turn_lock(sid):  # no turn starts between reading the live turn and stopping it
-            rec, gen = self._store.get_session(sid), self._store.stop_generation(sid)
+            with self._store._lock:
+                rec = self._store.get_session(sid) if target.known() else None
+                gen = self._store.stop_generation(sid)
             with self._lock:
                 mark = self._interrupts.get(sid)
-            if rec is None:
+            if rec is None:  # or evicted, and its id is a later session's
                 raise SessionError("session_unknown", sid)
             again = (mark is not None and mark["pending"] and mark["thread_id"] == rec.thread_id
                      and mark["stop_gen"] == gen and len(rec.turns) == mark["turn_index"])
             if not again and (rec.status == "stopping" or rec.status in TERMINAL_SESSION_STATUSES):
                 raise SessionError("conflict", "session_not_active")
+            # An interrupt left pending is settled by who was asked then, when nobody else is wired by now.
+            target.session_stopper = (
+                target.session_stopper or self._orch._session_stopper or (mark["stopper"] if again else None))
             live = mark["turn_id"] if again else _live_turn(rec)
             _expect_turn(data, live)
             if live is None:
-                return {"code": "ok", "session": self._view(rec),
+                return {"code": "ok", "session": self._view(rec, target=target),
                         "interrupt": {"turn_id": None, "requested_by": asker, "outcome": "no_live_turn"}}
             mark = {"thread_id": rec.thread_id, "turn_id": live, "turn_index": len(rec.turns), "stop_gen": gen,
-                    "pending": True}
+                    "pending": True, "stopper": target.session_stopper}
             with self._lock:
                 self._interrupts[sid] = mark
             if not again and self._pause(rec, live):
-                stop, rec = None, self._leave_idle(rec, gen)
+                stop, rec = None, self._leave_idle(rec, gen, target)
             else:
-                stop, rec = self._stop_turn(rec, gen, again)
+                stop, rec = self._stop_turn(rec, gen, again, target)
             mark["pending"] = pending = stop is not None and stop["code"] == "pending"
             if not pending:
+                mark["stopper"] = None
                 self._end_turn(rec, live, "interrupted" if stop is None else stop["code"])
-            session = self._view(rec, stop["run_id"] if pending else None)
+            session = self._view(rec, stop["run_id"] if pending else None, target)
         outcome = "delivered" if stop is None else "fell_back_to_stop"
         return {"code": "pending" if pending else "ok", "session": session,
                 "interrupt": {"turn_id": live, "requested_by": asker, "outcome": outcome},
@@ -623,9 +643,9 @@ class SessionSteeringCoordinator:
         except Exception:  # noqa: BLE001 - not confirmed, so the turn is stopped
             return False
 
-    def _leave_idle(self, rec: SessionRecord, gen: int) -> SessionRecord:
+    def _leave_idle(self, rec: SessionRecord, gen: int, target: StopTarget) -> SessionRecord:
         """Settle rec as idle, also over the runs its engine kept alive when it ended the turn."""
-        bridge = self._bridge()
+        bridge = self._bridge(target)
         if bridge is not None:  # first, so no refresh in between reads the session as active from those runs
             bridge.set_runs_aside(rec.session_id)
         try:
@@ -635,18 +655,17 @@ class SessionSteeringCoordinator:
                 bridge.take_runs_back(rec.session_id)
             raise
 
-    def _stop_turn(self, rec: SessionRecord, gen: int, again: bool) -> tuple[dict[str, Any], SessionRecord]:
-        stopper = self._orch._session_stopper
-        bridge = getattr(stopper, "__self__", None)
-        if getattr(bridge, "stop_session_runs", None) != stopper:
-            bridge = None
-        sid = rec.session_id
+    def _stop_turn(
+        self, rec: SessionRecord, gen: int, again: bool, target: StopTarget,
+    ) -> tuple[dict[str, Any], SessionRecord]:
+        """Stop rec's runs through target's stopper, which a detach since it was read does not take away."""
+        bridge, sid = target._bridge(), rec.session_id
         if bridge is not None:  # as while a turn of sid is launching: the bridge leaves its status alone
             with bridge._lock:
                 bridge._pending_turn_sessions[sid] = bridge._pending_turn_sessions.get(sid, 0) + 1
         try:
             try:
-                verdict = stopper(rec) if stopper is not None else None
+                verdict = target.stop_parent(rec)  # None when no stopper was wired
             except Exception:  # noqa: BLE001 - an unconfirmed Stop is pending, never stopped
                 verdict = {"code": "pending"}
             said = verdict if isinstance(verdict, Mapping) else {}

@@ -252,18 +252,19 @@ def _command_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
     return wrapped
 
 
-def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
-    """Return (the tenant function, the handler) of session.stop, which share one StopTarget per command.
+def _target_tenant(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
+    """Return (a tenant function, take) of a command that stops runs. take(params) is the StopTarget the first read.
 
     Resolving the tenant refreshes, and so can wait, before the handler runs. A detach during it would leave the
     handler no stopper to ask, and its answer "stopped" with every run going on would be kept as the receipt.
     MethodTable calls both on one thread with the same params object. A replay runs no handler: its target
-    stays with the thread until the next Stop there.
+    stays with the thread until the next such command there.
     """
 
     read = threading.local()
 
     def tenant_of(_principal, params: Mapping[str, Any]) -> str:
+        read.__dict__.pop("last", None)  # a replay's: a refusal below must not leave it behind
         target = StopTarget(orchestrator, session_id=_session_id(params))
         orchestrator.refresh(target.session_id)
         with orchestrator.store._lock:
@@ -273,11 +274,18 @@ def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Call
         read.last = params, target
         return rec.tenant or INSTALL_TENANT
 
-    def stop(params: Mapping[str, Any]) -> dict[str, Any]:
+    def take(params: Mapping[str, Any]) -> StopTarget | None:
         of, target = read.__dict__.pop("last", (None, None))
-        return orchestrator.session_stop(params, target if of is params else None)
+        return target if of is params else None
 
-    return tenant_of, _command_adapter(stop)
+    return tenant_of, take
+
+
+def _stop_command(orchestrator: CrossFamilyOrchestrator) -> tuple[Callable, Callable]:
+    """Return (the tenant function, the handler) of session.stop, which share one StopTarget per command."""
+
+    tenant_of, take = _target_tenant(orchestrator)
+    return tenant_of, _command_adapter(lambda params: orchestrator.session_stop(params, take(params)))
 
 
 def _read_adapter(fn: Callable[[Mapping[str, Any]], dict[str, Any]]):
@@ -328,8 +336,13 @@ def _observe(hooks, kind: str, latency_us: int) -> None:
             pass
 
 
-def steering_handlers(steering: SessionSteeringCoordinator, hooks) -> dict[str, Callable]:
-    """Return MethodTable-compatible handlers of steering, timed for the observability bound to hooks, if any."""
+def steering_handlers(
+    steering: SessionSteeringCoordinator, hooks, *, interrupt: Callable | None = None,
+) -> dict[str, Callable]:
+    """Return MethodTable-compatible handlers of steering, timed for the observability bound to hooks, if any.
+
+    interrupt is called in place of steering.session_interrupt, when given.
+    """
 
     owner = weakref.ref(hooks)
 
@@ -351,11 +364,22 @@ def steering_handlers(steering: SessionSteeringCoordinator, hooks) -> dict[str, 
     return {
         "session.steer": adapt("steer", steering.session_steer, with_origin=True),
         "session.queue": adapt("queue", steering.session_queue, with_origin=True),
-        "session.interrupt": adapt("interrupt", steering.session_interrupt, with_principal=True),
+        "session.interrupt": adapt("interrupt", interrupt or steering.session_interrupt, with_principal=True),
         "session.fork": adapt("fork", steering.session_fork, with_principal=True),
         "queue.update": adapt("queue", steering.queue_update, with_origin=True),
         "queue.cancel": adapt("queue", steering.queue_cancel),
     }
+
+
+def _interrupt_command(steering: SessionSteeringCoordinator, hooks) -> tuple[Callable, Callable]:
+    """Return (the tenant function, the handler) of session.interrupt, which share a StopTarget as session.stop's do."""
+
+    tenant_of, take = _target_tenant(steering._orch)
+
+    def interrupt(params: Mapping[str, Any], *, requested_by: Mapping[str, Any]) -> dict[str, Any]:
+        return steering.session_interrupt(params, requested_by=requested_by, stop_target=take(params))
+
+    return tenant_of, steering_handlers(steering, hooks, interrupt=interrupt)["session.interrupt"]
 
 
 def _item_tenant(steering: SessionSteeringCoordinator, tenant_of: Callable) -> Callable:
@@ -391,8 +415,11 @@ def install(
     steering = SessionSteeringCoordinator(orch, capability_probe=capability_probe)
     if include_steering_methods:
         item_tenant_of = _item_tenant(steering, tenant_of)
-        for name, handler in steering_handlers(steering, hooks).items():
-            hooks.methods.register(name, handler, tenant=tenant_of if name.startswith("session.") else item_tenant_of)
+        commands = {name: (tenant_of if name.startswith("session.") else item_tenant_of, handler)
+                    for name, handler in steering_handlers(steering, hooks).items()}
+        commands["session.interrupt"] = _interrupt_command(steering, hooks)
+        for name, (of_tenant, handler) in commands.items():
+            hooks.methods.register(name, handler, tenant=of_tenant)
     if include_lifecycle_methods:
         hooks.methods.register("session.start", table["session.start"], tenant=INSTALL_TENANT)
         stop_tenant_of, stop = _stop_command(orch)

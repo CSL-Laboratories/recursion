@@ -52,7 +52,15 @@ VERSION = 1
 DDL = ("CREATE TABLE approvals_records (approval_id TEXT PRIMARY KEY, state TEXT NOT NULL, "
        "expires_ms INTEGER NOT NULL, log_id TEXT NOT NULL, source TEXT NOT NULL, shown INTEGER NOT NULL, "
        "record TEXT NOT NULL); "
-       "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+       "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL); "
+       # pending, due, next_deadline and unshown; vetoed; unresolved_engine; list_summaries of one log and state
+       "CREATE INDEX approvals_records_pending_idx ON approvals_records(expires_ms, approval_id, shown) "
+       "WHERE state = 'pending'; "
+       "CREATE INDEX approvals_records_vetoed_idx ON approvals_records(source, state) "
+       "WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied'); "
+       "CREATE INDEX approvals_records_engine_open_idx ON approvals_records(approval_id) "
+       "WHERE source = 'engine_tool' AND state IN ('pending', 'approved'); "
+       "CREATE INDEX approvals_records_log_state_idx ON approvals_records(log_id, state, approval_id)")
 
 
 def __getattr__(name):
@@ -230,14 +238,15 @@ def vetoed(tx, digest: str) -> bool:
 
     Every refused row whose text names the digest anywhere is read: as it stands (``instr``: whatever the spacing
     around it, and past a NUL byte, where LIKE stops), or with some of it written as JSON escapes, which takes a
-    backslash. Only a row that names one digest of its own, whole and another one, is no veto of this."""
+    ``\\u`` (no shorter escape writes a hex digit). Only a row that names one digest of its own, whole and
+    another one, is no veto of this."""
     found = tx.execute("SELECT CAST(record AS BLOB), instr(record, ?) > 0 FROM approvals_records "
                        "WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied') "
                        "AND (instr(record, ?) > 0 OR instr(record, ?) > 0)",
-                       (digest, digest, "\\"))
+                       (digest, digest, "\\u"))
     for text, plain in found:
         if not plain and (type(digest) is not str or digest not in _unescaped(text)):
-            continue  # read for its backslash alone: it does not name this digest, whole or damaged
+            continue  # read for its \u escape alone: it does not name this digest, whole or damaged
         try:
             held = json.loads(text.decode("utf-8"), object_pairs_hook=_Members)
         except (ValueError, TypeError, AttributeError, RecursionError):

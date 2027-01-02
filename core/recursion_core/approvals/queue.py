@@ -217,7 +217,7 @@ class ApprovalQueue:
     def attach(self, store, *, declare_tables: bool = True) -> None:
         """Use this event store. Tables are declared once per process (a second queue: ``declare_tables=False``)."""
         if declare_tables:
-            store.register_tables(rows.LANE, rows.VERSION, rows.DDL)
+            rows.register(store)
         self._store = store
         with _ATTACHED_LOCK:
             _ATTACHED.add(self)  # a write another writer on this store settles wakes this queue's waiters

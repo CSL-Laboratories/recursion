@@ -115,6 +115,56 @@ class _DeclarationRules:
         return sqlite3.SQLITE_DENY
 
 
+class _MigrationRules:
+    """The SQLite authorizer of one migration step: what ``_DeclarationRules`` allows, and on the tables the lane
+    owns already also a new index, a dropped index and ALTER TABLE ... ADD COLUMN. ``taken`` is every name there
+    before the step, so the name of an index the step drops is free again only in the next step. SQLite carries out
+    the other forms of ALTER TABLE (a rename, a dropped column, an added column it must check rows for) through
+    objects that are refused here. No row is written: an INSERT, UPDATE or DELETE is the schema's alone, and SQLite
+    itself refuses a statement that names the schema."""
+
+    __module__ = __package__ + ".db"
+
+    _SCHEMA = ('sqlite_master', 'sqlite_schema')
+
+    def __init__(self, owned, taken, prefix: str) -> None:
+        self.owned, self.taken, self.prefix = frozenset(owned), frozenset(taken), prefix
+        self.created: set = set()
+        self.indexes: set = set()
+        self.misnamed: list = []
+
+    def __call__(self, action, first, second, database, source) -> int:
+        if action == sqlite3.SQLITE_CREATE_TABLE:
+            if first in self.taken:
+                return sqlite3.SQLITE_DENY
+            if not first.startswith(self.prefix) or first == self.prefix:
+                self.misnamed.append(first)
+                return sqlite3.SQLITE_DENY
+            self.created.add(first)
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_CREATE_INDEX:
+            if first in self.taken or not self._own(second):
+                return sqlite3.SQLITE_DENY
+            self.indexes.add(first)
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_DROP_INDEX:
+            allowed = self._own(second)
+        elif action == sqlite3.SQLITE_ALTER_TABLE:        # its first name is the database's
+            allowed = first == 'main' and self._own(second)
+        elif action == sqlite3.SQLITE_REINDEX:            # what creating an index asks for, of that same index
+            allowed = first in self.indexes
+        elif action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+            allowed = first in self._SCHEMA               # what CREATE, ALTER and DROP INDEX write
+        elif action == sqlite3.SQLITE_READ:
+            allowed = self._own(first) or first in self._SCHEMA
+        else:
+            allowed = action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION)
+        return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+
+    def _own(self, table) -> bool:
+        return table in self.owned or table in self.created
+
+
 def _has_sql(statement: str) -> bool:
     """Whether a piece of declaration text holds more than blanks, semicolons and comments. It reads from the start
     in order, as SQLite does: a ``--`` comment runs to the end of its line, a ``/*`` comment to its ``*/`` or to the
@@ -235,13 +285,29 @@ class Storage:
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
-    def _declare(self, lane: str, version: int, ddl: str, digest: str) -> frozenset:
+    def _declare(self, lane: str, version: int, ddl: str, digest: str, migrations=None) -> frozenset:
         conn = self._conn
         rows = self._query('SELECT version, ddl_sha256, tables FROM lane_tables WHERE lane = ?', (lane,))
         if rows:
-            if (rows[0][0], rows[0][1]) != (version, digest):
+            kept, sha, tables = rows[0]
+            if (kept, sha) == (version, digest):
+                return frozenset(json.loads(tables))
+            # The steps from what the file keeps to this version, found before anything is written: the first is
+            # held to the kept text by its SHA-256, and a newer file or a missing step has none.
+            plan = migrations or {}
+            step = plan.get(kept)
+            if step is None or step[0] != sha:
                 raise StoreError('declaration_changed')
-            return frozenset(json.loads(rows[0][2]))
+            steps, reached = [step[2]], step[1]
+            while reached < version:
+                step = plan.get(reached)
+                if step is None:
+                    raise StoreError('declaration_changed')
+                steps.append(step[2])
+                reached = step[1]
+            if reached != version:
+                raise StoreError('declaration_changed')
+            return self._migrate(lane, version, digest, kept, sha, frozenset(json.loads(tables)), steps)
         taken = {name for (name,) in self._query("SELECT name FROM sqlite_master")}
         rules = _DeclarationRules(taken, lane + '_')
         try:
@@ -278,6 +344,59 @@ class Storage:
             raise
         self._commit_once()
         return frozenset(added)
+
+    def _migrate(self, lane: str, version: int, digest: str, cur_ver: int, cur_sha: str, owned: frozenset,
+                 steps: list) -> frozenset:
+        """Run ``steps`` on a lane the file keeps at ``cur_ver``, in one transaction: every step and the lane's new
+        row, or nothing. What was read before BEGIN is read again after it."""
+        conn, prefix, rules = self._conn, lane + '_', None
+        row_sql = 'SELECT version, ddl_sha256, tables FROM lane_tables WHERE lane = ?'
+        tables_sql = "SELECT name FROM sqlite_master WHERE type = 'table'"
+        try:
+            self._statement('BEGIN IMMEDIATE')  # inside: an interruption right after it is rolled back below
+            rows = conn.execute(row_sql, (lane,)).fetchall()
+            if rows and rows[0][:2] == (version, digest):       # brought here between the two reads
+                self._rollback(counted=False)
+                return frozenset(json.loads(rows[0][2]))
+            before = {name for (name,) in conn.execute(tables_sql).fetchall()}
+            if not rows or (*rows[0][:2], frozenset(json.loads(rows[0][2]))) != (cur_ver, cur_sha, owned) \
+                    or not owned <= before:
+                raise StoreError('declaration_changed')
+            others = before - owned
+            for step in steps:
+                taken = {name for (name,) in conn.execute('SELECT name FROM sqlite_master').fetchall()}
+                rules = _MigrationRules(owned, taken, prefix)
+                for statement in filter(_has_sql, _statements(step)):
+                    (cookie,), = conn.execute('PRAGMA schema_version').fetchall()
+                    try:
+                        conn.set_authorizer(rules)
+                        conn.execute(statement)
+                    finally:
+                        conn.set_authorizer(None)
+                    if conn.execute('PRAGMA schema_version').fetchall() == [(cookie,)]:
+                        raise StoreError('declaration_statement_made_nothing')
+                for table in sorted(rules.created):             # CREATE TABLE ... AS SELECT, as in _declare
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    if conn.execute(f'SELECT 1 FROM {quoted} LIMIT 1').fetchall():
+                        raise StoreError('declaration_wrote_rows')
+                now = {name for (name,) in conn.execute(tables_sql).fetchall()}
+                if not others <= now:
+                    raise StoreError('declaration_changed')
+                owned = frozenset(now - others)
+                for table in sorted(owned):
+                    if not table.startswith(prefix) or table == prefix:
+                        raise StoreError(f'table_not_named_for_lane:{table}')
+            conn.execute('UPDATE lane_tables SET version = ?, ddl_sha256 = ?, tables = ? WHERE lane = ?',
+                         (version, digest, json.dumps(sorted(owned)), lane))
+        except BaseException as exc:
+            if _fatal(exc):
+                self._fail(exc)
+            self._rollback(counted=False)       # a migration is not a transaction of the counts
+            if rules is not None and rules.misnamed and isinstance(exc, sqlite3.DatabaseError):
+                raise StoreError(f'table_not_named_for_lane:{rules.misnamed[0]}') from exc
+            raise
+        self._commit_once()
+        return owned
 
     # -- closing
 

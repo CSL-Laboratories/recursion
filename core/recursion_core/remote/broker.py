@@ -24,8 +24,11 @@ The rules, each with a test that fails without it:
   object: a field it does not have, or one it lacks, refuses it.
 * ``stop()`` latches the current epoch under the shared lock. While stopped no grant is issued or
   honoured, and an ack is ``discarded``, leaving the ledger as it was; so is every later ack of a frame
-  whose epoch is at or below the last stopped epoch. ``resume(epoch)`` is for the trusted local side
-  only: it opens a fresh epoch above every earlier one, never a retired one, and never for a revoked hand.
+  whose epoch is at or below the last stopped epoch. Only an ack under an authentic, unexpired grant of a
+  hand not revoked, for its own job, chunks and epoch, is told so: any other is refused as it would be with
+  no Stop, so an answer never tells a stranger of a Stop or an epoch. ``resume(epoch)`` is for the trusted
+  local side only: it opens a fresh epoch above every earlier one, never a retired one, and never for a
+  revoked hand.
 * An ack of ``(job, seq)`` is recorded once. Its replay with the same frame returns the recorded outcome
   and records nothing; a different frame for the same ``(job, seq)`` is refused.
 * The revocation chain is hash-linked and contiguous from version 1: a head is applied only when its
@@ -314,7 +317,9 @@ class CapabilityBroker:
                     "expires_at_ms": issued + ttl_ms, "nonce": secrets.token_hex(16)}
             return Grant(**body, mac=self._mac(GRANT_DOMAIN, body))
 
-    def _verify_locked(self, grant, *, stop_gate: bool) -> dict:
+    def _verify_locked(self, grant, *, stop_gate: bool, epoch_gate: bool = True) -> dict:
+        """The authentic grant's fields. Its form, MAC, capability, hand and times are always checked, and before
+        the Stop (``stop_gate``) and the epoch (``epoch_gate``), which a caller may leave to itself."""
         body = _grant_body(grant)
         expected = self._mac(GRANT_DOMAIN, {name: body[name] for name in SIGNED_FIELDS})
         if not hmac.compare_digest(expected.encode("ascii"), body["mac"].encode("ascii")):
@@ -329,7 +334,7 @@ class CapabilityBroker:
             raise BrokerRefused("grant_expired", "the clock is behind the grant's issue: it is of an earlier clock")
         if stop_gate and self._stopped:
             raise BrokerRefused("stopped", "Stop is latched")
-        if body["epoch"] != self._epoch:
+        if epoch_gate and body["epoch"] != self._epoch:
             raise BrokerRefused("epoch_retired", "the grant is of a retired epoch")
         return body
 
@@ -388,15 +393,18 @@ class CapabilityBroker:
             raise BrokerRefused("frame_mismatch", "the frame's sequence is not the ack's")
         digest = hashlib.sha256(frame).hexdigest()
         with self._lock:
-            if self._stopped or snapshot.epoch <= self._stopped_epoch:
-                return {"status": "discarded", "job": job, "seq": seq, "epoch": snapshot.epoch}
-            body = self._verify_locked(grant, stop_gate=False)
+            # The grant first: what is refused here says nothing of the Stop or of the epochs.
+            body = self._verify_locked(grant, stop_gate=False, epoch_gate=False)
             if job != body["job"]:
                 raise BrokerRefused("call_mismatch", "the ack's job is not the grant's")
             if not seq < body["chunks"]:
                 raise BrokerRefused("chunk_out_of_range", "the ack's sequence is past the grant's chunks")
-            if snapshot.epoch != body["epoch"]:
+            if snapshot.epoch > self._stopped_epoch and body["epoch"] != self._epoch:
+                raise BrokerRefused("epoch_retired", "the grant is of a retired epoch")
+            if snapshot.epoch != body["epoch"]:  # also under a Stop: a grant asks of no epoch but its own
                 raise BrokerRefused("epoch_mismatch", "the frame is not of the grant's epoch")
+            if self._stopped or snapshot.epoch <= self._stopped_epoch:
+                return {"status": "discarded", "job": job, "seq": seq, "epoch": snapshot.epoch}
             cached = self._ledger.get((job, seq))
             if cached is not None:
                 if hmac.compare_digest(cached["digest"], digest):

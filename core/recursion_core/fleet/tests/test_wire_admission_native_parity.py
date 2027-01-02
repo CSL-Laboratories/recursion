@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from recursion_core import _native
 from recursion_core.approvals import effects
+from recursion_core.fleet import _wire_admission_native as native_wire
 from recursion_core.fleet import wire_admission as wire
 from recursion_core.plugin_security import _native_dispatch as nd
 
@@ -150,7 +151,8 @@ class WireParseParity(unittest.TestCase):
     def test_native_call_and_numeric_guard(self):
         parse = Mock(return_value=[1])
         with switches(" 1 "), patch.object(nd, "_native_or_none", return_value=parse), \
-                patch.object(wire, "_has_integral_float", wraps=wire._has_integral_float) as scan:
+                patch.object(native_wire, "_has_integral_float",
+                             wraps=native_wire._has_integral_float) as scan:
             self.assertEqual(wire._decode_frame(b"[1]", 3), [1])
             parse.assert_called_once_with(b"[1]", profile=nd.RFC, max_bytes=3)
             scan.assert_not_called()
@@ -181,7 +183,7 @@ class WireParseParity(unittest.TestCase):
     def test_real_backend_selection(self):
         with switches("auto"):
             if self.wheel is None:
-                self.assertIsNone(wire._native_frame_parser(4096, 4096))
+                self.assertIsNone(native_wire._native_frame_parser(4096, 4096))
                 with switches("1"), self.assertRaises(nd.NativeDispatchError) as caught:
                     wire._decode_frame(b"{}")
                 self.assertEqual(caught.exception.code, "E_NATIVE_REQUIRED")
@@ -197,6 +199,7 @@ class WireParseParity(unittest.TestCase):
 import sys
 sys.path.insert(0, sys.argv[1])
 import recursion_core.fleet.wire_admission
+import recursion_core.fleet._wire_admission_native
 assert 'csl_recursion_native' not in sys.modules
 assert 'recursion_core.plugin_security._native_dispatch' not in sys.modules
 """
@@ -241,6 +244,25 @@ assert 'recursion_core.plugin_security._native_dispatch' not in sys.modules
                     pure, auto, strict = times
                     print(f"{_native.build_tag()} {fn.__name__} {size} {ascii_only=} median us "
                           f"0={pure:.3f} auto={auto:.3f} ({pure/auto:.2f}x) 1={strict:.3f} ({pure/strict:.2f}x)")
+
+
+class WireSourceBudget(unittest.TestCase):
+    """The code-line formula and byte hygiene of .github/workflows/wave3a-w31c-fleet.yml."""
+
+    @staticmethod
+    def code(raw):
+        return sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in raw.splitlines())
+
+    def test_code_lines_and_source_hygiene(self):
+        for module, limit in ((wire, 440), (native_wire, 95)):
+            with self.subTest(module=module.__name__):
+                # A Windows checkout may use CRLF. The workflow reads LF.
+                raw = Path(module.__file__).read_bytes().replace(b"\r\n", b"\n")
+                self.assertLessEqual(self.code(raw), limit)
+                self.assertTrue(raw.isascii())
+                self.assertNotIn(b"\r", raw)
+                self.assertTrue(raw.endswith(b"\n") and not raw.endswith(b"\n\n"))
+                self.assertEqual([line for line in raw.splitlines() if line.rstrip() != line], [])
 
 
 if __name__ == "__main__":

@@ -28,7 +28,9 @@ __all__ = ["stepup_seam", *_STEPUP_NAMES]
 
 
 def __getattr__(name: str):
-    if name in _STEPUP_NAMES:
-        from recursion_core.remote import stepup_seam
-        return getattr(stepup_seam, name)
+    if name in __all__:
+        # Not "from recursion_core.remote import stepup_seam": that asks this function for the name, without end.
+        from importlib import import_module
+        seam = import_module("recursion_core.remote.stepup_seam")
+        return seam if name == "stepup_seam" else getattr(seam, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

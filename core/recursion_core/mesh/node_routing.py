@@ -400,7 +400,8 @@ class TaskPlacementRouter:
         with book._lock:
             now = book._tick(now_s)
             placed = book._leases.get(lease_id) if type(lease_id) is str else None
-            if placed is None or (expected_epoch is not None and placed.lease.epoch != expected_epoch):
+            if placed is None or (expected_epoch is not None and (
+                    type(expected_epoch) is not int or placed.lease.epoch != expected_epoch)):
                 raise NodeRoutingError(E_NODE_LEASE_STALE, "not a current lease")
             placed.held = False
             return self._mint(lease_id, placed.task, placed.ttl_s, now, reason=reason,

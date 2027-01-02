@@ -5,7 +5,8 @@ device reaches one of them for ONE frame only, after a person confirmed that fra
 
 * ``StepUpVerifier.verify`` takes a ``StepUpAssertion`` once. Its time to live is at most
   ``DANGEROUS_ASSERTION_TTL_S`` and no caller can extend it. ``issued_at`` is a reading of the verifier's own
-  clock, sent to the device in the challenge and signed there. A time before it is of a clock that went back.
+  clock, sent to the device in the challenge and signed there. A time before it is of a clock that went back,
+  and an age is counted to the latest time the verifier has read, so what has expired once stays expired.
 * The caller supplies the cryptographic check (``check_factor``). It runs outside the lock, and everything
   that can change while it runs (time, revocation, replay) is decided again after it, under the lock.
 * Used nonces are kept until they expire. A full cache refuses new assertions; it never forgets a live nonce.
@@ -55,11 +56,13 @@ def frame_digest(frame: Mapping[str, Any]) -> str:
 
     Only what JSON carries unchanged has a digest: a tuple or a key that is no string would share one with
     another frame, and is refused ``frame_invalid``."""
-    try:
-        raw = _canonical(frame)
-        same = type(frame) is dict and json.loads(raw) == frame
-    except (TypeError, ValueError, RecursionError):
-        same = False
+    same = False
+    if type(frame) is dict:  # before it is encoded: a subclass could answer with its own items
+        try:
+            raw = _canonical(frame)
+            same = json.loads(raw) == frame
+        except (TypeError, ValueError, RecursionError):
+            pass
     if not same:
         raise PairingRefused("frame_invalid", "a frame is one plain JSON object")
     return "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -139,15 +142,17 @@ class StepUpVerifier:
                  ttl_s: float = DANGEROUS_ASSERTION_TTL_S) -> None:
         if not isinstance(device_book, DeviceBook):
             raise PairingRefused("setting_invalid", "a step-up is checked against a DeviceBook")
+        if not callable(clock):
+            raise PairingRefused("setting_invalid", "clock is a function that gives the time in seconds")
         if not finite_number(ttl_s) or not 0 < ttl_s <= DANGEROUS_ASSERTION_TTL_S:
             raise PairingRefused("setting_invalid",
                                  f"ttl_s is above 0 and at most {DANGEROUS_ASSERTION_TTL_S:g} seconds")
         self._book, self._clock, self._ttl_s = device_book, clock, float(ttl_s)
         self._lock = threading.Lock()
         self._used: dict[str, _Used] = {}
-        # The latest issued_at the cache has forgotten. Those assertions had expired, and if the clock goes
-        # back they must not look fresh again, since their nonces are no longer known.
-        self._forgotten_to: float | None = None
+        # The latest time read. If the clock goes back, nothing that had expired looks fresh again: no receipt,
+        # no assertion that was never submitted, and none whose nonce the cache has forgotten.
+        self._max_now: float | None = None
 
     @property
     def ttl_s(self) -> float:
@@ -161,12 +166,12 @@ class StepUpVerifier:
             raise PairingRefused(admission.code or "device_unknown", admission.detail)
 
     def _check_fresh(self, issued_at: float) -> float:
-        """Called with the lock held. Returns the time the assertion was judged at."""
+        """Called with the lock held. Returns the latest time read, which the age is counted to."""
         now = read_clock(self._clock)
-        if (now < issued_at or now - issued_at >= self._ttl_s
-                or (self._forgotten_to is not None and issued_at <= self._forgotten_to)):
+        self._max_now = latest = now if self._max_now is None else max(self._max_now, now)
+        if now < issued_at or latest - issued_at >= self._ttl_s:
             raise PairingRefused("assertion_expired")
-        return now
+        return latest
 
     def _check_unused(self, assertion: StepUpAssertion) -> float:
         now = self._check_fresh(assertion.issued_at)
@@ -176,9 +181,7 @@ class StepUpVerifier:
 
     def _forget_expired(self, now: float) -> None:
         for nonce in [key for key, used in self._used.items() if now - used.issued_at >= self._ttl_s]:
-            issued_at = self._used.pop(nonce).issued_at
-            if self._forgotten_to is None or issued_at > self._forgotten_to:
-                self._forgotten_to = issued_at
+            del self._used[nonce]
 
     def verify(self, assertion: StepUpAssertion, *, check_factor: CheckFactor) -> StepUpReceipt:
         """Consume ``assertion`` once and return its receipt, or raise ``PairingRefused``.

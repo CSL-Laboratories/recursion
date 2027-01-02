@@ -92,10 +92,13 @@ class VerifierTests(StepUpCase):
             with self.subTest(ttl=ttl):
                 self.refused("setting_invalid", StepUpVerifier, self.book, ttl_s=ttl)
         self.refused("setting_invalid", StepUpVerifier, object())
-        self.now = START + 60.0
-        self.refused("assertion_expired", self.verify)
+        for clock in (None, START, "now"):
+            with self.subTest(clock=clock):
+                self.refused("setting_invalid", StepUpVerifier, self.book, clock=clock)
         self.now = math.nextafter(START + 60.0, 0)
         self.verify()
+        self.now = START + 60.0
+        self.refused("assertion_expired", self.verify, signed(nonce="2" * 32))
         short = StepUpVerifier(self.book, clock=lambda: self.now, ttl_s=5)
         self.refused("assertion_expired", short.verify, signed(nonce="1" * 32), check_factor=check_factor)
 
@@ -103,6 +106,27 @@ class VerifierTests(StepUpCase):
         self.refused("assertion_expired", self.verify, signed(issued_at=START + 0.001))
         broken = StepUpVerifier(self.book, clock=lambda: math.nan)
         self.refused("bad_clock", broken.verify, signed(), check_factor=check_factor)
+
+    def test_a_clock_that_goes_back_revives_no_expired_receipt_or_assertion(self) -> None:
+        receipt, unsubmitted = self.verify(), signed(nonce="1" * 32)
+        self.now = START + 60
+        self.verify(signed(nonce="2" * 32, issued_at=self.now))  # the verifier reads the later time; evicts nothing
+        self.assertIn(receipt.nonce, self.verifier._used)
+        check = mock.Mock(return_value=True)
+        for self.now in (START + 59, START + 1, START):
+            with self.subTest(now=self.now):
+                self.assertEqual(self.attenuate(RUN, receipt).stepup_refused, "assertion_expired")
+                self.refused("assertion_expired", self.verify, unsubmitted, check=check)
+        check.assert_not_called()
+
+    def test_a_time_read_only_by_a_refusal_also_counts(self) -> None:
+        receipt, unsubmitted = self.verify(), signed(nonce="1" * 32)
+        self.now = START + 60
+        self.assertEqual(self.attenuate(RUN, receipt).stepup_refused, "assertion_expired")
+        self.now = START + 1
+        self.assertEqual(self.attenuate(RUN, receipt).stepup_refused, "assertion_expired")
+        self.refused("assertion_expired", self.verify, unsubmitted)
+        self.verify(signed(nonce="2" * 32, issued_at=self.now))  # 59 s old at the latest time read: still live
 
     def test_malformed_fields_never_reach_the_factor_check(self) -> None:
         class Sly(str):
@@ -164,13 +188,12 @@ class VerifierTests(StepUpCase):
             return check_factor(*args)
 
         def revoke(*args) -> bool:
-            self.book.revoke("dev_one")
+            self.book.revoke("dev_two")
             return check_factor(*args)
 
-        self.refused("assertion_expired", self.verify, check=late)
-        self.now = START
         self.refused("assertion_replayed", self.verify, check=replay)
-        self.refused("device_revoked", self.verify, signed(nonce="1" * 32), check=revoke)
+        self.refused("device_revoked", self.verify, signed(nonce="1" * 32, device_id="dev_two"), check=revoke)
+        self.refused("assertion_expired", self.verify, signed(nonce="2" * 32), check=late)
 
     def test_a_full_cache_refuses_and_never_forgets_a_live_nonce(self) -> None:
         self.assertEqual(seam._MAX_RETAINED_ASSERTIONS, 4096)
@@ -298,21 +321,37 @@ class AttenuationTests(StepUpCase):
         for frame in ({"a": (1,)}, {1: "a"}, {"a": math.nan}, {"a": b"x"}, [1], None):
             with self.subTest(frame=frame):
                 self.refused("frame_invalid", frame_digest, frame)
+        with mock.patch.object(seam, "_canonical") as encode:
+            self.refused("frame_invalid", frame_digest, type("Sly", (dict,), {})(RUN))
+        encode.assert_not_called()
 
 
 class ExportTests(unittest.TestCase):
+    def fresh(self, code: str) -> str:
+        """What ``code`` prints in an interpreter that has imported nothing of the package yet."""
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); " + code,
+                               str(CORE)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_the_module_itself_is_exported_to_a_fresh_interpreter(self) -> None:
+        name = "recursion_core.remote.stepup_seam"
+        self.assertEqual(self.fresh("import recursion_core.remote as r; print(r.stepup_seam.__name__)"), name)
+        self.assertEqual(self.fresh("from recursion_core.remote import stepup_seam as s; print(s.__name__)"), name)
+        self.assertEqual(self.fresh("from recursion_core.remote import *; import recursion_core.remote as r; "
+                                    "print(stepup_seam.__name__, [n for n in r.__all__ if n not in globals()])"),
+                         name + " []")
+
     def test_the_package_exports_the_seam_and_loads_it_only_on_use(self) -> None:
         for name in remote.__all__:
             self.assertIs(getattr(remote, name), seam if name == "stepup_seam" else getattr(seam, name))
         with self.assertRaises(AttributeError):
             remote.no_such_name
-        code = ("import sys; sys.path.insert(0, sys.argv[1]); import recursion_core.remote as r; "
+        code = ("import recursion_core.remote as r; "
                 "lazy = [m for m in sys.modules if m.startswith('recursion_core.remote.')]; "
                 "r.StepUpVerifier; bad = [m for m in ('broker', 'hand_frames', 'ssh_transport') "
                 "if 'recursion_core.remote.' + m in sys.modules]; print(lazy, bad)")
-        done = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(CORE)], capture_output=True, text=True,
-                              timeout=60, check=True)
-        self.assertEqual(done.stdout.strip(), "[] []")
+        self.assertEqual(self.fresh(code), "[] []")
 
 
 if __name__ == "__main__":

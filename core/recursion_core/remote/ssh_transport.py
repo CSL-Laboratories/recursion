@@ -43,10 +43,14 @@ shared one.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
+import io
+import os
 import queue
 import re
+import stat
 import struct
 import subprocess
 import threading
@@ -62,6 +66,7 @@ from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_fra
 from .codec import (BUSY_MESSAGE, HELLO_MAX_FRAME_BYTES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_VERSION, UNAVAILABLE,
                     Message, RefusedFrame, frame_refusal, read_message, relay_error_of)
 from .relay import RELAY_COMMAND
+from .relay_store import is_link
 
 HELLO_TIMEOUT_S = 30.0
 # The relay waits up to the socket client's own deadline for the daemon; the SSH hop gets a margin on top.
@@ -72,6 +77,8 @@ DEFAULT_TIMEOUT_S = SOCKET_TIMEOUT_S + 15.0
 CLOSE_GRACE_S = 5.0
 STDERR_TAIL_BYTES = 4096
 STOP_METHOD = "run.stop"
+# The most that is read of a known_hosts file, which is kept for one host.
+_MAX_KNOWN_HOSTS_BYTES = 4 * 1024 * 1024
 
 # Every option is given on the command line, which ssh reads before any config file, so these win; and no
 # config file is read at all (-F none).
@@ -199,9 +206,21 @@ def known_host_name(host: str, port: int | None) -> str:
 
 
 def _glob(pattern: str, name: str) -> bool:
-    """ssh's host pattern: ``*`` and ``?`` only; every other character, brackets too, is literal."""
-    regex = "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern.lower())
-    return re.fullmatch(regex, name) is not None
+    """ssh's host pattern: ``*`` and ``?`` only; every other character, brackets too, is literal. Only the last
+    ``*`` is ever tried again, so the work is at most the two lengths multiplied, whatever the pattern."""
+    pattern = pattern.lower()
+    p, n, star, after = 0, 0, -1, 0
+    while n < len(name):
+        if p < len(pattern) and pattern[p] == "*":
+            star, after, p = p, n, p + 1
+        elif p < len(pattern) and pattern[p] in ("?", name[n]):
+            p, n = p + 1, n + 1
+        elif star < 0:
+            return False
+        else:
+            after += 1
+            p, n = star + 1, after
+    return not pattern[p:].strip("*")
 
 
 def _pattern_matches(pattern: str, name: str) -> bool:
@@ -216,18 +235,48 @@ def _pattern_matches(pattern: str, name: str) -> bool:
     return _glob(pattern, name)
 
 
+def _read_known_hosts(path: str) -> str:
+    """The text of a known_hosts file: a regular file itself, never through a link, that not everyone can write
+    (POSIX), of at most ``_MAX_KNOWN_HOSTS_BYTES``, else ``HostKeyNotPinned``. ``OSError`` when it cannot be read."""
+    def check(info: os.stat_result) -> None:
+        if is_link(info) or not stat.S_ISREG(info.st_mode):
+            raise HostKeyNotPinned(f"{path} is a link or no regular file; name the known_hosts file itself")
+        if os.name != "nt" and info.st_mode & 0o002:  # Windows reports every writable file so
+            raise HostKeyNotPinned(f"{path} can be written by everyone")
+
+    seen = os.lstat(path)
+    check(seen)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_BINARY", 0)  # Windows: no byte ends the text early
+    try:
+        with open(path, "rb", opener=lambda name, _: os.open(name, flags)) as handle:
+            opened = os.fstat(handle.fileno())
+            check(opened)
+            data = handle.read(_MAX_KNOWN_HOSTS_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise HostKeyNotPinned(f"{path} is a link; name the known_hosts file itself") from None
+        raise
+    if not os.path.samestat(seen, opened):
+        raise HostKeyNotPinned(f"{path} was replaced while it was opened")
+    if len(data) > _MAX_KNOWN_HOSTS_BYTES:
+        raise HostKeyNotPinned(f"{path} is larger than {_MAX_KNOWN_HOSTS_BYTES} bytes")
+    return data.decode("utf-8", "replace")
+
+
 def pinned_fingerprints(path: str, host: str, port: int | None = None) -> frozenset[str]:
     """The fingerprints ssh would accept for ``host`` from the known_hosts file at ``path`` (and no other).
 
     Plain, wildcard and hashed (``|1|``) host patterns and ``!`` negation are read as ssh reads them. A key
     on any ``@revoked`` line is revoked for every host. A ``@cert-authority`` line that matches the host is
     refused (``HostKeyNotPinned``): ssh would accept any host certificate it signed, which no fingerprint
-    here can name. A line with a marker ssh does not define is refused too.
+    here can name. A line with a marker ssh does not define is refused too, and so is a file that is a link,
+    no regular file, writable by everyone or too large (``_read_known_hosts``).
     """
     name = known_host_name(host, port)
     pins: set[str] = set()
     revoked: set[str] = set()
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    with io.StringIO(_read_known_hosts(path), newline=None) as handle:  # lines end as in a text file
         for raw in handle:
             fields = raw.split()
             if not fields or fields[0].startswith("#"):
@@ -631,7 +680,9 @@ class RelayAPI:
 
     ``connect()`` makes one session (default: ``SshRelayClient(target, **client_options)``). Each call
     gets a fresh session, unless ``persistent`` is set; ``run.stop`` always gets a fresh one, and does not
-    wait for the shared session.
+    wait for the shared session. ``close()`` ends the shared session at once, also under a call blocked in it.
+    A call begun before it that was still opening a session, or waiting its turn, sends nothing and is not
+    delivered (``connect:session_closed``). A call begun after it opens a session again.
     """
 
     def __init__(self, target: SshTarget | None = None, *, persistent: bool = False,
@@ -650,12 +701,17 @@ class RelayAPI:
         self.grant: dict[str, Any] | None = None  # the grant the relay's hello gave the last session
         self._persistent = persistent
         self._session: Any = None
-        self._lock = threading.Lock()
+        self._closes = 0  # how often close() was called: a session opened for a call before the last is not kept
+        self._call_lock = threading.Lock()  # one call at a time in the shared session
+        # Held only to read or set ``_session`` and ``_closes``, never while a session is opened, asked or closed.
+        self._session_lock = threading.Lock()
 
     def call(self, method: str, params: dict | None = None) -> dict:
         if self._persistent and method != STOP_METHOD:
-            with self._lock:
-                return self._call_persistent(method, params)
+            with self._session_lock:
+                closes = self._closes
+            with self._call_lock:
+                return self._call_persistent(method, params, closes)
         try:
             client = self._open()
         except (OSError, TransportRefused) as err:
@@ -666,21 +722,38 @@ class RelayAPI:
             client.close()
 
     def close(self) -> None:
-        with self._lock:
+        with self._session_lock:
+            self._closes += 1
             session, self._session = self._session, None
         if session is not None:
             session.close()
 
-    def _call_persistent(self, method: str, params: dict | None) -> dict:
+    def _shared(self, closes: int) -> Any:
+        """The shared session, opened when there is none, for a call begun after ``closes`` closes."""
+        with self._session_lock:
+            if self._closes != closes:
+                raise RelayNotDelivered("session_closed")
+            if self._session is not None:
+                return self._session
+        session = self._open()
+        with self._session_lock:
+            if self._closes == closes:
+                self._session = session
+                return session
+        session.close()  # close() came while it was opening and could not see it
+        raise RelayNotDelivered("session_closed")
+
+    def _call_persistent(self, method: str, params: dict | None, closes: int) -> dict:
         for attempt in (1, 2):
-            if self._session is None:
-                try:
-                    self._session = self._open()
-                except (OSError, TransportRefused) as err:
-                    return _connect_failure(err)
-            answer = self._ask(self._session, method, params)
-            if getattr(self._session, "closed", False):
-                self._session = None
+            try:
+                session = self._shared(closes)
+            except (OSError, TransportRefused) as err:
+                return _connect_failure(err)
+            answer = self._ask(session, method, params)
+            if getattr(session, "closed", False):
+                with self._session_lock:
+                    if self._session is session:
+                        self._session = None
                 # A session that had ended while idle took nothing: open a new one and ask once more.
                 if attempt == 1 and answer.get("delivered") is False and answer.get("detail") == "session_ended":
                     continue

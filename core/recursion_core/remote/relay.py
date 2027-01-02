@@ -10,10 +10,11 @@ What it checks:
 
 * The socket path is an absolute AF_UNIX path. A network-shaped address (``host:port``, a URL, an IP, a
   tuple) raises ``RemoteBindRefused`` (``control_transport.unix.refuse_remote_bind``), at start.
-* The socket's directory, when it exists, is a real directory owned by this uid with mode exactly 0700;
-  anything else is refused at start and again before every connection. The relay never creates or
-  repairs it: a wrong directory means the wrong place. A missing one means the daemon is not running, and
-  each request is answered "not delivered".
+* The socket's directory, when it exists, is a real directory owned by this uid with mode exactly 0700,
+  under folders that no other user can change (``relay_store.check_private_directory``); anything else, and
+  a path with a ``.`` or ``..`` segment, is refused at start and again before every connection. The relay
+  never creates or repairs it: a wrong directory means the wrong place. A missing one means the daemon is
+  not running, and each request is answered "not delivered".
 * The socket server's uid is this uid (``UnixControlClient``'s SO_PEERCRED check).
 * Under a forced command, sshd puts the client's own command in ``SSH_ORIGINAL_COMMAND``; anything but
   ``recursiond relay`` is refused, so that a key kept for the relay cannot be used for a shell, scp or
@@ -85,7 +86,6 @@ import ipaddress
 import json
 import os
 import re
-import stat
 import sys
 import threading
 import time
@@ -108,8 +108,8 @@ from recursion_core.remote.codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_O
                                          relay_error, relay_error_of, write_message)
 from recursion_core.remote.codec import HELLO_MAX_FRAME_BYTES
 from recursion_core.remote.pairing import DANGEROUS_ACTIONS, DEVICE_SCOPES, PairingRefused, device_scopes, read_clock
-from recursion_core.remote.relay_store import (KeyWindow, RefusalRecord, RelayStateRefused, relay_folder,
-                                               window_time)
+from recursion_core.remote.relay_store import (KeyWindow, RefusalRecord, RelayStateRefused,
+                                               check_private_directory, has_dot_segment, relay_folder, window_time)
 from recursion_core.remote.rights import NEEDS_ALL, frame_method, key_rights, needs
 
 if TYPE_CHECKING:  # at run time only a relay that is given a verifier loads the module
@@ -118,7 +118,6 @@ if TYPE_CHECKING:  # at run time only a relay that is given a verifier loads the
 # What the client asks sshd to run; under a forced command it arrives as SSH_ORIGINAL_COMMAND.
 RELAY_COMMAND = "recursiond relay"
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_STREAM = 0, 1, 2, 3
-SOCKET_DIRECTORY_MODE = 0o700
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _DEVICE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _WHOLE = re.compile(r"[0-9]{1,18}")
@@ -162,18 +161,12 @@ Connect = Callable[..., Any]
 
 
 def check_socket_directory(directory: str, *, uid: int | None = None) -> None:
-    """Refuse a socket directory that is not a real directory, owned by ``uid`` (this uid), of mode 0700.
+    """Refuse a socket directory that is not a real directory, owned by ``uid`` (this uid), of mode 0700, or that
+    is under a folder another user can change, or is named through ``.`` or ``..``.
 
     ``FileNotFoundError`` when it does not exist. It is checked, never created or repaired.
     """
-    info = os.lstat(directory)  # lstat: a symlink is not a directory here, wherever it points
-    if not stat.S_ISDIR(info.st_mode):
-        raise InsecureSocketPath(f"{directory} is not a real directory")
-    owner = os.geteuid() if uid is None else uid
-    if info.st_uid != owner:
-        raise InsecureSocketPath(f"{directory} is owned by uid {info.st_uid}, not {owner}")
-    if stat.S_IMODE(info.st_mode) != SOCKET_DIRECTORY_MODE:
-        raise InsecureSocketPath(f"{directory} has mode {stat.S_IMODE(info.st_mode):04o}, want 0700")
+    check_private_directory(directory, os.geteuid() if uid is None else uid, InsecureSocketPath)
 
 
 def check_key_label(label: object) -> str | None:
@@ -337,6 +330,8 @@ class Relay:
             self._seam = stepup_seam
         self._stepup_verifier, self._stepup_check = stepup_verifier, stepup_check
         self._receipt: StepUpReceipt | None = None  # the session's last step-up; its verifier lets it be spent once
+        if has_dot_segment(self.socket_path):  # <link>/./control.sock: its directory would be the link's target
+            raise InsecureSocketPath(f"{self.socket_path} has a '.' or '..' segment")
         self.directory = os.path.dirname(self.socket_path)
         self._uid = os.geteuid() if uid is None else uid
         try:

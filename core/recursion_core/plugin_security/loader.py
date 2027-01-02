@@ -49,7 +49,7 @@ __all__ = ["CoreHealth", "LoadedPlugin", "PluginLoader"]
 _RUNTIME_SANDBOXED, _REAL_FILE_DIGEST, _REAL_COMPILE = "python-sandboxed/1", hashlib.file_digest, compile
 _REAL_PARSE_MANIFEST = parse_manifest
 _CODE_CACHE_LOCK, _CODE_CACHE, _CODE_CACHE_MAX = threading.Lock(), {}, 64
-_MANIFEST_CACHE: dict[bytes, Manifest] = {}
+_MANIFEST_CACHE: dict[bytes, Manifest] = {}  # by the SHA-256 of the manifest's bytes
 
 PACKAGE_FILE_MISSING_TEXT = ("%s is listed in the signed manifest but is not a regular file in the plugin's folder: "
                              "install the package again from its source, or ask its developer for a whole package.")
@@ -402,16 +402,16 @@ def _cache_put(cache: dict, key: object, value: object, limit: int) -> None:
 def _parse_manifest_cached(manifest_bytes: bytes) -> Manifest:
     if parse_manifest is not _REAL_PARSE_MANIFEST or type(manifest_bytes) is not bytes:
         return parse_manifest(manifest_bytes)
-    if (manifest := _MANIFEST_CACHE.get(manifest_bytes)) is None:
+    if (manifest := _MANIFEST_CACHE.get(key := hashlib.sha256(manifest_bytes).digest())) is None:
         manifest = _REAL_PARSE_MANIFEST(manifest_bytes)
-        _cache_put(_MANIFEST_CACHE, manifest_bytes, manifest, _CODE_CACHE_MAX)
+        _cache_put(_MANIFEST_CACHE, key, manifest, _CODE_CACHE_MAX)
     return manifest
 
 
-def _compile_artifact(plugin_id: str, artifact: bytes) -> types.CodeType:
+def _compile_artifact(plugin_id: str, artifact: bytes, artifact_sha256: str) -> types.CodeType:
     if compile is not _REAL_COMPILE:
         return compile(artifact, "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
-    key = (plugin_id, artifact)
+    key = (plugin_id, artifact_sha256)  # the digest _verify_admit held the artifact to, never its up to 8 MiB
     if (code := _CODE_CACHE.get(key)) is None:
         code = _REAL_COMPILE(artifact, "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
         _cache_put(_CODE_CACHE, key, code, _CODE_CACHE_MAX)
@@ -722,7 +722,7 @@ class PluginLoader:
                     manifest_bytes, signature, artifact, registry_label, findings, package_dir, enforce_policy=True)
                 if manifest.plugin_id in self._active:
                     raise Refused("plugin_already_active", manifest.plugin_id)
-                code = _compile_artifact(manifest.plugin_id, artifact)
+                code = _compile_artifact(manifest.plugin_id, artifact, manifest.artifact_sha256)
                 findings.append(_finding("stage", "compiled", "info"))
             except (Refused, SyntaxError, ValueError, RecursionError, MemoryError) as exc:
                 # No plugin code ran, but the rule is a GIL read after every load attempt.

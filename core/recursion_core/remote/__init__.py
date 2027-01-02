@@ -13,6 +13,8 @@ What is here (first slice):
   the host key pinned to one known_hosts file.
 * ``pairing`` and ``device_state``: in-memory models of a one-time pairing offer and of a paired
   device's lifecycle. They mint nothing and store nothing, and no daemon reads them.
+* ``stepup_seam``: one fresh hardware assertion for one dangerous frame, and the rights a relay key holds
+  for that frame. Its names load on first use, so that importing this package stays cheap.
 
 What is not here: no network listener, no device store, no token, no phone page, nothing registered
 with the daemon. A relay tested against today's socket proves the transport; it does not prove the
@@ -20,6 +22,18 @@ later scope and security claims (scopes are lane CONTROL's; the device store and
 this lane's later slices). README.md has the authorized_keys line and the design notes.
 """
 
+_STEPUP_NAMES = ("AttenuatedPrincipal", "StepUpAssertion", "StepUpReceipt", "StepUpVerifier",
+                 "attenuate_relay_principal", "frame_digest")
+__all__ = ["stepup_seam", *_STEPUP_NAMES]
+
+
+def __getattr__(name: str):
+    if name in __all__:
+        # Not "from recursion_core.remote import stepup_seam": that asks this function for the name, without end.
+        from importlib import import_module
+        seam = import_module("recursion_core.remote.stepup_seam")
+        return seam if name == "stepup_seam" else getattr(seam, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def load_broker():
     """Import the capability broker and its snapshot frames on first use."""

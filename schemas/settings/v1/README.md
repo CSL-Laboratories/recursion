@@ -23,6 +23,7 @@ version added.
 | `tiers.first_tier.work` | string | `"person_only"` | Who may change a plugin's setting of how it does its work when the plugin does not say: only you (person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, only for a bounded setting that harms nothing); what you write here also caps every such setting. | Only you change this |
 | `tiers.first_tier.reach` | string | `"person_only"` | Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
 | `tiers.first_tier.risk` | string | `"person_only"` | Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
+| `posture.profile` | string | `"casual"` | Suggested customer posture preset (casual, power or enterprise); suggests defaults only and never hides or locks a setting. Read by `recursiond config-view` when no `--preset` is given. | Only you change this |
 
 ## What holds for the file
 
@@ -107,6 +108,20 @@ version added.
   write either; otherwise it is ignored and one status line says so.
 - While any row is in force, the settings command and the daemon's start log show one line:
   `Risks you accepted: N on (...). See: python -m recursion_core.settings --risks`.
+
+## Postures: the table `[posture]`
+
+- `posture.profile` names the posture whose suggested values `recursiond config-view` starts from. A posture
+  only suggests: every setting it names can still be set on its own, looser or stricter.
+- The organization's policy file may hold settings under every posture. Its table `[posture]` takes `issued_at`
+  (required, a quoted RFC 3339 time), `enterprise_lockdown` (`true` floors each ordered setting at its
+  enterprise value), `[posture.lock]` (a quoted setting name and its one value) and `[posture.floor]` (a quoted
+  setting name and the least strict value allowed). The names are those `recursiond config-view` prints, and
+  `effect_cards.algorithms` and `effect_cards.hardware_backed_required`.
+- A policy file that cannot be read, or whose `[posture]` table has a fault, holds every ordered setting at least
+  as strict as the enterprise posture until it is mended. No posture or policy holds back the Stop of the owner.
+- `recursiond config-view --posture-summary` shows the posture with the policy file applied; `--diff-from NAME`
+  lists what changes from another posture and names each permission that loosens.
 
 ## Fixtures
 

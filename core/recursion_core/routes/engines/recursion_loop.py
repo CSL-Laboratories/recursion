@@ -44,6 +44,9 @@ _ALIASES = {"cg", "pcp", "sp", "u"}
 _EXPORTS = {
     module_name: source for source, names in (
         ("recursion_core.child_env.egress_broker", "AuthProvider DEFAULT_POLICY EgressBroker EgressPolicy EgressRefused bearer_auth_provider"),
+        ("recursion_core.fleet.quota_broker", "PrefixLeaderGate"),
+        ("..cache_calibration", "CacheCalibrationTracker"),
+        ("..local_serving_guard", "ServingConfig"),
         (".._mcp_inject", "DirectLoopMcpBridge build_direct_loop_mcp_bridge resolve_direct_loop_mcp"),
         ("._loop_helpers", "CombinedCancel ToolCallAccumulator TurnUsageAccumulator accepts_cancel_event accumulate_tool_deltas snapshot_inputs "
                            "combine_cancel compact_history_records openai_messages openai_tools run_tool_cancellable tool_arguments tool_output"),
@@ -107,6 +110,8 @@ class DirectLoopConfig:
         plan_settings: _rt.pcp.PlanSettings = None, egress_policy: _rt.EgressPolicy = None,
         stream_limits: _rt.StreamLimits = None, max_turns: int = 8,
         constraint_ledger: _rt.cg.ConstraintLedger | None = None, keep_recent_history: int = 2,
+        prefix_gate: _rt.PrefixLeaderGate | None = None, cache_calibrator: _rt.CacheCalibrationTracker | None = None,
+        local_serving_config: _rt.ServingConfig | None = None,
     ) -> None:
         if type(max_turns) is not int or not 1 <= max_turns <= _MAX_TURNS_CEILING:
             raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
@@ -133,7 +138,8 @@ class DirectLoopConfig:
     def __eq__(self, other):
         return self._values() == other._values() if type(self) is type(other) else NotImplemented
     def __repr__(self):
-        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k != "endpoint")
+        hidden = ("endpoint", "prefix_gate", "cache_calibrator", "local_serving_config")
+        fields = ", ".join(f"{k}={getattr(self, k)!r}" for k in self.__slots__ if k not in hidden)
         return f"DirectLoopConfig({fields})"
 
 
@@ -213,8 +219,16 @@ class DirectLoopSession:
         if not isinstance(model, str) or not model or any(ch.isspace() for ch in model):
             raise ValueError("model must be a non-empty token")
         self._config, self._endpoint, self._model = cfg, endpoint, model
-        self._profile = _select_serving_profile(cfg.serving_profile, cfg.local_engine, endpoint)
+        from ._recursion_loop_helpers import configured_local_engine
+        self._local_engine = configured_local_engine(cfg)
+        self._profile = _select_serving_profile(cfg.serving_profile, self._local_engine, endpoint)
+        self._warm_prefix = None
         self._plan_settings = _rt.pcp.check_settings(cfg.plan_settings)
+        self._cache_calibration = cfg.cache_calibrator
+        if self._cache_calibration is None:
+            self._cache_calibration = _rt.CacheCalibrationTracker(self._profile)
+        elif self._cache_calibration.profile != self._profile:
+            raise ValueError("cache calibrator profile mismatch")
         self._owns_broker = client is None
         self._broker = _rt.EgressBroker(cfg.egress_policy) if client is None else client.broker
         self._client = client if client is not None else _rt.LocalUdsClient(
@@ -291,6 +305,8 @@ class DirectLoopSession:
     @property
     def cache_ledger(self) -> _rt.pcp.CacheLedger: return self._ledger
     @property
+    def cache_calibration(self) -> _rt.CacheCalibrationTracker: return self._cache_calibration
+    @property
     def compaction_controller(self) -> _rt.cg.CompactionController: return self._compactor
     @property
     def display_sync(self) -> _rt.cg.DisplaySyncState: return self._display
@@ -340,7 +356,7 @@ class DirectLoopSession:
         return head
 
     def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
-                        *, inter_turn_gap_s: int | None = None) -> tuple[_rt.pcp.RequestPlan, list[dict[str, Any]]]:
+                        *, inter_turn_gap_s: int | None = None) -> tuple[_rt.pcp.RequestPlan, list[dict], int, int]:
         from ._recursion_loop_helpers import plan_and_guard
         return plan_and_guard(_rt, self, turn_prompt, outbound_headers, events, inter_turn_gap_s)
 
@@ -386,19 +402,27 @@ class DirectLoopSession:
         on_worker_done: Callable[[threading.Thread], None] | None = None,
     ) -> dict:
         """Execute one direct streaming turn (including bounded multi-turn tool calls)."""
+        from recursion_core.routes.cache_calibration import PrefixCoherenceLease, TurnEstimate
+        from ._recursion_loop_helpers import emit_turn, local_preflight
+
         with self._lock:
             eff_deadline = deadline_at if deadline_at is not None else self._clock() + 60.0
             events: list[dict] = []
             text_parts: list[str] = []
             usage_acc = _rt.TurnUsageAccumulator(ENGINE, connection_id, self._model, self._profile)
+            estimate = TurnEstimate()
             turn_input = prompt
 
             def _finish(code: str | None, *, detail: str = "", include_text: bool = True,
                         unread_if_empty: bool = False) -> dict:
-                usage_acc.emit_turn(events, unread_if_empty=unread_if_empty)
+                emit_turn(_rt, self, usage_acc, estimate, events, unread_if_empty)
                 return c.result(request_id, code, text="".join(text_parts) if include_text else "",
                                 events=events, detail=detail)
 
+            if self._config.local_serving_config is not None:
+                refusal = local_preflight(_rt, self, events)
+                if refusal:
+                    return _finish(c.LAUNCH_REFUSED, include_text=False, detail=refusal)
             outbound_headers = {"accept": "text/event-stream", "content-type": "application/json",
                                 "user-agent": f"{self._plan_settings.client_name}/1.0"}
             outbound_headers.update(headers)
@@ -408,7 +432,7 @@ class DirectLoopSession:
                 if self._clock() >= eff_deadline:
                     return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
                 try:
-                    plan, snap_hist = self._plan_and_guard(
+                    plan, snap_hist, reused_bytes, gap_s = self._plan_and_guard(
                         turn_input, outbound_headers, events,
                         inter_turn_gap_s=inter_turn_gap_s if round_idx == 0 else 0,
                     )
@@ -425,14 +449,20 @@ class DirectLoopSession:
                 tool_deltas = _rt.ToolCallAccumulator()
                 round_finish_reason: str | None = None
                 round_usage: dict[str, int] = {}
+                gate = self._config.prefix_gate
+                warm = (reused_bytes and self._warm_prefix == plan.anchors[1].sha256
+                        and gap_s <= self._profile.cache_ttl_s)
+                self._warm_prefix = None
+                lease = contextlib.nullcontext() if gate is None or warm else PrefixCoherenceLease(
+                    gate, plan.head_sha256, clock=self._clock, deadline_at=eff_deadline, cancel_event=cancel_event,
+                )
                 try:
                     try:
-                        stream = self._client.stream_chat_completion(
+                        with lease as writer, contextlib.closing(self._client.stream_chat_completion(
                             self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
                             cancel_event=cancel_event, deadline_at=eff_deadline, proxy_env=proxy_env,
-                            local_engine=self._config.local_engine,
-                        )
-                        with contextlib.closing(stream):
+                            local_engine=self._local_engine,
+                        )) as stream:
                             for chunk in stream:
                                 if cancel_event is not None and cancel_event.is_set():
                                     raise _rt.StreamCancelled()
@@ -456,11 +486,19 @@ class DirectLoopSession:
                                             round_usage[key] = val
                                 elif chunk.kind == "done":
                                     round_finish_reason = chunk.finish_reason
+                            calls = tool_deltas.calls()
+                            reason = (round_finish_reason or "").strip()
+                            norm_reason = reason.lower()
+                            complete = (norm_reason in _SUCCESS_FINISH_REASONS
+                                        and (norm_reason not in _TOOL_FINISH_REASONS or bool(calls)))
+                            if writer is not None:
+                                writer.written = complete and (cancel_event is None or not cancel_event.is_set())
                     finally:
                         assistant_text = "".join(round_text)
                         del round_text
                         if assistant_text: text_parts.append(assistant_text)
                         usage_acc.record_round(round_usage)
+                        estimate.add(plan, reused_bytes, gap_s, round_usage)
                 except _rt.EgressRefused as exc:
                     return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
                 except _rt.StreamCancelled:
@@ -474,7 +512,7 @@ class DirectLoopSession:
                 except _rt.StreamProtocolError as exc:
                     return _finish(c.PROTOCOL_ERROR, detail=str(exc))
                 except _rt.StreamHttpError as exc:
-                    usage_acc.emit_turn(events)
+                    emit_turn(_rt, self, usage_acc, estimate, events)
                     return self._http_error_result(request_id, exc, text_parts, events)
                 except (OSError, _DeltaError) as exc:
                     if cancel_event is not None and cancel_event.is_set():
@@ -483,12 +521,10 @@ class DirectLoopSession:
                     return _finish(c.ENGINE_ERROR, detail=detail)
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish(c.ENGINE_EXITED, detail="cancelled")
-                del stream, payload, messages, snap_hist, plan
-                calls = tool_deltas.calls()
-                del tool_deltas
-                reason = (round_finish_reason or "").strip()
-                norm_reason = reason.lower()
-                if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
+                if complete and gate is not None:
+                    self._warm_prefix = plan.anchors[1].sha256
+                del stream, payload, messages, snap_hist, plan, tool_deltas
+                if not complete:
                     from itertools import islice
                     printable = (ch for ch in reason if 32 < ord(ch) < 127)
                     safe_reason = "".join(islice(printable, 64)) or "missing_tool_calls"

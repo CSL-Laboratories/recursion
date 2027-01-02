@@ -254,6 +254,9 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("tiers.first_tier.risk", str, "person_only",
             "Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you "
             "see the rule.", choices=("person_only",), tier=PERSON_ONLY, meta=True),
+    Setting("posture.profile", str, "casual",
+            "Suggested customer posture preset (casual, power or enterprise); suggests defaults only and never hides "
+            "or locks a setting.", choices=("casual", "power", "enterprise"), tier=PERSON_ONLY),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 _refuse_a_wrong_table(SETTINGS)

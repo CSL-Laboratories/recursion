@@ -120,24 +120,95 @@ class Replay:
         return {'count': state['count'], 'kinds': dict(state['kinds']), 'latest': latest,
                 'open_approvals': list(state['open_approvals'])}
 
+    @staticmethod
+    def _verify_chunk(chunk, prev, expected):
+        T = events.turnlog
+        if (len(chunk) < 4 or (T.os.environ.get('RECURSION_NATIVE') or '').strip() == '0'
+                or not all(type(frame) is bytes and len(frame) >= T.C.HEADER_SIZE and frame[4] == T.C.CODEC_LZ4
+                           and type(digest) is bytes for _, _, frame, digest in chunk)):
+            return None
+        from recursion_core.events import _tbw1_native
+        try:
+            verified = _tbw1_native.verify_lz4_chain_batch(
+                [row[2] for row in chunk], [row[3] for row in chunk], prev)
+        except Exception as exc:
+            code = getattr(exc, 'code', '')
+            if isinstance(code, str) and (code.startswith(('E_TBW1_', 'E_LZ4_')) or code == 'E_BATCH_BOUND'):
+                return None
+            raise
+        if verified is None or len(verified) != len(chunk):
+            return None
+        for i, (seq, turn_id, _) in enumerate(verified):
+            if seq != expected + i or seq != chunk[i][0] or turn_id != chunk[i][1]:
+                return None
+        return verified
+
+    @staticmethod
+    def _chunk_sizes(conn):
+        """Look ahead in the same transaction without materializing 128 large blobs.
+
+        Budget the compressed input and, for a batch, the detached output and
+        its Python copy. Header lengths are hints only, never verification.
+        """
+        T = events.turnlog
+        budget = 128 * 1024
+        sizes = conn.execute('SELECT length(frame), substr(frame, 5, 5) FROM turns ORDER BY seq')
+        try:
+            while page := sizes.fetchmany(128):
+                native = (T.os.environ.get('RECURSION_NATIVE') or '').strip() != '0'
+                count = used = 0
+                for size, header in page:
+                    size = size if type(size) is int else 0
+                    if native and type(header) is bytes and len(header) == 5 and header[0] == T.C.CODEC_LZ4:
+                        size += 2 * int.from_bytes(header[1:], 'little')
+                    if count and used + size > budget:
+                        yield count
+                        count = used = 0
+                    count += 1
+                    used += size
+                yield count
+                del page
+        finally:
+            sizes.close()
+
+    def _verified_turns(self, conn):
+        """Check a whole chunk before folding any of it. Replay refusals in row order."""
+        T = events.turnlog
+        prev, expected = T.C.GENESIS, 1
+        rows = conn.execute('SELECT seq, turn_id, frame, digest FROM turns ORDER BY seq')
+        try:
+            for count in self._chunk_sizes(conn):
+                chunk = rows.fetchmany(count)
+                if len(chunk) != count:
+                    raise T.TurnLogRefusal('chain_gap')
+                verified = self._verify_chunk(chunk, prev, expected)
+                for i, (seq, turn_id, frame, digest) in enumerate(chunk):
+                    if verified is None:
+                        record = self._checked(seq, turn_id, frame, digest, prev, expected)
+                    else:
+                        record = T.json.loads(verified[i][2])
+                        verified[i] = None
+                    chunk[i] = None
+                    prev, expected = bytes(digest), seq + 1
+                    yield seq, prev, record
+                del chunk, verified
+            if rows.fetchone() is not None:
+                raise T.TurnLogRefusal('chain_gap')
+        finally:
+            rows.close()
+
     def _mark_turns(self, conn, horizon, kept_states, reachable) -> None:
         """Validate the retained snapshots and mark tail blobs before sweeping anything."""
         T = events.turnlog
-        state, opened, prev, expected = T._initial_state(), {}, T.C.GENESIS, 1
-        rows = conn.execute('SELECT seq, turn_id, frame, digest FROM turns ORDER BY seq')
-        try:
-            for seq, turn_id, frame, digest in rows:
-                record = self._checked(seq, turn_id, frame, digest, prev, expected)
-                if seq > horizon:
-                    reachable.update(ref['sha256'] for ref in record['refs'].values())
-                T._fold(state, record, open_map=opened)
-                if seq in kept_states:
-                    folded = {**state, 'open_approvals': list(opened)}
-                    if T.C.canonical(kept_states[seq]) != T.C.canonical(folded):
-                        raise T.TurnLogRefusal('snapshot_state_mismatch')
-                prev, expected = bytes(digest), seq + 1
-        finally:
-            rows.close()
+        state, opened = T._initial_state(), {}
+        for seq, _, record in self._verified_turns(conn):
+            if seq > horizon:
+                reachable.update(ref['sha256'] for ref in record['refs'].values())
+            T._fold(state, record, open_map=opened)
+            if seq in kept_states:
+                folded = {**state, 'open_approvals': list(opened)}
+                if T.C.canonical(kept_states[seq]) != T.C.canonical(folded):
+                    raise T.TurnLogRefusal('snapshot_state_mismatch')
         if kept_states:
             folded = {**state, 'open_approvals': list(opened)}
             current = {**self._state, 'open_approvals': list(self._open_map)}
@@ -159,11 +230,8 @@ class Replay:
                 raise T.TurnLogRefusal('config_corrupt') from None
             if horizon > 0 and horizon not in snaps:
                 raise T.TurnLogRefusal('snapshot_missing')
-            prev, seq, state, open_map, checked_blobs = T.C.GENESIS, 0, T._initial_state(), {}, set()
-            for row_seq, turn_id, frame, digest in conn.execute(
-                    'SELECT seq, turn_id, frame, digest FROM turns ORDER BY seq'):
-                record = self._checked(row_seq, turn_id, frame, digest, prev, seq + 1)
-                seq, prev = row_seq, bytes(digest)
+            seq, state, open_map, checked_blobs = 0, T._initial_state(), {}, set()
+            for seq, prev, record in self._verified_turns(conn):
                 T._fold(state, record, open_map=open_map)
                 if seq > horizon:
                     for ref in record['refs'].values():

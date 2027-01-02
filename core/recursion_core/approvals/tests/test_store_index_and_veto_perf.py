@@ -7,6 +7,7 @@ veto must still find (an escaped digest or member name, whole or damaged) is hel
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -22,7 +23,9 @@ DIGEST, OTHER = "a" + "1" * 63, "0" * 64
 EFFECT = {"kind": "engine_tool", "engine": "claude", "session_id": None, "run_id": "r1", "tool": "Bash",
           "cwd": "/w", "input": {"a": 1}}
 BASE = 1_767_225_900_000  # 2026-01-01T00:05:00Z
-NAMES = {"approvals_records_" + name for name in ("pending_idx", "vetoed_idx", "engine_open_idx", "log_state_idx")}
+NAMES = {"approvals_records_" + name for name in
+         ("pending_idx", "vetoed_idx", "engine_open_idx", "log_state_idx", "log_idx")}
+V1_SHA = "35f5d2b6b5d92ec519836877313aeb7b5cb76d86d0eb1ce35be5a216a765fa30"  # what every version 1 store keeps
 STATES = ("pending", "approved", "denied", "vetoed", "expired", "consumed", "unreadable")
 INSERT = "INSERT INTO approvals_records VALUES (?, ?, ?, ?, ?, ?, ?)"
 
@@ -75,7 +78,7 @@ class StoreCase(unittest.TestCase):
     def setUp(self) -> None:
         self.store = FakeStore()
         self.addCleanup(self.store.close)
-        self.store.register_tables(store.LANE, store.VERSION, store.DDL)
+        store.register(self.store)
 
     def fill(self, rows) -> None:
         with self.store.transaction() as tx:
@@ -92,9 +95,12 @@ class IndexTests(StoreCase):
             (sql, params), = spy.seen
             return " | ".join(row[3] for row in tx.execute("EXPLAIN QUERY PLAN " + sql, params))
 
-    def test_the_declaration_is_accepted_and_makes_the_four_indexes(self) -> None:
+    def test_the_declaration_is_accepted_and_makes_the_five_indexes(self) -> None:
         self.assertIs(FakeStore.register_tables, EventStore.register_tables)  # the event store's own rules
-        self.assertEqual((store.LANE, store.VERSION), ("approvals", 1))
+        self.assertEqual((store.LANE, store.VERSION), ("approvals", 2))
+        self.assertEqual(hashlib.sha256(store._V1_DDL.encode("utf-8")).hexdigest(), V1_SHA)
+        self.assertEqual(store.MIGRATIONS, ((1, store._V1_DDL, 2, store._V2_INDEXES),))
+        self.assertEqual(store.DDL, store._V1_DDL + "; " + store._V2_INDEXES)
         self.assertNotIn("IF NOT EXISTS", store.DDL.upper())
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
@@ -114,7 +120,7 @@ class IndexTests(StoreCase):
         self.assertIn("SEARCH approvals_records USING INDEX approvals_records_vetoed_idx (source=? AND state=?)",
                       self.plan(lambda tx: store.vetoed(tx, DIGEST)))
         plan = self.plan(store.unresolved_engine)
-        self.assertIn("USING INDEX approvals_records_engine_open_idx", plan)  # in its order; the state is the row's
+        self.assertIn("USING COVERING INDEX approvals_records_engine_open_idx", plan)
         self.assertNotIn("TEMP B-TREE", plan)
 
     def test_a_list_of_one_session_and_state_goes_by_both(self) -> None:
@@ -123,6 +129,13 @@ class IndexTests(StoreCase):
                 asked = {"session_id": "run:r1", "state": "consumed", "after": after}
                 plan = self.plan(lambda tx: store.list_summaries(tx, **asked))
                 self.assertIn("USING INDEX approvals_records_log_state_idx (log_id=? AND state=?", plan)
+                self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_a_list_of_one_session_in_any_state_is_read_in_its_order(self) -> None:
+        for after, terms in ((None, "(log_id=?)"), ("apr-050", "(log_id=? AND approval_id>?)")):
+            with self.subTest(after=after):
+                plan = self.plan(lambda tx: store.list_summaries(tx, session_id="run:r1", after=after))
+                self.assertIn("USING INDEX approvals_records_log_idx " + terms, plan)
                 self.assertNotIn("TEMP B-TREE", plan)
 
     def test_every_answer_is_the_one_the_tables_give_without_an_index(self) -> None:
@@ -179,6 +192,62 @@ class IndexTests(StoreCase):
         self.assertEqual((wrong, [thread for thread in threads if thread.is_alive()]), ([], []))
 
 
+    def test_readers_beside_a_writer_see_only_whole_commits(self) -> None:
+        """Each commit moves every row of a batch through one state after another, in two logs at once: whatever
+        index a reader goes by, it sees a batch whole in one state, and each log as long as the other."""
+        batch, rounds, text = 12, 60, record_text("apr-000", 5, "r1")
+        keys = ["apr-%03d" % number for number in range(batch)]
+        self.fill([(key, "pending", BASE, "run:r%d" % (number % 2), "engine_tool", 0, text)
+                   for number, key in enumerate(keys)])
+        gate, done, wrong, reads = threading.Barrier(7), threading.Event(), [], [0] * 6
+        reader = SimpleNamespace(execute=self.store.read)
+        listed = ("SELECT approval_id FROM approvals_records WHERE log_id = ? AND state != 'unreadable' "
+                  "ORDER BY approval_id")
+
+        def write() -> None:
+            try:
+                gate.wait(10)
+                for number in range(rounds):
+                    with self.store.transaction() as tx:
+                        for key in keys:
+                            tx.execute("UPDATE approvals_records SET state = ?, shown = ? WHERE approval_id = ?",
+                                       (("consumed", "pending", "approved")[number % 3], number % 2, key))
+            except BaseException as exc:  # a thread's failure is the test's
+                wrong.append(repr(exc))
+            finally:
+                done.set()
+
+        def read(slot: int) -> None:
+            try:
+                gate.wait(10)
+                last = False
+                while not last:
+                    last = done.is_set()  # one whole pass after the writer's last commit
+                    for got in (store.pending(reader), store.unshown(reader), store.unresolved_engine(reader)):
+                        if got not in ([], keys):
+                            wrong.append(got)
+                    for log in (0, 1):
+                        if [key for (key,) in reader.execute(listed, ("run:r%d" % log,))] != keys[log::2]:
+                            wrong.append(log)
+                    if store.next_deadline(reader) not in (None, BASE):
+                        wrong.append("deadline")
+                    reads[slot] += 1
+            except BaseException as exc:
+                wrong.append(repr(exc))
+
+        threads = [threading.Thread(target=write, daemon=True)]
+        threads += [threading.Thread(target=read, args=(slot,), daemon=True) for slot in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual((wrong, [thread for thread in threads if thread.is_alive()]), ([], []))
+        self.assertGreater(min(reads), 0)
+        with self.store.transaction() as tx:  # the last round left every row approved
+            self.assertEqual((store.pending(tx), store.unresolved_engine(tx)), ([], keys))
+            self.assertEqual(tx.execute("SELECT count(*) FROM approvals_records"), [(batch,)])
+
+
 class VetoReadTests(StoreCase):
     def refused(self, *texts) -> None:
         self.fill([("apr-%d" % number, ("vetoed", "denied")[number % 2], BASE, "run:r1", "plugin_effect", 0, text)
@@ -213,7 +282,7 @@ class VetoReadTests(StoreCase):
         self.assertEqual(self.asked(DIGEST), (False, 2))
 
     def test_the_module_stays_within_its_lines(self) -> None:
-        self.assertLessEqual(len(Path(store.__file__).read_text(encoding="utf-8").splitlines()), 395)
+        self.assertLessEqual(len(Path(store.__file__).read_text(encoding="utf-8").splitlines()), 445)
 
 
 if __name__ == "__main__":

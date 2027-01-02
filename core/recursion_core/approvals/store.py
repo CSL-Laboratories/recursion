@@ -6,8 +6,8 @@ as tx``), and opens none of its own: the code that opened it owns it, a method h
 dispatcher's (``ctx.tx``), and the queue's own work opens one at a time. Inside a transaction nothing calls
 the registry, the daemon or an engine; drawing and telling a driver happen after the commit.
 
-Tables (declared once per process, ``register_tables("approvals", 1, DDL)``; named ``<lane>_<name>`` by
-the Liaison's ruling of Nov 14, 4:03 PM):
+Tables (version 2, declared once per process by ``register(store)``, which upgrades a store of version 1 in
+place; named ``<lane>_<name>`` by the Liaison's ruling of Nov 14, 4:03 PM):
 
 * ``approvals_records``: one row per request, the whole record as RFC 8785 text plus the columns the
   queue looks up by (state, deadline, log, whether a surface was told of it).
@@ -43,24 +43,40 @@ from recursion_core.approvals.record import _text, binding_problem, milliseconds
 
 log = lazy_logger(__name__)
 
-__all__ = ["DDL", "LANE", "VERSION", "answered_event", "binding_of", "consume_in", "declare_end", "due", "end_of",
-           "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline", "past_deadline", "pending",
-           "requested_event", "retire_binding", "save", "set_aside", "unresolved_engine", "unshown", "vetoed"]
+__all__ = ["DDL", "LANE", "MIGRATIONS", "VERSION", "answered_event", "binding_of", "consume_in", "declare_end", "due",
+           "end_of", "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline", "past_deadline",
+           "pending", "register", "requested_event", "retire_binding", "save", "set_aside", "unresolved_engine",
+           "unshown", "vetoed"]
 
 LANE = "approvals"
-VERSION = 1
-DDL = ("CREATE TABLE approvals_records (approval_id TEXT PRIMARY KEY, state TEXT NOT NULL, "
-       "expires_ms INTEGER NOT NULL, log_id TEXT NOT NULL, source TEXT NOT NULL, shown INTEGER NOT NULL, "
-       "record TEXT NOT NULL); "
-       "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL); "
-       # pending, due, next_deadline and unshown; vetoed; unresolved_engine; list_summaries of one log and state
-       "CREATE INDEX approvals_records_pending_idx ON approvals_records(expires_ms, approval_id, shown) "
-       "WHERE state = 'pending'; "
-       "CREATE INDEX approvals_records_vetoed_idx ON approvals_records(source, state) "
-       "WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied'); "
-       "CREATE INDEX approvals_records_engine_open_idx ON approvals_records(approval_id) "
-       "WHERE source = 'engine_tool' AND state IN ('pending', 'approved'); "
-       "CREATE INDEX approvals_records_log_state_idx ON approvals_records(log_id, state, approval_id)")
+VERSION = 2
+# Version 1, exactly as every store of it was declared: a store is upgraded only from this text (by its SHA-256).
+_V1_DDL = ("CREATE TABLE approvals_records (approval_id TEXT PRIMARY KEY, state TEXT NOT NULL, "
+           "expires_ms INTEGER NOT NULL, log_id TEXT NOT NULL, source TEXT NOT NULL, shown INTEGER NOT NULL, "
+           "record TEXT NOT NULL); "
+           "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+# In order: pending, due, next_deadline and unshown; vetoed; unresolved_engine; list_summaries of a log and a state;
+# list_summaries of a log in any state.
+_V2_INDEXES = ("CREATE INDEX approvals_records_pending_idx ON approvals_records(expires_ms, approval_id, shown) "
+               "WHERE state = 'pending'; "
+               "CREATE INDEX approvals_records_vetoed_idx ON approvals_records(source, state) "
+               "WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied'); "
+               "CREATE INDEX approvals_records_engine_open_idx ON approvals_records(approval_id, state) "
+               "WHERE source = 'engine_tool' AND state IN ('pending', 'approved'); "
+               "CREATE INDEX approvals_records_log_state_idx ON approvals_records(log_id, state, approval_id); "
+               "CREATE INDEX approvals_records_log_idx ON approvals_records(log_id, approval_id) "
+               "WHERE state != 'unreadable'")
+DDL = _V1_DDL + "; " + _V2_INDEXES
+MIGRATIONS = ((1, _V1_DDL, 2, _V2_INDEXES),)
+
+
+def register(store) -> None:
+    """Declare the tables on ``store``, once per process; an event store that holds version 1 is upgraded in place. A
+    stand-in store that takes no ``migrations`` is given the declaration alone."""
+    if getattr(store, "SUPPORTS_LANE_MIGRATIONS", False):
+        store.register_tables(LANE, VERSION, DDL, migrations=MIGRATIONS)
+    else:
+        store.register_tables(LANE, VERSION, DDL)
 
 
 def __getattr__(name):

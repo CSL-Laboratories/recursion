@@ -393,8 +393,8 @@ class ReplaceTests(unittest.TestCase):
         self.assertEqual(os.listdir(folder), ["window.json"])
         for name, has, real in (("posix", (), False), ("posix", ("getwindowsversion",), False), ("nt", (), False),
                                 ("nt", ("getwindowsversion",), True)):
-            with self.subTest(name=name, has=has), mock.patch.multiple(
-                    __name__, os=types.SimpleNamespace(name=name), sys=mock.Mock(spec_set=has)):
+            with self.subTest(name=name, has=has), mock.patch.dict(
+                    globals(), os=types.SimpleNamespace(name=name), sys=mock.Mock(spec_set=has)):
                 self.assertIs(_real_windows(), real)
 
 

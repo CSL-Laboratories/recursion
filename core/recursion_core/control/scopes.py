@@ -53,6 +53,10 @@ recovery Stop never passes here.
    internal or agent principal is refused (``questions.md``). A target that cannot be read is refused to a
    session or plugin principal, which may stop only runs it can be shown to own.
 
+``Authorizer.with_posture_ceilings`` makes the same authorizer with a lower ceiling for the page, paired devices
+and plugins (``posture_scope_ceiling``). It only ever takes scopes away, and never from ``owner`` or ``internal``,
+so the owner's Stop is the same under every posture.
+
 Every refusal the authorizer makes is ``("scope_refused", detail)``; ``scope_refused`` is the method table's
 code for it, and S5 (``control/hooks.py`` ``Hooks.authorize``) turns the pair into ``{"code", "detail"}``. A
 method table that raises is not caught here: S5 refuses that call ``authorizer_failed`` and logs it.
@@ -79,6 +83,9 @@ PAGE_PRINCIPAL_ID = "page"   # control/hooks.py DEVICE: the page's door; reserve
 PAGE_SCOPES = frozenset({"read", "run", "approve"})
 STOP_METHOD = "run.stop"
 HOST_OWNER = "host"          # launch.owner of a run the host started (control/hooks.py launch_snapshot)
+# Under enterprise lockdown: approvals are answered only at the owner's socket, and a plugin only looks. A device
+# keeps ``run`` because Stop needs it.
+LOCKDOWN_SCOPES = types.MappingProxyType({"device": frozenset({"read", "run"}), "plugin": frozenset({"read"})})
 
 Verdict = tuple[str, str] | None
 
@@ -218,8 +225,31 @@ def _has_declared_grant(principal):
             or inspect.getattr_static(type(principal), "grant", _ABSENT) is not _ABSENT)
 
 
+def posture_scope_ceiling(kind, *, enterprise_lockdown: bool = False, allowed_device_scopes=None) -> frozenset[str]:
+    """The most a principal of ``kind`` may hold under a posture: ``credentials.ceiling(kind)``, less what
+    lockdown takes away, and for a device (the page too) no more than ``allowed_device_scopes`` when given. Every
+    step is an intersection, so no argument widens the ceiling. Only ``device`` and ``plugin`` are ever cut.
+    A set of device scopes without ``run`` takes Stop from devices too; the owner keeps it."""
+
+    if type(enterprise_lockdown) is not bool:
+        raise TypeError("enterprise_lockdown must be True or False")
+    allowed = allowed_device_scopes
+    if allowed is not None:
+        if not any(type(allowed) is plain for plain in (frozenset, set, list, tuple)):
+            raise TypeError("allowed_device_scopes must be a plain set, list or tuple of scope names")
+        if any(type(scope) is not str or scope not in _credential("ALL_SCOPES") for scope in allowed):
+            raise TypeError("allowed_device_scopes names a scope that is not known")
+    kind = _exact(kind)
+    held = _credential("ceiling")(kind)
+    if enterprise_lockdown and kind in LOCKDOWN_SCOPES:
+        held &= LOCKDOWN_SCOPES[kind]
+    return held & frozenset(allowed) if allowed is not None and kind == "device" else held
+
+
 class Authorizer:
     """``authorizer(principal, method, params) -> None | ("scope_refused", detail)``. See the module text."""
+
+    _posture_ceilings = types.MappingProxyType({})   # kind to its lower ceiling; empty cuts nothing
 
     def __init__(self, *, scope_of: Callable[[str], str | None], credentials: Any = None,
                  run_record: Callable[[str], dict | None] | None = None,
@@ -234,6 +264,17 @@ class Authorizer:
         self._scope_of, self._credentials, self._run_record = scope_of, credentials, run_record
         self._in_subtree = in_subtree
         self._page_scopes = frozenset(page_scopes)   # cut to the device ceiling by held(), like every set
+
+    @classmethod
+    def with_posture_ceilings(cls, *, enterprise_lockdown: bool = False, allowed_device_scopes=None,
+                              **arguments) -> Authorizer:
+        """``Authorizer(**arguments)`` whose page, devices and plugins are held to ``posture_scope_ceiling``."""
+
+        made = cls(**arguments)
+        made._posture_ceilings = types.MappingProxyType({
+            kind: posture_scope_ceiling(kind, enterprise_lockdown=enterprise_lockdown,
+                                        allowed_device_scopes=allowed_device_scopes) for kind in LOCKDOWN_SCOPES})
+        return made
 
     def held(self, principal) -> frozenset[str]:
         """The scopes ``principal`` holds now, within its kind's ceiling.
@@ -282,7 +323,8 @@ class Authorizer:
             # A mapping's keys are not grants, and a set subclass could answer the cut below itself: such a store
             # cannot be read (``credentials_unavailable``).
             raise TypeError("a credential store answers a plain set of scopes")
-        return _credential("ceiling")(kind) & held
+        held = _credential("ceiling")(kind) & held
+        return held & self._posture_ceilings[kind] if kind in self._posture_ceilings else held
 
     def __call__(self, principal, method, params) -> Verdict:
         SCOPE_REFUSED, ALL_SCOPES = _credential("SCOPE_REFUSED"), _credential("ALL_SCOPES")

@@ -198,6 +198,23 @@
         }
       },
       "additionalProperties": true
+    },
+    "posture": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "default": "casual",
+          "description": "Suggested customer posture preset (casual, power or enterprise); suggests defaults only and never hides or locks a setting.",
+          "enum": [
+            "casual",
+            "power",
+            "enterprise"
+          ],
+          "x-tier": "person_only"
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

@@ -115,6 +115,7 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_jcs::canonicalize_jcs_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::canonicalize_cbor_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::blake3_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::compliance_seal_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::crc32c_masked_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::lz4_compress_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::lz4_decompress_batch, m)?)?;
@@ -137,6 +138,7 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_mesh::rsl_fence_check, m)?)?;
     m.add_function(wrap_pyfunction!(py_mesh::rsl_verify_chain, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::ed25519_verify_strict, m)?)?;
+    m.add_function(wrap_pyfunction!(py_crypto::dsse_p256_verify, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::mldsa65_verify, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::blake3_hash, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::crc32c_masked, m)?)?;

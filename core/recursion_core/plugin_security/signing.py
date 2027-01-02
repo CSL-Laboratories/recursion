@@ -4,12 +4,13 @@ Verification only here; the one signing capability this module hands out (``sign
 ``cryptography``'s, never a hand-rolled one. Keys and signatures travel as lowercase hex.
 
 Nothing imports ``cryptography`` until the first ``backend_available``, ``unavailable_reason``,
-``backend_report``, ``verify``, ``signing_backend`` or ``mldsa65_verifier`` call: importing this module,
+``backend_report``, ``sota_auth_report``, ``verify``, ``signing_backend``, ``mldsa65_verifier`` or
+``p256_verifier`` call: importing this module,
 ``recursion_core.plugin_security``, the daemon's plugin host or any command costs no ``cryptography``
 import (cold-import check: ``tests/test_lazy_backend.py``). The first call resolves the backend once,
 runs the known-answer self-test through this same seam, and keeps the result for the life of the
-process. Resolution also runs one negative ML-DSA-65 check, so every submodule the Ed25519 and
-ML-DSA-65 verify paths load is loaded at resolution, never later inside a plugin load window.
+process. Resolution also runs one negative ML-DSA-65 check and the P-256 known answers, so every submodule
+the Ed25519, ML-DSA-65 and P-256 verify paths load is loaded at resolution, never later inside a plugin load window.
 
 Backends:
 
@@ -38,7 +39,8 @@ from dataclasses import dataclass
 from .errors import Refused
 
 __all__ = ["AUTO", "BACKENDS", "CRYPTOGRAPHY", "STDLIB", "backend_available", "backend_report", "configure",
-           "key_id", "mldsa65_verifier", "parse_public_key", "signing_backend", "unavailable_reason", "verify"]
+           "key_id", "mldsa65_verifier", "p256_verifier", "parse_public_key", "signing_backend", "sota_auth_report",
+           "unavailable_reason", "verify"]
 
 AUTO, CRYPTOGRAPHY, STDLIB = "auto", "cryptography", "stdlib_ed25519_verify_only"
 BACKENDS = (AUTO, CRYPTOGRAPHY, STDLIB)
@@ -52,6 +54,8 @@ SIGNING_UNAVAILABLE = "signing_backend_unavailable"
 SIGNING_VERIFY_ONLY = "signing_refused_verify_only_backend"
 PQC_UNAVAILABLE = "pqc_backend_unavailable"
 PQC_VERIFY_ONLY = "pqc_refused_verify_only_backend"
+P256_UNAVAILABLE = "p256_backend_unavailable"
+P256_VERIFY_ONLY = "p256_refused_verify_only_backend"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX128 = re.compile(r"[0-9a-f]{128}")
@@ -68,6 +72,13 @@ _FORGERY_KEY = (1).to_bytes(32, "little")
 _FORGERY_SIG = (1).to_bytes(32, "little") + bytes(32)
 # ML-DSA-65 sizes (FIPS 204): an all-zero key and signature must never verify.
 _MLDSA65_KEY_BYTES, _MLDSA65_SIG_BYTES = 1952, 3309
+# The order of P-256, and the known answer of native/crates/csl-crypto-jcs/src/dsse_multisig.rs.
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_KAT_KEY = bytes.fromhex("025b36890dacbd7c9a96bb74a1ee28b3d2d75b72e09a20ef25cf8e6fd8a9f0350d")
+_P256_KAT_SIG = bytes.fromhex("3045022100b1bf0ac5634c73d230bb4f60bc1504c48a0cd09ed75bc034792dcc74c9f9a1d6"
+                              "022067f867ed8a98fd064280f73e4e5341f71c9c9b2efa59839a4f2661d535f8598c")
+_P256_KAT_MSG = bytes.fromhex("4277ca2f977b73756ae557d455a1a3f1b0b8eeca813a322f63fc51a0474b359b0500000001"
+                              "334e8ab00d9657955b18e6cc0c2dd82a550c4f2f8eee3a79712bc8037486f75c")
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,8 @@ class _Resolved:
     mldsa65: object           # callable(raw_key, raw_sig, message) -> bool, or None
     mldsa65_refusal: str | None
     version: str | None
+    p256: object = None       # callable(sec1_key, der_sig, message, prehashed=False) -> bool, or None
+    p256_refusal: str | None = P256_UNAVAILABLE
 
 
 _lock = threading.Lock()
@@ -116,7 +129,10 @@ def _load_cryptography():
         from cryptography import __version__ as version
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, SECP256R1, EllipticCurvePublicKey
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+        from cryptography.hazmat.primitives.asymmetric.utils import Prehashed, decode_dss_signature, encode_dss_signature
+        from cryptography.hazmat.primitives.hashes import SHA256
     except ImportError:
         return None
     try:  # FIPS 204 ML-DSA from cryptography 48; absent in 43 to 47, reported, never required here
@@ -142,7 +158,24 @@ def _load_cryptography():
             raise Refused(PQC_UNAVAILABLE) from None
         return True
 
-    return check, (Ed25519PrivateKey, serialization), check_mldsa65 if MLDSA65PublicKey is not None else None, version
+    def check_p256(sec1_pubkey: bytes, sig_der: bytes, message: bytes, prehashed: bool = False) -> bool:
+        if len(sec1_pubkey) not in (33, 65) or sig_der[:1] != b"\x30" or (prehashed and len(message) != 32):
+            return False
+        try:
+            r, s = decode_dss_signature(sig_der)
+            # Low S and minimal DER only: one signature has one accepted encoding.
+            if not (0 < r < _P256_N and 0 < s <= _P256_N // 2) or encode_dss_signature(r, s) != sig_der:
+                return False
+            EllipticCurvePublicKey.from_encoded_point(SECP256R1(), sec1_pubkey).verify(
+                sig_der, message, ECDSA(Prehashed(SHA256()) if prehashed else SHA256()))
+        except (InvalidSignature, ValueError):
+            return False
+        except ImportError:
+            raise Refused(P256_UNAVAILABLE) from None
+        return True
+
+    return (check, (Ed25519PrivateKey, serialization), check_mldsa65 if MLDSA65PublicKey is not None else None, version,
+            check_p256)
 
 
 def _strict_ok(raw_key: bytes, raw_sig: bytes) -> bool:
@@ -170,6 +203,19 @@ def _mldsa65_self_test(check_mldsa65, reraise=()) -> bool:
     try:
         return check_mldsa65(bytes(_MLDSA65_KEY_BYTES), bytes(_MLDSA65_SIG_BYTES), b"") is False
     except reraise: raise
+    except Exception:
+        return False
+
+
+def _p256_self_test(check_p256) -> bool:
+    """The known answer in both message forms; its high-S twin and a padded encoding of it never verify."""
+    key, sig, message = _P256_KAT_KEY, _P256_KAT_SIG, _P256_KAT_MSG
+    high = b"\x30\x46" + sig[2:37] + b"\x02\x21\x00" + (_P256_N - int.from_bytes(sig[39:], "big")).to_bytes(32, "big")
+    padded = b"\x30\x46\x02\x22\x00" + sig[4:]
+    try:
+        return (check_p256(key, sig, message) is True and check_p256(key, sig, b"x") is False
+                and check_p256(key, sig, hashlib.sha256(message).digest(), prehashed=True) is True
+                and check_p256(key, high, message) is False and check_p256(key, padded, message) is False)
     except Exception:
         return False
 
@@ -226,26 +272,30 @@ def _build(name: str) -> _Resolved:
             from . import _ed25519_strict as pure
         except ImportError:  # the seam ships before the module (PR-1): a typed refusal, never an untyped error
             return _Resolved(name, None, NOT_GATED, "the pure verifier is not in this build",
-                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None, None, P256_VERIFY_ONLY)
         if not pure.GATED:
             return _Resolved(name, None, NOT_GATED, "the pure verifier has not passed its Wycheproof gate",
-                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None, None, P256_VERIFY_ONLY)
         if not _self_test(pure.verify):
             return _Resolved(name, None, SELF_TEST_FAILED, "the pure verifier failed its known-answer test",
-                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None, None, P256_VERIFY_ONLY)
         return _Resolved(name, pure.verify, None, "stdlib strict Ed25519, verify only", None, SIGNING_VERIFY_ONLY,
-                         None, PQC_VERIFY_ONLY, None)
+                         None, PQC_VERIFY_ONLY, None, None, P256_VERIFY_ONLY)
     loaded = _load_cryptography()
     if loaded is None:
         return _Resolved(name, None, UNAVAILABLE, "cryptography missing", None, SIGNING_UNAVAILABLE,
                          None, PQC_UNAVAILABLE, None)
-    check, signing, mldsa65, version = loaded
+    check, signing, mldsa65, version, *curves = loaded
     if not _self_test(check):
         return _Resolved(name, None, SELF_TEST_FAILED, f"cryptography {version} failed the known-answer test",
-                         None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version)
+                         None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version, None, SELF_TEST_FAILED)
     reason = PQC_UNAVAILABLE if mldsa65 is None else None
     if mldsa65 is not None and not _mldsa65_self_test(mldsa65):
         mldsa65, reason = None, SELF_TEST_FAILED
+    p256 = curves[0] if curves else None
+    p256_reason = P256_UNAVAILABLE if p256 is None else None
+    if p256 is not None and not _p256_self_test(p256):
+        p256, p256_reason = None, SELF_TEST_FAILED
     detail = f"cryptography {version}"
     from . import _native_dispatch as nd
     sel = nd.MODE_PY if getattr(sys, "_is_gil_enabled", None) is not nd._REAL_GIL and nd.dispatch_mode() != "1" else nd.active_mode()
@@ -256,7 +306,7 @@ def _build(name: str) -> _Resolved:
             native_check = _native_verifier(nd, "ed25519_verify_strict", check)
             if not _run_native_self_test(oracle, native_check, _self_test, nd.NativeDispatchError):
                 return _Resolved(name, None, SELF_TEST_FAILED, "native csl_recursion_native failed the known-answer test",
-                                 None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version)
+                                 None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version, None, SELF_TEST_FAILED)
             check = native_check
             native_ver = module.NATIVE_VERSION if nd._has_static(module, "NATIVE_VERSION") else ""
             detail = f"cryptography {version} (+native csl_recursion_native {native_ver})"
@@ -269,7 +319,7 @@ def _build(name: str) -> _Resolved:
                 else: mldsa65, reason = None, SELF_TEST_FAILED
             elif sel == nd.MODE_NATIVE_STRICT and nd._is_lockstep_module(module):
                 mldsa65, reason = None, nd.E_NATIVE_UNAVAILABLE
-    return _Resolved(name, check, None, detail, signing, None, mldsa65, reason, version)
+    return _Resolved(name, check, None, detail, signing, None, mldsa65, reason, version, p256, p256_reason)
 
 
 def _resolve() -> _Resolved:
@@ -306,6 +356,14 @@ def backend_report() -> dict:
                                + (" (needs cryptography>=48)" if found.mldsa65_refusal == PQC_UNAVAILABLE else ""))}
 
 
+def sota_auth_report() -> dict:
+    """What can authenticate a hardware or post-quantum signer: plain JSON, no key bytes."""
+    found, report = _resolve(), backend_report()
+    p256 = "cryptography" if found.p256 is not None else f"unavailable: {found.p256_refusal}"
+    return {"ed25519_verify": report["ed25519_verify"], "p256_verify": p256,
+            "mldsa65_verify": report["mldsa65_verify"], "signing": report["signing"]}
+
+
 def signing_backend() -> tuple:
     """``(Ed25519PrivateKey, serialization)`` from pyca ``cryptography``, or a typed refusal."""
     found = _resolve()
@@ -324,6 +382,15 @@ def mldsa65_verifier():
     if found.mldsa65 is None:
         _raise_mldsa_refusal(found.mldsa65_refusal)
     return found.mldsa65
+
+
+def p256_verifier():
+    """``callable(sec1_key, der_sig, message, prehashed=False) -> bool`` over cryptography's ECDSA P-256 with
+    SHA-256, low S and minimal DER only, or a typed refusal."""
+    found = _resolve()
+    if found.p256 is None:
+        raise Refused(found.p256_refusal)
+    return found.p256
 
 
 def parse_public_key(hex_key: object) -> bytes:

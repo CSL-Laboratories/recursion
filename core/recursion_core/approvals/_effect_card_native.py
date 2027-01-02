@@ -7,6 +7,7 @@ import re
 
 _ENCODE = json.JSONEncoder(ensure_ascii=False, allow_nan=False, check_circular=False,
                            separators=(",", ":"), sort_keys=True).encode
+KEY_ALGS = ("ed25519", "p256", "ml-dsa-65")
 _ASTRAL = re.compile(r"[\U00010000-\U0010ffff]").search
 # A fraction or exponent must end at a token boundary. Digest strings often contain "1e".
 float_candidate = re.compile(rb"[.eE][+-]?[0-9]+(?=[,}\]\s]|$)").search
@@ -101,7 +102,7 @@ def check_fields(d, _closed, _check, _match, action, sha, u64_max):
     _check(type(d["signatures"]) is list and 1 <= len(d["signatures"]) <= 2)
     for sig in d["signatures"]:
         _closed(sig, "principal_id key_alg sig_b64u")
-        _check(type(sig["principal_id"]) is str and sig["key_alg"] in ("ed25519", "ml-dsa-65"))
+        _check(type(sig["principal_id"]) is str and sig["key_alg"] in KEY_ALGS)
         _match("[A-Za-z0-9_-]{86,4500}", sig["sig_b64u"])
 
 

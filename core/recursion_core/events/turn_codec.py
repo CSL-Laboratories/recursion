@@ -231,7 +231,14 @@ def _strict_loads(data: bytes):
 # -------------------------------------------------------------------------------------- the frame
 
 
+_SHA256 = hashlib.sha256
+
+
 def frame_digest(frame: bytes) -> bytes:
+    if hashlib.sha256 is _SHA256 and type(frame) is bytes and len(frame) > HEADER_SIZE and frame[4] == CODEC_LZ4:
+        from recursion_core.events import _tbw1_native
+        if (digest := _tbw1_native.take_digest(frame)) is not None:
+            return digest
     return hashlib.sha256(frame).digest()
 
 
@@ -285,7 +292,15 @@ def encode_frame(record, prev_digest: bytes, codec: int = CODEC_ZLIB) -> bytes:
     if codec == CODEC_ZLIB:
         body = zlib.compress(data, 6)
     elif codec == CODEC_LZ4:
-        body = _lz4_frame_compress(data)
+        if lz4_block_compress is not _LZ4_COMPRESS or zlib.crc32 is not _CRC32:
+            body = lz4_block_compress(data)
+        else:
+            if 0 < len(data) <= _NATIVE_LZ4_MAX_BYTES and (os.environ.get('RECURSION_NATIVE') or '').strip() != '0':
+                from recursion_core.events import _tbw1_native
+                result = _tbw1_native.encode_lz4_frame(data, prev_digest)
+                if result is not None:
+                    return result[0]
+            body = _lz4_frame_compress(data)
     else:
         raise TurnFrameError('codec_unknown')
     return _HEADER.pack(MAGIC, codec, len(data), zlib.crc32(data), prev_digest) + body
@@ -434,6 +449,9 @@ def lz4_block_compress(src: bytes) -> bytes:
         anchor = ip
     _lz4_last(out, src[anchor:])
     return bytes(out)
+
+
+_LZ4_COMPRESS, _CRC32 = lz4_block_compress, zlib.crc32
 
 
 def _lz4_read_length(src: bytes, pos: int) -> tuple:

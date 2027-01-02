@@ -14,6 +14,7 @@ import posixpath
 import random
 import re
 import stat
+import sys
 import threading
 import time
 import types
@@ -38,6 +39,12 @@ ME, OTHER = 1000, 1001
 DIR, LINK, FILE, FIFO = stat.S_IFDIR, stat.S_IFLNK, stat.S_IFREG, stat.S_IFIFO
 TYPE, BLOB, FINGERPRINT = support.made_up_key("far-host")
 LINE = f"far.example {TYPE} {BLOB}\n"
+
+
+def _real_windows() -> bool:
+    """Whether the kernel is Windows' own. The simulated-Windows check only names a POSIX host ``nt``: its kernel
+    still renames an open file and keeps owners and modes, and its ``sys`` has no ``getwindowsversion``."""
+    return os.name == "nt" and hasattr(sys, "getwindowsversion")
 
 
 def info_of(kind: int, mode: int, uid: int, ino: int = 1, attributes: int = 0) -> types.SimpleNamespace:
@@ -252,8 +259,9 @@ class SocketDirectoryTrustTests(unittest.TestCase):
         real, link = os.path.join(scratch, "real"), os.path.join(scratch, "link")
         os.mkdir(real, 0o700)
         if not POSIX:  # Windows keeps no owner and no mode, so nothing there is ever trusted
+            # A simulated one keeps the owner, who may be ME: there the folder is asked for as another uid's.
             with self.assertRaises(InsecureSocketPath):
-                check_socket_directory(real, uid=ME)
+                check_socket_directory(real, uid=ME if _real_windows() else os.lstat(real).st_uid + 1)
             return
         check_socket_directory(real)  # under the host's own sticky /tmp, or TMPDIR
         os.symlink(real, link)
@@ -357,15 +365,37 @@ class ReplaceTests(unittest.TestCase):
         path.write_bytes(b"[1, 2, 3]")
         with mock.patch.object(relay_store, "fcntl", relay_store.fcntl or mock.Mock()), \
                 mock.patch.object(os, "replace", wraps=os.replace) as replaced:
-            if POSIX:
-                relay_store._replace(str(path), b"[9]")
-                self.assertIs(type(replaced.call_args.kwargs["src_dir_fd"]), int)  # really taken in the open folder
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            else:  # Windows renames no file that is open, so the relay does not run there
+            if _real_windows():  # it renames no file that is open, so the relay does not run there
                 with self.assertRaises(PermissionError):
                     relay_store._replace(str(path), b"[9]")
-        self.assertEqual(path.read_bytes(), b"[9]" if POSIX else b"[1, 2, 3]")
+            else:
+                relay_store._replace(str(path), b"[9]")
+                if POSIX:  # really taken in the open folder
+                    self.assertIs(type(replaced.call_args.kwargs["src_dir_fd"]), int)
+                    self.assertIs(type(replaced.call_args.kwargs["dst_dir_fd"]), int)
+                else:  # simulated Windows lacks the flags to open a folder, so the whole paths are taken
+                    self.assertIsNone(replaced.call_args.kwargs["src_dir_fd"])
+                    self.assertIsNone(replaced.call_args.kwargs["dst_dir_fd"])
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(path.read_bytes(), b"[1, 2, 3]" if _real_windows() else b"[9]")
         self.assertEqual(os.listdir(folder), ["window.json"])
+
+    def test_a_refused_rename_keeps_the_old_file_and_only_a_real_windows_is_taken_for_one(self) -> None:
+        folder = support.scratch_dir(self)
+        path = Path(folder, "window.json")
+        path.write_bytes(b"[1, 2, 3]")
+        with mock.patch.object(relay_store, "fcntl", relay_store.fcntl or mock.Mock()), \
+                mock.patch.object(os, "replace", side_effect=PermissionError("busy")) as replaced:
+            with self.assertRaisesRegex(PermissionError, "busy"):
+                relay_store._replace(str(path), b"[9]")
+        replaced.assert_called_once()
+        self.assertEqual(path.read_bytes(), b"[1, 2, 3]")
+        self.assertEqual(os.listdir(folder), ["window.json"])
+        for name, has, real in (("posix", (), False), ("posix", ("getwindowsversion",), False), ("nt", (), False),
+                                ("nt", ("getwindowsversion",), True)):
+            with self.subTest(name=name, has=has), mock.patch.multiple(
+                    __name__, os=types.SimpleNamespace(name=name), sys=mock.Mock(spec_set=has)):
+                self.assertIs(_real_windows(), real)
 
 
 class AckOrderTests(unittest.TestCase):

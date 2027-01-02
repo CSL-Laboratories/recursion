@@ -87,6 +87,8 @@ _SUBSCRIPTION_MARKS = ("sk-ant-oat",)
 _SHOWN_SCHEMES = ("http", "https", "unix")
 _MAX_TARGET_LEN = 2048
 _MAX_TIMEOUT_S = 1_000_000.0  # about 11 days: Windows sockets hold a timeout as milliseconds in a C int
+_DNS_MAX_INFLIGHT = 32  # a stalled lookup cannot be ended: it keeps its thread, and its slot, until it returns
+_DNS_SLOTS = threading.Semaphore(_DNS_MAX_INFLIGHT)
 _CONNECT_IN_PROGRESS = frozenset({
     errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN,
     getattr(errno, "WSAEWOULDBLOCK", 10035), getattr(errno, "WSAEINPROGRESS", 10036),
@@ -203,18 +205,15 @@ Resolver = Callable[[str, int], Sequence[str]]
 def bearer_auth_provider(secret_fn: Callable[[], str | None], *,
                          header_name: str = "authorization", scheme: str = "Bearer") -> AuthProvider:
     """Build a zero-custody auth provider fetching an ephemeral secret per request."""
-    if not callable(secret_fn):
-        raise TypeError("secret_fn must be callable")
+    if not callable(secret_fn): raise TypeError("secret_fn must be callable")
     name = header_name.lower() if isinstance(header_name, str) else ""
-    if name not in _CRED_HEADERS:
-        raise ValueError("header_name must be an allowed credential header")
+    if name not in _CRED_HEADERS: raise ValueError("header_name must be an allowed credential header")
     if not isinstance(scheme, str) or (scheme and not re.fullmatch(r"[A-Za-z0-9._-]+", scheme, re.ASCII)):
         raise ValueError("scheme must be an ASCII token or empty")
 
     def provide(target: EgressTarget) -> tuple[str, str] | None:
         secret = secret_fn()
-        if secret is None:
-            return None
+        if secret is None: return None
         if not isinstance(secret, str) or not secret:
             raise EgressRefused("credential_missing", _shown(target.origin))
         return (name, f"{scheme} {secret}" if scheme else secret)
@@ -274,22 +273,19 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
 def _validate_uds(target: str, policy: EgressPolicy) -> EgressTarget:
     from pathlib import Path
     from recursion_core.child_env import policy as _policy
-    if not policy.allow_uds:
-        raise _egress_err("uds_disabled", target)
+    if not policy.allow_uds: raise _egress_err("uds_disabled", target)
     raw_path = target[7:] if target.startswith("unix://") else target[5:] if target.startswith("unix:") else ""
     if not raw_path or any(ch in raw_path for ch in ("?", "#", "@", "\0")) or _CONTROL_RE.search(raw_path) or _SURROGATE_RE.search(raw_path):
         raise _egress_err("uds_path_malformed", target)
     if not raw_path.startswith("/") or ".." in Path(raw_path).parts:
         raise _egress_err("uds_path_unsafe", target)
-    if _policy._PERSPECTIVE.match(raw_path):
-        raise _egress_err("uds_path_perspective", target)
+    if _policy._PERSPECTIVE.match(raw_path): raise _egress_err("uds_path_perspective", target)
     euid_fn = getattr(os, "geteuid", None)
     if getattr(socket, "AF_UNIX", None) is None or os.name == "nt" or euid_fn is None:
         raise _egress_err("uds_unsupported", target)
     euid = euid_fn()
     clean_path = raw_path.rstrip("/")
-    if not clean_path or clean_path == "/":
-        raise _egress_err("uds_path_malformed", target)
+    if not clean_path or clean_path == "/": raise _egress_err("uds_path_malformed", target)
     real_parent, missing_parent, parent_cause = _policy._resolve(os.path.dirname(clean_path))
     if parent_cause is not None or missing_parent or real_parent is None or not _policy._owned_chain(real_parent):
         raise _egress_err("uds_parent_unsafe", target)
@@ -298,14 +294,10 @@ def _validate_uds(target: str, policy: EgressPolicy) -> EgressTarget:
         st = os.lstat(leaf_path)
     except OSError:
         raise _egress_err("uds_missing", target) from None
-    if stat.S_ISLNK(st.st_mode):
-        raise _egress_err("uds_symlink_refused", target)
-    if not stat.S_ISSOCK(st.st_mode):
-        raise _egress_err("uds_not_socket", target)
-    if st.st_mode & 0o022:
-        raise _egress_err("uds_permissions_unsafe", target)
-    if policy.require_same_uid_uds and st.st_uid != euid:
-        raise _egress_err("uds_uid_mismatch", target)
+    if stat.S_ISLNK(st.st_mode): raise _egress_err("uds_symlink_refused", target)
+    if not stat.S_ISSOCK(st.st_mode): raise _egress_err("uds_not_socket", target)
+    if st.st_mode & 0o022: raise _egress_err("uds_permissions_unsafe", target)
+    if policy.require_same_uid_uds and st.st_uid != euid: raise _egress_err("uds_uid_mismatch", target)
     return EgressTarget("uds", "unix", "", 0, "/v1/chat/completions", f"unix://{leaf_path}", uds_path=leaf_path)
 
 
@@ -317,18 +309,15 @@ def _default_resolver(host: str, port: int) -> tuple[str, ...]:
     seen: list[str] = []
     for _fam, _kind, _proto, _canon, sockaddr in infos:
         ip_str = str(sockaddr[0]).split("%", 1)[0]
-        if ip_str not in seen:
-            seen.append(ip_str)
+        if ip_str not in seen: seen.append(ip_str)
     return tuple(seen)
 
 
 def _check_egress_control(
     cancel_event: Any, deadline_at: float | None, clock: Callable[[], float], stage: str,
 ) -> float | None:
-    if cancel_event is not None and cancel_event.is_set():
-        raise EgressCancelled(f"egress {stage} cancelled")
-    if deadline_at is None:
-        return None
+    if cancel_event is not None and cancel_event.is_set(): raise EgressCancelled(f"egress {stage} cancelled")
+    if deadline_at is None: return None
     rem = deadline_at - clock()
     if not rem > 0:  # NaN too: a broken clock must not wait for ever
         raise EgressTimeout(f"egress {stage} timeout")
@@ -348,9 +337,7 @@ def _run_resolver_bounded(
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[str, ...]:
     deadline_at = _deadline(timeout_s, clock, "dns")
-    _check_egress_control(cancel_event, deadline_at, clock, "dns")
-    if cancel_event is None and deadline_at is None:
-        return tuple(fn(bare_host, port))
+    if cancel_event is None and deadline_at is None: return tuple(fn(bare_host, port))
     done = threading.Event()
     box: dict[str, Any] = {}
 
@@ -360,15 +347,21 @@ def _run_resolver_bounded(
         except BaseException as exc:  # noqa: BLE001 - re-raised to caller
             box["err"] = exc
         finally:
+            _DNS_SLOTS.release()
             done.set()
 
-    threading.Thread(target=_lookup, name="recursion-dns-lookup", daemon=True).start()
+    while True:  # no thread before a slot opens
+        rem = _check_egress_control(cancel_event, deadline_at, clock, "dns")
+        if _DNS_SLOTS.acquire(timeout=0.02 if rem is None else min(0.02, rem)): break
+    try:
+        threading.Thread(target=_lookup, name="recursion-dns-lookup", daemon=True).start()
+    except Exception:  # no thread started, so none gives the slot back
+        _DNS_SLOTS.release(); raise
     while not done.is_set():
         rem = _check_egress_control(cancel_event, deadline_at, clock, "dns")
         done.wait(0.02 if rem is None else min(0.02, rem))
     _check_egress_control(cancel_event, deadline_at, clock, "dns")
-    if "err" in box:
-        raise box["err"]
+    if "err" in box: raise box["err"]
     return box["ips"]
 
 

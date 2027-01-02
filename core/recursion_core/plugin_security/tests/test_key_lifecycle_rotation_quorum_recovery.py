@@ -318,11 +318,38 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.ceremony.state, (POLICY, 0, frozenset()))
         self.assertEqual(together(6, lambda _: self.execute()).count((2, 1)), 1)
 
+    def check_mode(self, path: str) -> None:  # os.name alone may be simulated, over a POSIX kernel's real modes
+        real_windows = os.name == "nt" and hasattr(sys, "getwindowsversion")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o666 if real_windows else 0o600)
+
+    def test_the_store_file_is_made_private_on_every_platform(self) -> None:
+        flags, host_path = os.O_WRONLY | os.O_CREAT | os.O_EXCL, type(kl.Path())
+        for name in (os.name, "nt"):  # as this host, then as the simulated-Windows run has it
+            folder = temp_dir(self)
+            path = os.path.join(folder, "keys.db")
+            with (self.subTest(made_as=name), mock.patch.object(os, "name", name),
+                  mock.patch.object(kl, "Path", host_path), mock.patch.object(kl.os, "open", wraps=os.open) as opened):
+                kl.create_lifecycle_store(path, POLICY)
+                self.check_mode(path)
+                (made, *how), options = opened.call_args  # the mode is given as the file is made, not set later
+                self.assertEqual((opened.call_count, os.path.dirname(made), how, options),
+                                 (1, folder, [flags, 0o600], {}))
+
+    def test_only_a_real_windows_host_may_report_the_wider_mode(self) -> None:
+        for name, version, right, wrong in (("posix", [], 0o600, 0o666), ("nt", [], 0o600, 0o666),
+                                            ("nt", ["getwindowsversion"], 0o666, 0o600)):
+            with (self.subTest(name=name, version=version), mock.patch.object(os, "name", name),
+                  mock.patch.dict(globals(), sys=mock.Mock(spec=version)), mock.patch.object(os, "stat") as stat):
+                stat.return_value.st_mode = 0o100000 | right
+                self.check_mode("keys.db")
+                stat.return_value.st_mode = 0o100000 | wrong
+                self.assertRaises(AssertionError, self.check_mode, "keys.db")
+
     def test_the_store_is_made_once_and_checked_on_open(self) -> None:
         self.refused("revocation_store_invalid", kl.create_lifecycle_store, self.path, RECOVERY)
         for pragma, value in (("journal_mode", "wal"), ("synchronous", 2)):
             self.assertEqual(self.ceremony._db.execute(f"PRAGMA {pragma}").fetchone(), (value,))
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600 if os.name == "posix" else 0o666)
+        self.check_mode(self.path)
         other = kl.RecoveryPolicy(POLICY, keys("x0", "x1", "x3"), 2)
         newer = kl.RecoveryPolicy(NEXT, RECOVERY.recovery_keys, 2)  # a store restored from before the recovery
         self.refused("trust_policy_invalid", self.open, kl.CompromiseRecoveryCeremony, other, detail="recovery keys")

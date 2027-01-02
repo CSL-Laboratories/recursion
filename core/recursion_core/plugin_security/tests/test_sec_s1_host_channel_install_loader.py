@@ -139,6 +139,91 @@ class SharedValueTests(unittest.TestCase):
         self.assertEqual(hc.answer_call(MESSAGE, {"registry": lambda: full[:-1] + [100]})["code"], "call_failed")
 
 
+def past_the_writer(make, least=0):
+    """0 inside ``make`` at least ``least`` times, and more than the JSON writer follows here. How many that is differs
+    with the interpreter and the thread's stack, so it is found; the end writes from deeper, so it has no more room."""
+    value, levels, depth = 0, 0, 4096
+    while True:
+        for _ in range(depth - levels):
+            value = make(value)
+        levels = depth
+        try:
+            json.dumps(value)
+        except RecursionError:
+            if levels >= least:
+                return value
+        depth = max(depth * 2, least)
+
+
+class NestedAndTooLargeTests(unittest.TestCase):
+    """A value both nested too deep and too large is named for its nesting, as it is when it is only that; one that is
+    only too large is named for its size, however its containers are shared."""
+
+    KINDS = {"list": (lambda inner: [inner], 2), "dict": (lambda inner: {"a": inner}, 6)}  # and its bytes a level
+
+    def detail(self, value):
+        answer = hc.answer_call(MESSAGE, {"registry": lambda: value})
+        self.assertEqual((answer["type"], answer["id"], answer["code"]), ("refusal", 7, "call_failed"))
+        return answer["detail"]
+
+    def only_what_fits_is_written(self):
+        """The writer fails the test when it is handed what takes more than a frame, before it writes any of it."""
+        real = json.dumps
+
+        def dumps(value, *args, **kwargs):
+            if hc._passes(value, hc.MAX_FRAME_BYTES):
+                raise AssertionError("the JSON writer was handed a value larger than a frame")
+            return real(value, *args, **kwargs)
+        return mock.patch.object(hc.json, "dumps", side_effect=dumps)
+
+    def test_a_value_nested_too_deep_is_named_so_however_large_it_is(self):
+        text = "b" * (hc.MAX_FRAME_BYTES + 1)
+        for kind, (make, size) in self.KINDS.items():
+            deep = past_the_writer(make)
+            values = {
+                "its nesting alone is larger than a frame": past_the_writer(make, hc.MAX_FRAME_BYTES // size + 1),
+                "a long text beside it": [text, deep, text],
+                "a long text under a key beside it": {"text": text, "deep": deep},
+                "a shared value above it": dag(25, leaf=deep),
+                "a shared value beside it": [dag(25), deep, dag(25)],
+            }
+            for name, value in values.items():
+                with self.subTest(kind=kind, value=name):
+                    self.assertTrue(hc._passes(hc._plain_copy(value)[1], hc.MAX_FRAME_BYTES))  # it is too large too
+                    detail = self.detail(value)
+                    self.assertTrue(detail.startswith("a value nested too deep"), detail[:120])
+                    self.assertNotIn("MAX_FRAME_BYTES", detail)
+
+    def test_a_call_the_host_sends_names_the_nesting_too_and_keeps_nothing(self):
+        host = hc.HostEnd({})
+        deep = past_the_writer(lambda inner: [inner])
+        with self.assertRaises(ValueError) as caught:
+            host.call("operator", {"command": ["b" * (hc.MAX_FRAME_BYTES + 1), deep]})
+        self.assertIn("a value nested too deep", str(caught.exception))
+        self.assertEqual((host._next_id, host._open, host.answers), (0, set(), {}))
+
+    def test_a_large_value_the_writer_could_follow_is_named_by_its_size_in_little_time_and_memory(self):
+        bombs = {"25 levels": dag(25), "400 lists below": dag(24, leaf=dag(400, make=lambda inner: [inner]))}
+        for kind, (make, _) in self.KINDS.items():
+            bombs[f"below 600 of a {kind}"] = dag(600, leaf=dag(25), make=make)
+            bombs[f"above 600 of a {kind}"] = dag(25, leaf=dag(600, make=make))
+        for name, bomb in bombs.items():
+            with self.subTest(bomb=name), self.only_what_fits_is_written():
+                start = time.thread_time()
+                detail = self.detail(bomb)
+                took = time.thread_time() - start
+                self.assertIn("MAX_FRAME_BYTES", detail)
+                self.assertNotIn("nested too deep", detail)
+                self.assertLess(took, 0.2)
+                tracemalloc.start()
+                try:
+                    self.detail(bomb)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 1 << 20)
+
+
 class AnswersTests(unittest.TestCase):
     """The answers a program above the end reads are a copy; each answer is handed over once."""
 

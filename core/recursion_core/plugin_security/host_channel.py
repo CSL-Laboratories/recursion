@@ -131,7 +131,7 @@ from typing import Any, Callable, Mapping
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES, decode_body, encode_frame
 
-from ._host_channel_copy import passes as _passes
+from ._host_channel_copy import passes as _passes, too_deep as _too_deep
 from .limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from .protocol import HOST
 
@@ -724,7 +724,7 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     ``(the name of what cannot be written, b"")``. The value is copied into plain values first (``_plain_copy``),
     and only the copy is written. Named here: a type JSON has no form for, a key that is not text, NaN, a value
     that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. A copy
-    that takes more than ``MAX_FRAME_BYTES`` whatever its text is never written: it is named ``_OVERSIZE``. Any
+    over ``MAX_FRAME_BYTES`` whatever its text is never written: ``_OVERSIZE``, or too deep where it is both. Any
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
     of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
     inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
@@ -735,7 +735,7 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     if problem is not None:
         return problem, b""
     if _passes(plain, MAX_FRAME_BYTES):  # a container met many times is small here and written at every place
-        return _OVERSIZE, b""
+        return (_NESTED if _too_deep(plain) else _OVERSIZE), b""
     try:
         written = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (ValueError, RecursionError) as exc:

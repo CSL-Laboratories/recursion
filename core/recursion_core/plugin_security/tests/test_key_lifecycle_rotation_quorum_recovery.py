@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os, sqlite3, subprocess, sys, threading, unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
@@ -414,6 +415,20 @@ class AnchorTests(unittest.TestCase):
         return self.auth.emergency_revoke_anchor(signer(named).public, self.new.public,
                                                  *self.signed("revoke", signer(by), self.new))
 
+    def late(self, leave=lambda *_: None) -> mock.MagicMock:  # a commit guard whose wait outlives the overlap
+        return mock.MagicMock(__enter__=lambda _: setattr(self.clock, "now", T0 + 101), __exit__=leave)
+
+    def recorded(self) -> tuple:  # how many overlap rows, profiles and charges another connection finds
+        overlap = "meta WHERE k IN ('anchor_prev', 'anchor_prev_key', 'anchor_not_before', 'anchor_overlap_until')"
+        with closing(sqlite3.connect(self.path)) as db:
+            return tuple(n for t in (overlap, "profiles", "charges") for n, in db.execute(f"SELECT COUNT(*) FROM {t}"))
+
+    def stays_over(self) -> None:  # the clock is set back into the window: for this handle and for a reopened one
+        self.assertEqual(self.recorded(), (0, 0, 0))
+        for spent, auth in enumerate((self.auth, self.ledger(self.new)), 1):
+            self.refused("profile_signature_invalid", self.charge, self.old, 1, "old", auth=auth, at=T0 + 50)
+            self.assertEqual(self.charge(self.new, 1, f"new{spent}", auth=auth), spent)
+
     def test_spend_survives_a_rotation_and_a_restart(self) -> None:
         self.assertEqual(self.charge(self.old, 60, "k1"), 60)
         self.assertEqual(self.rotate(), 1)
@@ -429,14 +444,66 @@ class AnchorTests(unittest.TestCase):
         self.rotate()
         self.clock.now, other = T0 + 100, self.ledger(self.new)
         self.assertEqual(self.charge(self.old, 1, "k1"), 2)
-        late = mock.MagicMock(__enter__=lambda _: setattr(self.clock, "now", T0 + 101), __exit__=lambda *_: None)
-        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k2", guard=late)  # ended while it waited
+        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k2", guard=self.late())  # ended by then
         with mock.patch.object(self.auth, "_db", mock.Mock(**{"execute.side_effect": sqlite3.OperationalError("io")})):
-            self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3")  # its end could not be written
-        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3", at=T0 + 50)  # over, and written now
+            self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3")  # over already, so no write
+        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3", at=T0 + 50)  # and it stays over
         for auth in (other, self.ledger(self.new)):  # also for a handle that read the overlap before it was over
             self.refused("profile_signature_invalid", self.charge, self.old, 1, "k5", auth=auth)
         self.assertEqual(self.charge(self.new, 1, "k4"), 3)
+
+    def test_an_overlap_that_ends_inside_the_commit_guard_stays_over_past_the_rollback(self) -> None:
+        for error, end in ((Refused, mock.Mock(return_value=False)), (Refused, mock.Mock(return_value=True)),
+                           (OSError, mock.Mock(side_effect=OSError("fence")))):  # True swallows the refusal
+            with self.subTest(end=end):
+                self.setUp()
+                self.rotate()
+                self.clock.now, seen = T0 + 50, []
+                guard = self.late(lambda *_: seen.append(self.recorded()) or end())
+                with self.assertRaises(error) as caught:
+                    self.charge(self.old, 1, "k1", guard=guard)
+                refusal = caught.exception.__context__ if error is OSError else caught.exception
+                self.assertEqual((refusal.code, self.clock.now), ("profile_signature_invalid", T0 + 101))
+                self.assertEqual(seen, [(4, 0, 0)])  # it is retired once the guard has let go
+                self.stays_over()
+
+    def test_an_overlap_that_ends_while_a_charge_waits_for_the_lock_stays_over(self) -> None:
+        self.rotate()
+        self.clock.now, lock, waiting = T0 + 50, self.auth._lock, threading.Event()
+        gate = mock.MagicMock(__enter__=lambda _: waiting.set() or lock.acquire(), __exit__=lambda *_: lock.release())
+        with mock.patch.object(self.auth, "_lock", gate), ThreadPoolExecutor(1) as pool:
+            with lock:
+                refused = pool.submit(attempt, self.charge, self.old, 1, "k1")
+                self.assertTrue(waiting.wait(60))  # its signature has passed by now
+                self.clock.now = T0 + 101
+            self.assertEqual(refused.result(60), "profile_signature_invalid")
+        self.stays_over()
+
+    def test_a_retirement_the_ledger_cannot_record_is_held_and_tried_again(self) -> None:
+        self.rotate()
+        real, full = self.auth._db, mock.Mock(side_effect=sqlite3.OperationalError("disk I/O error"))
+        disk = mock.Mock(execute=lambda sql, *args: (full if sql.startswith("DELETE") else real.execute)(sql, *args))
+        type(disk).in_transaction = property(lambda _: real.in_transaction)
+        with mock.patch.object(self.auth, "_db", disk):
+            for tries, guard in enumerate((self.late(), None), 1):  # at the recheck, then before the lock
+                self.refused("profile_signature_invalid", self.charge, self.old, 1, "k1", guard=guard, at=T0 + 50)
+                self.assertEqual((full.call_count, self.recorded()), (tries, (4, 0, 0)))
+        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k1", at=T0 + 50)
+        self.stays_over()
+
+    def test_a_late_charge_ends_its_own_overlap_whatever_it_comes_to_and_no_newer_one(self) -> None:
+        for amount, outcome, charges in ((40, 100, 2), (41, "budget_total_exceeded", 1)):
+            self.setUp()
+            self.charge(self.old, 60, "k1")
+            self.rotate()
+            self.assertEqual(attempt(self.charge, self.new, amount, "k2", guard=self.late()), outcome)
+            self.assertEqual(self.recorded(), (0, 1, charges))
+        self.setUp()
+        self.rotate()
+        late, self.auth, self.old, self.new = self.auth, self.ledger(self.new), self.new, signer("a2")
+        guard = self.late(lambda *_: self.rotate(T0 + 101, T0 + 200) and None)  # by another handle, as the guard exits
+        self.refused("profile_signature_invalid", self.charge, signer("a0"), 1, "k1", auth=late, guard=guard)
+        self.assertEqual((self.recorded(), self.charge(self.old, 1, "k2")), ((4, 0, 0), 1))
 
     def test_wrong_rotations_are_refused_and_change_nothing(self) -> None:
         self.refused("anchor_is_csl_key", self.rotate, csl_key_ids=frozenset({self.new.id}))

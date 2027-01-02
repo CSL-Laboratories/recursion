@@ -224,9 +224,17 @@ class Authority:
         overlap = self._overlap
         if overlap is None or self._now() <= overlap[2]:
             return
-        with self._lock, contextlib.suppress(sqlite3.Error):  # a failed write is tried again at the next use
-            if self._overlap is overlap:
-                self._overlap = (*overlap[:2], -1)  # over for this handle already, whatever the clock says next
+        with self._lock:
+            self._retire_overlap_locked(overlap)
+
+    def _retire_overlap_locked(self, overlap: tuple) -> None:
+        """End this overlap for good. The caller holds ``_lock``; an open transaction could still undo the write."""
+        over = (*overlap[:2], -1)
+        if self._overlap is not overlap and self._overlap != over:
+            return  # another call has retired it, or a rotation has replaced it
+        self._overlap = over  # for this handle already, whatever the clock says next
+        with contextlib.suppress(sqlite3.Error):  # a failed write is tried again at the next use
+            if not getattr(self._db, "in_transaction", False):
                 self._db.execute("DELETE FROM meta WHERE k IN (?, ?, ?, ?) AND EXISTS (SELECT 1 FROM meta"
                                  " WHERE k='anchor_generation' AND v=?)", (*_OVERLAP_ROWS, str(self._generation)))
                 self._overlap = None
@@ -376,54 +384,67 @@ class Authority:
         if type(idempotency_key) is not str or not _ID.fullmatch(idempotency_key):
             raise Refused("idempotency_key_invalid")
         failure: BaseException | None = None
-        with self._lock, contextlib.ExitStack() as guarded:
+        expired_overlap: tuple | None = None
+        with self._lock:
             try:
-                # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
-                self._db.execute("BEGIN IMMEDIATE")
-                if commit_guard is not None:
-                    guarded.enter_context(commit_guard)
-                # Another handle or process can have changed the anchor since this one read it.
-                meta = dict(self._db.execute("SELECT k, v FROM meta WHERE k IN ('anchor_generation', 'anchor_prev')"))
-                if meta.get("anchor_generation", "0") != str(self._generation):
-                    raise Refused("ledger_anchor_mismatch")
-                row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
-                                       (profile["profile_id"],)).fetchone()
-                if row is None:
-                    self._db.execute("INSERT INTO profiles VALUES (?, ?)", (profile["profile_id"], digest))
-                elif row[0] != digest:
-                    raise Refused("profile_id_rebound")
-                if self._db.execute("SELECT 1 FROM charges WHERE idempotency_key=?",
-                                    (idempotency_key,)).fetchone():
-                    raise Refused("effect_replayed")
-                # The signed window is read again here, under the ledger's lock, its write transaction
-                # and the commit guard, so a profile that expired (or a clock that moved) while the
-                # charge waited for any of them refuses and writes nothing. The read before the lock
-                # stays: it refuses early, before the lock is waited for (PS2).
-                now = self._now()
-                if now < profile["not_before"]:
-                    raise Refused("profile_not_yet_valid")
-                if now >= profile["expires_at"]:
-                    raise Refused("profile_expired")
-                # The anchor ``_verify`` named can be out by now, here or by another handle's record (True names none).
-                if signed_by[0] is not True and signed_by[0] not in self._accepted(now)[:1 + ("anchor_prev" in meta)]:
-                    raise Refused("profile_signature_invalid")
-                spent = self._db.execute("SELECT COALESCE(SUM(amount_minor), 0) FROM charges"
-                                         " WHERE profile_id=?", (profile["profile_id"],)).fetchone()[0]
-                if spent + amount_minor > profile["budgets"]["total_minor"]:
-                    raise Refused("budget_total_exceeded")
-                self._db.execute("INSERT INTO charges VALUES (?, ?, ?)",
-                                 (idempotency_key, profile["profile_id"], amount_minor))
-                self._db.execute("COMMIT")
-            except BaseException as error:
-                failure = error
-                # Only while a transaction is open (a connection that cannot say is rolled back as before); a
-                # ROLLBACK that fails never replaces the error that ended the charge.
-                if getattr(self._db, "in_transaction", True):
+                with contextlib.ExitStack() as guarded:
                     try:
-                        self._db.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass  # the error that ended the charge is the one raised
-                raise
+                        # Inside the try: an interrupt that lands as BEGIN returns must not leave the transaction open.
+                        self._db.execute("BEGIN IMMEDIATE")
+                        if commit_guard is not None:
+                            guarded.enter_context(commit_guard)
+                        # Another handle or process can have changed the anchor since this one read it.
+                        meta = dict(self._db.execute("SELECT k, v FROM meta"
+                                                     " WHERE k IN ('anchor_generation', 'anchor_prev')"))
+                        if meta.get("anchor_generation", "0") != str(self._generation):
+                            raise Refused("ledger_anchor_mismatch")
+                        row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
+                                               (profile["profile_id"],)).fetchone()
+                        if row is None:
+                            self._db.execute("INSERT INTO profiles VALUES (?, ?)", (profile["profile_id"], digest))
+                        elif row[0] != digest:
+                            raise Refused("profile_id_rebound")
+                        if self._db.execute("SELECT 1 FROM charges WHERE idempotency_key=?",
+                                            (idempotency_key,)).fetchone():
+                            raise Refused("effect_replayed")
+                        # The signed window is read again here, under the ledger's lock, its write transaction
+                        # and the commit guard, so a profile that expired (or a clock that moved) while the
+                        # charge waited for any of them refuses and writes nothing. The read before the lock
+                        # stays: it refuses early, before the lock is waited for (PS2).
+                        now = self._now()
+                        overlap = self._overlap
+                        if overlap is not None and now > overlap[2]:  # over, even if the clock is set back later
+                            expired_overlap = overlap
+                            self._overlap = (*overlap[:2], -1)
+                        if now < profile["not_before"]:
+                            raise Refused("profile_not_yet_valid")
+                        if now >= profile["expires_at"]:
+                            raise Refused("profile_expired")
+                        # The anchor ``_verify`` named can be out by now, here or by another handle's record
+                        # (True names none).
+                        if (signed_by[0] is not True
+                                and signed_by[0] not in self._accepted(now)[:1 + ("anchor_prev" in meta)]):
+                            raise Refused("profile_signature_invalid")
+                        spent = self._db.execute("SELECT COALESCE(SUM(amount_minor), 0) FROM charges"
+                                                 " WHERE profile_id=?", (profile["profile_id"],)).fetchone()[0]
+                        if spent + amount_minor > profile["budgets"]["total_minor"]:
+                            raise Refused("budget_total_exceeded")
+                        self._db.execute("INSERT INTO charges VALUES (?, ?, ?)",
+                                         (idempotency_key, profile["profile_id"], amount_minor))
+                        self._db.execute("COMMIT")
+                    except BaseException as error:
+                        failure = error
+                        # Only while a transaction is open (a connection that cannot say is rolled back as before); a
+                        # ROLLBACK that fails never replaces the error that ended the charge.
+                        if getattr(self._db, "in_transaction", True):
+                            try:
+                                self._db.execute("ROLLBACK")
+                            except sqlite3.Error:
+                                pass  # the error that ended the charge is the one raised
+                        raise
+            finally:  # past the COMMIT or ROLLBACK, which would undo it, and past the guard, which would wait for it
+                if expired_overlap is not None:
+                    self._retire_overlap_locked(expired_overlap)
         if failure is not None:  # only a guard whose exit swallowed it gets here: nothing was written
             raise failure
         return {"profile_id": profile["profile_id"], "spent_minor": spent + amount_minor,

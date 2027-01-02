@@ -1,4 +1,4 @@
-"""The short exclusion lists: 12 mirrored entries, no leak, nothing unreachable, nothing loaded early."""
+"""The short exclusion lists: 13 mirrored entries, no leak, nothing unreachable, nothing loaded early."""
 
 from __future__ import annotations
 
@@ -23,18 +23,18 @@ WHEEL = [
     "**/test_*.py",
     "**/*.md",
     "**/fixtures",
-    "**/*evidence*",
+    "recursion_core/**/*evidence*",
     "recursion_core/plugin_security/requirements.txt",
     "recursion_core/routes/tools",
     "recursion_core/computer_site",
     "recursion_core/routes/prefix_sim.py",
     "recursion_core/tui/frame_oracle.py",
     "recursion_core/win32/fake.py",
+    "recursion_core/approvals/soundgate.py",
     "recursion_core/remote/ssh_transport.py",
 ]
 # Loader module, loader function, the module it returns.
 LOADERS = (
-    ("recursion_core.approvals", "load_soundgate", "recursion_core.approvals.soundgate"),
     ("recursion_core.control.api", "load_operator_reads_socket", "recursion_core.control.operator_reads_socket"),
     ("recursion_core.daemon", "load_engine_user", "recursion_core.daemon.engine_user"),
     ("recursion_core.daemon", "load_host_units", "recursion_core.daemon.host_units"),
@@ -54,7 +54,7 @@ LAZY = tuple(sorted({target for _, _, target in LOADERS} | {
 }))
 NEWLY_SHIPPED = (*LAZY, "recursion_core.plugin_host.ring_lease")
 # signing and its own frozen dataclass predate the loaders, so only the other owners are free of it.
-NO_DATACLASSES = ("recursion_core.approvals", "recursion_core.daemon", "recursion_core.remote",
+NO_DATACLASSES = ("recursion_core.control.api", "recursion_core.daemon", "recursion_core.remote",
                   "recursion_core.routing")
 
 
@@ -84,13 +84,13 @@ def _isolated(code: str, *args: str) -> object:
 
 
 class ExclusionListTests(unittest.TestCase):
-    def test_both_lists_hold_the_twelve_mirrored_entries(self) -> None:
+    def test_both_lists_hold_the_thirteen_mirrored_entries(self) -> None:
         backend = _backend()
         self.assertEqual(backend["wheel-exclude"], WHEEL)
         source = ["core/recursion_core/**/*.md" if item == "**/*.md"
                   else item if item.startswith("**/") else "core/" + item for item in WHEEL]
         self.assertEqual(backend["source-exclude"], source)
-        self.assertEqual((len(backend["wheel-exclude"]), len(backend["source-exclude"])), (12, 12))
+        self.assertEqual((len(backend["wheel-exclude"]), len(backend["source-exclude"])), (13, 13))
 
     def test_every_entry_excludes_a_file(self) -> None:
         files = _package_files()
@@ -125,7 +125,7 @@ class ExclusionListTests(unittest.TestCase):
 
 class LazyLoaderTests(unittest.TestCase):
     def test_importing_an_owner_loads_no_lazy_module(self) -> None:
-        self.assertEqual(len(LAZY), 15)
+        self.assertEqual(len(LAZY), 14)
         for owner in sorted({owner for owner, _, _ in LOADERS}):
             with self.subTest(owner=owner):
                 loaded = set(_isolated("import json\n__import__(sys.argv[2])\nprint(json.dumps(list(sys.modules)))",
@@ -146,7 +146,7 @@ class LazyLoaderTests(unittest.TestCase):
                 self.assertEqual(_isolated(code, owner, loader, target), [target, False])
 
     def test_each_newly_shipped_module_imports_alone(self) -> None:
-        self.assertEqual(len(NEWLY_SHIPPED), 16)
+        self.assertEqual(len(NEWLY_SHIPPED), 15)
         code = ("import json\n__import__(sys.argv[2])\n"
                 "gil = getattr(sys, '_is_gil_enabled', lambda: None)()\n"
                 "print(json.dumps([sys.argv[2] in sys.modules, 'cryptography' in sys.modules, gil]))")

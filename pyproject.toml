@@ -69,7 +69,7 @@ source-exclude = [
     "**/test_*.py",
     "core/recursion_core/**/*.md",
     "**/fixtures",
-    "**/*evidence*",
+    "core/recursion_core/**/*evidence*",
     "core/recursion_core/plugin_security/requirements.txt",
     "core/recursion_core/routes/tools",
     # Test helpers & offline simulators (tested in-repo; never part of the shipped runtime archives)
@@ -77,7 +77,8 @@ source-exclude = [
     "core/recursion_core/routes/prefix_sim.py",
     "core/recursion_core/tui/frame_oracle.py",
     "core/recursion_core/win32/fake.py",
-    # Staged module (tested in-repo; excluded from archives until wired into live runtime)
+    # Staged modules (tested in-repo; excluded from archives until wired into live runtime)
+    "core/recursion_core/approvals/soundgate.py",
     "core/recursion_core/remote/ssh_transport.py",
 ]
 wheel-exclude = [
@@ -85,7 +86,7 @@ wheel-exclude = [
     "**/test_*.py",
     "**/*.md",
     "**/fixtures",
-    "**/*evidence*",
+    "recursion_core/**/*evidence*",
     "recursion_core/plugin_security/requirements.txt",
     "recursion_core/routes/tools",
     # Test helpers & offline simulators (tested in-repo; never part of the shipped runtime wheel)
@@ -93,6 +94,7 @@ wheel-exclude = [
     "recursion_core/routes/prefix_sim.py",
     "recursion_core/tui/frame_oracle.py",
     "recursion_core/win32/fake.py",
-    # Staged module (tested in-repo; excluded from the wheel until wired into live runtime)
+    # Staged modules (tested in-repo; excluded from the wheel until wired into live runtime)
+    "recursion_core/approvals/soundgate.py",
     "recursion_core/remote/ssh_transport.py",
 ]

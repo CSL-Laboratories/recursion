@@ -80,16 +80,17 @@ and its optional Rust micro-kernel workspace.
     Bao/IBLT two-store sync (`two_store_sync.py`), STORM/RSL contracts
     (`storm_rsl.py`), hardware-attested DSSE quorum checks (`hw_dsse_multisig.py`),
     and fleet composition.
-- **Staged in-repo module (excluded from the `v0.1.0b1` wheel):**
+- **Staged in-repo modules (excluded from the `v0.1.0b1` wheel):**
+  `core/recursion_core/approvals/soundgate.py` and
   `core/recursion_core/remote/{ssh_transport}.py`, listed under
-  `[tool.uv.build-backend].wheel-exclude` in `pyproject.toml`, is tested in-repo
-  and stays out of the wheel until wired into the live runtime. The wheel ships
+  `[tool.uv.build-backend].wheel-exclude` in `pyproject.toml`, are tested in-repo
+  and stay out of the wheel until wired into the live runtime. The wheel ships
   `plugin_host/ring_lease.py`, which the ring host bridge imports, and these
   modules behind lazy `load_*` functions that no start path calls yet:
   `cgroup_leaf/` (Linux same-uid cgroup v2 leaf helpers), `remote/broker.py`,
   `remote/hand_frames.py`, `daemon/engine_user.py`, `daemon/host_units.py`,
-  `approvals/soundgate.py`, `control/operator_reads*.py`,
-  `routing/privacy_cost_router.py`, and the `plugin_security/` hybrid trust files.
+  `control/operator_reads*.py`, `routing/privacy_cost_router.py`, and the
+  `plugin_security/` hybrid trust files.
 - **`native/`** -- Four-crate Rust workspace (`csl-crypto-jcs`, `csl-ffi-kani`,
   `csl-ring-verus`, `csl-recursion-native`), fuzz targets, and Callgrind
   benchmarks. See [native/README.md](../native/README.md).
@@ -166,7 +167,7 @@ in CI, or intentionally scoped for later beta milestones.
 | SPSC ring cursor bounds, seal binding, capability lattice, escrow conservation, wire bounds | Verus model proofs (`PV-01..PV-08`, 78 obligations + 8 executable refinement tests in `verification/verus/`) | `LeaseCommitPoint.tla` (`PT-01`, `PT-02`) via TLC v1.8.0 + 200 specular trace replays | Rust unit tests, Python parity tests, Surfaces A/B/C anti-vacuity (`16` seeded + `30` generated mutants) | `py_ring.rs` imports `Counters`/`RingState`/`KIND_PAD` (`RingError` is mapped in `lib.rs`); production escrow runs in Python; `csl-recursion-native` ships separately post-beta |
 | RSL fence monotonic chain verification | Inline `cfg(verus_keep_ghost)` Verus proof in `native/crates/csl-ring-verus/src/rsl_fence.rs` (checked by `wave3b-w32c-mesh.yml`, separate from `PV-01..PV-08` and the 16 + 30 anti-vacuity mutants) | -- | `csl-ring-verus` unit tests + `core/recursion_core/mesh/tests/` (`wave3b-w32c-mesh.yml`) | Compiled code lives in a separate `cfg(not(verus_keep_ghost)) mod runtime`; proof covers the ghost model, and `wave3b-w32c-mesh.yml` skips ordinary non-`wave3b/` PRs |
 | Shared-memory slice views, frame header decode panic freedom, bounded LZ4, borrow aliasing | Kani (`PK-01..PK-05`, 11 harnesses on `cadical` + `kissat`) + Miri Tree Borrows (17 tests) in `verification/kani/` | -- | `native/fuzz/` targets + `tests/native_parity/` | Applies to the optional Rust FFI crate (`csl-ffi-kani`); pure-Python wheel runs `MODE_PY` |
-| Pure-Python runtime, packaging hygiene, zero outbound network on import | -- | -- | `tools/ci_gate.py`, `tools/check_wheel_reachability.py`, `tools/check_beta_packaging.py` | Pure-Python `py3-none-any` wheel (`dependencies = []`); native Rust wheels and `wheel-exclude` staged modules (such as `cgroup_leaf/`) do not ship in `v0.1.0b1` |
+| Pure-Python runtime, packaging hygiene, zero outbound network on import | -- | -- | `tools/ci_gate.py`, `tools/check_wheel_reachability.py`, `tools/check_beta_packaging.py` | Pure-Python `py3-none-any` wheel (`dependencies = []`); native Rust wheels and `wheel-exclude` staged modules (such as `approvals/soundgate.py` and `remote/ssh_transport.py`) do not ship in `v0.1.0b1` |
 | Control sockets, wire schemas, durable Stop, child-env allowlist, plugin signature/grant loader | -- | -- | `conformance/`, `schemas/` negative/positive corpora, unit and crash-recovery tests | Linux engines run as operator user (no separate engine OS user yet); plugins run in-process without OS sandboxing; `recursion-control` does not yet support Windows loopback |
 | Causal flight recorder and wrong-node replay | -- | -- | `core/recursion_core/workspace/tests/` + live `--demo-wrong-node` CLI check | On-disk WAL replay requires a WAL-safe SQLite (`3.44.6+`, `3.50.7+`, `3.51.3+`, or `3.53.0+`; refuses `3.52.0`); affected builds fall back to an in-memory codec |
 | Supervisory rungs, stories, JHM3, approvals, mobile projection | -- | -- | `core/recursion_core/gui/tests/` and `approvals/tests/` | Default `Workspace` keeps `PrincipalRegistry` in memory without `replay_path` and leaves human `principals` unbound; `device_book` defaults to an empty in-memory `DeviceBook` in both a source checkout and the `v0.1.0b1` wheel, which ships `remote/device_state.py`; `desktop/ui/` is an unshipped shell |

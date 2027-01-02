@@ -247,22 +247,43 @@ assert 'recursion_core.plugin_security._native_dispatch' not in sys.modules
 
 
 class WireSourceBudget(unittest.TestCase):
-    """The code-line formula and byte hygiene of .github/workflows/wave3a-w31c-fleet.yml."""
+    """The line budgets and byte hygiene of .github/workflows/wave3a-w31c-fleet.yml."""
+
+    LIMITS = {
+        "fleet/__init__.py": 120,
+        "fleet/wire_admission.py": 450,
+        "fleet/quota_broker.py": 450,
+        "fleet/blackboard.py": 450,
+        "fleet/taint_airlock.py": 450,
+        "fleet/arbitration.py": 400,
+        "routes/acp_adapter.py": 400,
+        "routes/local_serving_guard.py": 300,
+    }
 
     @staticmethod
     def code(raw):
         return sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in raw.splitlines())
 
     def test_code_lines_and_source_hygiene(self):
-        for module, limit in ((wire, 440), (native_wire, 95)):
-            with self.subTest(module=module.__name__):
-                # A Windows checkout may use CRLF. The workflow reads LF.
-                raw = Path(module.__file__).read_bytes().replace(b"\r\n", b"\n")
-                self.assertLessEqual(self.code(raw), limit)
+        package, helper = Path(wire.__file__).resolve().parents[1], "fleet/_wire_admission_native.py"
+        counts = {}
+        for name in (*self.LIMITS, helper):
+            # A Windows checkout may use CRLF. The workflow reads LF.
+            raw = (package / name).read_bytes().replace(b"\r\n", b"\n")
+            lines = raw.splitlines()
+            if name != helper:
+                counts[name] = self.code(raw)
+            with self.subTest(name=name):
+                self.assertLessEqual(len(lines), 95 if name == helper else 800)
+                self.assertLessEqual(counts.get(name, 0), self.LIMITS.get(name, 0))
                 self.assertTrue(raw.isascii())
                 self.assertNotIn(b"\r", raw)
                 self.assertTrue(raw.endswith(b"\n") and not raw.endswith(b"\n\n"))
-                self.assertEqual([line for line in raw.splitlines() if line.rstrip() != line], [])
+                self.assertEqual([line for line in lines if line.rstrip() != line], [])
+        with self.subTest("combined"):
+            self.assertLessEqual(sum(counts.values()), 2400, counts)
+        with self.subTest("headroom under the combined cap"):
+            self.assertLessEqual(counts["fleet/wire_admission.py"], 430)
 
 
 if __name__ == "__main__":

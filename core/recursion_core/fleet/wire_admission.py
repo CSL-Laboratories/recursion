@@ -341,18 +341,8 @@ def evaluate_terminal_invariant(terminal_frame, frame_valid, exit_code) -> Termi
 
 
 def _decode_frame(raw, max_bytes=MAX_FRAME_BYTES):
-    from recursion_core.approvals.effects import EffectRefused, read_json_strict
-    try:
-        # Text is never shorter in UTF-8. Do not encode what is already over the limit.
-        if type(raw) is str and len(raw) <= max_bytes:
-            raw = raw.encode()
-        # A subclass can report any length.
-        if type(raw) is not bytes and type(raw) is not bytearray or not 0 < len(raw) <= max_bytes:
-            raise WireAdmissionError(E_WIRE_ADMISSION, "invalid frame size")
-        from recursion_core.fleet._wire_admission_native import decode_bytes_native
-        return decode_bytes_native(raw, max_bytes, read_json_strict, WireAdmissionError, E_WIRE_ADMISSION)
-    except (EffectRefused, UnicodeError) as exc:
-        raise WireAdmissionError(E_WIRE_ADMISSION) from exc
+    from recursion_core.fleet._wire_admission_native import decode_frame
+    return decode_frame(raw, max_bytes, WireAdmissionError, E_WIRE_ADMISSION)
 
 
 def cli_frames(frames):

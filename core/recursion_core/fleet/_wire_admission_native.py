@@ -59,3 +59,18 @@ def decode_bytes_native(raw, max_bytes, read_json_strict, error_cls, error_code)
     if (b"." in raw or b"e" in raw or b"E" in raw) and _has_integral_float(value):
         raise error_cls(error_code)
     return value
+
+
+def decode_frame(raw, max_bytes, error_cls, error_code):
+    """Check the exact type and size of a frame, then decode it. Refusals raise error_cls."""
+    from recursion_core.approvals.effects import EffectRefused, read_json_strict
+    try:
+        # Text is never shorter in UTF-8. Do not encode what is already over the limit.
+        if type(raw) is str and len(raw) <= max_bytes:
+            raw = raw.encode("utf-8")
+        # A subclass can report any length, and a metaclass __eq__ can equal any type.
+        if type(raw) is not bytes and type(raw) is not bytearray or not 0 < len(raw) <= max_bytes:
+            raise error_cls(error_code, "invalid frame size")
+        return decode_bytes_native(raw, max_bytes, read_json_strict, error_cls, error_code)
+    except (EffectRefused, UnicodeError) as exc:
+        raise error_cls(error_code) from exc

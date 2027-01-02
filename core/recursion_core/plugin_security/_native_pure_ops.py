@@ -532,6 +532,43 @@ def _snap_obj(v, d=0, memo=None):
 
 def _snap_call(pure, args, kwargs):
     nd = _dispatch()
+    if pure in (nd._native_wave3_ops._tbw1_encode_lz4_frame, nd._native_wave3_ops._tbw1_verify_lz4_chain_batch):
+        batch = pure is nd._native_wave3_ops._tbw1_verify_lz4_chain_batch
+        buffers, oversized = {}, {}
+
+        def snapshot(value, cap):
+            if type(value) is bytes:
+                return value
+            key = id(value), cap
+            if key not in buffers:
+                try:
+                    with _buffer_view(nd, value) as view:
+                        if not view.c_contiguous:
+                            return value
+                        if view.nbytes > cap:
+                            # Both implementations inspect only the length past this bound.
+                            if cap not in oversized:
+                                oversized[cap] = bytes(cap + 1)
+                            return oversized[cap]
+                        buffers[key] = value, view.tobytes()
+                except (TypeError, ValueError, BufferError):
+                    return value
+            return buffers[key][1]
+
+        def freeze(k, value):
+            if not batch:
+                return snapshot(value, _FRAME if k in (0, "canonical_json") else 32)
+            if k in (2, "genesis_prev"):
+                return snapshot(value, 32)
+            if type(value) is not tuple and type(value) is not list:
+                return value
+            items = value[:nd._MAX_ITEMS + 1]
+            if len(items) > nd._MAX_ITEMS:
+                return items
+            cap = _FRAME + 45 if k in (0, "frames") else 32
+            return tuple(snapshot(item, cap) for item in items)
+
+        return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
     if pure in nd._BATCH.values():
         def freeze(k, v):
             if k == "key":

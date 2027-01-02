@@ -82,10 +82,15 @@ class Interrupted:
         return self._real.execute(sql, *args)
 
 
-def die_in_a_migration(path: str) -> None:
-    """In a child: the process ends with every index made and the lane's row not yet written."""
+def die_in_a_migration(path: str, *, use_on_disk: bool | None = None) -> None:
+    """In a child: the process ends with every index made and the lane's row not yet written.
+
+    ``use_on_disk`` is the parent's choice of store, which a simulated platform does not hand down to a child; the
+    store's class is written to stdout.
+    """
     setUpModule()
-    store = opened(path)
+    store = opened(path) if use_on_disk is None else OnDisk(path) if use_on_disk else EventStore(path)
+    print(type(store).__name__, end="", flush=True)
     store._conn = Interrupted(store._conn, "UPDATE lane_tables", lambda: os._exit(23))
     rows.register(store)
 
@@ -293,11 +298,14 @@ class ApprovalUpgradeTests(Case):
 
     def test_a_process_that_dies_in_the_upgrade_leaves_the_first_version(self) -> None:
         first, core = schema(self.path), str(pathlib.Path(events_db.__file__).parents[2])
+        flag, kind = ("1", b"OnDisk") if events_db.fcntl is None else ("0", b"EventStore")
         done = subprocess.run(
             [sys.executable, "-X", "utf8", "-B", "-c", "import sys; from recursion_core.events.tests import "
-             "test_lane_migrations as t; t.die_in_a_migration(sys.argv[1])", str(self.path)],
+             "test_lane_migrations as t; t.die_in_a_migration(sys.argv[1], use_on_disk=sys.argv[2] == '1')",
+             str(self.path), flag],
             env={**os.environ, "PYTHONPATH": core}, capture_output=True, timeout=60)
         self.assertEqual((done.returncode, done.stderr), (23, b""))
+        self.assertEqual(done.stdout, kind)      # where the real store runs, the child's was the real one
         self.assertEqual((schema(self.path), held(self.path)), (first, self.before))
         store = self.open()
         rows.register(store)

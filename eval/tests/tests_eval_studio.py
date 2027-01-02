@@ -367,6 +367,49 @@ class KernelTests(Refusals):
                             stop.set()  # ends the stream, so a broken limit fails here and does not hang
                         server.shutdown()
 
+    def test_the_time_limit_covers_the_response_headers(self):
+        import socket
+        import time
+
+        item, tasks = self.sealed(self.TASKS[:1], attempts=1, k=1), self.TASKS[:1]
+        with kernel.StubModelServer(demo_reply) as warm:
+            kernel.run_suite(item, tasks, warm.base_url)  # first-use imports are not part of the time measured
+
+        def serve(listener):
+            peer, _ = listener.accept()
+            with peer:
+                try:
+                    peer.recv(65_536)
+                    peer.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for index in range(8):  # each header is well inside 100 ms, all of them are not
+                        time.sleep(0.04)
+                        peer.sendall(b"X-Slow-%d: 1\r\n" % index)
+                    peer.sendall(b"\r\n")
+                except OSError:
+                    pass  # the client gave up, as it should
+
+        with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(1) as pool:
+            listener.settimeout(10)
+            pool.submit(serve, listener)
+            start = time.monotonic()
+            report = kernel.run_suite(item, tasks, f"http://127.0.0.1:{listener.getsockname()[1]}/v1", timeout_s=0.10)
+            elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.30)
+        self.assertEqual(report["samples"][0]["endpoint_failure"], "timeout")
+        self.assertEqual(report["score"]["tasks"][0]["outcomes"]["timeout"], 1)
+        self.assertEqual(report["score"]["totals"]["observed"], 1)
+
+    def test_an_oversized_answer_is_one_failed_sample(self):
+        def respond(request):
+            index = request["messages"][0]["content"].split()[1]
+            return kernel.ScriptedReply("x" * (bridge.MAX_ANSWER_CHARS + 1) if index == "0" else f"yes {index}")
+
+        with kernel.StubModelServer(respond) as server:
+            report = kernel.run_suite(self.sealed(self.TASKS[:2], attempts=1, k=1), self.TASKS[:2], server.base_url)
+        self.assertEqual([(row["outcome"], row["endpoint_failure"]) for row in report["samples"]],
+                         [("error", "oversized_answer"), ("pass", None)])
+        self.assertEqual(report["score"]["totals"], {"planned": 2, "observed": 2, "missing": 0, "passed": 1})
+
     def test_only_loopback_addresses_are_accepted(self):
         for url, code in (("http://0.0.0.0:80/v1", "E_LOCAL_BIND_PUBLIC"), ("http://10.0.0.5/v1", "E_LOCAL_BIND_PUBLIC"),
                           ("http://model.example/v1", "E_LOCAL_BIND_PUBLIC"), ("https://127.0.0.1/v1", "E_STUDIO_ENDPOINT"),

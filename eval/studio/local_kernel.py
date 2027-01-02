@@ -19,6 +19,7 @@ import http.client
 import importlib
 import ipaddress
 import json
+import socket
 import sys
 import threading
 import time
@@ -145,14 +146,59 @@ class Endpoint:
         return cls(host, port, parts.path.rstrip("/") + "/chat/completions")
 
 
-def _deltas(sock, response, deadline: float):
+class _DeadlineSocket(socket.socket):
+    """A socket whose blocking calls share one deadline, so a peer that trickles bytes gains no time.
+
+    ``makefile`` is inherited: the reader it returns fills its buffer through this ``recv_into``.
+    """
+
+    deadline = 0.0  # until the owner sets it, every call is already too late
+
+    def _armed(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        self.settimeout(left)
+        return super()
+
+    def connect(self, *args):
+        return self._armed().connect(*args)
+
+    def recv(self, *args):
+        return self._armed().recv(*args)
+
+    def recv_into(self, *args):
+        return self._armed().recv_into(*args)
+
+    def send(self, *args):
+        return self._armed().send(*args)
+
+    def sendall(self, *args):
+        return self._armed().sendall(*args)
+
+
+def _dial(endpoint: Endpoint, deadline: float) -> _DeadlineSocket:
+    """Connect within the deadline. ``http.client`` would give each address of ``localhost`` the full time."""
+    failure = OSError("no address")
+    for family, kind, proto, _, where in socket.getaddrinfo(endpoint.host, endpoint.port, type=socket.SOCK_STREAM):
+        sock = _DeadlineSocket(family, kind, proto)
+        sock.deadline = deadline
+        try:
+            sock.connect(where)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # as http.client does
+            return sock
+        except OSError as exc:
+            sock.close()
+            failure = exc
+    raise failure
+
+
+def _deltas(response, deadline: float):
     """Each event's JSON until ``[DONE]``. A stream that ends without it was cut, whatever it held."""
     pending, total = b"", 0
     while True:
-        left = deadline - time.monotonic()
-        if left <= 0:
+        if time.monotonic() >= deadline:
             raise TimeoutError
-        sock.settimeout(left)
         chunk = response.read1(65_536)
         total += len(chunk)
         if not chunk:
@@ -173,21 +219,23 @@ def ask(endpoint: Endpoint, model_id: str, prompt: str, seed: int, timeout_s: fl
     deadline = time.monotonic() + timeout_s
     body = json.dumps({"model": model_id, "messages": [{"role": "user", "content": prompt}], "seed": seed,
                        "max_tokens": MAX_OUTPUT_TOKENS, "stream": True}).encode("ascii")
-    connection = http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=timeout_s)
+    connection = http.client.HTTPConnection(endpoint.host, endpoint.port)
     try:
-        connection.connect()
-        sock = connection.sock  # getresponse may drop the connection's own reference
-        if not ipaddress.ip_address(sock.getpeername()[0]).is_loopback:
+        connection.sock = _dial(endpoint, deadline)
+        if not ipaddress.ip_address(connection.sock.getpeername()[0]).is_loopback:
             raise _ReplyError("peer_not_loopback")  # the name resolved elsewhere, and nothing was sent
         connection.request("POST", endpoint.path, body, {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
             raise _ReplyError(f"http_{response.status}")
-        text, reasoning = [], 0
-        for event in _deltas(sock, response, deadline):
+        text, chars, reasoning = [], 0, 0
+        for event in _deltas(response, deadline):
             for choice in event.get("choices") or ():
                 delta = choice.get("delta") or {}
                 text.append(delta.get("content") or "")
+                chars += len(text[-1])
+                if chars > bridge.MAX_ANSWER_CHARS:  # the grader would refuse it and end the whole run
+                    raise _ReplyError("oversized_answer")
                 hidden = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 reasoning += len(hidden.encode("utf-8", "surrogatepass"))
         return "".join(text), reasoning

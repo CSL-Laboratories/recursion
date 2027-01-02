@@ -1,9 +1,4 @@
-"""Cross-OS host persistence abstraction (systemd, launchd, and Windows ACL/lock).
-
-Provides one uniform ``HostPersistence`` contract across Linux, macOS, and Windows:
-* Linux: ``daemon_install.unit`` + ``systemctl --user`` plan, POSIX ``0o700`` state root, ``flock``.
-* macOS: ``daemon_install.launchd`` plist + ``launchctl`` plan, POSIX ``0o700`` state root, ``flock``.
-* Windows: ``win32.paths`` protected owner-only DACL state directory and ``win32.lock.UserLock``.
+"""Cross-OS service plans, owner-only state directories and single-instance locks.
 
 Importing this module starts no process, imports no ``subprocess``, and loads no Windows DLL.
 """
@@ -27,7 +22,7 @@ else:
 
 WIN32_LOCK_NAME = "recursion-daemon.lock"
 WIN32_STATE_NAME = "Recursion"
-_win32 = sys.modules[__name__]  # Access through the module so lazy exports remain replaceable.
+_module = _win32 = sys.modules[__name__]  # Access through the module so lazy exports remain replaceable.
 
 __all__ = [
     "DEFAULT_POSIX_EXEC", "POSIX_LOCK_NAME", "WIN32_LOCK_NAME", "WIN32_STATE_NAME",
@@ -116,24 +111,24 @@ def is_native_win32() -> bool:
 
 def canonical_lock_key(path: str) -> str:
     """Normalize a lock path into a stable process-wide key across POSIX, Win32, and UNC forms."""
-    if not path:
+    if not path or not (raw := str(path).strip()):
         return ""
-    raw = str(path).strip()
-    if not raw:
-        return ""
-    if raw[:8].upper() == "\\\\?\\UNC\\":
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
-        raw = raw[4:]
-    if raw.startswith("\\\\") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+    if raw[0] == "/":
+        return os.path.normpath(raw)
+    if raw.startswith("\\\\?\\"):
+        raw = "\\\\" + raw[8:] if raw[:8].upper() == "\\\\?\\UNC\\" else raw[4:]
+    unc = raw.startswith("\\\\")
+    if unc or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
         cleaned = raw.replace("/", "\\")
-        prefix, tail = ("\\\\", cleaned[2:]) if cleaned.startswith("\\\\") else ("", cleaned)
-        while "\\\\" in tail:
-            tail = tail.replace("\\\\", "\\")
-        cleaned = ntpath.normpath(prefix + tail)
-        if len(cleaned) > 3:
-            cleaned = cleaned.rstrip("\\")
-        return cleaned.casefold()
+        offset = 2 if unc else 0
+        if cleaned.find("\\\\", offset) >= 0:
+            tail = cleaned[offset:].replace("\\\\", "\\")
+            if "\\\\" in tail:
+                import re
+                tail = re.sub(r"\\{2,}", r"\\", tail)
+            cleaned = cleaned[:offset] + tail
+        cleaned = ntpath.normpath(cleaned)
+        return (cleaned.rstrip("\\") if len(cleaned) > 3 else cleaned).casefold()
     return os.path.normpath(raw)
 
 
@@ -190,11 +185,7 @@ class InstanceLock:
             return self._held and self._verifier is not None
 
     def verify_held(self) -> bool:
-        """Re-verify (and repair same-user DACL on) the live held lock handle under ``self._lock``.
-
-        Holding ``self._lock`` serializes handle inspection against ``release()`` so the OS
-        handle can never be closed underneath the verifier; returns ``False`` once released.
-        """
+        """Serialize handle verification and DACL repair with release. Return False once released."""
         with self._lock:
             if not self._held:
                 return False
@@ -203,12 +194,7 @@ class InstanceLock:
             return True
 
     def add_release_listener(self, callback: Callable[[InstanceLock | None], None], *, take_ownership: bool = False) -> bool:
-        """Register ``callback`` to run if this lock is released.
-
-        When ``take_ownership=True`` (at most one active handoff consumer), premature ``release()``
-        transfers the underlying OS lock releaser atomically to a fresh service-owned ``InstanceLock``
-        passed to ``callback`` without ever dropping the OS lock in between.
-        """
+        """One listener may take ownership on release without dropping the underlying OS lock."""
         with self._lock:
             if not self._held:
                 return False
@@ -242,6 +228,10 @@ class InstanceLock:
                     bucket.discard(self)
                     if not bucket:
                         _PROCESS_HELD_LOCKS.pop(self._lock_key, None)
+        if handoff_cb is None and not listeners:
+            if releaser is not None:
+                releaser()
+            return
         handed_off: InstanceLock | None = None
         if handoff_cb is not None and releaser is not None:
             handed_off = InstanceLock(
@@ -274,9 +264,9 @@ class InstanceLock:
 def normalize_platform(platform: str | None = None) -> str:
     """Normalize a platform identifier to ``linux``, ``darwin``, or ``win32``."""
     raw = sys.platform if platform is None else platform
-    if type(raw) is not str or not raw.strip():
+    if type(raw) is not str or not (stripped := raw.strip()):
         raise PersistenceRefused("request_invalid", "platform_invalid", "platform must be a non-empty string")
-    low = raw.strip().lower()
+    low = stripped.lower()
     return low if low in ("darwin", "win32") else "linux"
 
 
@@ -288,7 +278,8 @@ def _validate_posix_path(path: object) -> str:
     if type(path) is not str or not path or "\x00" in path or not path.startswith("/") or path == "/":
         raise PersistenceRefused("request_invalid", "path_refused", "path must be a normalized absolute POSIX path")
     trimmed = path.rstrip("/")
-    if not trimmed or any(part in ("", ".", "..") for part in trimmed.split("/")[1:]):
+    dot_segment = "/." in trimmed and ("/./" in trimmed or "/../" in trimmed or trimmed.endswith(("/.", "/..")))
+    if not trimmed or "//" in trimmed or dot_segment:
         raise PersistenceRefused("request_invalid", "path_refused", "path must not contain empty, '.', or '..' segments")
     try:
         os.fsencode(trimmed)
@@ -298,7 +289,7 @@ def _validate_posix_path(path: object) -> str:
 
 
 def _validate_lock_name(name: object) -> str:
-    if type(name) is not str or name in ("", ".", "..") or any(ch in name for ch in "/\\\x00"):
+    if type(name) is not str or name in ("", ".", "..") or "/" in name or "\\" in name or "\x00" in name:
         raise PersistenceRefused("request_invalid", "path_refused", "lock_name must be a single safe filename")
     return name
 
@@ -475,7 +466,9 @@ class _PosixPersistence(HostPersistence):
 def _plan_args(exec_args: object, **paths: object) -> tuple[Any, ...]:
     """The plan's argument vector; a path with the ``..`` that ``_validate_posix_path`` refuses is refused here first."""
     for kind, path in paths.items():
-        if type(path) is str and ".." in path.split("/"):
+        if type(path) is str and ".." in path and (
+            path == ".." or path.startswith("../") or path.endswith("/..") or "/../" in path
+        ):
             raise PersistenceRefused("request_invalid", kind, "path must not contain '..' segments")
     if exec_args is not None and type(exec_args) is not tuple and type(exec_args) is not list:
         raise PersistenceRefused("request_invalid", "exec_args", "a tuple or a list: tuple('/bin/x') would run '/'")
@@ -483,7 +476,7 @@ def _plan_args(exec_args: object, **paths: object) -> tuple[Any, ...]:
 
 
 def _check_posix_plan_path(value: object, kind: str, what: str) -> str:
-    if type(value) is not str or not value or any(ch in value for ch in "\x00\n\r") or not value.startswith("/"):
+    if type(value) is not str or not value.startswith("/") or "\x00" in value or "\n" in value or "\r" in value:
         raise PersistenceRefused("request_invalid", kind, f"{what} is an absolute path on one line")
     try:
         value.encode("utf-8")
@@ -502,30 +495,8 @@ class LinuxPersistence(_PosixPersistence):
     def plan_service(
         self, action: str = "install", *, exec_args: tuple[str, ...] | None = None, state_home: str | None = None, **_: Any,
     ) -> ServicePlan:
-        from recursion_core.daemon_install import unit as _daemon_unit
-        from recursion_core.daemon_install.errors import InstallRefused
-        from recursion_core.daemon_install.install import plan_commands as _plan_commands_linux
-        daemon_unit = globals().get("daemon_unit", _daemon_unit)
-        plan_commands_linux = globals().get("plan_commands_linux", _plan_commands_linux)
-        args = _plan_args(exec_args, state_home_invalid=state_home)
-        try:
-            commands = plan_commands_linux(action)
-            if type(state_home) is str and state_home.startswith("/") and not os.path.isabs(state_home):
-                shown = daemon_unit._systemd_escaped(_check_posix_plan_path(state_home, "state_home_invalid", "the unit's state folder"))
-                tok = f"%h/{daemon_unit.STATE_HOME}"
-                rendered = daemon_unit.render_unit(args, state_home=None).replace(
-                    f"Environment=XDG_STATE_HOME={tok}", f'Environment="XDG_STATE_HOME={shown}"', 1,
-                ).replace(f"in {tok}/recursion.", f"in {shown}/recursion.", 1)
-            else:
-                rendered = daemon_unit.render_unit(args, state_home=state_home)
-        except InstallRefused as exc:
-            raise PersistenceRefused("request_invalid", exc.kind, exc.detail) from None
-        # systemd's utf8_is_valid refuses the 66 noncharacters, which Python encodes; surrogates are refused above.
-        if state_home and any(0xFDD0 <= ord(ch) <= 0xFDEF or ord(ch) & 0xFFFE == 0xFFFE for ch in state_home):
-            raise PersistenceRefused("request_invalid", "state_home_invalid", "the unit's state folder holds a Unicode noncharacter")
-        base_state = f"{state_home.rstrip('/')}/recursion" if state_home else "~/.local/state/recursion"
-        return ServicePlan(self.platform, self.supervisor, action, daemon_unit.UNIT_NAME, commands,
-                           "systemd_unit", rendered, base_state, f"{base_state}/{POSIX_LOCK_NAME}", self.cli_gate_status)
+        from recursion_core.hostos._persistence_helpers import linux_plan
+        return linux_plan(_module, self, action, exec_args, state_home)
 
 
 class DarwinPersistence(_PosixPersistence):
@@ -539,32 +510,17 @@ class DarwinPersistence(_PosixPersistence):
         self, action: str = "install", *, exec_args: tuple[str, ...] | None = None, uid: int = 501,
         label: str = _DEFAULT_DARWIN_LABEL, state_home: str | None = None, log_dir: str | None = None, plist: str | None = None, **_: Any,
     ) -> ServicePlan:
-        import plistlib as _plistlib
-        from recursion_core.daemon_install import launchd as _daemon_launchd
-        from recursion_core.daemon_install.errors import InstallRefused
-        daemon_launchd = globals().get("daemon_launchd", _daemon_launchd)
-        plistlib = globals().get("plistlib", _plistlib)
-        args = _plan_args(exec_args, state_home=state_home, log_dir=log_dir, plist=plist)
-        try:
-            commands = daemon_launchd.plan_commands_darwin(action, uid, label, plist=plist)
-            if any(type(v) is str and v.startswith("/") and not os.path.isabs(v) for v in (state_home, log_dir)):
-                daemon_launchd._check_xml(state_home, "state_home", "XDG_STATE_HOME")
-                daemon_launchd._check_xml(log_dir, "log_dir", "the log folder")
-                s_val = None if state_home is None else _check_posix_plan_path(state_home, "state_home", "XDG_STATE_HOME")
-                l_val = None if log_dir is None else _check_posix_plan_path(log_dir, "log_dir", "the log folder")
-                doc = plistlib.loads(daemon_launchd.render_plist(args, label, state_home=None, log_dir=None))
-                if s_val is not None:
-                    doc["EnvironmentVariables"]["XDG_STATE_HOME"] = s_val
-                if l_val is not None:
-                    doc["StandardOutPath"], doc["StandardErrorPath"] = f"{l_val}/daemon.log", f"{l_val}/daemon.err.log"
-                blob = plistlib.dumps(doc, fmt=plistlib.FMT_XML, sort_keys=False)
-            else:
-                blob = daemon_launchd.render_plist(args, label, state_home=state_home, log_dir=log_dir)
-        except InstallRefused as exc:
-            raise PersistenceRefused("request_invalid", exc.kind, exc.detail) from None
-        base_state = f"{state_home.rstrip('/')}/recursion" if state_home else "~/.local/state/recursion"
-        return ServicePlan(self.platform, self.supervisor, action, f"{label}.plist", commands, "launchd_plist",
-                           blob.decode("utf-8"), base_state, f"{base_state}/{POSIX_LOCK_NAME}", self.cli_gate_status)
+        from recursion_core.hostos._persistence_helpers import darwin_plan
+        return darwin_plan(_module, self, action, exec_args, uid, label, state_home, log_dir, plist)
+
+
+def _win32_state_path(raw: object, expected: str | None = None) -> str:
+    if type(raw) is not str or not raw:
+        raise _win32.Win32Refused("localappdata_missing")
+    state = _win32_join(_win32.normalize_windows_path(raw), WIN32_STATE_NAME)
+    if expected is not None and state.casefold() != expected.casefold():
+        raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected}, got {state}")
+    return state
 
 
 class Win32Persistence(HostPersistence):
@@ -619,9 +575,7 @@ class Win32Persistence(HostPersistence):
             raw_local = local_appdata if local_appdata is not None else (
                 api.local_appdata() if api is not None else os.environ.get("LOCALAPPDATA", "")  # type: ignore[attr-defined]
             )
-            if type(raw_local) is not str or not raw_local:
-                raise _win32.Win32Refused("localappdata_missing")
-            state_dir = _win32_join(_win32.normalize_windows_path(raw_local), WIN32_STATE_NAME)
+            state_dir = _win32_state_path(raw_local)
             sid = user_sid if user_sid is not None else (api.current_user_sid() if api is not None else None)  # type: ignore[attr-defined]
             sddl = _win32.protected_sddl(sid) if sid is not None else ""
         except _win32.Win32Refused as exc:
@@ -643,11 +597,7 @@ class Win32Persistence(HostPersistence):
     def _verify_state_dir(self, real: Any, *, expected_state: str | None, create: bool, repair: bool) -> StateRootCheck:
         sid, raw_root = real.current_user_sid(), real.local_appdata()
         sddl = _win32.protected_sddl(sid)
-        if type(raw_root) is not str or not raw_root:
-            raise _win32.Win32Refused("localappdata_missing")
-        state = _win32_join(_win32.normalize_windows_path(raw_root), WIN32_STATE_NAME)
-        if expected_state is not None and state.casefold() != expected_state.casefold():
-            raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
+        state = _win32_state_path(raw_root, expected_state)
         probe_attrs = getattr(real, "probe_attributes", None)
         folder_probe = probe_attrs if callable(probe_attrs) else real.describe
         root, names = _win32.win32_split_root(state)
@@ -678,12 +628,11 @@ class Win32Persistence(HostPersistence):
             self._require_dir_probe(seen)
             if (seen.owner or "").upper() != sid.upper():
                 raise _win32.Win32Refused("owner_mismatch")
-            repaired = False
-            if not _win32.user_only_dacl(seen.dacl, sid):
+            repaired = not _win32.user_only_dacl(seen.dacl, sid)
+            if repaired:
                 if not repair:
                     raise _win32.Win32Refused("dacl_refused")
                 _win32.win32_check_owned(real, handle, sid, sddl, seen=seen)
-                repaired = True
             return StateRootCheck(self.platform, state, self.acl_backend, True, repaired, sid)
         finally:
             if handle is not None:
@@ -711,10 +660,11 @@ class Win32Persistence(HostPersistence):
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
-        return InstanceLock(
-            path=lock.path or "", backend=self.lock_backend, releaser=lock.release,
-            service_owned=service_owned, verifier=self._make_verifier(lock),
-        )
+        return self._wrap_lock(lock, service_owned)
+
+    def _wrap_lock(self, lock: _win32.UserLock, service_owned: bool) -> InstanceLock:
+        return InstanceLock(path=lock.path or "", backend=self.lock_backend, releaser=lock.release,
+                            service_owned=service_owned, verifier=self._make_verifier(lock))
 
     def verify_and_acquire_lock(
         self, state_dir: str | None = None, *, create: bool = True, repair: bool = True,
@@ -725,33 +675,21 @@ class Win32Persistence(HostPersistence):
             lock = self.acquire_instance_lock(state_dir, api=api, service_owned=service_owned)
             return checked, lock
         real, expected_state = self._bind_api(state_dir, api)
+        reason = "state_dir_unavailable"
         try:
             if api is not None and expected_state is not None:
-                raw_root = real.local_appdata()  # type: ignore[attr-defined]
-                if type(raw_root) is not str or not raw_root:
-                    raise _win32.Win32Refused("localappdata_missing")
-                state = _win32_join(_win32.normalize_windows_path(raw_root), WIN32_STATE_NAME)
-                if state.casefold() != expected_state.casefold():
-                    raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
+                _win32_state_path(real.local_appdata(), expected_state)  # type: ignore[attr-defined]
             state_path, folder, _dir_sid, state_repaired = _win32.win32_open_state_dir_checked(real)
-        except _win32.Win32Refused as exc:
-            raise _map_win32_refusal(exc) from None
-        except OSError as exc:
-            raise PersistenceRefused("unavailable", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
-        try:
+            reason = "lock_failed"
             lock = _win32.UserLock(real).acquire_in_state_dir(real, state_path, folder, state_repaired=state_repaired)
         except _win32.Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
-            raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
+            raise PersistenceRefused("unavailable", reason, f"{type(exc).__name__}: {exc}") from None
         checked = StateRootCheck(
             self.platform, lock.state_path or "", self.acl_backend, True, bool(lock.state_repaired), lock.owner or "",
         )
-        held = InstanceLock(
-            path=lock.path or "", backend=self.lock_backend, releaser=lock.release,
-            service_owned=service_owned, verifier=self._make_verifier(lock),
-        )
-        return checked, held
+        return checked, self._wrap_lock(lock, service_owned)
 
 
 def persistence_for(platform: str | None = None) -> HostPersistence:

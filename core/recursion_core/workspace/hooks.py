@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from typing import Any
     from recursion_core.vfs import overlay as vfs_overlay
     from recursion_core.vfs import publish as vfs_publish
-    from recursion_core.workspace import flight_recorder, replay, split_rubric
+    from recursion_core.workspace import flight_recorder, replay, split_rubric, time_travel
 
 from recursion_core.control._lazy_log import lazy_logger
 log = lazy_logger(__name__)
@@ -131,7 +131,7 @@ class WorkspaceFlightService:
         self._ready = False
         self._state_dir: Path | None = None
         self._mounts: dict[str, vfs_overlay.Mount] = {}
-        self._checkpoints: dict[tuple[str, str], dict] = {}
+        self._histories: dict[str, time_travel.TimeTravelEngine] = {}
         self._recorders: dict[str, flight_recorder.CausalFlightRecorder] = {}
         self._flight_budget_bytes = flight_budget_bytes
         self._workspace_roots = tuple(workspace_roots)
@@ -551,19 +551,21 @@ class WorkspaceFlightService:
         if exclude is _UNSET:
             exclude = vfs_capture.DEFAULT_EXCLUDE
         base = vfs_capture.capture_tree(root, exclude=exclude)
-        mount = vfs_overlay.Mount(base)
-        with self._lock:
-            self._mounts[str(mount_id)] = mount
-        return mount
+        return self._set_mount(str(mount_id), vfs_overlay.Mount(base))
 
     def mount_files(self, mount_id: str, files: dict[str, bytes], *, root: str | None = None) -> vfs_overlay.Mount:
         from recursion_core.vfs import capture as vfs_capture
         from recursion_core.vfs import overlay as vfs_overlay
 
         base = vfs_capture.snapshot_from_files(files, root=root)
-        mount = vfs_overlay.Mount(base)
+        return self._set_mount(str(mount_id), vfs_overlay.Mount(base))
+
+    def _set_mount(self, mount_id: str, mount: vfs_overlay.Mount) -> vfs_overlay.Mount:
         with self._lock:
-            self._mounts[str(mount_id)] = mount
+            engine = self._histories.get(mount_id)
+            if engine is not None:
+                engine.timeline.remount(mount)
+            self._mounts[mount_id] = mount
         return mount
 
     def get_mount(self, mount_id: str) -> vfs_overlay.Mount:
@@ -573,25 +575,47 @@ class WorkspaceFlightService:
             raise KeyError(f"unknown workspace mount: {mount_id!r}")
         return mount
 
-    def checkpoint(self, mount_id: str, branch_id: int = 0, *, label: str = "") -> dict:
-        """Create an O(1) CoW overlay fork checkpoint backing ``workspace.checkpoint``."""
-        mount = self.get_mount(mount_id)
-        branch = mount.branch(branch_id)
-        forked = mount.fork(branch)
-        view = forked.view()
-        cp_id = f"cp-{mount_id}-{forked.id}"
-        record = {
-            "checkpoint_id": cp_id,
-            "mount_id": str(mount_id),
-            "parent_branch_id": branch.id,
-            "branch_id": forked.id,
-            "generation": view.generation,
-            "tree_digest": view.tree_digest(),
-            "label": str(label),
-        }
+    def _history(self, mount_id: str) -> tuple[vfs_overlay.Mount, time_travel.TimeTravelEngine]:
+        from recursion_core.workspace.time_travel import TimeTravelEngine
+
+        key = str(mount_id)
         with self._lock:
-            self._checkpoints[(str(mount_id), cp_id)] = record
-        return dict(record)
+            mount = self.get_mount(key)
+            engine = self._histories.get(key)
+            if engine is None:
+                self._histories[key] = engine = TimeTravelEngine(key)
+            return mount, engine
+
+    def checkpoint(self, mount_id: str, branch_id: int = 0, *, label: str = "",
+                   parent_checkpoint_id: str | None = None, bundle_id: str | None = None,
+                   verdict: split_rubric.GradeVerdict | None = None) -> dict:
+        """Save an immutable checkpoint and return its writable CoW branch."""
+        mount, engine = self._history(mount_id)
+        return engine.record_checkpoint(mount, branch_id, label=label, parent_checkpoint_id=parent_checkpoint_id,
+                                        bundle_id=bundle_id, verdict=verdict).to_dict()
+
+    def restore(self, mount_id: str, checkpoint_id: str, *, expected_revision: int,
+                mode: str = "fork", target_branch_id: int | None = None,
+                rubric: split_rubric.SplitRubric | None = None,
+                bundle: flight_recorder.FlightBundle | None = None) -> dict:
+        mount, engine = self._history(mount_id)
+        return engine.restore_checkpoint(mount, checkpoint_id, expected_revision=expected_revision, mode=mode,
+                                         target_branch_id=target_branch_id, rubric=rubric, bundle=bundle)
+
+    def timeline(self, mount_id: str) -> dict:
+        _, engine = self._history(mount_id)
+        return engine.timeline.snapshot()
+
+    def link_checkpoint_verdict(self, mount_id: str, checkpoint_id: str, verdict: split_rubric.GradeVerdict,
+                                *, bundle_id: str | None = None) -> dict:
+        _, engine = self._history(mount_id)
+        return engine.link_checkpoint_verdict(checkpoint_id, verdict, bundle_id=bundle_id).to_dict()
+
+    def rewind_to_last_passing(self, mount_id: str, *, from_checkpoint_id: str | None = None,
+                               expected_revision: int) -> dict:
+        mount, engine = self._history(mount_id)
+        return engine.rewind_to_last_passing(mount, from_checkpoint_id=from_checkpoint_id,
+                                             expected_revision=expected_revision)
 
     def diff(self, mount_id: str, *, base_branch_id: int = 0, target_branch_id: int = 0) -> dict:
         """Compute deterministic file diff between two branches backing ``workspace.diff``."""
@@ -643,9 +667,12 @@ class WorkspaceFlightService:
                           record: dict | None = None) -> vfs_overlay.Branch:
         from recursion_core.vfs import escalate as vfs_escalate
 
-        mount = self.get_mount(mount_id)
-        parent = mount.branch(parent_branch_id)
-        return vfs_escalate.import_result(mount, parent, result_files, record=record)
+        mount, engine = self._history(mount_id)
+        # The timeline derives ancestry from fork order, so no checkpoint may land
+        # between the parent read and the fork.
+        with engine.timeline._lock:
+            parent = mount.branch(parent_branch_id)
+            return vfs_escalate.import_result(mount, parent, result_files, record=record)
 
     def prepare_publish(self, mount_id: str, branch_id: int, root: str) -> vfs_publish.PublishPlan:
         from recursion_core.vfs import publish as vfs_publish

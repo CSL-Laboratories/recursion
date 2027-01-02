@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from recursion_core.approvals import _effect_card_native as _codec
+from recursion_core.approvals import _effect_card_native as _codec, _p256_card as _p256
 from recursion_core.approvals.effects import (
     CALL_MAX, LINES_MAX, MAX_DEPTH, MAX_INT, EffectRefused, bind, read_json_strict, text_of,
 )
@@ -116,10 +116,15 @@ def _principal(who, kind):
     if kind == "human":
         _check(who["principal_kind"] == kind and not str(who["principal_id"]).startswith("agent:"),
                "E_CARD_AGENT_APPROVER")
-    _check(who["principal_kind"] == kind and who["key_alg"] in ("ed25519", "ml-dsa-65"))
+    _check(who["principal_kind"] == kind and who["key_alg"] in _codec.KEY_ALGS)
     _match(kind + r":[a-z0-9][a-z0-9._-]{0,63}", who["principal_id"])
+    if who["key_alg"] == "p256": _p256.key_identity(who["pubkey_b64u"]); return
     width = 2603 if who["key_alg"] == "ml-dsa-65" else 43
     _match(r"[A-Za-z0-9_-]{%d}" % width, who["pubkey_b64u"])
+
+def _key_identity(who):
+    """A P-256 point has two encodings, and both name one key."""
+    return _p256.key_identity(who["pubkey_b64u"]) if who["key_alg"] == "p256" else who["pubkey_b64u"]
 
 def _pinned(who, registry, code):
     pin = registry.get(who["principal_id"]) if isinstance(registry, Mapping) and registry else None
@@ -158,7 +163,10 @@ def _sign(key, msg):
 def _verify(pin, signature, msg):
     try:
         key, sig = _decode(pin[1]), _decode(signature)
-        valid = signing.verify(key.hex(), sig.hex(), msg) if pin[0] == "ed25519" else signing.mldsa65_verifier()(key, sig, msg)
+        if pin[0] == "ed25519": valid = signing.verify(key.hex(), sig.hex(), msg)
+        elif pin[0] == "p256": valid = _p256.verify_p256(key, sig, msg)
+        elif pin[0] == "ml-dsa-65": valid = signing.mldsa65_verifier()(key, sig, msg)
+        else: valid = False
     except (ValueError, Refused) as exc: raise EffectCardError(_BAD_SIG) from exc
     _check(valid, _BAD_SIG)
 
@@ -390,7 +398,7 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
                "E_CARD_AGENT_APPROVER")
     _principal(who, "human")
     _match(_SHA, d["card_digest"])
-    _check(who["pubkey_b64u"] != card.proposer["pubkey_b64u"], "E_CARD_AGENT_APPROVER")
+    _check(_key_identity(who) != _key_identity(card.proposer), "E_CARD_AGENT_APPROVER")
     pin = _pinned(who, trusted_approvers, "E_CARD_UNKNOWN_APPROVER")
     _check(d["card_digest"] == card.card_digest == _digest(_unsigned(json.loads(card.canonical))),
            "E_CARD_HASH_MISMATCH")

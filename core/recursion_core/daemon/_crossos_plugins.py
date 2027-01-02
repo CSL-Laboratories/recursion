@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib, importlib.machinery, importlib.util, json, os, sqlite3, stat, sys, threading
+import hashlib, importlib.machinery, importlib.util, json, os, sqlite3, stat, sys, threading, weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -69,18 +69,30 @@ def _gil_probe_cls() -> Any:
         from recursion_core.plugin_security.runtime import GilProbe as probe_cls
     return probe_cls
 
-def _missing_registrant(name, load):
-    # Only shortcut ordinary source installs. Respect patched loaders, zip imports and custom finders.
+def _registrant_on_disk(name, load) -> bool | None:
+    """Whether the registrant's source is installed, decided without importing its parent package.
+
+    ``None`` is undecided: only ordinary source installs are answered here. An already imported registrant, a
+    patched loader, a zip import and any other finder go the normal way, through ``load``.
+    """
     find, machinery = importlib.util.find_spec, importlib.machinery
+    builtin, frozen, paths = machinery.BuiltinImporter, machinery.FrozenImporter, machinery.PathFinder
+    standard = [[builtin, frozen, paths]]
+    win_reg = getattr(machinery, "WindowsRegistryFinder", None)
+    if win_reg is not None:
+        standard.append([builtin, frozen, win_reg, paths])
     if (name in sys.modules or getattr(load, "__module__", None) != control_hooks.__name__
             or find is not _FIND_SPEC or getattr(find, "__globals__", None) is not vars(importlib.util)
-            or sys.meta_path != [machinery.BuiltinImporter, machinery.FrozenImporter, machinery.PathFinder]):
-        return False
+            or sys.meta_path not in standard):
+        return None
     root = os.path.dirname(os.path.dirname(__file__))
     if not os.path.isdir(root) or list(sys.modules["recursion_core"].__path__) != [root]:
-        return False
+        return None
     path = os.path.join(root, *name.split(".")[1:])
-    return not (os.path.exists(path + ".py") or os.path.exists(os.path.join(path, "__init__.py")))
+    return os.path.exists(path + ".py") or os.path.exists(os.path.join(path, "__init__.py"))
+
+def _missing_registrant(name, load):
+    return _registrant_on_disk(name, load) is False
 
 class _LazyRoutingService:
     name, ready = "routing", False
@@ -96,6 +108,54 @@ class _LazyRoutingService:
                 self._handler = RoutingExplainService().handle
         return self._handler(ctx, params)
 
+class _LazyPluginBrokerService:
+    """Stands in for ``plugin_security.host_hooks.PluginBrokerService`` until something asks for the broker."""
+    name = "plugin_broker"
+
+    def __init__(self, hooks):
+        self._hooks_ref = weakref.ref(hooks)  # the composition holds this service: no strong reference back
+        self._lock = threading.Lock()
+        self._real, self._ready, self._started_ctx = None, False, None
+
+    @property
+    def ready(self) -> bool:
+        real = self._real
+        return self._ready if real is None else real.ready
+
+    def start(self, context):
+        with self._lock:
+            if self._real is None:
+                self._ready, self._started_ctx = True, context
+            else:
+                self._real.start(context)
+
+    def stop(self, context):
+        with self._lock:
+            self._ready, self._started_ctx, real = False, None, self._real
+        if real is not None:
+            real.stop(context)  # waits for the plugin hosts to end, so not under the lock
+
+    def _materialize(self):
+        with self._lock:
+            if self._real is not None:
+                return self._real
+            from recursion_core.plugin_security import host_hooks
+            real = host_hooks.PluginBrokerService()
+            if self._ready:
+                real.start(self._started_ctx)
+            self._real, self._started_ctx = real, None
+            hooks = self._hooks_ref()
+            if hooks is not None:
+                host_hooks._SERVICES[hooks] = real
+            return real
+
+    def configure(self, **options):
+        self._materialize().configure(**options)
+
+    @property
+    def broker(self):
+        return self._materialize().broker
+
 def compose_crossos_hooks(*, workspace_roots: tuple[str | os.PathLike[str], ...] = ()) -> control_hooks.Hooks:
     """Compose all installed ``control/hooks.py`` registrants plus ``recursion_loop`` and cross-OS EventStore."""
     from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
@@ -104,7 +164,11 @@ def compose_crossos_hooks(*, workspace_roots: tuple[str | os.PathLike[str], ...]
     hooks = control_hooks.Hooks()
     for name, load in control_hooks._LOADERS:
         try:
-            if _missing_registrant(name, load):
+            on_disk = _registrant_on_disk(name, load)
+            if on_disk is False:
+                continue
+            if on_disk and name == "recursion_core.plugin_security.host_hooks":
+                hooks.service(_LazyPluginBrokerService(hooks))
                 continue
             if (name == "recursion_core.routing.hooks" and name not in sys.modules
                     and getattr(load, "__module__", None) == control_hooks.__name__):

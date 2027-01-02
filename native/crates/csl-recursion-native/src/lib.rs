@@ -89,6 +89,7 @@ macro_rules! statuses {
 }
 statuses!(
     boundary::ShmError, boundary::CodecError, boundary::Lz4Error,
+    csl_crypto_jcs::Tbw1Error,
     csl_ring_verus::RingError, csl_crypto_jcs::HashError, csl_crypto_jcs::WalHashError,
     csl_crypto_jcs::BaoIbltError, csl_ring_verus::RslFenceError,
     csl_crypto_jcs::SigError, csl_crypto_jcs::JcsError, csl_crypto_jcs::CborError
@@ -118,6 +119,8 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_wave3::wal_scan_frames, m)?)?;
     m.add_function(wrap_pyfunction!(py_wave3::sha256_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_wave3::vfs_tree_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wave3::tbw1_encode_lz4_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(py_wave3::tbw1_verify_lz4_chain_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::blake3_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::compliance_seal_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(py_batch::crc32c_masked_batch, m)?)?;

@@ -1,4 +1,4 @@
-"""Python references for the WAL, SHA-256 batch and tree digest bindings."""
+"""Independent Python references for the Wave 3 native bindings."""
 
 from hashlib import sha256
 from struct import unpack_from
@@ -88,7 +88,105 @@ def _vfs_tree_digest(tag, paths, digests, sizes, modes=None, *, already_sorted=F
     return digest.hexdigest()
 
 
+def _tbw1_digest(value):
+    nd = _dispatch()
+    data = nd._bytes(value, 32, "E_TBW1_ARGS")
+    nd._require(len(data) == 32, "E_TBW1_ARGS")
+    return data
+
+
+def _tbw1_encode_lz4_frame(canonical_json, prev_digest):
+    from recursion_core.events import turn_codec as C
+
+    nd = _dispatch()
+    data = _buffer(canonical_json, _FRAME)
+    nd._require(data, "E_TBW1_ARGS")
+    prev = _tbw1_digest(prev_digest)
+    body = nd._compress(data, max_out=_FRAME)
+    frame = C._HEADER.pack(C.MAGIC, C.CODEC_LZ4, len(data), C.zlib.crc32(data), prev) + body
+    return frame, sha256(frame).digest()
+
+
+def _tbw1_record(C, data, genesis):
+    nd = _dispatch()
+    nd._require(not nd.re.search(rb"[^ -~]", data), "E_TBW1_CANONICAL")
+    # Skip escaped quotes and backslashes. A digit in a timestamp or string
+    # never starts a floating-point literal.
+    quoted = over_limit = False
+    depth = 0
+    for match in nd.re.finditer(rb'\\(?:u[0-9a-fA-F]{4}|.)|"|[{}\[\]]|[0-9]+[.eE]?', data):
+        token = match[0]
+        if token == b'"':
+            quoted = not quoted
+        elif quoted:
+            if len(token) == 6 and token.startswith(b"\\u"):
+                return None
+        elif token in (b"{", b"["):
+            depth += 1
+            over_limit |= depth > C.MAX_DEPTH + 2
+        elif token in (b"}", b"]"):
+            depth = max(0, depth - 1)
+        elif token[:1].isdigit():
+            if token[-1:] in (b".", b"e", b"E"):
+                return None
+            if len(token) >= 19 and not token.startswith(b"0"):
+                negative = data[match.start() - 1:match.start()] == b"-"
+                over_limit |= len(token) > 19 or int(token) > C.MAX_SEQ + negative
+    nd._require(not over_limit, "E_TBW1_SCHEMA")
+    try:
+        record = C._strict_loads(data)
+        nd._require(C.canonical(record) == data, "E_TBW1_CANONICAL")
+    except (ValueError, RecursionError):
+        raise nd.NativeDispatchError("E_TBW1_CANONICAL") from None
+    try:
+        C.validate_record(record)
+    except C.TurnFrameError:
+        raise nd.NativeDispatchError("E_TBW1_SCHEMA") from None
+    nd._require((record["seq"] == 1) == genesis, "E_TBW1_GENESIS")
+    return record["seq"], record["turn_id"], data
+
+
+def _tbw1_verify_lz4_chain_batch(frames, expected_digests, genesis_prev):
+    from recursion_core.events import turn_codec as C
+
+    nd = _dispatch()
+    prev = _tbw1_digest(genesis_prev)
+    frames, digests = nd._batch_items(frames), nd._batch_items(expected_digests)
+    nd._require(len(frames) == len(digests), "E_TBW1_ARGS")
+    result, left = [], _MAX_OUTPUT
+    for frame, digest in zip(frames, digests):
+        try:
+            frame = _buffer(frame, _FRAME + C.HEADER_SIZE)
+        except nd.NativeDispatchError as exc:
+            if exc.code == "E_ALLOC_BOUND":
+                return None
+            raise
+        digest = _tbw1_digest(digest)
+        nd._require(len(frame) >= C.HEADER_SIZE, "E_TBW1_TRUNCATED")
+        magic, codec, length, crc, predecessor = C._HEADER.unpack_from(frame)
+        nd._require(magic == C.MAGIC, "E_TBW1_MAGIC")
+        if codec == C.CODEC_ZLIB:
+            return None
+        nd._require(codec == C.CODEC_LZ4, "E_TBW1_ARGS")
+        if length > _FRAME:
+            return None
+        nd._require(predecessor == prev, "E_TBW1_PREV")
+        nd._require(sha256(frame).digest() == digest, "E_TBW1_DIGEST")
+        left -= length
+        nd._require(left >= 0, "E_BATCH_BOUND")
+        data = nd._decompress(frame[C.HEADER_SIZE:], expected_len=length)
+        nd._require(C.zlib.crc32(data) == crc, "E_TBW1_CRC")
+        record = _tbw1_record(C, data, prev == C.GENESIS)
+        if record is None:
+            return None
+        result.append(record)
+        prev = digest
+    return result
+
+
 OPS = {
+    "tbw1_encode_lz4_frame": _tbw1_encode_lz4_frame,
+    "tbw1_verify_lz4_chain_batch": _tbw1_verify_lz4_chain_batch,
     "wal_scan_frames": _wal_scan_frames,
     "sha256_batch": _sha256_batch,
     "vfs_tree_digest": _vfs_tree_digest,

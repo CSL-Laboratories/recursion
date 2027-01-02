@@ -18,7 +18,7 @@ break:
   address or line is added.
 - Wherever the four files state a copyright holder, comments and code blocks included, they state
   the one COPYRIGHT names (HOLDER): a line that starts `Copyright <year>`, `Copyright (c)` or
-  U+00A9 (with or without a year) is COPYRIGHT word for word, to its end or to the `-->` that ends
+  U+00A9 (with or without a year, or as a character reference such as `&copy;`) is COPYRIGHT word for word, to its end or to the `-->` that ends
   its comment, and `copyright holder is` or `copyright holders are` is followed, its words read over
   line ends, by HOLDER and a full stop (or a single full stop when HOLDER ends with one). COPYRIGHT
   is the one place the line is written: NOTICE_TEXT, SIGN_OFF, these checks and the tests read it
@@ -52,6 +52,9 @@ goes on in that item as a paragraph. In a paragraph and in a heading, read left 
 escape is its character, a run of backticks (or what an escape leaves of one) opens a code span that
 the next run of the same length ends, and a `<!--` outside code spans hides the text up to the next
 `-->`, or is text where the paragraph holds none.
+A link reference definition at the start of a paragraph renders as nothing, and an attribute value, a
+link's destination and a link's title are no text of the page: none of them states a section or a
+sentence, though an address in one is still read. A byte order mark at the start of the file is no text.
 Then a script, style or template element hides what follows, past the block its start tag is in, up
 to its end tag or else to the end of the file, as a browser reads it. A start tag counts in raw HTML,
 and in text outside code spans and not escaped, only where an HTML tokenizer would start that
@@ -67,7 +70,8 @@ bracketed domain is that address's own. It is compared whole with CONTACT. The t
 escapes and character references (with semicolon in Markdown text, and HTML5 semicolon-optional
 numeric character references in raw HTML blocks and inline HTML tag attributes) read outside code
 spans and the addresses so found, which stay as written, so that a character so read beside one of
-them joins it. `mailto:` URIs in HTML attributes, Markdown links, angle brackets, and plain text are
+them joins it, and once more with inline tags and link destinations taken out, so that an address they
+split is read whole. `mailto:` URIs in HTML attributes, Markdown links, angle brackets, and plain text are
 also normalized per WHATWG URL rules (HTML5 entities decoded, ASCII tab/LF/CR stripped, single-pass
 percent-decoded, and RFC 5322 comments and `@`-adjacent spaces removed). In visible text CONTACT may
 stand wrapped as Markdown wraps text: in a code span (backtick runs of one length, CONTACT exactly
@@ -299,6 +303,9 @@ def _read(root: Path, rel: str, found: list[str]) -> bytes | None:
     path = root / rel
     try:
         lst = os.lstat(path)
+    except ValueError as exc:  # a NUL or an unencodable character in the path
+        found.append(f"{rel} cannot be read ({type(exc).__name__})")
+        return None
     except FileNotFoundError:
         found.append(f"{rel} is missing")
         return None
@@ -355,7 +362,8 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
     refs = (("in the index", f":{rel}"), ("in HEAD", f"HEAD:{rel}"))
     try:
         proc = subprocess.Popen(
-            ["git", "-C", str(root), "cat-file", "--batch-command"],
+            # refs/replace would show another blob than the one a clone of this commit gets.
+            ["git", "--no-replace-objects", "-C", str(root), "cat-file", "--batch-command"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -397,11 +405,11 @@ def _committed(root: Path, rel: str, found: list[str]) -> list[tuple[str, bytes]
 
     timer = threading.Timer(GIT_TIMEOUT, _on_timeout)
     timer.daemon = True
-    timer.start()
     blobs: list[tuple[str, bytes]] = []
     cur_where = refs[0][0]
     found_before = len(found)
     try:
+        timer.start()  # in here, so that git is reaped where no thread can start
         assert proc.stdin is not None and proc.stdout is not None
         _write_stdin("".join(f"info {name}\n" for _, name in refs).encode("utf-8"))
         to_fetch: list[tuple[str, str, int]] = []
@@ -654,10 +662,16 @@ def load_tests(loader: unittest.TestLoader, _tests: unittest.TestSuite, _pattern
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] and sys.argv[1:] != ["--release"]:
+        # A misspelt --release must not run the tests instead and exit 0.
+        print("usage: licence_checks.py [--release]", file=sys.stderr)
+        sys.exit(2)
     if sys.argv[1:] == ["--release"]:
         named = release_problems(ROOT)
         print("\n".join(named) if named else "the release checks name nothing")
         sys.exit(1 if named else 0)
+    # The report is UTF-8 whatever the locale: the rerun suites read it so, and test names are not all ASCII.
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     suite = _load_split_suites(unittest.defaultTestLoader)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)

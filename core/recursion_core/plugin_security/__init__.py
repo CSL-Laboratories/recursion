@@ -10,9 +10,10 @@ import types
 __all__ = [
     "EFFECT_SCHEMA", "HOST", "MANIFEST_SCHEMA", "PERMISSIONS", "PROFILE_SCHEMA", "PROTOCOL",
     "PROTOCOL_VERSION", "SAME_UID_FALLBACK_POLICY", "SAME_UID_FALLBACK_POLICY_SOURCE",
-    "TYPED_LIMITS", "ApprovalGate", "Authority", "ConnectionBreaker",
-    "CoreHealth", "CoreService", "GilProbe", "Grant", "LoadedPlugin", "PluginLoader", "Refused",
-    "ReservedEffects", "TrustStore", "canonical", "check_effect", "create_breaker_store", "create_ledger",
+    "TYPED_LIMITS", "ApprovalGate", "Authority", "CompromiseRecoveryCeremony", "ConnectionBreaker",
+    "CoreHealth", "CoreService", "GilProbe", "Grant", "KeyRotationManager", "LoadedPlugin", "PluginLoader",
+    "QuorumRevocationLog", "QuorumRevocationPolicy", "RecoveryPolicy", "Refused",
+    "ReservedEffects", "RotationStatement", "TrustStore", "canonical", "check_effect", "create_breaker_store", "create_ledger",
     "create_revocation_store",
     "effect_digest",
     "parse", "parse_manifest", "require_production_runtime", "runtime_report",
@@ -49,6 +50,14 @@ def __getattr__(name: str):
         from .canonical import canonical, parse
     elif name == "Refused":
         from .errors import Refused
+    elif name in {
+        "CompromiseRecoveryCeremony", "KeyRotationManager", "QuorumRevocationLog", "QuorumRevocationPolicy",
+        "RecoveryPolicy", "RotationStatement",
+    }:
+        from .key_lifecycle import (
+            CompromiseRecoveryCeremony, KeyRotationManager, QuorumRevocationLog, QuorumRevocationPolicy,
+            RecoveryPolicy, RotationStatement,
+        )
     elif name in {"CoreHealth", "LoadedPlugin", "PluginLoader"}:
         from .loader import CoreHealth, LoadedPlugin, PluginLoader
     elif name in {

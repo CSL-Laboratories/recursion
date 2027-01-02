@@ -4,7 +4,8 @@ What an engine can do in the middle of a turn is asked of capability_probe(engin
 flags, as a mapping of booleans or as a collection of the flags that are on. With no probe, a probe that fails,
 or nobody registered to act on the flag, a method takes the fallback the published method table names for it:
 session.steer is queued as the next turn (next_turn), and session.interrupt stops the turn's runs and leaves
-the session idle, to be resumed by its next turn (stop_then_resume).
+the session idle, to be resumed by its next turn (stop_then_resume). The state of the item session.steer answers
+with says which it was: queued is the fallback.
 
 The item in an answer has the members of queue.item.v1 and no others. priority, origin and trusted are internal:
 items() and the approve callback show them. Items are held in memory: a restart forgets them, as it forgets the
@@ -238,7 +239,7 @@ class SessionSteeringCoordinator:
         self, rec: SessionRecord, text: str, *, priority: int, source: str, delivery: str, state: str = "queued",
     ) -> dict[str, Any]:
         queue = self._queue_locked(rec)
-        if state == "queued" and self._full_locked(queue):
+        if state == "queued" and self._full_locked(queue):  # a direct write waits for no turn, so it needs no room
             raise SessionError("conflict", "queue_full")
         item = {
             "item_id": f"qi-{uuid.uuid4().hex[:16]}", "session_id": rec.session_id, "order": queue.next_order,
@@ -252,8 +253,10 @@ class SessionSteeringCoordinator:
         self._item_session[item["item_id"]] = rec.session_id
         return item
 
-    def _full_locked(self, queue: SimpleNamespace) -> bool:
-        return sum(item["state"] == "queued" for item in queue.items.values()) >= self._max_depth
+    def _full_locked(self, queue: SimpleNamespace, besides: dict[str, Any] | None = None) -> bool:
+        """Whether the items other than besides leave no room. One being delivered keeps its place: it may return."""
+        return sum(item["state"] in ("queued", "delivering") and item is not besides
+                   for item in queue.items.values()) >= self._max_depth
 
     def _move_locked(self, item: dict[str, Any], state: str, turn_id: str | None = None) -> dict[str, Any]:
         """Change item's state, drop the oldest finished items past the bound, and return item's public form."""
@@ -308,7 +311,7 @@ class SessionSteeringCoordinator:
             item = self._add_locked(rec, text, priority=STEER_PRIORITY, source=source, delivery="steer",
                                     state="queued" if injector is None else "delivering")
             if injector is None:
-                return {"code": "ok", "item": _public(item), "fallback_used": "next_turn"}
+                return {"code": "ok", "item": _public(item)}
         state = "outcome_unknown"  # also of a write that an exception cut short: it may have been sent
         try:
             answer = injector({
@@ -320,12 +323,12 @@ class SessionSteeringCoordinator:
             pass
         finally:
             with self._lock:
-                full = state == "queued" and self._full_locked(self._queue_locked(rec))
+                full = state == "queued" and self._full_locked(self._queue_locked(rec), besides=item)
                 done = self._move_locked(
                     item, "cancelled" if full else state, live if state == "delivered" else None)
         if full:  # nothing was written and there is no room to wait in
             raise SessionError("conflict", "queue_full")
-        return {"code": "ok", "item": done, "fallback_used": "next_turn" if state == "queued" else None}
+        return {"code": "ok", "item": done}
 
     # -- session.queue, queue.update, queue.cancel ------------------------------------------------
     def session_queue(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -480,7 +483,7 @@ class SessionSteeringCoordinator:
             with self._lock:
                 self._interrupts[sid] = mark
             if not again and self._pause(rec, live):
-                stop, rec = None, self._settle(rec, gen, "idle")
+                stop, rec = None, self._leave_idle(rec, gen)
             else:
                 stop, rec = self._stop_turn(rec, gen)
             mark["pending"] = stop is not None and stop["code"] == "pending"
@@ -504,6 +507,19 @@ class SessionSteeringCoordinator:
             return not _refusal_code(interrupter({"session_id": rec.session_id, "turn_id": turn_id}))
         except Exception:  # noqa: BLE001 - not confirmed, so the turn is stopped
             return False
+
+    def _leave_idle(self, rec: SessionRecord, gen: int) -> SessionRecord:
+        """Settle rec as idle, also over the runs its engine kept alive when it ended the turn."""
+        owners = (getattr(fn, "__self__", None) for fn in (self._orch._session_stopper, self._orch._refresh_hook))
+        bridge = next((owner for owner in owners if hasattr(owner, "set_runs_aside")), None)
+        if bridge is not None:  # first, so no refresh in between reads the session as active from those runs
+            bridge.set_runs_aside(rec.session_id)
+        try:
+            return self._settle(rec, gen, "idle")
+        except SessionError:  # a real Stop won, and the session is stopped only when these runs are
+            if bridge is not None:
+                bridge.take_runs_back(rec.session_id)
+            raise
 
     def _stop_turn(self, rec: SessionRecord, gen: int) -> tuple[dict[str, Any], SessionRecord]:
         stopper = self._orch._session_stopper

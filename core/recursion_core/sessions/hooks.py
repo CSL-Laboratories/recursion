@@ -36,8 +36,10 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any
 
+    from recursion_core.sessions.store import SessionRecord
+
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
-from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
+from recursion_core.sessions._daemon_bridge import _TERMINAL_DAEMON_STATES, DaemonSessionsBridge
 from recursion_core.sessions._session_budgets import StopTarget
 from recursion_core.sessions.steering import SessionSteeringCoordinator
 from recursion_core.sessions.subagents import ACCEPTED_CODES, CrossFamilyOrchestrator
@@ -59,6 +61,55 @@ SERVICE_NAME = "sessions"
 _ORCHESTRATORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _STEERING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+class _SteeredBridge(DaemonSessionsBridge):
+    """The bridge, with the runs a cooperative interrupt left alive kept out of their session's status.
+
+    A session's status is derived from its runs, and an engine that ends only the turn can keep its run alive. Such
+    a run is set aside until it ends: the session stays idle, and then follows the runs of its later turns alone.
+    A Stop takes the run back, because it has to reach it, and the session is stopped only when the run is.
+    """
+
+    def __init__(self, orchestrator: CrossFamilyOrchestrator, **options: Any) -> None:
+        super().__init__(orchestrator, **options)
+        self._aside: dict[str, list[str]] = {}  # session id -> its interrupted runs that are still alive
+
+    def set_runs_aside(self, session_id: str) -> None:
+        with self._lock:
+            runs = [*self._aside.pop(session_id, ()), *self._session_runs.pop(session_id, ())]
+            self._keep_aside_locked(session_id, runs)
+
+    def _keep_aside_locked(self, session_id: str, runs: list[str]) -> None:
+        alive = [run_id for run_id in runs if self._run_states.get(run_id) not in _TERMINAL_DAEMON_STATES]
+        if alive:
+            self._aside[session_id] = alive
+
+    def take_runs_back(self, session_id: str, owns: Callable[[str], bool] = lambda _run_id: True) -> None:
+        with self._lock:
+            aside = list(self._aside.get(session_id, ()))
+        mine = [run_id for run_id in aside if owns(run_id)]  # asks the store, so not under _lock
+        with self._lock:
+            kept = self._aside.pop(session_id, [])
+            back = [run_id for run_id in kept if run_id in mine]
+            self._keep_aside_locked(session_id, [run_id for run_id in kept if run_id not in mine])
+            if back:
+                self._session_runs[session_id] = [*back, *self._session_runs.get(session_id, ())]
+
+    def session_run_ids(self, sid: str) -> list[str]:
+        with self._lock:
+            return list(dict.fromkeys((*self._aside.get(sid, ()), *super().session_run_ids(sid))))
+
+    def stop_session_runs(
+        self, session: SessionRecord, *, owns: Callable[[str], bool] = lambda _run_id: True,
+    ) -> Mapping[str, Any]:
+        self.take_runs_back(session.session_id, owns)
+        return super().stop_session_runs(session, owns=owns)
+
+    def _recompute_session_status(self, session_id: str, **options: Any) -> None:
+        with self._lock:  # every sync of a run passes here, so one that has ended is forgotten
+            self._keep_aside_locked(session_id, self._aside.pop(session_id, []))
+        super()._recompute_session_status(session_id, **options)
 
 
 class SessionsService:
@@ -98,7 +149,7 @@ class SessionsService:
         registry = getattr(context, "control_registry", None)
         bridge = None
         if control is not None or registry is not None:
-            bridge = DaemonSessionsBridge(self.orchestrator, control=control, control_registry=registry)
+            bridge = _SteeredBridge(self.orchestrator, control=control, control_registry=registry)
         with self._lock:
             self.store, self.control, self.control_registry = store, control, registry
             self._bridge, self._ready = bridge, bridge is None

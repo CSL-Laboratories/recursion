@@ -47,10 +47,10 @@ def _live(probe=None, prompts=("first",), **options):
     return orch, SessionSteeringCoordinator(orch, capability_probe=probe, **options), sid
 
 
-def _steerable_daemon(**options):
+def _steerable_daemon(probe=None, **options):
     """The composed daemon of the lifecycle tests, with the six methods opted in to its composition."""
     def register(hooks) -> None:
-        session_hooks.install(hooks, include_steering_methods=True)
+        session_hooks.install(hooks, include_steering_methods=True, capability_probe=probe)
 
     with mock.patch.object(session_hooks, "register", register):
         return _make_composed_daemon(**options)
@@ -59,6 +59,18 @@ def _steerable_daemon(**options):
 def _internal(steering, item):
     """The internal form of a queued item, with its priority, origin and trusted."""
     return next(i for i in steering.items(item["session_id"]) if i["item_id"] == item["item_id"])
+
+
+def _wire():
+    """conformance/wire_client.py, or None on an interpreter without jsonschema (the free-threaded one)."""
+    if importlib.util.find_spec("jsonschema") is None:
+        return None
+    client = SCHEMAS.parents[2] / "conformance" / "wire_client.py"
+    spec = importlib.util.spec_from_file_location("p2_wire_client", client)
+    wire = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, "path", [*sys.path]):
+        spec.loader.exec_module(wire)
+    return wire
 
 
 class AlarmStore(plane_a.NullTelemetry):
@@ -82,14 +94,13 @@ class SteerTests(unittest.TestCase):
         orch, steering, sid = _live(lambda engine: ALL_FLAGS)
         turn_id = orch.store.get_session(sid).turns[-1]["turn_id"]
         no_injector = steering.session_steer({"session_id": sid, "text": "a"})
-        self.assertEqual((no_injector["code"], no_injector["fallback_used"]), ("ok", "next_turn"))
-        self.assertEqual(no_injector["item"]["state"], "queued")
+        self.assertEqual((no_injector["code"], no_injector["item"]["state"]), ("ok", "queued"))
         self.assertEqual(_internal(steering, no_injector["item"])["priority"], 0)
 
         release = steering.register_injector(sid, seen.append)
         params = {"command_id": "cmd-steer-0001", "session_id": sid, "text": "b", "expected_turn_id": turn_id}
         sent = steering.session_steer(params)
-        self.assertEqual((sent["code"], sent["fallback_used"]), ("ok", None))
+        self.assertEqual(sent["code"], "ok")
         self.assertEqual((sent["item"]["state"], sent["item"]["turn_id"]), ("delivered", turn_id))
         self.assertEqual([(s["text"], s["turn_id"]) for s in seen], [("b", turn_id)])
         # The same command id replays its answer and writes nothing; another payload under it is refused.
@@ -100,26 +111,26 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(steering.session_steer({"session_id": sid, "text": "x", "expected_turn_id": "turn-old"}),
                          {"code": "conflict", "detail": "stale_turn"})
         release()
-        self.assertEqual(steering.session_steer({"session_id": sid, "text": "d"})["fallback_used"], "next_turn")
+        self.assertEqual(steering.session_steer({"session_id": sid, "text": "d"})["item"]["state"], "queued")
         self.assertEqual(len(seen), 1)
 
         for probe in (None, lambda engine: {"mid_turn_input": False}, lambda engine: 1 / 0):
             orch, steering, sid = _live(probe)
             steering.register_injector(sid, seen.append)
-            self.assertEqual(steering.session_steer({"session_id": sid, "text": "e"})["fallback_used"], "next_turn")
+            self.assertEqual(steering.session_steer({"session_id": sid, "text": "e"})["item"]["state"], "queued")
         self.assertEqual(len(seen), 1)
 
     def test_a_refused_injection_queues_and_a_broken_one_is_never_sent_again(self) -> None:
         orch, steering, sid = _live(lambda engine: {"mid_turn_input"})
         steering.register_injector(sid, lambda payload: {"code": "busy"})
         refused = steering.session_steer({"session_id": sid, "text": "a"})
-        self.assertEqual((refused["fallback_used"], refused["item"]["state"]), ("next_turn", "queued"))
+        self.assertEqual((refused["code"], refused["item"]["state"]), ("ok", "queued"))
         self.assertEqual(steering.queue_cancel({"item_id": refused["item"]["item_id"],
                                                 "expected_revision": refused["item"]["revision"]})["code"], "ok")
 
         steering.register_injector(sid, lambda payload: 1 / 0)
         broken = steering.session_steer({"session_id": sid, "text": "b"})
-        self.assertEqual((broken["fallback_used"], broken["item"]["state"]), (None, "outcome_unknown"))
+        self.assertEqual((broken["code"], broken["item"]["state"]), ("ok", "outcome_unknown"))
         orch.store.mark_session_status(sid, "idle")
         self.assertIsNone(steering.deliver_next(sid)["item"], "it may have been sent, so it is not resent")
 
@@ -136,6 +147,38 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(steering.session_steer({"session_id": sid, "text": "now"})["item"]["state"], "delivered")
         self.assertEqual(during, [{"code": "busy", "detail": "delivery_in_progress"}])
         self.assertEqual(steering.deliver_next(sid)["item"]["text"], "next")
+
+    def test_the_whole_steer_answer_is_the_published_one_mid_turn_and_as_the_next_turn(self) -> None:
+        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon(lambda engine: ALL_FLAGS)
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        orch, steering = session_hooks.orchestrator_of(hooks), session_hooks.steering_of(hooks)
+        sid = orch.session_start({"engine": "claude_code", "tenant": "t1", "prompt": "p"})["session"]["session_id"]
+        turn_id = orch.store.get_session(sid).turns[-1]["turn_id"]
+        answers = []
+        for n, injector in enumerate((None, lambda p: None, lambda p: False, lambda p: 1 / 0)):
+            if injector is not None:
+                steering.register_injector(sid, injector)
+            params = {"command_id": f"cmd-steer-{n:04}", "session_id": sid, "text": "s", "expected_turn_id": turn_id}
+            answers += [control.call("session.steer", params), control.call("session.steer", params)]  # and a replay
+        self.assertEqual([answer["item"]["state"] for answer in answers[::2]],
+                         ["queued", "delivered", "queued", "outcome_unknown"])
+        self.assertEqual(answers[::2], answers[1::2])
+
+        methods = json.loads((SCHEMAS / "methods.v1.json").read_text(encoding="utf-8"))
+        accepted = methods["$defs"]["answer.session.steer"]["anyOf"][0]
+        item = json.loads((SCHEMAS / "queue.item.v1.json").read_text(encoding="utf-8"))
+        self.assertIs(accepted["additionalProperties"], False)
+        self.assertEqual((set(accepted["properties"]), set(accepted["required"])), ({"code", "item"}, {"code", "item"}))
+        self.assertEqual(accepted["properties"]["item"], {"$ref": "queue.item.v1.json"})
+        for answer in answers:
+            self.assertEqual((answer.keys(), answer["code"]), ({"code", "item"}, accepted["properties"]["code"]["const"]))
+            self.assertEqual(answer["item"].keys(), item["properties"].keys())
+        wire = _wire()
+        if wire is not None:  # without jsonschema the members above are the check
+            validator = wire.SchemaSet(SCHEMAS).validator("methods.v1.json#/$defs/answer.session.steer")
+            for answer in answers:
+                self.assertEqual(wire.leaf_errors(validator, answer), [], answer)
+            self.assertTrue(wire.leaf_errors(validator, {**answers[0], "fallback_used": "next_turn"}))
 
     def test_terminal_sessions_refuse_every_way_in(self) -> None:
         for status in ("stopped", "ended", "stopping"):
@@ -187,6 +230,52 @@ class QueueTests(unittest.TestCase):
             sent.append(steering.deliver_next(sid)["item"]["text"])
         self.assertEqual(sent, ["low2", "high", "fits again"])
         self.assertEqual([t["prompt"] for t in orch.store.get_session(sid).turns], ["first", *sent])
+
+    def test_an_item_being_delivered_keeps_its_place_until_it_cannot_come_back(self) -> None:
+        for depth in (1, 2):
+            with self.subTest(depth=depth):
+                orch, steering, sid = _live(max_queue_depth=depth)
+                queued = lambda: [i["text"] for i in steering.items(sid) if i["state"] == "queued"]  # noqa: E731,B023
+                texts = [f"q{n}" for n in range(depth)]
+                for text in texts:
+                    self.assertEqual(steering.session_queue({"session_id": sid, "text": text})["code"], "ok")
+                orch.store.mark_session_status(sid, "idle")
+                sending, go_on, turn = threading.Event(), threading.Event(), orch.session_turn
+
+                def paused(params, sending=sending, go_on=go_on, turn=turn):
+                    sending.set()
+                    self.assertTrue(go_on.wait(30))
+                    return turn(params)
+
+                with mock.patch.object(orch, "session_turn", paused), ThreadPoolExecutor(1) as pool:
+                    delivery = pool.submit(steering.deliver_next, sid)
+                    try:
+                        self.assertTrue(sending.wait(30))
+                        self.assertEqual([i["state"] for i in steering.items(sid)].count("delivering"), 1)
+                        for enqueue in (steering.session_queue, steering.session_steer):
+                            self.assertEqual(enqueue({"session_id": sid, "text": "over"}),
+                                             {"code": "conflict", "detail": "queue_full"})
+                        orch.store.mark_session_status(sid, "idle")  # a later revision, so the turn is refused unsent
+                    finally:
+                        go_on.set()
+                    refused = delivery.result(30)
+                self.assertEqual((refused["code"], refused["detail"]), ("conflict", "stale_revision"))
+                self.assertEqual((refused["item"]["state"], queued()), ("queued", texts))
+                # Sent for good, it gives its place up.
+                self.assertEqual(steering.deliver_next(sid)["item"]["state"], "delivered")
+                self.assertEqual(steering.session_queue({"session_id": sid, "text": "fits"})["code"], "ok")
+                self.assertEqual(queued(), [*texts[1:], "fits"])
+
+    def test_a_refused_steer_waits_in_the_place_it_had_and_only_there(self) -> None:
+        orch, steering, sid = _live(lambda engine: ALL_FLAGS, max_queue_depth=1)
+        during: list[dict] = []
+        steering.register_injector(
+            sid, lambda payload: during.append(steering.session_queue({"session_id": sid, "text": "over"})) or False)
+        self.assertEqual(steering.session_steer({"session_id": sid, "text": "a"})["item"]["state"], "queued")
+        self.assertEqual(during, [{"code": "conflict", "detail": "queue_full"}])
+        self.assertEqual(steering.session_steer({"session_id": sid, "text": "b"}),
+                         {"code": "conflict", "detail": "queue_full"})
+        self.assertEqual([(i["text"], i["state"]) for i in steering.items(sid)], [("a", "queued"), ("b", "cancelled")])
 
     def test_trigger_items_stay_untrusted_and_wait_for_an_explicit_approval(self) -> None:
         orch, steering, sid = _live()
@@ -256,13 +345,9 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(item.keys(), schema["properties"].keys())
         for item in steering.items(sid):
             self.assertEqual(item.keys() - schema["properties"].keys(), {"priority", "origin", "trusted"})
-        if importlib.util.find_spec("jsonschema") is None:
-            return  # the free-threaded interpreter has none: there the members above are the check
-        client = SCHEMAS.parents[2] / "conformance" / "wire_client.py"
-        spec = importlib.util.spec_from_file_location("p2_wire_client", client)
-        wire = importlib.util.module_from_spec(spec)
-        with mock.patch.object(sys, "path", [*sys.path]):
-            spec.loader.exec_module(wire)
+        wire = _wire()
+        if wire is None:
+            return  # there the members above are the check
         validator = wire.SchemaSet(SCHEMAS).validator("queue.item.v1.json")
         for item in items:
             self.assertEqual(wire.leaf_errors(validator, item), [], item)
@@ -333,6 +418,74 @@ class InterruptAndForkTests(unittest.TestCase):
         turn = control.call("session.turn", {"command_id": "cmd-turn-0001", "session_id": sid, "prompt": "go on"})
         self.assertEqual(turn["code"], "ok", turn)
         self.assertEqual(control.call("session.status", {"session_id": sid})["session"]["status"], "active")
+
+    def _interrupted_daemon(self, **options):
+        """(control, registry, kill, hooks, session id) after a cooperative interrupt that left the run alive."""
+        tmpdir, hooks, control, registry, kill, _starter, context, store = _steerable_daemon(
+            lambda engine: ALL_FLAGS, **options)
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
+        session_hooks.steering_of(hooks).register_interrupter(sid, lambda payload: None)
+        done = control.call("session.interrupt", {"command_id": "cmd-int-0001", "session_id": sid})
+        self.assertEqual((done["code"], done["interrupt"]["outcome"]), ("ok", "delivered"), done)
+        self.assertEqual((done["session"]["status"], registry.get(sid)["state"], kill.requests), ("idle", "running", []))
+        return control, registry, kill, hooks, sid
+
+    def _status(self, control, sid) -> str:
+        """The status of sid after every read that syncs its runs from the registry."""
+        for method, params in (("run.status", {"run_id": sid}), ("run.list", {}), ("session.list", {})):
+            control.call(method, params)
+        return control.call("session.status", {"session_id": sid})["session"]["status"]
+
+    def test_a_cooperative_interrupt_stays_idle_while_its_run_lives_and_later_turns_count_alone(self) -> None:
+        control, registry, _kill, hooks, sid = self._interrupted_daemon()
+        bridge = session_hooks.service_of(hooks)._bridge
+        end = lambda run_id: registry.put({**registry.get(run_id), "state": "ended"})  # noqa: E731
+        self.assertEqual(control.call("session.status", {"session_id": sid})["session"]["status"], "idle")
+        self.assertEqual([self._status(control, sid) for _ in range(2)], ["idle", "idle"])
+
+        control.call("session.queue", {"command_id": "cmd-queue-001", "session_id": sid, "text": "go on"})
+        sent = session_hooks.steering_of(hooks).deliver_next(sid)
+        self.assertEqual((sent["code"], self._status(control, sid)), ("ok", "active"), sent)
+        # A second interrupt sets the second run aside too, and the end of either leaves the session idle.
+        control.call("session.interrupt", {"command_id": "cmd-int-0002", "session_id": sid})
+        self.assertEqual((self._status(control, sid), bridge.session_run_ids(sid)), ("idle", [sid, sent["run_id"]]))
+        end(sid)
+        self.assertEqual((self._status(control, sid), bridge.session_run_ids(sid)), ("idle", [sent["run_id"]]))
+
+        turn = control.call("session.turn", {"command_id": "cmd-turn-0001", "session_id": sid, "prompt": "more"})
+        self.assertEqual((turn["code"], self._status(control, sid)), ("ok", "active"), turn)
+        end(sent["run_id"])
+        self.assertEqual((self._status(control, sid), bridge.session_run_ids(sid)), ("active", [turn["run_id"]]))
+        self.assertEqual(bridge._aside, {})
+        end(turn["run_id"])
+        self.assertEqual(self._status(control, sid), "ended")
+
+    def test_a_later_turn_that_ends_is_not_kept_active_by_the_interrupted_run(self) -> None:
+        control, registry, _kill, _hooks, sid = self._interrupted_daemon()
+        turn = control.call("session.turn", {"command_id": "cmd-turn-0001", "session_id": sid, "prompt": "go on"})
+        registry.put({**registry.get(turn["run_id"]), "state": "ended"})
+        self.assertEqual((self._status(control, sid), registry.get(sid)["state"]), ("ended", "running"))
+
+    def test_a_stop_still_reaches_the_interrupted_run_and_waits_for_it(self) -> None:
+        control, registry, kill, hooks, sid = self._interrupted_daemon(kill=FakeKillTree(answers=(POPULATED,)))
+        stopped = session_hooks.orchestrator_of(hooks).session_stop({"session_id": sid})
+        self.assertEqual((stopped["code"], kill.requests), ("pending", [f"/sys/fs/cgroup/fake/{sid}"]))
+        self.assertEqual(self._status(control, sid), "stopping")
+        kill.answers = [EMPTY]
+        self.assertEqual(control.call("run.stop", {"run_id": sid})["code"], "stopped")
+        self.assertEqual((registry.get(sid)["state"], self._status(control, sid)), ("stopped", "stopped"))
+
+    def test_a_stop_that_overtakes_a_cooperative_interrupt_keeps_the_run(self) -> None:
+        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon(lambda engine: ALL_FLAGS)
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
+        bridge, sessions = session_hooks.service_of(hooks)._bridge, session_hooks.orchestrator_of(hooks).store
+        session_hooks.steering_of(hooks).register_interrupter(
+            sid, lambda payload: sessions.mark_thread_stopping(sessions.get_session(sid).thread_id) and None)
+        done = control.call("session.interrupt", {"command_id": "cmd-int-0001", "session_id": sid})
+        self.assertEqual((done["code"], done["detail"]), ("conflict", "session_stopped"))
+        self.assertEqual((bridge._aside, bridge._session_runs[sid]), ({}, [sid]))
 
     def test_an_unconfirmed_stop_is_pending_and_asking_again_settles_it(self) -> None:
         tmpdir, hooks, control, _registry, kill, _starter, context, store = _steerable_daemon(
@@ -527,7 +680,7 @@ class CompositionTests(unittest.TestCase):
             return hooks.methods.dispatch(method, params, principal, None)
 
         steered = call("session.steer", session_id=sid, text="s")
-        self.assertEqual((steered["code"], steered["fallback_used"]), ("ok", "next_turn"), steered)
+        self.assertEqual((steered["code"], steered["item"]["state"]), ("ok", "queued"), steered)
         steering = session_hooks.steering_of(hooks)
         item = call("session.queue", session_id=sid, text="q")["item"]
         mine = _internal(steering, item)

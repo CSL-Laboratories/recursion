@@ -1,5 +1,16 @@
 # Install and verify Recursion v0.1.0b1
 
+One pure-Python wheel serves all three systems. This is what differs.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Start here | Section 1 | Section 1 | Section 3 with Smart App Control, otherwise section 1 |
+| Runtime | `local-serve`, or the systemd user daemon | `local-serve` | `local-serve` |
+| Control transport | Unix socket with `SO_PEERCRED` | Unix socket with `LOCAL_PEERCRED` | `loopback_auth` on `127.0.0.1` |
+| `recursion-control` | Supported | Supported | `--help` and `--version` only |
+| Service commands such as `install` and `up` | Supported with systemd | `platform_unsupported` | `platform_unsupported` |
+| Native wheel | Optional, planned for a later beta | Optional, planned for a later beta | Optional, planned for a later beta |
+
 ## 1. Pin the exact prerelease
 
 Use these commands once the beta is on PyPI. If the pin is unavailable, check

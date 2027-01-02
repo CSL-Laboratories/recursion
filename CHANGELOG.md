@@ -63,6 +63,12 @@ Python releases.
     pure-Python fallback. The pure-Python `0.1.0b1` package metadata omits a
     `[native]` extra; companion `csl-recursion-native` wheels are staged for a
     subsequent release.
+- **Companion packaging & documentation alignment:** `csl-recursion-native`
+  metadata declares Linux, macOS, Windows, and free-threaded CPython support to
+  match `csl-recursion`. The packaging gates check companion version and
+  licence parity, `--version` on all three commands, and `local-doctor` output
+  without the native wheel. The architecture guide now states which operations
+  are pure Python and which need a signature backend.
 
 ### Known Beta Limitations
 

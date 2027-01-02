@@ -357,7 +357,31 @@ def _validate_line(line):
         seen.add(sig["keyid"])
 
 
+def _try_native_seal(data):
+    # Bundle hashing warms dispatch. Keep standalone seals free of cold imports.
+    if _native_dispatch._native.MODULE not in sys.modules and _native_dispatch._CACHE[0] is None:
+        return None
+    try:
+        scan = _native_dispatch.impl("compliance_seal_jsonl")
+    except _native_dispatch.NativeDispatchError as exc:
+        if exc.code not in ("E_NATIVE_REQUIRED", _native_dispatch.E_NATIVE_UNAVAILABLE):
+            raise
+        return None
+    # Skip the compact Python oracle when we already need the full parser.
+    if scan is _native_dispatch._compliance_seal_jsonl or (result := scan(data)) is None:
+        return None
+    count, first, last, seal = result
+    return dict(line_count=count, first_digest=first, last_digest=last, predicateType=_SCAI, seal=seal)
+
+
 def _compute_seal(data):
+    if type(data) is bytes and len(data) >= 4096 and os.environ.get("RECURSION_NATIVE", "").strip() != "0":
+        if (summary := _try_native_seal(data)) is not None:
+            return summary
+    return _compute_seal_py(data)
+
+
+def _compute_seal_py(data, *, compact_only=False):
     # The LF is part of the sealed bytes. Validate each DSSE frame, but only
     # the aggregate needs threshold signature verification.
     _check(b"\r" not in data and b"\0" not in data, "invalid JSONL framing")
@@ -383,6 +407,9 @@ def _compute_seal(data):
     for i in range(count):
         end = buffer.find(data, b"\n", start) + 1
         line = get_slice(data, slice(start, end))
+        # Mirror the native recognizer's fixed scratch space for key IDs.
+        if compact_only and (not _FRAME_RE.fullmatch(line) or line.count(b'"keyid":') > 64):
+            return None
         _validate_line(line)
         digest = first if i == 0 else last if i == last_index else _sha(line)
         seal.update((b',"' if i else b'"') + digest.encode("ascii") + b'"')
@@ -578,9 +605,9 @@ def _manifest(run_id, files, lines_rec):
 def _assemble(run_id, events, signers, registry, root, provenance, human):
     names, private, root, public = _identities(signers, human, registry, root, _signing_available())
     data, root_data = _event_data(events, run_id), canonical(root)
+    lines_rec = _with_blake3(lambda d: _file_record(data, d))
     seal, root_hash = _seal(data), _sha(root_data)
     ci_data = canonical(provenance) if provenance is not None else None
-    lines_rec = _with_blake3(lambda d: _file_record(data, d))
     ci_hash = _sha(ci_data) if ci_data is not None else None
     body = _statement(run_id, seal, lines_rec, root_hash, names, not private, ci_hash)
     envelope = _envelope(body, names, private)

@@ -5,7 +5,7 @@ format. An injected CAS client owns the authenticated etcd transaction.
 """
 from __future__ import annotations
 
-import contextvars, hashlib, math, operator, os, posixpath, re, shutil, subprocess, sys, threading, time
+import contextvars, hashlib, math, os, posixpath, re, shutil, subprocess, sys, threading, time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ from recursion_core.mesh import (
 RSL_DOMAIN_PREFIX = b"csl.rsl.v1\x00"
 _U64_MAX = (1 << 64) - 1
 # The wheel bounds one call to a 1 MiB frame of 112-byte rows.
-_MAX_NATIVE_RSL_ENTRIES, _MIN_NATIVE_RSL_ENTRIES = 1_048_576 // 112, 8
+_MAX_NATIVE_RSL_ENTRIES, _MIN_NATIVE_RSL_ENTRIES = 1_048_576 // 112, 16
 _IN_REFERENCE = contextvars.ContextVar("_IN_REFERENCE", default=False)
 ALLOWED_INVARIANTS = frozenset({"api_stable", "schema_stable", "tests_monotone", "no_new_deps"})
 _CONTRACT_FIELDS = frozenset({
@@ -88,9 +88,9 @@ def _in_reference() -> bool:
 def _native_switch() -> str: return os.environ.get("RECURSION_NATIVE", "").strip()
 
 
-def _native_rsl_op(name: str):
+def _native_rsl_op(name: str, entries: tuple):
     """Resolve one admitted export, or None for the Python path. Admission faults propagate."""
-    if (_in_reference() or _native_switch() == "0"
+    if (_in_reference() or _native_switch() == "0" or not all([isinstance(e, RslEntry) for e in entries])
             or hashlib.sha256 is not _ORIG_SHA256 or rsl_entry_digest is not _ORIG_DIGEST): return None
     from recursion_core.plugin_security import _native_dispatch as nd
     raw, mode = nd._raw_and_mode()
@@ -98,7 +98,8 @@ def _native_rsl_op(name: str):
     return None if op is nd._PURE[name] else op
 
 
-_rsl_row = operator.attrgetter("seq", "epoch", "ref_name_hash", "target_oid", "prev_digest")
+# The wheel borrows an exact tuple, but copies a list.
+def _rsl_rows(entries): return tuple([(e.seq, e.epoch, e.ref_name_hash, e.target_oid, e.prev_digest) for e in entries])
 
 
 def _run_native(op, rows, sink, verify, *args) -> bytes:
@@ -136,11 +137,10 @@ def _rsl_step(prev: RslEntry, nxt: RslEntry, previous: bytes, sink) -> bytes:
 
 def rsl_fence_check(prev: RslEntry, nxt: RslEntry, *, plane_b_sink=None) -> bytes:
     """Validate both wire entries and the monotonic link between them."""
-    # One link does not repay a cold import, so only use a wheel that is loaded or required.
-    if ((sys.modules.get("csl_recursion_native") is not None or _native_switch() == "1")
-            and isinstance(prev, RslEntry) and isinstance(nxt, RslEntry)
-            and (op := _native_rsl_op("rsl_fence_check")) is not None):
-        return _run_native(op, (_rsl_row(prev), _rsl_row(nxt)), plane_b_sink, rsl_fence_check, prev, nxt)
+    # Dispatch alone costs more than hashing one link, so auto mode stays in Python.
+    if ((_native_switch() == "1" or os.environ.get("RECURSION_NATIVE_SHADOW") == "1")
+            and (op := _native_rsl_op("rsl_fence_check", (prev, nxt))) is not None):
+        return _run_native(op, _rsl_rows((prev, nxt)), plane_b_sink, rsl_fence_check, prev, nxt)
     try: previous = rsl_entry_digest(prev)
     except ValueError: _stale(plane_b_sink, "invalid entry fields")
     return _rsl_step(prev, nxt, previous, plane_b_sink)
@@ -148,12 +148,12 @@ def rsl_fence_check(prev: RslEntry, nxt: RslEntry, *, plane_b_sink=None) -> byte
 
 def verify_rsl_chain_offline(entries: Sequence[RslEntry], *, egress_guard=None, plane_b_sink=None) -> bytes:
     _check_offline(egress_guard, plane_b_sink, "rsl_verify")
-    if (type(entries) in (list, tuple) and len(entries) <= _MAX_NATIVE_RSL_ENTRIES
-            and (len(entries) >= _MIN_NATIVE_RSL_ENTRIES or _native_switch() == "1")):
-        # Both backends must judge the same snapshot if another thread edits the list.
+    if type(entries) in (list, tuple):
+        # Size and judge one snapshot, because another thread may resize the list.
         entries = tuple(entries)
-        if all([isinstance(e, RslEntry) for e in entries]) and (op := _native_rsl_op("rsl_verify_chain")) is not None:
-            return _run_native(op, (list(map(_rsl_row, entries)),), plane_b_sink, verify_rsl_chain_offline, entries)
+        if ((0 if _native_switch() == "1" else _MIN_NATIVE_RSL_ENTRIES) <= len(entries) <= _MAX_NATIVE_RSL_ENTRIES
+                and (op := _native_rsl_op("rsl_verify_chain", entries)) is not None):
+            return _run_native(op, (_rsl_rows(entries),), plane_b_sink, verify_rsl_chain_offline, entries)
     it = iter(entries)
     first = next(it, None)
     if first is None: _stale(plane_b_sink, "missing genesis")

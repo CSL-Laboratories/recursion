@@ -20,6 +20,9 @@ CORE = Path(__file__).resolve().parents[3]
 SHADOW, CHAIN, FENCE = "RECURSION_NATIVE_SHADOW", "rsl_verify_chain", "rsl_fence_check"
 STATE = dict(_CACHE=(None,) * 4, _GIL_REENABLED=False, _GIL_LATCH_FN=None, _SHADOW_DISABLED=False,
              _LAST_SHADOW_DIVERGENCE=None)
+# Every (switch, shadow) pair, and those where one link is worth a native call.
+MODES = ((None, False), ("1", False), (None, True), ("1", True))
+FENCE_MODES = MODES[1:]
 CAP, CLEAN_ENV = 9362, {k: v for k, v in os.environ.items() if k not in (_native.SWITCH, SHADOW)}
 LIVE = importlib.import_module(_native.MODULE) if importlib.util.find_spec(_native.MODULE) else None
 
@@ -118,9 +121,9 @@ class StormRslNativeParityTests(unittest.TestCase):
         return expected
 
     def test_boundary_lengths_and_sequence_types(self):
-        for size in (0, 1, 7, 8, 64, 512, CAP, CAP + 1):
+        for size in (0, 1, 7, 8, 15, 16, 64, 512, CAP, CAP + 1):
             for switch in (None, "1"):
-                offload = size <= CAP and (size >= 8 or switch == "1")
+                offload = size <= CAP and (size >= 16 or switch == "1")
                 for kind in (list, tuple):
                     with self.subTest(size=size, kind=kind.__name__):
                         result, events = self.parity(rsl.verify_rsl_chain_offline, kind(self.long[:size]),
@@ -129,14 +132,52 @@ class StormRslNativeParityTests(unittest.TestCase):
                                          rsl.rsl_entry_digest(self.long[size - 1]) if size else "missing genesis")
                         self.assertEqual(len(events), 0 if size else 1)
 
+    def test_dispatch_is_gated_on_the_snapshot_length(self):
+        """Resize the list after the call starts, just before the snapshot is taken."""
+        def capped(rows):
+            if len(rows) > 8:
+                raise NativeContractError(E_RSL_FENCE_STALE, "bounded sequence")
+            return FAKE_OPS[CHAIN](rows)
+        for start, end, switch, op in ((8, 8, None, CHAIN), (8, 10, None, None), (8, 10, "1", None),
+                                       (8, 7, None, None), (8, 7, "1", CHAIN), (10, 8, None, CHAIN)):
+            shared = self.long[:start]
+
+            def snapshot(value=(), shared=shared, end=end):
+                if value is shared:
+                    shared[:] = self.long[:end]
+                return tuple(value)
+            with (self.subTest(start=start, end=end, switch=switch),
+                  self.backend(extension(self.calls, {CHAIN: capped}), switch),
+                  patch.multiple(rsl, _MIN_NATIVE_RSL_ENTRIES=8, _MAX_NATIVE_RSL_ENTRIES=8),
+                  patch.object(rsl, "tuple", snapshot, create=True)):
+                self.assertEqual(outcome(rsl.verify_rsl_chain_offline, shared),
+                                 (rsl.rsl_entry_digest(self.long[end - 1]), []))
+                self.assertEqual((len(shared), self.calls), (end, [op] if op else []))
+
+    def test_fence_check_dispatches_only_when_strict_or_shadowed(self):
+        for prev, nxt in (self.long[:2], self.long[:3:2]):
+            for switch, shadow in MODES:
+                self.parity(rsl.rsl_fence_check, prev, nxt, switch=switch, shadow=shadow,
+                            op=FENCE if (switch, shadow) in FENCE_MODES else None)
+            self.parity(rsl.rsl_fence_check, prev, nxt, switch="0", shadow=True)
+
+    def test_native_receives_exact_tuples(self):
+        spies = {name: Mock(side_effect=fn) for name, fn in FAKE_OPS.items()}
+        rows = tuple((e.seq, e.epoch, e.ref_name_hash, e.target_oid, e.prev_digest) for e in self.long[:64])
+        with self.backend(extension(self.calls, spies), "1"):
+            for kind in (list, tuple):
+                rsl.verify_rsl_chain_offline(kind(self.long[:64]))
+                (sent,) = spies[CHAIN].call_args.args
+                self.assertEqual(({type(sent), *map(type, sent)}, sent), ({tuple}, rows))
+            rsl.rsl_fence_check(*self.long[:2])
+            self.assertEqual(spies[FENCE].call_args.args, rows[:2])
+
     def test_shadow_mode_never_recurses(self):
         for switch in (None, "1"):
             for size in (64, 512):
                 self.parity(rsl.verify_rsl_chain_offline, self.long[:size], op=CHAIN, switch=switch, shadow=True)
             bad = [*self.long[:63], replace(self.long[63], epoch=0)]
             self.parity(rsl.verify_rsl_chain_offline, bad, op=CHAIN, switch=switch, shadow=True)
-            for prev, nxt in (self.long[:2], self.long[:3:2]):
-                self.parity(rsl.rsl_fence_check, prev, nxt, op=FENCE, switch=switch, shadow=True)
 
     def test_reference_flags_force_the_python_loop(self):
         with self.backend(extension(self.calls), "1"):
@@ -157,16 +198,18 @@ class StormRslNativeParityTests(unittest.TestCase):
         cases = [(0, {"seq": 2}, genesis), (0, {"prev_digest": other}, genesis),
                  (0, {"seq": True}, "invalid genesis fields"), (9, {"seq": 12}, "sequence discontinuity"),
                  (15, {"epoch": 0}, "epoch rollback"), (9, {"ref_name_hash": other}, link),
-                 (9, {"prev_digest": other}, link), (9, {"target_oid": b"short"}, field), (9, {"epoch": 1 << 64}, field)]
+                 (9, {"prev_digest": other}, link), (9, {"target_oid": b"short"}, field),
+                 (9, {"epoch": 1 << 64}, field)]
         for index, change, detail in cases:
             bad = replace(base[index], **change)
-            runs = [(rsl.verify_rsl_chain_offline, ([*base[:index], bad, *base[index + 1:]],), CHAIN)]
+            runs = [(rsl.verify_rsl_chain_offline, ([*base[:index], bad, *base[index + 1:]],), CHAIN, MODES)]
             if index:
-                runs.append((rsl.rsl_fence_check, (base[index - 1], bad), FENCE))
-            for fn, args, op in runs:
-                for switch in (None, "1"):
+                runs.append((rsl.rsl_fence_check, (base[index - 1], bad), FENCE, FENCE_MODES))
+            for fn, args, op, native in runs:
+                for mode in MODES:
                     with self.subTest(change=change, fn=fn.__name__):
-                        result, events = self.parity(fn, *args, op=op, switch=switch)
+                        result, events = self.parity(fn, *args, op=op if mode in native else None,
+                                                     switch=mode[0], shadow=mode[1])
                         self.assertEqual(result[1:], (f"{E_RSL_FENCE_STALE}: {detail}", E_RSL_FENCE_STALE, detail))
                         self.assertEqual(events, [{"event": "rsl_fence", "code": E_RSL_FENCE_STALE, "ok": False}])
 
@@ -235,17 +278,25 @@ class StormRslNativeParityTests(unittest.TestCase):
             op = Mock(side_effect=NativeContractError(code, "mesh"))
             return extension(self.calls, {CHAIN: op, FENCE: op})
         for code in ("E_NATIVE_FORK_POISONED", "E_FT_GIL_REENABLED"):
-            with self.backend(refuse(code)):
+            with self.backend(refuse(code), "1"):
                 self.refused(code)
         wrong = extension(self.calls, dict.fromkeys(FAKE_OPS, lambda *_args: bytes(32)))
         for fn, args in self.valid:
-            with self.backend(wrong, shadow=True):
-                result, events = outcome(fn, *args)
-                self.assertEqual((result[2], events), (nd.E_NATIVE_SHADOW_DIVERGENCE, []))
+            for switch in (None, "1"):
+                with self.backend(wrong, switch, shadow=True):
+                    result, events = outcome(fn, *args)
+                    self.assertEqual((result[2], events), (nd.E_NATIVE_SHADOW_DIVERGENCE, []))
             # A native refusal stands even when the reference accepts the input.
-            with self.backend(refuse(E_RSL_FENCE_STALE)):
+            with self.backend(refuse(E_RSL_FENCE_STALE), "1"):
                 result, events = outcome(fn, *args)
                 self.assertEqual((result[0], result[3], len(events)), (MeshError, "native stale refusal", 1))
+        # In auto mode a faulty wheel reaches long chains, but never a single link.
+        for module, code in ((refuse("E_NATIVE_FORK_POISONED"), "E_NATIVE_FORK_POISONED"),
+                             (refuse(E_RSL_FENCE_STALE), E_RSL_FENCE_STALE)):
+            with self.backend(module):
+                self.assertEqual(rsl.rsl_fence_check(*self.long[:2]), rsl.rsl_entry_digest(self.long[1]))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(outcome(rsl.verify_rsl_chain_offline, self.long[:64])[0][2], code)
 
     def test_cold_import_loads_no_dispatch(self):
         script = ("import json, sys; sys.path.insert(0, sys.argv[1]); from recursion_core.mesh import storm_rsl as r\n"
@@ -278,11 +329,12 @@ class StormRslNativeParityTests(unittest.TestCase):
             for _ in range(loops):
                 self.assertEqual((rsl.verify_rsl_chain_offline(chain), rsl.rsl_fence_check(*chain[:2])), (head, second))
                 self.assertEqual(outcome(rsl.verify_rsl_chain_offline, bad)[0][3], "epoch rollback")
-        for shadow in (False, True):
+        for mode in MODES:
             for label, module in self.extensions():
-                with self.subTest(extension=label, shadow=shadow), self.backend(module, shadow=shadow):
+                with self.subTest(extension=label, mode=mode), self.backend(module, *mode):
                     self.run_threads(work)
-                    self.assertEqual((self.calls.count(CHAIN), self.calls.count(FENCE)), (8 * loops, 4 * loops))
+                    self.assertEqual((self.calls.count(CHAIN), self.calls.count(FENCE)),
+                                     (8 * loops, 4 * loops if mode in FENCE_MODES else 0))
         self.assertFalse(getattr(sys.flags, "gil", None) == 0 and sys._is_gil_enabled())
 
     def test_live_extension_speedup(self):
@@ -299,7 +351,7 @@ class StormRslNativeParityTests(unittest.TestCase):
                 self.assertEqual(self.calls, [CHAIN] * 4)
             print(f"\nRSL 512: python {pure:.0f} us, native not installed, 4 of 4 fake dispatches", file=sys.stderr)
             return
-        for switch, shadow in ((None, False), ("1", False), (None, True), ("1", True)):
+        for switch, shadow in MODES:
             with self.backend(LIVE, switch, shadow):
                 self.assertEqual(rsl.verify_rsl_chain_offline(chain), head)
                 self.assertEqual(rsl.rsl_fence_check(*chain[:2]), rsl.rsl_entry_digest(chain[1]))

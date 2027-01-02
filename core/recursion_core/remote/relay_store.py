@@ -2,8 +2,9 @@
 
 Both live in one folder, ``relay`` under the daemon's state folder (``control.client.state_directory``),
 owner-only (a real directory of this uid, mode 0700, made on first use and refused when it is anything
-else). Every session of the relay is its own process (sshd starts one per SSH session), so what must hold
-across sessions is kept here, each file under an exclusive ``flock`` while it is read and written.
+else), under folders no other user can change (``check_private_directory``, the rule for the socket's
+directory too). Every session of the relay is its own process (sshd starts one per SSH session), so what
+must hold across sessions is kept here, each file under an exclusive ``flock`` while it is read and written.
 
 * ``KeyWindow``: the times at which the frames of one key were forwarded inside the window, one file per
   key (``window-<key>.json``). Every session of that key shares it, so a cap of N frames in S seconds
@@ -25,8 +26,8 @@ from __future__ import annotations
 import errno
 import json
 import os
+import secrets
 import stat
-import tempfile
 from collections.abc import Callable
 
 from recursion_core.remote.pairing import finite_number
@@ -43,6 +44,8 @@ WINDOW_FILE = "window-{key}.json"
 STOP_WINDOW_FILE = "stop-window-{key}.json"
 RECORD_FILE = "refusals.jsonl"
 FOLDER_MODE, FILE_MODE = 0o700, 0o600
+_MAX_LINKS = 40  # as the kernel's own limit
+_REPARSE_POINT = 0x400  # Windows' FILE_ATTRIBUTE_REPARSE_POINT: a junction is no symlink to lstat
 _OPEN_FLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -81,35 +84,128 @@ def window_time(clock: Callable[[], float]) -> float:
     return now
 
 
+def _split(path: str) -> tuple[str, list[str]]:
+    """The root and the names of an absolute path; a final or a doubled slash names nothing (``link/`` is ``link``)."""
+    drive, rest = os.path.splitdrive(path.replace(os.sep, "/"))
+    return drive + "/", [part for part in rest.split("/") if part]
+
+
+def has_dot_segment(path: str) -> bool:
+    """Whether a segment of ``path`` is ``.`` or ``..``: ``link/.`` names what a link points at, past any lstat."""
+    return not {".", ".."}.isdisjoint(_split(path)[1])
+
+
+def is_link(info: os.stat_result) -> bool:
+    """Whether an lstat is of a link: a symlink, or any reparse point of Windows."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def check_ancestors(directory: str, owner: int, refuse: Callable[[str], Exception]) -> None:
+    """Refuse (``raise refuse(words)``) unless no user but ``owner`` and root can change what ``directory`` names.
+
+    Every folder above it, from the root down to the first that is missing, is a real directory of root's or
+    ``owner``'s that group and others cannot write, but for a sticky one of root's (``/tmp``). A link on the
+    way is followed only when it is root's, in a folder of root's that no one else can write (macOS: ``/var``,
+    ``/tmp``). ``directory`` itself is not looked at."""
+    here, names = _split(directory)
+    todo = names[:-1][::-1]
+    walked: list[tuple[str, os.stat_result]] = []
+    links = 0
+    while True:
+        try:
+            info = os.lstat(here)
+        except FileNotFoundError:
+            return  # nothing is there, nor below it
+        if is_link(info):
+            above = walked[-1][1] if walked else info
+            if not stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or above.st_uid != 0 or above.st_mode & 0o022:
+                raise refuse(f"{here} is a link, not a real directory")
+            links += 1
+            if links > _MAX_LINKS:
+                raise refuse(f"more than {_MAX_LINKS} links on the way to {directory}")
+            target = os.readlink(here)
+            if target.startswith("/"):
+                del walked[1:]
+            todo.extend(reversed(target.split("/")))
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise refuse(f"{here} is not a real directory")
+            if info.st_uid not in (0, owner):
+                raise refuse(f"{here} is owned by uid {info.st_uid}, not {owner} or root")
+            if info.st_mode & 0o022 and not (info.st_mode & stat.S_ISVTX and info.st_uid == 0):
+                raise refuse(f"{here} has mode {stat.S_IMODE(info.st_mode):04o}: group or others can write it")
+            walked.append((here, info))
+        while todo and todo[-1] in ("", ".", ".."):  # only a link of root's brings these
+            if todo.pop() == ".." and len(walked) > 1:
+                walked.pop()
+        if not todo:
+            return
+        here = f"{walked[-1][0].rstrip('/')}/{todo.pop()}"
+
+
+def _open_directory(path: str) -> int | None:
+    """``path`` itself opened as a directory, never through a link; ``None`` on a host without the flags for it."""
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        return None
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+
+
+def check_private_directory(directory: str, owner: int, refuse: Callable[[str], Exception]) -> None:
+    """Refuse (``raise refuse(words)``) a ``directory`` that is not a real one of ``owner``'s, of mode exactly 0700,
+    under folders no other user can change (``check_ancestors``). ``OSError`` when it cannot be looked at
+    (``FileNotFoundError``: it is not there). The last word is of the open directory, so that a link put in its
+    place after the first look is refused."""
+    if has_dot_segment(directory):
+        raise refuse(f"{directory} has a '.' or '..' segment; name the directory itself")
+    root, names = _split(directory)
+    path = root + "/".join(names)
+
+    def check(info: os.stat_result) -> None:
+        if is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise refuse(f"{directory} is not a real directory")
+        if info.st_uid != owner:
+            raise refuse(f"{directory} is owned by uid {info.st_uid}, not {owner}")
+        if stat.S_IMODE(info.st_mode) != FOLDER_MODE:
+            raise refuse(f"{directory} has mode {stat.S_IMODE(info.st_mode):04o}, want 0700")
+
+    check(os.lstat(path))
+    check_ancestors(path, owner, refuse)
+    try:
+        fd = _open_directory(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise refuse(f"{directory} is not a real directory") from None
+        raise
+    if fd is not None:
+        try:
+            check(os.fstat(fd))
+        finally:
+            os.close(fd)
+
+
 def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
-    """``<state_dir>/relay``, made owner-only when it is missing and checked every time.
+    """``<state_dir>/relay``, made owner-only when it is missing and checked every time, as is every folder above
+    it, before anything is made.
 
     On a host without POSIX file locks it refuses first, before anything is made (``require_file_locks``)."""
     require_file_locks()
     if not os.path.isabs(state_dir):
         raise RelayStateRefused(f"the state folder {state_dir!r} is not an absolute path")
-    missing, folder = [], state_dir
-    while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
-        missing.append(folder)
-        folder = os.path.dirname(folder)
+    if has_dot_segment(state_dir):
+        raise RelayStateRefused(f"the state folder {state_dir!r} has a '.' or '..' segment")
+    owner = os.geteuid() if uid is None else uid
+    folder = os.path.join(state_dir, RELAY_STATE_DIR)
+    check_ancestors(folder, owner, RelayStateRefused)
+    missing, above = [folder], state_dir
+    while not os.path.lexists(above) and os.path.dirname(above) != above:
+        missing.append(above)
+        above = os.path.dirname(above)
     for made in reversed(missing):  # every folder the relay makes itself is owner-only, whatever the umask
         try:
             os.mkdir(made, FOLDER_MODE)
         except FileExistsError:
             pass
-    folder = os.path.join(state_dir, RELAY_STATE_DIR)
-    try:
-        os.mkdir(folder, FOLDER_MODE)
-    except FileExistsError:
-        pass
-    info = os.lstat(folder)  # lstat: a symlink is not a directory here, wherever it points
-    owner = os.geteuid() if uid is None else uid
-    if not stat.S_ISDIR(info.st_mode):
-        raise RelayStateRefused(f"{folder} is not a real directory")
-    if info.st_uid != owner:
-        raise RelayStateRefused(f"{folder} is owned by uid {info.st_uid}, not {owner}")
-    if stat.S_IMODE(info.st_mode) != FOLDER_MODE:
-        raise RelayStateRefused(f"{folder} has mode {stat.S_IMODE(info.st_mode):04o}, want 0700")
+    check_private_directory(folder, owner, RelayStateRefused)
     return folder
 
 
@@ -146,22 +242,45 @@ def _read_all(fd: int) -> bytes:
     return b"".join(chunks)
 
 
+def _check_same_folder(dir_fd: int | None, parent: str) -> None:
+    if dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), os.lstat(parent)):
+        raise RelayStateRefused(f"{parent} was replaced while it was written to")
+
+
 def _replace(path: str, data: bytes) -> None:
-    # Keep both inodes locked across the rename. No separate lock file is needed.
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
-    published = False
+    """Put ``data`` in place of the file at ``path`` whole, and make the rename itself last. The folder is held open
+    throughout, and where the host can, every name is taken in that open folder, so that a folder put in its
+    place meanwhile is never written to."""
+    parent, name = os.path.split(path)
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    dir_fd = _open_directory(parent)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        _write_at_end(fd, data)
-        os.fsync(fd)
-        os.replace(tmp, path)
-        published = True
-    finally:
+        # CPython lists rename, not replace, in supports_dir_fd; one renameat serves both.
+        pinned = (dir_fd is not None and {os.open, os.unlink} <= os.supports_dir_fd
+                  and not {os.replace, os.rename}.isdisjoint(os.supports_dir_fd))
+        at, source, target = (dir_fd, tmp, name) if pinned else (None, os.path.join(parent, tmp), path)
+        _check_same_folder(dir_fd, parent)
+        # Keep both inodes locked across the rename. No separate lock file is needed.
+        fd = os.open(source, _OPEN_FLAGS | os.O_EXCL, FILE_MODE, dir_fd=at)
+        published = False
         try:
-            os.close(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _write_at_end(fd, data)
+            os.fsync(fd)
+            _check_same_folder(dir_fd, parent)
+            os.replace(source, target, src_dir_fd=at, dst_dir_fd=at)
+            published = True
+            if dir_fd is not None:
+                os.fsync(dir_fd)
         finally:
-            if not published:
-                os.unlink(tmp)
+            try:
+                os.close(fd)
+            finally:
+                if not published:
+                    os.unlink(source, dir_fd=at)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 class KeyWindow:

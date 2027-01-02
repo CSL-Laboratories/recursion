@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from bisect import bisect_left
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -104,6 +105,9 @@ class WorkspaceTimeline:
         self._nodes: dict[str, CheckpointNode] = {}
         self._heads: dict[str, Head] = {}
         self._tips: dict[int, str] = {}
+        # Every tip a branch has held, as (branch id allocated by that change, tip).
+        # Ids only grow, so a fork's own id tells which tip its parent held then.
+        self._tip_log: dict[int, list[tuple[int, str]]] = {}
         self._active = 0
 
     @property
@@ -120,6 +124,7 @@ class WorkspaceTimeline:
             self._nodes.clear()
             self._heads.clear()
             self._tips.clear()
+            self._tip_log.clear()
             self._active = 0
 
     def _check_mount(self, mount: Mount) -> None:
@@ -147,11 +152,32 @@ class WorkspaceTimeline:
                 "nodes": [node.to_dict() for node in self._nodes.values()],
             }
 
+    def _set_tip(self, branch_id: int, checkpoint_id: str, allocated_id: int) -> None:
+        self._tips[branch_id] = checkpoint_id
+        self._tip_log.setdefault(branch_id, []).append((allocated_id, checkpoint_id))
+
+    def _inherited_tip(self, branch: Branch) -> str | None:
+        """Return the nearest ancestor's tip as of the fork, or None if it had no history then."""
+        forked_id, parent_id = branch.id, branch.parent
+        # A parent always has a smaller id, so requiring that also rules out cycles.
+        while parent_id is not None and parent_id < forked_id:
+            log = self._tip_log.get(parent_id, [])
+            held = bisect_left(log, (forked_id,))
+            if held:
+                return log[held - 1][1]
+            try:
+                parent = branch.mount.branch(parent_id)
+            except VfsError:
+                return None
+            forked_id, parent_id = parent.id, parent.parent
+        return None
+
     def _record(self, branch: Branch, *, label: str, parent_checkpoint_id: str | None = None,
                 bundle_id: str | None = None, verdict: GradeVerdict | None = None,
                 is_safety: bool = False) -> CheckpointNode:
         if parent_checkpoint_id is None:
-            parent_checkpoint_id = self._tips.get(branch.id)
+            parent_checkpoint_id = (self._tips[branch.id] if branch.id in self._tips
+                                    else self._inherited_tip(branch))
         else:
             self.get(parent_checkpoint_id)
         if bundle_id is not None and type(bundle_id) is not str:
@@ -171,7 +197,8 @@ class WorkspaceTimeline:
         self._mount = branch.mount
         self._heads[node.checkpoint_id] = view.head
         self._nodes[node.checkpoint_id] = node
-        self._tips[branch.id] = self._tips[child.id] = node.checkpoint_id
+        for branch_id in (branch.id, child.id):
+            self._set_tip(branch_id, node.checkpoint_id, child.id)
         self._active = branch.id
         self._revision = node.revision
         return node
@@ -241,13 +268,14 @@ class TimeTravelEngine:
             safety_id = None
             if mode == "fork":
                 target = self._fork(mount, node, saved)
-                generation = 0
+                allocated_id, generation = target.id, 0
             else:
                 branch_id = history._active if target_branch_id is None else target_branch_id
                 target = _branch(mount, branch_id)
                 safety_id, generation = self._rewind(target, node, saved)
+                allocated_id = history.get(safety_id).branch_id
 
-            history._tips[target.id] = checkpoint_id
+            history._set_tip(target.id, checkpoint_id, allocated_id)
             history._active = target.id
             history._revision += 1
             result = {

@@ -373,5 +373,112 @@ assert "recursion_core.workspace.flight_recorder" not in sys.modules
             service.restore("m", old["checkpoint_id"], expected_revision=fresh["revision"])
 
 
+class ForkAncestryTests(unittest.TestCase):
+    """A fork made outside the timeline keeps the checkpoint its parent held at fork time."""
+
+    def setUp(self):
+        self.service = WorkspaceFlightService()
+        self.mount = self.service.mount_files("m", {"/status": b"good", "/a": b"base"})
+        self.main = self.mount.main
+
+    def grade(self, branch):
+        return rubric().grade(capture(self.mount, branch))
+
+    def passing(self):
+        return self.service.checkpoint("m", verdict=self.grade(self.main))
+
+    def parent_of(self, branch):
+        return self.service.checkpoint("m", branch.id)["parent_checkpoint_id"]
+
+    def assert_rewinds(self, branch, passed, **options):
+        failed = self.service.checkpoint("m", branch.id, verdict=self.grade(branch))
+        self.assertIs(failed["grade_passed"], False)
+        self.assertEqual(failed["parent_checkpoint_id"], passed["checkpoint_id"])
+        if options.pop("explicit", False):
+            self.service.checkpoint("m", 0)  # the failing branch is no longer the active one
+            options["from_checkpoint_id"] = failed["checkpoint_id"]
+        main_head = self.main.head
+        result = self.service.rewind_to_last_passing(
+            "m", expected_revision=self.service.timeline("m")["revision"], **options)
+        self.assertEqual((result["checkpoint_id"], result["branch_id"]), (passed["checkpoint_id"], branch.id))
+        self.assertEqual(branch.view().tree_digest(), passed["tree_digest"])
+        self.assertEqual(self.service.read_file("m", "/status", branch_id=branch.id), b"good")
+        self.assertIs(self.main.head, main_head)
+
+    def test_imported_escalation_rewinds_to_the_passing_source_checkpoint(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                passed = self.passing()
+                child = self.service.import_escalation("m", 0, {"/status": b"bad", "/out": b"x"})
+                self.assert_rewinds(child, passed, explicit=explicit)
+                self.assertIsNone(child.view().lookup("/out"))
+
+    def test_direct_forks_rewind_to_the_passing_ancestor(self):
+        forks = {
+            "mount.fork": lambda: self.mount.fork(self.main),
+            "branch.fork": self.main.fork,
+            "mount.fork_head": lambda: self.mount.fork_head(self.main, self.main.head),
+            "nested": lambda: self.main.fork().fork(),
+        }
+        for name, fork in forks.items():
+            with self.subTest(fork=name):
+                passed = self.passing()
+                child = fork()
+                child.commit({"/status": b"bad"}, 0)
+                self.assert_rewinds(child, passed)
+
+    def test_later_parent_checkpoints_do_not_change_fork_ancestry(self):
+        early = [self.main.fork(), self.service.import_escalation("m", 0, {"/a": b"early"})]
+        cp1 = self.passing()["checkpoint_id"]
+        forks = [self.service.import_escalation("m", 0, {"/status": b"bad"}), self.main.fork()]
+        nested = forks[1].fork()
+        cp2 = self.service.checkpoint("m")["checkpoint_id"]
+        late = self.main.fork()
+        self.assertNotEqual(cp1, cp2)
+        # The middle branch gains its own tip only after the nested fork was made.
+        self.assertEqual([self.parent_of(b) for b in (*forks, nested)], [cp1] * 3)
+        self.assertEqual(self.parent_of(late), cp2)
+        self.assertEqual([self.parent_of(b) for b in early], [None, None])
+
+    def test_forks_follow_the_parent_tip_across_restores(self):
+        first = self.passing()["checkpoint_id"]
+        self.main.commit({"/status": b"bad"}, 0)
+        second = self.service.checkpoint("m")
+        before = self.main.fork()
+        result = self.service.restore("m", first, expected_revision=second["revision"], mode="rewind")
+        after = self.main.fork()
+        restored = self.service.restore("m", second["checkpoint_id"], expected_revision=result["revision"])
+        sibling = self.mount.branch(restored["branch_id"]).fork()
+        self.assertEqual([self.parent_of(b) for b in (before, after, sibling)],
+                         [second["checkpoint_id"], first, second["checkpoint_id"]])
+
+    def test_absent_or_cyclic_ancestors_start_a_new_root(self):
+        self.passing()
+        middle = self.main.fork()
+        orphan, looped = middle.fork(), middle.fork()
+        middle.parent = looped.id
+        self.assertIsNone(self.parent_of(looped))
+        del self.mount._branches[middle.id]
+        self.assertIsNone(self.parent_of(orphan))
+
+    def test_checkpoint_cannot_land_between_an_import_read_and_its_fork(self):
+        passed = self.passing()
+        fork = self.mount._fork_with_changes
+        pending = []
+
+        def racing(*args):
+            self.main.commit({"/status": b"later"}, 0)
+            pending.append(pool.submit(self.service.checkpoint, "m"))
+            with self.assertRaises(TimeoutError):
+                pending[0].result(timeout=0.2)
+            return fork(*args)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(self.mount, "_fork_with_changes", racing):
+            child = self.service.import_escalation("m", 0, {"/a": b"imported"})
+            pending[0].result(timeout=10)
+        self.assertEqual(child.view().lookup("/status").data, b"good")
+        self.assertEqual(self.parent_of(child), passed["checkpoint_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

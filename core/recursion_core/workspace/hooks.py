@@ -667,9 +667,12 @@ class WorkspaceFlightService:
                           record: dict | None = None) -> vfs_overlay.Branch:
         from recursion_core.vfs import escalate as vfs_escalate
 
-        mount = self.get_mount(mount_id)
-        parent = mount.branch(parent_branch_id)
-        return vfs_escalate.import_result(mount, parent, result_files, record=record)
+        mount, engine = self._history(mount_id)
+        # The timeline derives ancestry from fork order, so no checkpoint may land
+        # between the parent read and the fork.
+        with engine.timeline._lock:
+            parent = mount.branch(parent_branch_id)
+            return vfs_escalate.import_result(mount, parent, result_files, record=record)
 
     def prepare_publish(self, mount_id: str, branch_id: int, root: str) -> vfs_publish.PublishPlan:
         from recursion_core.vfs import publish as vfs_publish

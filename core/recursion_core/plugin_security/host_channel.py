@@ -49,7 +49,7 @@ What this module settles (the host program uses this channel; the wall and broke
   that comes before it is that program's own rule.
 * Threads: one end may be used from several threads at once. What an end keeps (the next call id,
   the table of open calls, whether a ``hello`` or a ``bye`` came) is under ONE lock of that end, in
-  ``call``, ``load`` and ``receive``, held only around those values. A message's type and id are read
+  ``call``, ``load``, ``receive``, ``answers`` and ``take_answer``, held only around those values. A message's type and id are read
   into plain values (an exact ``str``, an exact ``int`` or ``None``) before the lock is taken, and
   the message itself is only kept under it: no plugin function, no core request, no refusal's words
   and nothing a caller handed in runs while it is held (nothing of it is compared, hashed, formatted
@@ -131,6 +131,7 @@ from typing import Any, Callable, Mapping
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES, decode_body, encode_frame
 
+from ._host_channel_copy import passes as _passes
 from .limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from .protocol import HOST
 
@@ -521,7 +522,8 @@ _KEY_NOT_TEXT = "dict (a key that is not text, a number, true, false or null)"
 _HOLDS_ITSELF = "a value that holds itself"
 _NOT_FINITE = "float (NaN or infinity)"
 _NESTED = "a value nested too deep"
-_OPEN = object()  # _plain_copy's mark for a container whose copy is still being made
+_OVERSIZE = "a value larger than a frame holds"  # _as_json's answer, told from any other by identity
+_OPEN = object()  # both copies' mark for a container whose copy is still being made
 
 
 def _type_name(kind: type) -> str:
@@ -662,9 +664,6 @@ class _NotExact(Exception):
     """``_exact_copy`` met a value it does not copy itself; ``_plain_copy`` copies the whole value instead."""
 
 
-_EXACT_IN_PROGRESS = object()
-
-
 def _exact_copy(value: object, depth: int = 0, seen: dict[int, object] | None = None,
                 keep: list[object] | None = None) -> object:
     """The copy ``_plain_copy`` makes, for a value built only of exact ``dict`` (every key an exact ``str``),
@@ -674,43 +673,28 @@ def _exact_copy(value: object, depth: int = 0, seen: dict[int, object] | None = 
     containers are memoized by identity (matching ``_plain_copy``) while kept alive for the call, so a shared DAG
     copies each distinct container once instead of expanding exponentially."""
     kind = type(value)
-    if kind is dict:
+    if kind is dict or kind is list or kind is tuple:
         if depth >= _EXACT_DEPTH:
             raise _NotExact
         vid = id(value)
         if seen is None:
             seen, keep = {}, []
         elif vid in seen:
-            cached = seen[vid]
-            if cached is _EXACT_IN_PROGRESS:
+            if seen[vid] is _OPEN:
                 raise _NotExact
-            return cached
+            return seen[vid]
         keep.append(value)
-        seen[vid] = _EXACT_IN_PROGRESS
-        copy = {}
-        for key, item in dict.items(value):
-            if type(key) is not str:
-                raise _NotExact
-            held = type(item)
-            copy[key] = (item if held is str or held is int or held is float or held is bool or item is None
-                         else _exact_copy(item, depth + 1, seen, keep))
-        seen[vid] = copy
-        return copy
-    if kind is list or kind is tuple:
-        if depth >= _EXACT_DEPTH:
-            raise _NotExact
-        vid = id(value)
-        if seen is None:
-            seen, keep = {}, []
-        elif vid in seen:
-            cached = seen[vid]
-            if cached is _EXACT_IN_PROGRESS:
-                raise _NotExact
-            return cached
-        keep.append(value)
-        seen[vid] = _EXACT_IN_PROGRESS
-        copy = [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
-                else _exact_copy(item, depth + 1, seen, keep) for item in value]
+        seen[vid] = _OPEN
+        if kind is dict:
+            copy = {}
+            for key, item in dict.items(value):
+                if type(key) is not str:
+                    raise _NotExact
+                copy[key] = (item if (held := type(item)) is str or held is int or held is float or held is bool
+                             or item is None else _exact_copy(item, depth + 1, seen, keep))
+        else:
+            copy = [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
+                    else _exact_copy(item, depth + 1, seen, keep) for item in value]
         seen[vid] = copy
         return copy
     if kind is str or kind is int or kind is float or kind is bool or value is None:
@@ -739,7 +723,8 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     """``value`` written as a frame's JSON (as ``framing.encode_frame`` writes it): ``(None, its bytes)``, or
     ``(the name of what cannot be written, b"")``. The value is copied into plain values first (``_plain_copy``),
     and only the copy is written. Named here: a type JSON has no form for, a key that is not text, NaN, a value
-    that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. Any
+    that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. A copy
+    that takes more than ``MAX_FRAME_BYTES`` whatever its text is never written: it is named ``_OVERSIZE``. Any
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
     of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
     inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
@@ -749,6 +734,8 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
         problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
+    if _passes(plain, MAX_FRAME_BYTES):  # a container met many times is small here and written at every place
+        return _OVERSIZE, b""
     try:
         written = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (ValueError, RecursionError) as exc:
@@ -768,18 +755,18 @@ def _frame_of(message: dict) -> tuple[str | None, dict | None, bytes | None]:
     values and written as JSON first (``_as_json``), so what cannot be written (a lone surrogate, a type JSON has no
     form for, NaN) is named with its field; the frame is then encoded from those plain copies, never from a value
     the caller handed in. A frame over ``MAX_FRAME_BYTES`` is named so."""
-    plain = {}
+    plain, too_large = {}, f"the message is larger than a frame holds ({MAX_FRAME_BYTES} bytes, MAX_FRAME_BYTES)"
     for field, value in message.items():
         problem, written = _as_json(value)
         if problem is not None:
-            return f"{field}: {problem}", None, None
+            return too_large if problem is _OVERSIZE else f"{field}: {problem}", None, None
         plain[field] = json.loads(written)
     try:
         return None, plain, encode(plain)
     except FrameError as exc:
         if str(exc) != "frame_too_large":
             raise
-        return f"the message is larger than a frame holds ({MAX_FRAME_BYTES} bytes, MAX_FRAME_BYTES)", None, None
+        return too_large, None, None
 
 
 def _unsendable(kind: str, problem: str) -> str:
@@ -799,7 +786,7 @@ def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
     return len(json.dumps({"type": kind, "id": id_, field: empty}, separators=(",", ":")).encode("utf-8"))
 
 
-def _too_large(what: str, size: int) -> str:
+def _too_large(what: str, size: int | str) -> str:
     return (f"{what} is {size} bytes as a frame; a frame holds at most {MAX_FRAME_BYTES} bytes (MAX_FRAME_BYTES), "
             "so it is too large to send and nothing of it was sent. Ask for less at a time")
 
@@ -862,6 +849,8 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
             raise ChannelRefusal("call_failed", _SYSTEM_EXIT) from None
         except BaseException as exc:  # noqa: BLE001 - the plugin's failure is answered typed, never guessed around
             raise ChannelRefusal("call_failed", _type_name(type(exc))) from None
+        if problem is _OVERSIZE:
+            raise ChannelRefusal("call_failed", _too_large("the function's result", f"more than {MAX_FRAME_BYTES}"))
         if problem is not None:
             raise ChannelRefusal("call_failed", f"{problem}: the function returned a value that cannot be written as "
                                  "JSON; a call returns plain JSON (objects with text keys, lists, text, finite "
@@ -1095,17 +1084,17 @@ def _refuse_held(handlers: Mapping[str, Callable[..., Any]]) -> None:
 class HostEnd(_Order):
     """The host's side of one channel.
 
-    ``handlers`` maps a call name to the plugin function that answers it. ``call`` makes a call the host
-    sends the daemon (a broker handle by name, once one is built) and keeps its id open; an id past
-    ``MAX_ID`` is never handed out (``ValueError``). ``receive`` answers a daemon ``call`` through
-    ``answer_call`` and takes a ``result`` only for an id it has open: a result for an id this host never
-    called, or one already answered, is refused. What an open call got back (its ``result`` or
-    ``refusal``) is kept in ``answers`` under its id. At this head this end drops a ``core`` answer and a
-    ``load``: ``receive`` checks them and returns ``None``, and nothing of them is kept; the host program
-    above this end takes them. The channel's order (``bye``, a second ``hello``) and the one lock are as
-    the module header says; a handler runs outside the lock. A plugin's functions may not offer a held call
-    name: ``handlers`` naming one is refused ``call_reserved`` with the reserved words before the end is made
-    (``ChannelRefusal``), so no plugin takes a name the core holds.
+    ``handlers`` maps a call name to the plugin function that answers it. ``call`` makes a call the host sends the
+    daemon (a broker handle by name, once one is built) and keeps its id open; an id past ``MAX_ID`` is never handed
+    out (``ValueError``). ``receive`` answers a daemon ``call`` through ``answer_call`` and takes a ``result`` only
+    for an id it has open: a result for an id this host never called, or one already answered, is refused. What an
+    open call got back (its ``result`` or ``refusal``) is kept under its id until ``take_answer`` takes it;
+    ``answers`` is a copy of them. At this head this end drops a ``core`` answer and a ``load``: ``receive`` checks
+    them and returns ``None``, and nothing of them is kept; the host program above this end takes them. The
+    channel's order (``bye``, a second ``hello``) and the one lock are as the module header says; a handler runs
+    outside the lock. A plugin's functions may not offer a held call name: ``handlers`` naming one is refused
+    ``call_reserved`` with the reserved words before the end is made (``ChannelRefusal``), so no plugin takes a name
+    the core holds.
     """
 
     def __init__(self, handlers: Mapping[str, Callable[..., Any]]) -> None:
@@ -1116,9 +1105,20 @@ class HostEnd(_Order):
 
     @property
     def answers(self) -> dict[int, dict]:
-        """What each open call got back (its ``result`` or ``refusal``), under its id. The end's own dict: read
-        it, never replace it (only the end writes it, under its lock)."""
-        return self._answers
+        """What each call got back (its ``result`` or ``refusal``) and ``take_answer`` has not taken, under its id:
+        a new dict, copied under the end's lock, so another thread's ``receive`` never changes it while it is read."""
+        lock = self._lock  # LockWalkTests pins each ``with self._lock`` to the four sections that serve a message
+        with lock:
+            return dict(self._answers)
+
+    def take_answer(self, id_: int) -> dict | None:
+        """The answer kept under ``id_``, which the end then keeps no more; ``None`` where none is kept (the call is
+        still open, its answer was taken, or ``id_`` is no id: nothing of such a value is hashed or compared)."""
+        if not _is_id(id_):
+            return None
+        lock = self._lock
+        with lock:
+            return self._answers.pop(id_, None)
 
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict:
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past

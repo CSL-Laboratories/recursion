@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+_MAX_LINKS = 40  # Linux's MAXSYMLINKS: the links one path lookup follows before ELOOP
+
 
 def _lexists(path: Path) -> bool:
     """True if ``path`` is there, including a dangling symlink. ``Path.lexists`` is absent here."""
@@ -13,7 +15,7 @@ def _lexists(path: Path) -> bool:
 def _lock(config: Path, wait: bool = True) -> int:
     """Exclusive lock on the profile. The caller closes the returned descriptor."""
     os = install.os
-    install._require_config(config)
+    config = install._require_config(config)  # the folder that was checked, with no link left on the way to it
     path = config / "plugin-install.lock"
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -39,14 +41,15 @@ def _lock(config: Path, wait: bool = True) -> int:
     return fd
 
 
-def _require_config(config: Path) -> None:
+def _require_config(config: Path) -> Path:
+    """Refuse a config folder that is not ours alone; else the folder checked, each link on the way followed."""
     # lstat first: a link, a non-directory, another owner or group or other write refuses, and nothing
     # is changed. Only a directory this call created gets its mode set.
     if not install._lexists(config):
         install._make_profile_dirs(config)
     install._require_owner_only_config(config)
     install._require_owned_dir(config)
-    install._require_directory_way(config)
+    return install._require_directory_way(config)[0]
 
 
 def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted", *,
@@ -54,7 +57,9 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
     """Match daemon.plugins.plugin_directory_verdict without importing the daemon.
 
     Walk link targets and '..' as the kernel does. A writable sticky ancestor
-    is trusted only when its next entry already exists and belongs to us.
+    is trusted only when its next entry already exists and belongs to us; '..'
+    names no such entry, so a writable folder it leaves is refused. A link must
+    be root's or ours, and at most _MAX_LINKS are followed.
     Return the resolved existing directory and any safe missing components.
     """
     os = install.os
@@ -74,11 +79,15 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
         links = set()
         while todo:
             name = todo.pop(0)
+            folder, info = way[-1]
             if name == "..":
+                if info.st_uid not in (0, os.geteuid()):
+                    refuse(folder, "owned by another user")
+                if info.st_mode & 0o022:
+                    refuse(folder, "writable by group or world, and '..' leads out of it")
                 if len(way) > 1:
                     way.pop()
                 continue
-            folder, info = way[-1]
             below = os.path.join(folder, name)
             try:
                 entry = os.lstat(below)
@@ -104,6 +113,10 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
                 identity = (entry.st_dev, entry.st_ino)
                 if identity in links:
                     refuse(below, "a loop of symbolic links")
+                if entry.st_uid not in (0, os.geteuid()):
+                    refuse(below, "a link another user owns")
+                if len(links) >= _MAX_LINKS:
+                    refuse(below, f"more than {_MAX_LINKS} symbolic links on the way")
                 links.add(identity)
                 target = os.readlink(below)
                 if target.startswith("/"):

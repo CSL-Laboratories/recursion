@@ -367,7 +367,7 @@ def _admitted_doc_digest(snapshot: dict) -> str:
 
 def admit_document_with_digest(doc) -> tuple[dict, str]:
     """Admit ``doc`` via ``surface_ir`` rules and return ``(snapshot, doc_digest)`` with one ``canonical_bytes``."""
-    if type(doc) in (bytes, str):
+    if type(doc) is bytes or type(doc) is str:
         snapshot = _ir.loads_document(doc)
         return snapshot, _admitted_doc_digest(snapshot)
     snapshot, raw = _validate_and_copy(doc)
@@ -640,6 +640,8 @@ def compile_surface_plan_admitted(
         raise _srp.RenderPlanRefused("UNKNOWN_TARGET")
     if not _srp._exact_int(scroll_y, 0, _srp.MAX_SCROLL):
         raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
+    if doc_digest is not None and (type(doc_digest) is not str or not _srp._HEX64.fullmatch(doc_digest)):
+        raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
     widgets = snapshot["widgets"]
     theme = snapshot["theme"]
     m = _metrics_cached(viewport.dpr_milli)
@@ -722,6 +724,10 @@ def diff_render_plans_fast(
     """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing or closures)."""
     if prev is not None and prev_keyed is None:
         return _srp.diff_render_plans(prev, curr, max_regions=max_regions)
+    if type(curr) is not _srp.RenderPlan or (prev is not None and type(prev) is not _srp.RenderPlan):
+        raise _srp.RenderPlanRefused("INVALID_PLAN")
+    if not _srp._exact_int(max_regions, 1, _srp.MAX_SCISSOR_REGIONS):
+        raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
     width, height = curr.viewport.width, curr.viewport.height
     prev_digest = None if prev is None else prev.plan_digest
     curr_digest = curr.plan_digest

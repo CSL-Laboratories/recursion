@@ -6,7 +6,7 @@
 // rendered lines, and no theme or panel reaches it (applyTheme writes to the workspace element alone).
 
 import { field, pyStr, sanitize } from "./sanitize.js";
-import { conditionsFor, deliveryNote, stopUnconfirmed } from "./model.js";
+import { conditionsFor, deliveryNote, legibleLine, stopUnconfirmed } from "./model.js";
 
 function el(doc, tag, attrs = {}, text = undefined) {
   const node = doc.createElement(tag);
@@ -399,14 +399,16 @@ export function renderApproval(doc, region, approval, { held = null, onAnswer = 
     return 0;
   }
   const list = el(doc, "ol", { class: "rendered" });
+  let legible = false;
   for (const line of approval.rendered.filter(isMapping)) {
+    legible = legible || legibleLine(line);
     const trusted = line.trust === "trusted";
     const item = el(doc, "li", { "data-trust": trusted ? "trusted" : "untrusted" });
     if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
     item.appendChild(el(doc, "span", { class: "text" }, field(line.text)));
     list.appendChild(item);
   }
-  if (!list.children.length) {  // no line was drawn: nothing a person could approve or deny was shown
+  if (!legible) {  // no line, or only blank ones: nothing a person could approve or deny was shown
     parts.push(el(doc, "p", { class: "empty" }, APPROVAL_EMPTY));
     region.replaceChildren(...parts);
     return 0;

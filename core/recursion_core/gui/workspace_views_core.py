@@ -115,7 +115,10 @@ export class OutputSanitizer {
       case ESC_INT:
         if (o === CAN || o === SUB) this.end(out, "aborted");
         else if (o >= 0x20 && o <= 0x2f) this.grow(ch, out);
-        else this.end(out);
+        else {
+          this.end(out);
+          if (o === ESC) this.begin(AFTER_ESC, "ESC"); // an ESC here opens the next escape
+        }
         break;
       case CSI:
         if (o === CAN || o === SUB) this.end(out, "aborted");
@@ -302,6 +305,17 @@ function runsOf(answer) {
   return isMapping(answer.run) ? [answer.run] : [];
 }
 
+// Text with a character that is drawn: a letter, number, punctuation mark or symbol. White space is not one,
+// nor a combining mark (alone it has nothing to sit on, and several are never drawn), nor a default-ignorable
+// character, nor the blank braille pattern, the full and half blank hieroglyphs and the null notehead.
+const LEGIBLE = /(?![\p{Default_Ignorable_Code_Point}\u2800\u{13441}\u{13442}\u{1d159}])[\p{L}\p{N}\p{P}\p{S}]/u;
+
+// A rendered line of an approval request that a person can read as it is drawn (a marker the sanitizer writes
+// counts). views.js offers an answer, and actions.js builds one, only for a request that has such a line.
+export function legibleLine(line) {
+  return isMapping(line) && typeof line.text === "string" && LEGIBLE.test(field(line.text));
+}
+
 // A Stop was asked for this run and not confirmed.
 export function stopUnconfirmed(run) {
   if (run.state === "stopped") return false;
@@ -410,7 +424,7 @@ export async function listAllRuns(call, params = {}) {
   const joined = Object.fromEntries(Object.entries(answer).filter(([k]) => k !== "next_after"));
   const runs = [];
   const seen = new Set();
-  let cursor = null;
+  let cursor = base.after ?? null; // the caller's own cursor: the first page must move past it too
   let pages = 1;
   for (;;) {
     const page = answer.runs;
@@ -430,7 +444,8 @@ export async function listAllRuns(call, params = {}) {
     }
     const nxt = answer.next_after;
     const last = page.length ? page[page.length - 1].run_id : undefined;
-    if (!page.length || typeof nxt !== "string" || nxt !== last || (cursor !== null && !(nxt > cursor))) {
+    if (!page.length || typeof nxt !== "string" || nxt !== last
+      || (cursor !== null && (typeof cursor !== "string" || !(nxt > cursor)))) {
       return { code: LIST_INCOMPLETE, detail: `cursor_not_advancing:${pyStr(nxt)}`, pages };
     }
     if (pages >= LIST_FOLLOW_MAX_PAGES) return { code: LIST_INCOMPLETE, detail: "too_many_pages", pages };

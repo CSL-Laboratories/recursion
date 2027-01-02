@@ -104,7 +104,10 @@ export class OutputSanitizer {
       case ESC_INT:
         if (o === CAN || o === SUB) this.end(out, "aborted");
         else if (o >= 0x20 && o <= 0x2f) this.grow(ch, out);
-        else this.end(out);
+        else {
+          this.end(out);
+          if (o === ESC) this.begin(AFTER_ESC, "ESC"); // an ESC here opens the next escape
+        }
         break;
       case CSI:
         if (o === CAN || o === SUB) this.end(out, "aborted");

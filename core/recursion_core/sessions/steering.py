@@ -428,6 +428,9 @@ class SessionSteeringCoordinator:
 
         approve(item) is asked about an untrusted item, and only True sends it. Items left waiting for it do not
         block the trusted ones behind them; when nothing else is left, held_items counts them.
+
+        A start that failed or is unconfirmed (start_failed, start_unconfirmed) may have sent the item: it becomes
+        outcome_unknown, which is final, and is not sent again.
         """
         try:
             rec = self._session({"session_id": session_id}, live=False)
@@ -480,16 +483,22 @@ class SessionSteeringCoordinator:
                 "metadata": {
                     "queue_item_id": item["item_id"], _ORIGIN_KEY: item[_ORIGIN_KEY], "trusted": item["trusted"]},
             })
-            if answer.get("code") in ("ok", "start_unconfirmed"):
-                state, turn_id = "delivered", (answer.get("turn") or {}).get("turn_id")
-            elif answer.get("code") != "start_failed":  # refused before the launch; a failed launch may have sent it
+            turn, code = answer.get("turn") or {}, answer.get("code")
+            if code == "ok" and (turn.get("metadata") or {}).get("unconfirmed"):
+                code = "start_unconfirmed"
+            if code == "ok":
+                state, turn_id = "delivered", turn.get("turn_id")
+            elif code not in ("start_failed", "start_unconfirmed"):  # refused before the launch, so it was not sent
                 state = "queued"
         finally:
             with self._lock:
                 done = self._move_locked(item, state, turn_id)
         if state == "delivered":
             return {"code": "ok", "item": done, "run_id": answer.get("run_id")}
-        return {"code": answer["code"], "detail": answer.get("detail", ""), "item": done}
+        out = {"code": code, "detail": answer.get("detail", ""), "item": done}
+        if answer.get("run_id") is not None:  # a run that may be live: its caller can look at it, or stop it
+            out["run_id"] = answer["run_id"]
+        return out
 
     # -- a session in an answer, as session.v1 ------------------------------------------------------
     def _turn_ends(self, rec: SessionRecord) -> dict[str, tuple[str, float | None, str]]:

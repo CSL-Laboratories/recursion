@@ -64,11 +64,11 @@ returns an allow-list instead of passing the parent through: ``SystemRoot``, ``w
 ``PROCESSOR_ARCHITECTURE`` are copied when the parent has them, and ``USERPROFILE``,
 ``APPDATA`` and ``LOCALAPPDATA`` are set from the route home. Every other parent name is
 dropped and recorded, as on Linux. Names are compared case-insensitively; two spellings of
-one name refuse with ``env_name_ambiguous``. ``spawn`` still refuses ``platform_unsupported``
-on Windows, because there is no Windows launcher here. A build whose ``os.name`` is not
-``nt`` and which has no ``os.geteuid`` still refuses ``platform_unsupported``. The owner
-helpers refuse (``owner_check_unsupported``, or a false owned-chain / private-dir result)
-without ``os.geteuid``.
+one name refuse with ``env_name_ambiguous``, and a copied value that is not a plain local path,
+a count or a word (``_nt_value_ok``) refuses with ``value_malformed``. ``spawn`` still refuses
+``platform_unsupported`` on Windows, because there is no Windows launcher here. A build whose
+``os.name`` is not ``nt`` and which has no ``os.geteuid`` still refuses ``platform_unsupported``. The
+owner helpers refuse (``owner_check_unsupported``, or a false owned-chain / private-dir result) there.
 
 Candidate policy code used by the daemon and subscription-route launch helpers.
 Policy validation itself starts no engine and makes no provider or network call.
@@ -364,24 +364,19 @@ def build_child_env(
     ``overrides`` are values the core itself sets. An override may only set a name already on this engine's
     allowlist (never HOME, PATH, a credential or a scrubbed name), and it is merged before the checks, so it
     meets exactly the value, PATH, NO_PROXY and temp rules an inherited value meets. While a proxy is set, a
-    NO_PROXY entry that matches the route's base URL host refuses with ``no_proxy_route_host`` (CSL-839), unless
-    that host is loopback (``localhost``, ``127.0.0.0/8``, ``::1`` or IPv4-mapped loopback); a ``*`` or
-    engine-host entry anywhere in either name is reported first, with its own cause, loopback route or not.
-    NO_PROXY and no_proxy are read as one combined list, NO_PROXY's entries first, and a refusal names the
-    variable that holds the refusing entry and that entry's position, counted from 1 among that variable's own
-    entries as ``_no_proxy_entries`` splits them (``EnvRefused.position``, and in ``EnvRefused.detail`` with the
-    reason). No NO_PROXY refusal shows any text of an entry. CIDR entries that cover every IPv4 address are a ``*``:
-    ``no_proxy_wildcard`` on any route, with or without a base URL. That is one block, or the union of the
-    combined list's blocks and bare addresses, covering ``0.0.0.0/0`` or, in IPv6, all of ``::ffff:0:0/96``,
-    ``64:ff9b::/96`` or ``::/96``; a union cover is reported at the entry that completes it. An entry with a
-    ``/`` that is no CIDR block with a plain decimal prefix length (``0/0``, ``10.0.0.0/33``,
-    ``10.0.0.0/255.0.0.0``, ``example.com/``), with more than one ``/`` (``10.1.2.3:8080/path/8``), with a
-    ``:port`` before the ``/`` that is not a plain decimal 1-65535 (``1.2.3.4:x/8``), or with a ``%``, refuses
-    with ``no_proxy_unparseable`` on any route.
+    NO_PROXY entry that matches the route's base URL host refuses with ``no_proxy_route_host`` (CSL-839; the module
+    text gives the NO_PROXY rules, ``EnvRefused`` what a refusal shows). A ``*`` or engine-host entry anywhere in
+    either name is reported first, with its own cause, loopback route or not.
     """
 
     if os.name == "nt":
-        return _build_nt_child_env(engine, home=home, auth_mode=auth_mode, route=route, parent=parent, overrides=overrides)
+        overrides = dict(overrides) if overrides is not None else {}  # one read: the caller's may change under this
+        child = _build_nt_child_env(engine, home=home, auth_mode=auth_mode, route=route, parent=parent, overrides=overrides)
+        ours = {name.translate(_NT_UPPER) for name in overrides} & {"TEMP", "TMP"}
+        for name in NT_INHERITED_NAMES:
+            if name in child and not _nt_value_ok(name, child[name], relative=name in ours):
+                raise EnvRefused(name, "value_malformed")
+        return child
     if not _posix_supported():
         raise EnvRefused(None, "platform_unsupported")
     profile = profile_for(engine)
@@ -515,12 +510,9 @@ def _route_env(profile: EngineProfile, auth_mode: str, route: ChildRoute | None)
             raise EnvRefused(None, "route_base_url_unsupported")
         if (cause := _unsafe_base_url(route.base_url)) is not None:
             raise EnvRefused(profile.base_url_name, cause)
-        # A subscription child carries the user's own CLAUDE_CODE_OAUTH_TOKEN (passed through above), and the
-        # engine sends it to this base. So the base must be Anthropic's own origin, an origin the user already
-        # trusted (the driver asks once and remembers; nothing is stored or asked here), or the run must use the
-        # named full-access profile the user acknowledged for this run (owner call; CSLR-D-011; PRODUCT.md
-        # 055cc7a5 Q20, O44, H-06). Origins are compared whole, never by prefix or substring. An api_key or
-        # cloud_provider route is not checked: its base URL behaves as before.
+        # A subscription child carries the user's own CLAUDE_CODE_OAUTH_TOKEN, and the engine sends it to this
+        # base: the module text and ``ChildRoute`` say which ones may have it (owner call; CSLR-D-011). Origins are
+        # compared whole, never by prefix or substring. An api_key or cloud_provider route is not checked.
         if auth_mode == "subscription" and route.full_access_acknowledged is not True:
             origin = _origin(route.base_url)
             if origin != _OFFICIAL_ORIGIN and origin not in trusted:
@@ -621,12 +613,7 @@ def _unsafe_value(name: str, value: str) -> str | None:
 
 
 def _posix_supported() -> bool:
-    """False on Windows (``os.name == "nt"``) and on any build without ``os.geteuid``.
-
-    ``spawn`` refuses ``platform_unsupported`` there instead of raising ``AttributeError``.
-    ``build_child_env`` does that only when ``os.name`` is not ``nt``; on ``nt`` it builds
-    ``NT_INHERITED_NAMES`` rather than passing the parent through.
-    """
+    """False on Windows and on any build without ``os.geteuid``: ``spawn`` refuses ``platform_unsupported`` there."""
 
     return os.name != "nt" and hasattr(os, "geteuid")
 
@@ -649,8 +636,34 @@ def _nt_home_ok(home: str) -> bool:
         if len(unc) != 2 or not all(unc):
             return False
         parts.extend(unc)
-    return all(not part.endswith((" ", ".")) and not re.search(r'[<>:"|?*]', part)
+    return _nt_names_ok(parts)
+
+
+def _nt_names_ok(parts: list[str]) -> bool:
+    """Ordinary file names only: no "..", stream, device, or trailing space or dot (Windows drops those)."""
+    return all(not part.endswith((" ", ".")) and not re.search(r'[<>:"/|?*]', part)
                and not _NT_DEVICE.fullmatch(part.partition(".")[0].rstrip(" ").upper()) for part in parts)
+
+
+_NT_WORDS = {"PATHEXT": re.compile(r"\.[A-Za-z0-9_-]+(?:;\.[A-Za-z0-9_-]+)*;?"),
+             "NUMBER_OF_PROCESSORS": re.compile(r"[1-9][0-9]*"), "PROCESSOR_ARCHITECTURE": re.compile(r"[A-Za-z0-9_]+")}
+
+
+def _nt_value_ok(name: str, value: str, *, relative: bool) -> bool:
+    """One ``NT_INHERITED_NAMES`` value: its own word, or a drive-qualified path, never a share.
+
+    Two values may lack a drive and meet every other rule: a rooted ``/name`` SystemRoot, and (``relative``) a
+    TEMP or TMP the core itself sets. test_child_env.py and test_nt_override_snapshot.py hold them to that.
+    """
+    if name in _NT_WORDS:
+        return _NT_WORDS[name].fullmatch(value) is not None
+    rest = re.sub(r"\A[A-Za-z]:\\", "", value)
+    if rest == value:
+        if name == "SystemRoot" and re.match(r"/[^/\\]", value):  # two slashes of either kind start a share
+            rest = value.replace("/", "\\")
+        elif not relative or value[:1] in ("", "\\"):
+            return False
+    return not _CONTROL.search(value) and _nt_names_ok([part for part in rest.split("\\") if part])
 
 
 def _nt_profile_paths(home: str) -> dict[str, str]:
@@ -701,21 +714,12 @@ def _nt_live_environ(environ: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-def _build_nt_child_env(
-    engine: str,
-    *,
-    home: str,
-    auth_mode: str | None,
-    route: ChildRoute | None,
-    parent: Mapping[str, str] | None,
-    overrides: Mapping[str, str] | None,
-) -> ValidatedEnv:
-    """Windows allow-list. No POSIX owner check, and no value is copied unless its name is listed.
+def _build_nt_child_env(engine: str, *, home: str, auth_mode: str | None, route: ChildRoute | None,
+                        parent: Mapping[str, str] | None, overrides: Mapping[str, str] | None) -> ValidatedEnv:
+    """Windows allow-list by name. No POSIX owner check; ``build_child_env``, its one caller, checks the values.
 
-    Route-owned names (the vendor key, the base URL, the provider switches) are still taken from
-    ``route`` after the parent is filtered, as on Linux. The parent's own copies of those names
-    stay in ``dropped``. ``USERPROFILE``, ``APPDATA`` and ``LOCALAPPDATA`` are written from
-    ``home`` and are not a parent value and not an override.
+    Route-owned names come from ``route`` only, as on Linux, and ``NT_HOME_NAMES`` from ``home`` only. The
+    parent's own copies of the route-owned names stay in ``dropped``.
     """
 
     profile = profile_for(engine)
@@ -766,11 +770,7 @@ def _build_nt_child_env(
 
 
 def _posix_euid() -> int | None:
-    """Effective uid where the POSIX owner checks can run, else None.
-
-    None is not a pass and not a stand-in for uid 0: callers refuse the path
-    (``owner_check_unsupported``, or a false owned-chain / private-dir result).
-    """
+    """Effective uid where the POSIX owner checks can run, else None: no pass and no uid 0, callers refuse the path."""
 
     geteuid = getattr(os, "geteuid", None)
     return None if geteuid is None else geteuid()

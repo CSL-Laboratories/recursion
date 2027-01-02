@@ -11,12 +11,15 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -47,30 +50,78 @@ def _live(probe=None, prompts=("first",), **options):
     return orch, SessionSteeringCoordinator(orch, capability_probe=probe, **options), sid
 
 
-def _steerable_daemon(probe=None, **options):
-    """The composed daemon of the lifecycle tests, with the six methods opted in to its composition."""
-    def register(hooks) -> None:
-        session_hooks.install(hooks, include_steering_methods=True, capability_probe=probe)
-
-    with mock.patch.object(session_hooks, "register", register):
-        return _make_composed_daemon(**options)
-
-
 def _internal(steering, item):
     """The internal form of a queued item, with its priority, origin and trusted."""
     return next(i for i in steering.items(item["session_id"]) if i["item_id"] == item["item_id"])
 
 
+@lru_cache(None)
 def _wire():
-    """conformance/wire_client.py, or None on an interpreter without jsonschema (the free-threaded one)."""
+    """(conformance/wire_client.py, its SchemaSet), or None without jsonschema (the free-threaded interpreter)."""
     if importlib.util.find_spec("jsonschema") is None:
         return None
-    client = SCHEMAS.parents[2] / "conformance" / "wire_client.py"
-    spec = importlib.util.spec_from_file_location("p2_wire_client", client)
-    wire = importlib.util.module_from_spec(spec)
-    with mock.patch.object(sys, "path", [*sys.path]):
-        spec.loader.exec_module(wire)
-    return wire
+    with mock.patch.object(sys, "path", [str(SCHEMAS.parents[2] / "conformance"), *sys.path]):
+        wire = importlib.import_module("wire_client")
+    return wire, wire.SchemaSet(SCHEMAS)
+
+
+@lru_cache(None)
+def _schema(name):
+    return json.loads((SCHEMAS / name).read_text(encoding="utf-8"))
+
+
+TYPES = {"object": dict, "array": list, "string": str, "null": type(None), "boolean": bool, "integer": int,
+         "number": (int, float)}
+
+
+def _valid(rule, value, file) -> bool:
+    """Whether value is valid under rule, a schema of file. It knows the keywords of the accepted answers alone."""
+    ok = lambda part, inner=value: _valid(part, inner, file)  # noqa: E731
+    if "$ref" in rule:
+        target, _, name = rule["$ref"].partition("#/$defs/")
+        found = _schema(target or file)
+        if not _valid(found["$defs"][name] if name else found, value, target or file):
+            return False
+    kinds, known = rule.get("type", [*TYPES]), rule.get("properties", {})
+    fields, items, text = (value if isinstance(value, kind) else None for kind in (dict, list, str))
+    return (any(isinstance(value, TYPES[kind]) and (kind == "boolean") == isinstance(value, bool)
+                for kind in ([kinds] if isinstance(kinds, str) else kinds))
+            and value in rule.get("enum", [value]) and value == rule.get("const", value)
+            and all(map(ok, rule.get("allOf", ()))) and ("anyOf" not in rule or any(map(ok, rule["anyOf"])))
+            and not ("not" in rule and ok(rule["not"]))
+            and ("if" not in rule or ok(rule.get("then" if ok(rule["if"]) else "else", {})))
+            and (fields is None or fields.keys() >= {*rule.get("required", ())}
+                 and (rule.get("additionalProperties", True) or fields.keys() <= known.keys())
+                 and all(ok(known[name], fields[name]) for name in fields.keys() & known.keys()))
+            and all(ok(rule.get("items", {}), inner) for inner in items or ())
+            and (text is None or re.search(rule.get("pattern", ""), text) is not None
+                 and rule.get("minLength", 0) <= len(text) <= rule.get("maxLength", len(text)))
+            and (type(value) not in (int, float) or value >= rule.get("minimum", value)))
+
+
+class SteeringCase(unittest.TestCase):
+    def daemon(self, probe=None, **options):
+        """(hooks, control, registry, kill) of the lifecycle tests' daemon, with the six methods opted in to it."""
+        register = partial(session_hooks.install, include_steering_methods=True, capability_probe=probe)
+        with mock.patch.object(session_hooks, "register", register):
+            tmpdir, hooks, control, registry, kill, _starter, context, store = _make_composed_daemon(**options)
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        return hooks, control, registry, kill
+
+    def call(self, hooks, control, method, principal=None, **params):
+        """method asked by principal, or by the owner through the control API, under a command id of its own."""
+        params = {"command_id": f"cmd-{uuid.uuid4().hex}", **params}
+        return hooks.methods.dispatch(method, params, principal, None) if principal else control.call(method, params)
+
+    def check(self, method, *answers, valid=True) -> None:
+        """Each of answers is, or is not, what methods.v1 publishes as an accepted answer of method."""
+        accepted = _schema("methods.v1.json")["$defs"][f"answer.{method}"]["anyOf"][0]
+        for answer in answers:
+            self.assertIs(_valid(accepted, answer, "methods.v1.json"), valid, answer)
+            if _wire() is not None:  # the two agree
+                wire, schemas = _wire()
+                errors = wire.leaf_errors(schemas.validator(f"methods.v1.json#/$defs/answer.{method}"), answer)
+                self.assertEqual(not errors, valid, (errors, answer))
 
 
 class AlarmStore(plane_a.NullTelemetry):
@@ -88,7 +139,7 @@ class AlarmStore(plane_a.NullTelemetry):
         self.rows[fields["bucket_start_ms"], fields["alarm_class"]] = fields["alarms"]
 
 
-class SteerTests(unittest.TestCase):
+class SteerTests(SteeringCase):
     def test_steer_goes_mid_turn_only_with_the_flag_and_an_injector_and_else_queues_next(self) -> None:
         seen: list[dict] = []
         orch, steering, sid = _live(lambda engine: ALL_FLAGS)
@@ -149,8 +200,7 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(steering.deliver_next(sid)["item"]["text"], "next")
 
     def test_the_whole_steer_answer_is_the_published_one_mid_turn_and_as_the_next_turn(self) -> None:
-        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon(lambda engine: ALL_FLAGS)
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        hooks, control, _registry, _kill = self.daemon(lambda engine: ALL_FLAGS)
         orch, steering = session_hooks.orchestrator_of(hooks), session_hooks.steering_of(hooks)
         sid = orch.session_start({"engine": "claude_code", "tenant": "t1", "prompt": "p"})["session"]["session_id"]
         turn_id = orch.store.get_session(sid).turns[-1]["turn_id"]
@@ -163,22 +213,8 @@ class SteerTests(unittest.TestCase):
         self.assertEqual([answer["item"]["state"] for answer in answers[::2]],
                          ["queued", "delivered", "queued", "outcome_unknown"])
         self.assertEqual(answers[::2], answers[1::2])
-
-        methods = json.loads((SCHEMAS / "methods.v1.json").read_text(encoding="utf-8"))
-        accepted = methods["$defs"]["answer.session.steer"]["anyOf"][0]
-        item = json.loads((SCHEMAS / "queue.item.v1.json").read_text(encoding="utf-8"))
-        self.assertIs(accepted["additionalProperties"], False)
-        self.assertEqual((set(accepted["properties"]), set(accepted["required"])), ({"code", "item"}, {"code", "item"}))
-        self.assertEqual(accepted["properties"]["item"], {"$ref": "queue.item.v1.json"})
-        for answer in answers:
-            self.assertEqual((answer.keys(), answer["code"]), ({"code", "item"}, accepted["properties"]["code"]["const"]))
-            self.assertEqual(answer["item"].keys(), item["properties"].keys())
-        wire = _wire()
-        if wire is not None:  # without jsonschema the members above are the check
-            validator = wire.SchemaSet(SCHEMAS).validator("methods.v1.json#/$defs/answer.session.steer")
-            for answer in answers:
-                self.assertEqual(wire.leaf_errors(validator, answer), [], answer)
-            self.assertTrue(wire.leaf_errors(validator, {**answers[0], "fallback_used": "next_turn"}))
+        self.check("session.steer", *answers)
+        self.check("session.steer", {**answers[0], "fallback_used": "next_turn"}, valid=False)
 
     def test_terminal_sessions_refuse_every_way_in(self) -> None:
         for status in ("stopped", "ended", "stopping"):
@@ -196,7 +232,7 @@ class SteerTests(unittest.TestCase):
         self.assertEqual(steering.session_steer({"session_id": "ses-none", "text": "a"})["code"], "session_unknown")
 
 
-class QueueTests(unittest.TestCase):
+class QueueTests(SteeringCase):
     def test_depth_bounds_revision_cas_and_delivery_order(self) -> None:
         orch, steering, sid = _live(max_queue_depth=3)
         put = lambda text, **more: steering.session_queue({"session_id": sid, "text": text, **more})  # noqa: E731
@@ -338,20 +374,13 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([i["state"] for i in items], [
             "queued", "delivered", "queued", "outcome_unknown", "queued", "queued", "queued", "cancelled", "queued",
             "delivered", "queued"])
-        schema = json.loads((SCHEMAS / "queue.item.v1.json").read_text(encoding="utf-8"))
-        self.assertIs(schema["additionalProperties"], False)
-        self.assertEqual(set(schema["properties"]), set(schema["required"]))
-        for item in items:
-            self.assertEqual(item.keys(), schema["properties"].keys())
+        methods = ["session.steer"] * 4 + ["session.queue"] * 2 + ["queue.update", "queue.cancel", "session.queue"]
+        for method, answer in zip(methods, answers):  # the last two are deliver_next's, which is no method
+            self.check(method, answer)
+            self.check(method, {**answer, "item": {**answer["item"], "priority": 0}}, valid=False)
+        self.assertEqual({*map(frozenset, items)}, {frozenset(_schema("queue.item.v1.json")["required"])})
         for item in steering.items(sid):
-            self.assertEqual(item.keys() - schema["properties"].keys(), {"priority", "origin", "trusted"})
-        wire = _wire()
-        if wire is None:
-            return  # there the members above are the check
-        validator = wire.SchemaSet(SCHEMAS).validator("queue.item.v1.json")
-        for item in items:
-            self.assertEqual(wire.leaf_errors(validator, item), [], item)
-        self.assertTrue(wire.leaf_errors(validator, {**items[0], "priority": 0}))
+            self.assertEqual(item.keys() - items[0].keys(), {"priority", "origin", "trusted"})
 
     def test_concurrent_commands_keep_the_bound_and_one_answer_per_command_id(self) -> None:
         orch, steering, sid = _live(max_queue_depth=16)
@@ -376,23 +405,24 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(orch.store.get_session(sid).turns), 2)
 
 
-class InterruptAndForkTests(unittest.TestCase):
+class InterruptAndForkTests(SteeringCase):
     def test_a_cooperative_interrupt_needs_the_flag_and_a_handler_and_a_refusal_falls_back_to_stop(self) -> None:
-        for flags, answer, fallback in ((ALL_FLAGS, None, None), (ALL_FLAGS, False, "stop_then_resume"),
-                                        ({}, None, "stop_then_resume")):
+        for flags, answer, fallback in ((ALL_FLAGS, None, False), (ALL_FLAGS, False, True), ({}, None, True)):
             with self.subTest(flags=flags, answer=answer):
                 stops: list[str] = []
                 orch, steering, sid = _live(lambda engine, flags=flags: flags, prompts=("a", "b"))
                 orch.set_session_stopper(lambda ses: stops.append(ses.session_id) or {"code": "stopped"})
                 steering.register_interrupter(sid, lambda payload, answer=answer: answer)
                 done = steering.session_interrupt({"session_id": sid})
-                self.assertEqual((done["code"], done["fallback_used"]), ("ok", fallback))
-                self.assertEqual(done["interrupt"]["outcome"], "fell_back_to_stop" if fallback else "delivered")
-                self.assertEqual((done["session"]["status"], done["interrupted_turn_index"]), ("idle", 2))
-                self.assertEqual(stops, [sid] if fallback else [])
-                self.assertEqual(steering.resume_cursor(sid), 2)
+                self.assertEqual([*done["interrupt"].values()], [
+                    orch.store.get_session(sid).turns[1]["turn_id"], {"kind": "owner", "id": "local"},
+                    "fell_back_to_stop" if fallback else "delivered"])
+                self.assertEqual([done["code"], *(of["state"] for of in (done["session"], *done["session"]["turns"]))],
+                                 ["ok", "idle", "ended", "stopped" if fallback else "interrupted"])
+                self.assertEqual((stops, steering.resume_cursor(sid)), ([sid] if fallback else [], 2))
                 idle = steering.session_interrupt({"session_id": sid})
                 self.assertEqual((idle["code"], idle["interrupt"]["outcome"]), ("ok", "no_live_turn"))
+                self.check("session.interrupt", done, idle)
                 self.assertEqual(orch.session_turn({"session_id": sid, "prompt": "c"})["code"], "ok")
                 self.assertIsNone(steering.resume_cursor(sid), "a later turn has moved past the cursor")
 
@@ -404,11 +434,10 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertNotEqual(orch.store.get_session(sid).status, "idle")
 
     def test_on_the_daemon_the_run_is_stopped_and_the_session_stays_idle_and_resumable(self) -> None:
-        tmpdir, hooks, control, registry, kill, _starter, context, store = _steerable_daemon()
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        _hooks, control, registry, kill = self.daemon()
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
         done = control.call("session.interrupt", {"command_id": "cmd-int-0001", "session_id": sid})
-        self.assertEqual((done["code"], done["fallback_used"]), ("ok", "stop_then_resume"), done)
+        self.assertEqual((done["code"], done["interrupt"]["outcome"]), ("ok", "fell_back_to_stop"), done)
         self.assertEqual(kill.requests, [f"/sys/fs/cgroup/fake/{sid}"])
         self.assertEqual(registry.get(sid)["state"], "stopped")
         # Every later read syncs the stopped run from the registry; the session must not follow it.
@@ -421,14 +450,12 @@ class InterruptAndForkTests(unittest.TestCase):
 
     def _interrupted_daemon(self, **options):
         """(control, registry, kill, hooks, session id) after a cooperative interrupt that left the run alive."""
-        tmpdir, hooks, control, registry, kill, _starter, context, store = _steerable_daemon(
-            lambda engine: ALL_FLAGS, **options)
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        hooks, control, registry, kill = self.daemon(lambda engine: ALL_FLAGS, **options)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
         session_hooks.steering_of(hooks).register_interrupter(sid, lambda payload: None)
         done = control.call("session.interrupt", {"command_id": "cmd-int-0001", "session_id": sid})
         self.assertEqual((done["code"], done["interrupt"]["outcome"]), ("ok", "delivered"), done)
-        self.assertEqual((done["session"]["status"], registry.get(sid)["state"], kill.requests), ("idle", "running", []))
+        self.assertEqual((done["session"]["state"], registry.get(sid)["state"], kill.requests), ("idle", "running", []))
         return control, registry, kill, hooks, sid
 
     def _status(self, control, sid) -> str:
@@ -477,8 +504,7 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertEqual((registry.get(sid)["state"], self._status(control, sid)), ("stopped", "stopped"))
 
     def test_a_stop_that_overtakes_a_cooperative_interrupt_keeps_the_run(self) -> None:
-        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon(lambda engine: ALL_FLAGS)
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        hooks, control, _registry, _kill = self.daemon(lambda engine: ALL_FLAGS)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
         bridge, sessions = session_hooks.service_of(hooks)._bridge, session_hooks.orchestrator_of(hooks).store
         session_hooks.steering_of(hooks).register_interrupter(
@@ -488,9 +514,7 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertEqual((bridge._aside, bridge._session_runs[sid]), ({}, [sid]))
 
     def test_an_unconfirmed_stop_is_pending_and_asking_again_settles_it(self) -> None:
-        tmpdir, hooks, control, _registry, kill, _starter, context, store = _steerable_daemon(
-            kill=FakeKillTree(answers=(POPULATED,)))
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        hooks, control, _registry, kill = self.daemon(kill=FakeKillTree(answers=(POPULATED,)))
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
         ask = lambda n: control.call("session.interrupt", {"command_id": f"cmd-int-{n:04}", "session_id": sid})  # noqa: E731
         first = ask(1)
@@ -498,15 +522,73 @@ class InterruptAndForkTests(unittest.TestCase):
         self.assertEqual(control.call("session.status", {"session_id": sid})["session"]["status"], "stopping")
         kill.answers = [EMPTY]
         settled = ask(2)
-        self.assertEqual((settled["code"], settled["session"]["status"]), ("ok", "idle"), settled)
-        self.assertEqual(settled["interrupted_turn_index"], 1)
+        cursor = session_hooks.steering_of(hooks).resume_cursor(sid)
+        self.assertEqual((settled["code"], settled["session"]["state"], cursor), ("ok", "idle", 1), settled)
         turn = control.call("session.turn", {"command_id": "cmd-turn-0001", "session_id": sid, "prompt": "go on"})
         self.assertEqual(turn["code"], "ok", turn)
+
+    def test_what_a_stopper_says_is_answered_as_a_stop_result(self) -> None:
+        for code, said, more in (
+            ("stopped", {"stopped_runs": ["run-a"]}, {"run_id": "run-a", "repeat": False}),
+            ("ended", {"stopped_runs": []}, {}),
+            ("pending", {"stopped_runs": ["a"], "pending_runs": ["b"]}, {"run_id": "b", "reason": "confirm_unknown"}),
+            ("pending", {"reason": "member_alive"}, {"reason": "member_alive"}),
+            ("pending", {"reason": "no such reason"}, {"reason": "confirm_unknown"}),
+        ):
+            with self.subTest(code=code, said=said):
+                orch, steering, sid = _live()
+                orch.set_session_stopper(lambda ses, said={"code": code, **said}: said)
+                done = steering.session_interrupt({"session_id": sid})
+                self.check("session.interrupt", done)
+                self.assertEqual(done["stop"], {"code": code, "run_id": sid, "state": code, **more})
+                self.assertEqual((done["code"], done["session"]["state"], done["session"]["turns"][0]["state"]),
+                                 ("pending", "stop_pending", "running") if code == "pending" else ("ok", "idle", code))
+
+    def test_the_daemon_answers_interrupt_and_fork_as_published_and_names_the_caller(self) -> None:
+        hooks, control, _registry, kill = self.daemon(lambda _: ALL_FLAGS, kill=FakeKillTree(answers=(POPULATED,)))
+        orch, steering = session_hooks.orchestrator_of(hooks), session_hooks.steering_of(hooks)
+        sid = orch.session_start({"engine": "claude_code", "tenant": "t1"})["session"]["session_id"]
+        call, plugin = partial(self.call, hooks, control, session_id=sid), control_hooks.Principal("plugin", "cron")
+        once = {"command_id": "cmd-once-0001", "requested_by": {"kind": "owner", "id": "local"}}  # read by nobody
+        answers, runs = [call("session.interrupt")], [call("session.turn", prompt="a")["run_id"]]  # no turn, then one
+        release = steering.register_interrupter(sid, lambda payload: None)
+        answers.append(call("session.interrupt", plugin, **once))
+        self.assertEqual(call("session.interrupt", **once), answers[1], "a replay names who asked first")
+        self.assertEqual(answers[1]["session"]["worker"], {"run_id": runs[0], "alive": True})
+        release()
+        runs.append(call("session.turn", prompt="b")["run_id"])
+        answers.append(call("session.interrupt", control_hooks.DEVICE))
+        kill.answers = [EMPTY]
+        answers.append(call("session.interrupt", control_hooks.Principal("session", "not a token")))
+        self.check("session.interrupt", *answers)
+        self.assertEqual(
+            [(a["code"], a["session"]["state"], a["interrupt"]["outcome"], *a["interrupt"]["requested_by"].values(),
+              *a.get("stop", {}).values()) for a in answers], [
+                ("ok", "idle", "no_live_turn", "owner", "local"), ("ok", "idle", "delivered", "plugin", "cron"),
+                ("pending", "stop_pending", "fell_back_to_stop", "device", "page",
+                 "pending", runs[1], "pending", "confirm_unknown"),
+                ("ok", "idle", "fell_back_to_stop", "session", "unknown", "stopped", runs[1], "stopped", True)])
+        self.assertEqual(call("session.interrupt", SimpleNamespace(kind="root", id="local")),
+                         {"code": "scope_refused", "detail": "principal"})
+        for a in answers:
+            unnamed = {name: value for name, value in a["interrupt"].items() if name != "requested_by"}
+            self.check("session.interrupt", {**a, "interrupt": unnamed}, *({**a, extra: None} for extra in (
+                "fallback_used", "interrupted_turn_index", "active_subagents", "fork")), valid=False)
+        ses = (fork := call("session.fork", plugin, at_turn=2))["session"]
+        self.check("session.fork", fork)
+        self.check("session.fork", {**fork, "fork": {}}, valid=False)
+        self.assertEqual((fork.keys(), ses["spawn_kind"], ses["parent_session_id"], ses["state"], ses["turns"]),
+                         ({"code", "session"}, "fork", sid, "idle", answers[3]["session"]["turns"]))
+        self.assertEqual([*ses["principal"].values(), *((t["index"], t["state"], t["run_id"]) for t in ses["turns"])],
+                         ["plugin", "cron", (0, "interrupted", runs[0]), (1, "stopped", runs[1])])
 
     def test_fork_is_an_isolated_snapshot_with_its_cause_recorded(self) -> None:
         orch, steering, sid = _live(prompts=("a", "b", "c"))
         source = orch.store.get_session(sid)
-        done = steering.session_fork({"session_id": sid, "at_turn": 2})
+        empty, done, whole = (steering.session_fork({"session_id": sid, "at_turn": n}) for n in (0, 2, 3))
+        self.check("session.fork", empty, done, whole)
+        self.assertEqual([[t["state"] for t in f["session"]["turns"]] for f in (empty, done, whole)], [
+            [], ["ended"] * 2, ["ended", "ended", "interrupted"]])  # the last one goes on in the source alone
         fork = orch.store.get_session(done["session"]["session_id"])
         self.assertEqual((fork.parent_session_id, fork.tenant, fork.status), (sid, "t1", "idle"))
         self.assertEqual((fork.turns, orch.store.get_session(sid)), (source.turns[:2], source))
@@ -519,8 +601,6 @@ class InterruptAndForkTests(unittest.TestCase):
         orch.session_turn({"session_id": fork.session_id, "prompt": "branch"})
         self.assertEqual([len(orch.store.get_session(s).turns) for s in (sid, fork.session_id)], [3, 3])
 
-        sizes = [len(steering.session_fork({"session_id": sid, "at_turn": n})["session"]["turns"]) for n in (0, 3)]
-        self.assertEqual(sizes, [0, 3])
         by_id = steering.session_fork({"session_id": sid, "at": source.turns[0]["turn_id"]})
         self.assertEqual(len(by_id["session"]["turns"]), 1)
         before = len(orch.store.list_sessions()[0])
@@ -592,7 +672,6 @@ class ObservabilityTests(unittest.TestCase):
         for window, agents in ((0, 1), (25, 1), (float("nan"), 1), (True, 1), (1, 0), (1, 1.0)):
             self.assertRaises(ValueError, loop.alarm_budget_status, window, agents)
 
-
     def test_concurrent_alarms_never_leave_an_older_total_in_the_store(self) -> None:
         first_is_writing, second_is_written = threading.Event(), threading.Event()
 
@@ -645,7 +724,7 @@ class ObservabilityTests(unittest.TestCase):
         self.assertEqual((loop.shed_count, loop.alarm_budget_status(1, 1)["alarms"]), (3, 2))
 
 
-class CompositionTests(unittest.TestCase):
+class CompositionTests(SteeringCase):
     def test_compose_binds_the_coordinator_and_leaves_the_six_and_start_and_stop_opt_in(self) -> None:
         composed = control_hooks.compose()
         opt_in = {*SIX, "session.start", "session.stop"}
@@ -667,18 +746,10 @@ class CompositionTests(unittest.TestCase):
                 self.assertIsInstance(session_hooks.steering_of(hooks), SessionSteeringCoordinator)
 
     def test_the_daemon_answers_the_six_and_takes_the_origin_from_the_caller(self) -> None:
-        tmpdir, hooks, control, _registry, _kill, _starter, context, store = _steerable_daemon()
-        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        hooks, control, _registry, _kill = self.daemon()
         loop = events_hooks.bind_observability(hooks)
         sid = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "p"})["run"]["run_id"]
-        numbers = iter(range(1000, 9999))
-
-        def call(method, principal=None, **params):
-            params["command_id"] = f"cmd-{next(numbers)}"
-            if principal is None:
-                return control.call(method, params)
-            return hooks.methods.dispatch(method, params, principal, None)
-
+        call = partial(self.call, hooks, control)
         steered = call("session.steer", session_id=sid, text="s")
         self.assertEqual((steered["code"], steered["item"]["state"]), ("ok", "queued"), steered)
         steering = session_hooks.steering_of(hooks)

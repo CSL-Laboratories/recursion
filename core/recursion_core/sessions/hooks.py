@@ -100,6 +100,12 @@ class _SteeredBridge(DaemonSessionsBridge):
         with self._lock:
             return list(dict.fromkeys((*self._aside.get(sid, ()), *super().session_run_ids(sid))))
 
+    def live_run(self, sid: str) -> str | None:
+        """The newest run of sid that, as far as is known, has not ended: the worker of an idle session."""
+        with self._lock:
+            runs = (*self._aside.get(sid, ()), *self._session_runs.get(sid, ()))
+            return next((r for r in reversed(runs) if self._run_states.get(r) not in _TERMINAL_DAEMON_STATES), None)
+
     def stop_session_runs(
         self, session: SessionRecord, *, owns: Callable[[str], bool] = lambda _run_id: True,
     ) -> Mapping[str, Any]:
@@ -327,10 +333,12 @@ def steering_handlers(steering: SessionSteeringCoordinator, hooks) -> dict[str, 
 
     owner = weakref.ref(hooks)
 
-    def adapt(kind: str, fn: Callable, *, with_origin: bool = False) -> Callable:
-        command = _command_adapter(fn)
-
+    def adapt(kind: str, fn: Callable, *, with_origin: bool = False, with_principal: bool = False) -> Callable:
         def wrapped(ctx, params: dict[str, Any]) -> dict[str, Any]:
+            command = _command_adapter(fn)
+            if with_principal:  # beside the params, which are the client's and are what a receipt is kept for
+                asker = {name: getattr(ctx.principal, name, None) for name in ("kind", "id")}
+                command = _command_adapter(lambda data: fn(data, requested_by=asker))
             if with_origin:
                 params = {**params, "origin": _caller_origin(ctx.principal, params.get("origin"))}
             began = time.perf_counter_ns()
@@ -343,8 +351,8 @@ def steering_handlers(steering: SessionSteeringCoordinator, hooks) -> dict[str, 
     return {
         "session.steer": adapt("steer", steering.session_steer, with_origin=True),
         "session.queue": adapt("queue", steering.session_queue, with_origin=True),
-        "session.interrupt": adapt("interrupt", steering.session_interrupt),
-        "session.fork": adapt("fork", steering.session_fork),
+        "session.interrupt": adapt("interrupt", steering.session_interrupt, with_principal=True),
+        "session.fork": adapt("fork", steering.session_fork, with_principal=True),
         "queue.update": adapt("queue", steering.queue_update, with_origin=True),
         "queue.cancel": adapt("queue", steering.queue_cancel),
     }

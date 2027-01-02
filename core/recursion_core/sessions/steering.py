@@ -8,7 +8,9 @@ the session idle, to be resumed by its next turn (stop_then_resume). The state o
 with says which it was: queued is the fallback.
 
 The item in an answer has the members of queue.item.v1 and no others. priority, origin and trusted are internal:
-items() and the approve callback show them. Items are held in memory: a restart forgets them, as it forgets the
+items() and the approve callback show them. The session in the answer of session.interrupt and session.fork is a
+session.v1, not the store's own form that session.status shows: what the methods keep besides, resume_cursor() and
+fork_metadata() tell. Items are held in memory: a restart forgets them, as it forgets the
 sessions. Nothing here starts a turn by itself:
 deliver_next sends one item when its caller decides the session may go on. An item whose origin is "trigger"
 (a schedule, a webhook, a plugin) is never trusted. It is not written into a turn in progress, and
@@ -38,7 +40,6 @@ if TYPE_CHECKING:
     Ask = Callable[[dict[str, Any]], object]  # an injector, an interrupter or an approval
 
 from recursion_core.control.methods import payload_digest
-from recursion_core.sessions._session_budgets import ENVELOPE_BYTES, WIRE_BUDGET_BYTES, session_view
 from recursion_core.sessions.store import TERMINAL_SESSION_STATUSES, SessionError, strict_text
 
 MAX_QUEUE_DEPTH = 64
@@ -52,6 +53,12 @@ _ORIGIN_KEY = "origin"  # the wire key of who sent a message: one of ORIGINS, ne
 MAX_RECEIPTS = 512
 
 _COMMAND_ID = re.compile(r"[A-Za-z0-9._:-]{8,128}")
+_TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PENDING_REASON = re.compile(
+    r"cgroup_populated|confirm_timeout|confirm_unknown|member_alive|cgroup_changed|cgroup_unknown"
+    r"|cleanup_error:[A-Za-z_][A-Za-z0-9_]{0,127}")
+_PRINCIPAL_KINDS = ("owner", "device", "session", "plugin", "internal")
 
 
 def _refusal_code(answer: object) -> bool:
@@ -92,8 +99,45 @@ def _expect_turn(data: Mapping[str, Any], live: str | None) -> None:
         raise SessionError("conflict", "stale_turn")
 
 
-def _view(rec: SessionRecord) -> dict[str, Any]:
-    return session_view(rec, WIRE_BUDGET_BYTES - 2 * ENVELOPE_BYTES)[0]
+def _fits(pattern: re.Pattern[str], value: object) -> bool:
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _principal(who: Mapping[str, Any] | None) -> dict[str, str]:
+    """who as common.v1 has a principal. None is a call made in this process, for the owner."""
+    if who is None:
+        return {"kind": "owner", "id": "local"}
+    if who.get("kind") not in _PRINCIPAL_KINDS:
+        raise SessionError("scope_refused", "principal")
+    return {"kind": who["kind"], "id": who["id"] if _fits(_TOKEN, who.get("id")) else "unknown"}
+
+
+def _turn_run(rec: SessionRecord, turn: Mapping[str, Any]) -> str:
+    """The run of turn. One that was launched with its session has the session's id."""
+    run_id = (turn.get("metadata") or {}).get("run_id")
+    return run_id if _fits(_RUN_ID, run_id) else rec.session_id
+
+
+def _wire_turn(index: int, turn: Mapping[str, Any], state: str, ended: float | None, run_id: str) -> dict[str, Any]:
+    return {
+        "turn_id": turn["turn_id"], "index": index, "run_id": run_id, "state": state,
+        "started_at": _timestamp(turn["created_at"]), "ended_at": None if ended is None else _timestamp(ended),
+        "outcome": {"running": None, "ended": "done"}.get(state, state), "expires_at": None,
+        "result": {"code": None, "detail": "", "result_ref": None} if state == "ended" else None,
+    }
+
+
+def _wire_stop(said: Mapping[str, Any], confirmed: bool, run_id: str, repeat: bool) -> dict[str, Any]:
+    """What a stopper said, as stop.result.v1. It names one run: one still pending, if any, else the newest stopped."""
+    code = "pending" if not confirmed else "ended" if said.get("code") == "ended" else "stopped"
+    runs = (*(said.get("pending_runs" if code == "pending" else "stopped_runs") or ()), said.get("run_id"), run_id)
+    stop = {"code": code, "run_id": next(run for run in runs if _fits(_RUN_ID, run) or run is run_id), "state": code}
+    if code == "stopped":
+        stop["repeat"] = repeat
+    elif code == "pending":
+        reason = said.get("reason")
+        stop["reason"] = reason if _fits(_PENDING_REASON, reason) else "confirm_unknown"
+    return stop
 
 
 class SessionSteeringCoordinator:
@@ -113,6 +157,8 @@ class SessionSteeringCoordinator:
         self._drivers: dict[tuple[str, str], Ask] = {}  # (kind, session id)
         self._interrupts: dict[str, dict[str, Any]] = {}  # session id -> its last interrupt, the resume cursor
         self._forks: dict[str, dict[str, Any]] = {}  # fork's session id -> what it was forked from
+        # session id -> turn id -> (state, when it ended, run id), of the turns the store's record does not say it of
+        self._ends: dict[str, dict[str, tuple[str, float, str]]] = {}
         self._receipts: dict[tuple[str, str, str], tuple[str, dict[str, Any] | None]] = {}
 
     # -- what the engine side registers -----------------------------------------------------------
@@ -156,11 +202,12 @@ class SessionSteeringCoordinator:
 
     def _purge_locked(self) -> None:
         """Forget what belonged to sessions the store has evicted."""
-        for sid in {*self._queues, *self._interrupts, *self._forks, *(sid for _kind, sid in self._drivers)}:
+        for sid in {*self._queues, *self._interrupts, *self._forks, *self._ends, *(sid for _, sid in self._drivers)}:
             if self._store.get_session(sid) is None:
                 self._drop_queue_locked(sid)
                 self._interrupts.pop(sid, None)
                 self._forks.pop(sid, None)
+                self._ends.pop(sid, None)
                 for kind in ("injector", "interrupter"):
                     self._drivers.pop((kind, sid), None)
 
@@ -444,14 +491,75 @@ class SessionSteeringCoordinator:
             return {"code": "ok", "item": done, "run_id": answer.get("run_id")}
         return {"code": answer["code"], "detail": answer.get("detail", ""), "item": done}
 
+    # -- a session in an answer, as session.v1 ------------------------------------------------------
+    def _turn_ends(self, rec: SessionRecord) -> dict[str, tuple[str, float | None, str]]:
+        """turn id -> (state, when it ended, run id) of rec's turns.
+
+        The store keeps no end of a turn. One that nothing here cut short ended at the latest when the next turn
+        began, or, for the last one, at the last change of its session.
+        """
+        with self._lock:
+            known = dict(self._ends.get(rec.session_id, ()))
+        last = {"active": "running", "stopping": "running", "stopped": "stopped"}.get(rec.status, "ended")
+        ends = {}
+        for n, turn in enumerate(rec.turns, 1):
+            state, ended = ("ended", rec.turns[n]["created_at"]) if n < len(rec.turns) else (last, rec.updated_at)
+            ends[turn["turn_id"]] = known.get(turn["turn_id"]) or (
+                state, None if state == "running" else max(ended, turn["created_at"]), _turn_run(rec, turn))
+        return ends
+
+    def _end_turn(self, rec: SessionRecord, turn_id: str, state: str) -> None:
+        turn = next(turn for turn in rec.turns if turn["turn_id"] == turn_id)
+        with self._lock:
+            if rec.session_id not in self._ends:
+                self._purge_locked()
+            self._ends.setdefault(rec.session_id, {})[turn_id] = (
+                state, max(rec.updated_at, turn["created_at"]), _turn_run(rec, turn))
+
+    def _bridge(self) -> Any:
+        """The daemon bridge that keeps interrupted runs aside, or None when nothing does."""
+        owners = (getattr(fn, "__self__", None) for fn in (self._orch._session_stopper, self._orch._refresh_hook))
+        return next((owner for owner in owners if hasattr(owner, "set_runs_aside")), None)
+
+    def _view(self, rec: SessionRecord, pending_run: str | None = None) -> dict[str, Any]:
+        """rec as session.v1. pending_run is the run whose Stop is not confirmed, if there is one."""
+        sid, ends = rec.session_id, self._turn_ends(rec)
+        turns = [_wire_turn(n, turn, *ends[turn["turn_id"]]) for n, turn in enumerate(rec.turns)]
+        active = turns[-1] if turns and turns[-1]["state"] == "running" else None
+        state = {"active": "idle" if active is None else "live", "idle": "idle", "stopping": "stop_pending"}.get(
+            rec.status, "ended")
+        run_id = None
+        if state == "idle":  # its worker can outlive the turn, and only the daemon knows
+            bridge = self._bridge()
+            run_id = bridge.live_run(sid) if bridge is not None else None
+        elif state != "ended":
+            run_id = pending_run or (turns[-1]["run_id"] if turns else sid)
+        with self._lock:
+            cause = self._forks.get(sid)
+        return {
+            "session_id": sid, "created_at": _timestamp(rec.created_at), "tenant": rec.tenant,
+            "principal": _principal(cause["forked_by"] if cause is not None else None),
+            "parent_session_id": rec.parent_session_id,
+            "spawn_kind": "fork" if cause is not None else "root" if rec.parent_session_id is None else "child",
+            "state": state, "workspace": None,
+            "route": {"engine": rec.engine, "model": None, "connection": {"kind": "passthrough", "id": rec.engine}},
+            "engine_session_id": None, "worker": None if run_id is None else {"run_id": run_id, "alive": True},
+            "active_turn_id": None if active is None else active["turn_id"], "turns": turns,
+            "budget": {"cap_usd": 0}, "revision": rec.revision,
+        }
+
     # -- session.interrupt ------------------------------------------------------------------------
-    def session_interrupt(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    def session_interrupt(
+        self, params: Mapping[str, Any] | None, *, requested_by: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Interrupt the turn in progress and leave the session idle, ready for its next turn.
 
-        Only the turn is interrupted: subagents it started go on, and the answer names them. A Stop that is not
-        confirmed answers pending and leaves the session stopping; asking again settles it.
+        Only the turn is interrupted: subagents it started go on. A Stop that is not confirmed answers pending and
+        leaves the session stopping; asking again settles it. requested_by is the principal the server derived for
+        the caller; one named in params is never read.
         """
-        return self._command("session.interrupt", "session_id", params, self._interrupt)
+        return self._command("session.interrupt", "session_id", params,
+                             lambda data: self._interrupt(data, _principal(requested_by)))
 
     def resume_cursor(self, session_id: str) -> int | None:
         """The index of the turn an interrupt ended, until a later turn has begun."""
@@ -461,7 +569,7 @@ class SessionSteeringCoordinator:
             mark["thread_id"], mark["turn_index"])
         return mark["turn_index"] if here else None
 
-    def _interrupt(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _interrupt(self, data: dict[str, Any], asker: dict[str, str]) -> dict[str, Any]:
         sid = self._session(data, live=False).session_id
         with self._orch._turn_lock(sid):  # no turn starts between reading the live turn and stopping it
             rec, gen = self._store.get_session(sid), self._store.stop_generation(sid)
@@ -476,8 +584,8 @@ class SessionSteeringCoordinator:
             live = mark["turn_id"] if again else _live_turn(rec)
             _expect_turn(data, live)
             if live is None:
-                return {"code": "ok", "session": _view(rec), "interrupt": {"turn_id": None, "outcome": "no_live_turn"},
-                        "fallback_used": None, "interrupted_turn_index": None}
+                return {"code": "ok", "session": self._view(rec),
+                        "interrupt": {"turn_id": None, "requested_by": asker, "outcome": "no_live_turn"}}
             mark = {"thread_id": rec.thread_id, "turn_id": live, "turn_index": len(rec.turns), "stop_gen": gen,
                     "pending": True}
             with self._lock:
@@ -485,17 +593,15 @@ class SessionSteeringCoordinator:
             if not again and self._pause(rec, live):
                 stop, rec = None, self._leave_idle(rec, gen)
             else:
-                stop, rec = self._stop_turn(rec, gen)
-            mark["pending"] = stop is not None and stop["code"] == "pending"
-        return {
-            "code": "pending" if mark["pending"] else "ok", "session": _view(rec),
-            "interrupt": {"turn_id": live, "outcome": "delivered" if stop is None else "fell_back_to_stop"},
-            "fallback_used": None if stop is None else "stop_then_resume",
-            "interrupted_turn_index": mark["turn_index"],
-            "active_subagents": [
-                sub.subagent_id for sub in self._store.descendant_subagents(rec.thread_id, active_only=True)],
-            **({} if stop is None else {"stop": stop}),
-        }
+                stop, rec = self._stop_turn(rec, gen, again)
+            mark["pending"] = pending = stop is not None and stop["code"] == "pending"
+            if not pending:
+                self._end_turn(rec, live, "interrupted" if stop is None else stop["code"])
+            session = self._view(rec, stop["run_id"] if pending else None)
+        outcome = "delivered" if stop is None else "fell_back_to_stop"
+        return {"code": "pending" if pending else "ok", "session": session,
+                "interrupt": {"turn_id": live, "requested_by": asker, "outcome": outcome},
+                **({} if stop is None else {"stop": stop})}
 
     def _pause(self, rec: SessionRecord, turn_id: str) -> bool:
         """Ask the engine to end the turn. False, or any failure, is followed by the Stop, which is stronger."""
@@ -510,8 +616,7 @@ class SessionSteeringCoordinator:
 
     def _leave_idle(self, rec: SessionRecord, gen: int) -> SessionRecord:
         """Settle rec as idle, also over the runs its engine kept alive when it ended the turn."""
-        owners = (getattr(fn, "__self__", None) for fn in (self._orch._session_stopper, self._orch._refresh_hook))
-        bridge = next((owner for owner in owners if hasattr(owner, "set_runs_aside")), None)
+        bridge = self._bridge()
         if bridge is not None:  # first, so no refresh in between reads the session as active from those runs
             bridge.set_runs_aside(rec.session_id)
         try:
@@ -521,7 +626,7 @@ class SessionSteeringCoordinator:
                 bridge.take_runs_back(rec.session_id)
             raise
 
-    def _stop_turn(self, rec: SessionRecord, gen: int) -> tuple[dict[str, Any], SessionRecord]:
+    def _stop_turn(self, rec: SessionRecord, gen: int, again: bool) -> tuple[dict[str, Any], SessionRecord]:
         stopper = self._orch._session_stopper
         bridge = getattr(stopper, "__self__", None)
         if getattr(bridge, "stop_session_runs", None) != stopper:
@@ -546,8 +651,7 @@ class SessionSteeringCoordinator:
         finally:
             if bridge is not None:
                 bridge._release_pending_turn(sid)
-        return {"code": "stopped" if confirmed else "pending", "stopped_runs": list(said.get("stopped_runs", ())),
-                "pending_runs": list(said.get("pending_runs", ()))}, rec
+        return _wire_stop(said, confirmed, _turn_run(rec, rec.turns[-1]), again), rec
 
     def _settle(self, rec: SessionRecord, gen: int, status: str) -> SessionRecord:
         """Set rec's status, unless a real Stop has been asked for since gen was read: that one wins."""
@@ -563,20 +667,24 @@ class SessionSteeringCoordinator:
             return store.mark_session_status(sid, status)
 
     # -- session.fork -----------------------------------------------------------------------------
-    def session_fork(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    def session_fork(
+        self, params: Mapping[str, Any] | None, *, requested_by: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Branch a session after at_turn of its turns, or after the turn whose id at names.
 
         The branch is a session of its own over a copy of those turns. It is the record that is copied: the
         engine's own conversation is not. An engine that declares fork off is refused, as the table says.
+        requested_by, as for session_interrupt, is the principal of the branch.
         """
-        return self._command("session.fork", "session_id", params, self._fork)
+        return self._command("session.fork", "session_id", params,
+                             lambda data: self._fork(data, _principal(requested_by)))
 
     def fork_metadata(self, session_id: str) -> dict[str, Any] | None:
         """What session_id was forked from, or None when it is no fork."""
         with self._lock:
-            return dict(self._forks[session_id]) if session_id in self._forks else None
+            return copy.deepcopy(self._forks.get(session_id))
 
-    def _fork(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _fork(self, data: dict[str, Any], asker: dict[str, str]) -> dict[str, Any]:
         store, source = self._store, self._session(data, live=False)
         if ("at" in data) == ("at_turn" in data):
             raise SessionError("request_invalid", "at_turn")
@@ -589,7 +697,7 @@ class SessionSteeringCoordinator:
             at_turn = next((n for n, turn in enumerate(source.turns, 1) if turn["turn_id"] == data["at"]), None)
         if type(at_turn) is not int or not 0 <= at_turn <= len(source.turns):
             raise SessionError("request_invalid", "at" if "at" in data else "at_turn")
-        turns = copy.deepcopy(source.turns[:at_turn])
+        turns, ends = copy.deepcopy(source.turns[:at_turn]), self._turn_ends(source)
         with store._lock:  # no reader sees the branch before its turns are in it
             fork = store.create_session(
                 engine=source.engine, family=source.family, tenant=source.tenant, parent_session_id=source.session_id)
@@ -599,8 +707,13 @@ class SessionSteeringCoordinator:
             "source_session_id": source.session_id, "source_thread_id": source.thread_id,
             "source_revision": source.revision, "at_turn": at_turn,
             "at_turn_id": turns[-1]["turn_id"] if turns else None, "forked_at": fork.created_at,
+            "forked_by": asker,
         }
+        kept = {turn["turn_id"]: ends[turn["turn_id"]] for turn in turns}
+        for turn_id, (state, _ended, run_id) in kept.items():
+            if state == "running":  # it goes on in the source alone: in the branch it was cut short here
+                kept[turn_id] = "interrupted", fork.created_at, run_id
         with self._lock:
             self._purge_locked()
-            self._forks[fork.session_id] = cause
-        return {"code": "ok", "session": _view(fork), "fork": dict(cause)}
+            self._forks[fork.session_id], self._ends[fork.session_id] = cause, kept
+        return {"code": "ok", "session": self._view(fork)}

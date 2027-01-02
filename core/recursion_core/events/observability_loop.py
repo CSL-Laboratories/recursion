@@ -74,6 +74,10 @@ class ObservabilityLoop:
         self.alarm_ceiling_per_agent_hr = ceiling
         self._handle = PlaneAWriteHandle(plane_a if plane_a is not None else NullTelemetry())
         self._clock, self._lock = clock, threading.Lock()
+        # Held from the count of an alarm to the end of its write, and always taken before _lock. It is the store's
+        # own RLock, as the store may call on_diagnostic, which may raise an alarm, while it holds that one: with a
+        # second lock here, that alarm and a concurrent one could each wait for the other.
+        self._alarm_write_lock = self.telemetry._lock
         self._buckets: dict[tuple[int, int], list[int]] = {}  # (bucket start, class) -> [alarms, escalations]
         self.shed_count = 0
 
@@ -118,18 +122,20 @@ class ObservabilityLoop:
         _whole(alarm_class, 32, 1)
         now = self._now_ms()
         start = now - now % BUCKET_MS
-        with self._lock:
-            oldest = now - MAX_WINDOW_HR * 3_600_000 - BUCKET_MS
-            if (start, alarm_class) not in self._buckets:
-                for key in [key for key in self._buckets if key[0] < oldest]:
-                    del self._buckets[key]
-            counts = self._buckets.setdefault((start, alarm_class), [0, 0])
-            counts[0] += alarms
-            counts[1] += escalations
-            total, escalated = counts
-        # The row of a bucket is replaced by each later one, so it carries the bucket's running total.
-        return self._record("pa_alarm_counter", bucket_start_ms=start, alarm_class=alarm_class, alarms=total,
-                            escalations=escalated, agents_active=agents_active)
+        with self._alarm_write_lock:
+            with self._lock:
+                oldest = now - MAX_WINDOW_HR * 3_600_000 - BUCKET_MS
+                if (start, alarm_class) not in self._buckets:
+                    for key in [key for key in self._buckets if key[0] < oldest]:
+                        del self._buckets[key]
+                counts = self._buckets.setdefault((start, alarm_class), [0, 0])
+                counts[0] += alarms
+                counts[1] += escalations
+                total, escalated = counts
+            # The row of a bucket is replaced by each later one, so it carries the bucket's running total, and the
+            # rows are written in the order of their totals.
+            return self._record("pa_alarm_counter", bucket_start_ms=start, alarm_class=alarm_class, alarms=total,
+                                escalations=escalated, agents_active=agents_active)
 
     def alarm_budget_status(
         self,

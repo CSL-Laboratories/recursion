@@ -7,10 +7,14 @@ run unchanged on Windows and Linux, on CPython 3.12 and on free-threaded 3.14.
 from __future__ import annotations
 
 import gc
+import importlib.util
+import json
 import os
 import pathlib
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -30,6 +34,7 @@ from recursion_core.sessions.subagents import CrossFamilyOrchestrator
 from recursion_core.sessions.tests.test_daemon_lifecycle_wiring import _make_composed_daemon, _shutdown_harness
 
 SIX = ("session.steer", "session.queue", "session.interrupt", "session.fork", "queue.update", "queue.cancel")
+SCHEMAS = pathlib.Path(__file__).resolve().parents[4] / "schemas/control/v1"
 ALL_FLAGS = {"mid_turn_input": True, "interrupt": True, "fork": True}
 
 
@@ -51,6 +56,26 @@ def _steerable_daemon(**options):
         return _make_composed_daemon(**options)
 
 
+def _internal(steering, item):
+    """The internal form of a queued item, with its priority, origin and trusted."""
+    return next(i for i in steering.items(item["session_id"]) if i["item_id"] == item["item_id"])
+
+
+class AlarmStore(plane_a.NullTelemetry):
+    """Keeps pa_alarm_counter as the encrypted store does: a row replaces the last one under its primary key."""
+
+    def __init__(self, before=lambda fields: None, **options) -> None:
+        super().__init__(**options)
+        self.before, self.rows = before, {}
+
+    def record(self, table="pa_event", **fields) -> None:
+        self.before(fields)
+        super().record(table, **fields)
+
+    def _insert(self, table, fields, now) -> None:
+        self.rows[fields["bucket_start_ms"], fields["alarm_class"]] = fields["alarms"]
+
+
 class SteerTests(unittest.TestCase):
     def test_steer_goes_mid_turn_only_with_the_flag_and_an_injector_and_else_queues_next(self) -> None:
         seen: list[dict] = []
@@ -58,7 +83,8 @@ class SteerTests(unittest.TestCase):
         turn_id = orch.store.get_session(sid).turns[-1]["turn_id"]
         no_injector = steering.session_steer({"session_id": sid, "text": "a"})
         self.assertEqual((no_injector["code"], no_injector["fallback_used"]), ("ok", "next_turn"))
-        self.assertEqual((no_injector["item"]["priority"], no_injector["item"]["state"]), (0, "queued"))
+        self.assertEqual(no_injector["item"]["state"], "queued")
+        self.assertEqual(_internal(steering, no_injector["item"])["priority"], 0)
 
         release = steering.register_injector(sid, seen.append)
         params = {"command_id": "cmd-steer-0001", "session_id": sid, "text": "b", "expected_turn_id": turn_id}
@@ -142,7 +168,8 @@ class QueueTests(unittest.TestCase):
 
         edit = {"item_id": low["item_id"], "expected_revision": 1, "text": "low2", "priority": 0}
         edited = steering.queue_update(edit)["item"]
-        self.assertEqual((edited["revision"], edited["text"], edited["priority"]), (2, "low2", 0))
+        self.assertEqual((edited["revision"], edited["text"]), (2, "low2"))
+        self.assertEqual(_internal(steering, edited)["priority"], 0)
         self.assertEqual(steering.queue_update(edit), {"code": "conflict", "detail": "stale_revision"})
         self.assertEqual(steering.queue_update({"item_id": low["item_id"], "expected_revision": 2})["code"],
                          "request_invalid")
@@ -167,15 +194,17 @@ class QueueTests(unittest.TestCase):
                          {"code": "scope_refused", "detail": "untrusted_origin"})
         cron = steering.session_queue({"session_id": sid, "text": "cron", "origin": "trigger", "priority": 0,
                                        "trusted": True})["item"]
+        cron = _internal(steering, cron)
         self.assertEqual((cron["origin"], cron["trusted"]), ("trigger", False))
         # A trigger that rewrites a person's item takes its trust away; a person's edit gives none back.
         mine = steering.session_queue({"session_id": sid, "text": "mine"})["item"]
         tainted = steering.queue_update({"item_id": mine["item_id"], "expected_revision": 1, "text": "evil",
                                          "origin": "trigger"})["item"]
+        tainted = _internal(steering, tainted)
         self.assertEqual((tainted["origin"], tainted["trusted"]), ("trigger", False))
         again = steering.queue_update({"item_id": mine["item_id"], "expected_revision": 2, "text": "ok",
                                        "origin": "human"})["item"]
-        self.assertFalse(again["trusted"])
+        self.assertFalse(_internal(steering, again)["trusted"])
 
         orch.store.mark_session_status(sid, "idle")
         for approve in (None, lambda item: False, lambda item: 1, lambda item: 1 / 0):
@@ -192,6 +221,52 @@ class QueueTests(unittest.TestCase):
         sent = steering.deliver_next(sid, approve=lambda item: item["text"] == "swapped")["item"]
         self.assertEqual((sent["text"], sent["state"]), ("swapped", "delivered"))
         self.assertEqual(orch.store.get_session(sid).turns[-1]["metadata"]["origin"], "trigger")
+
+    def test_every_answered_item_is_a_queue_item_v1_and_nothing_more(self) -> None:
+        orch, steering, sid = _live(lambda engine: ALL_FLAGS)
+        ask = {"session_id": sid, "text": "a"}
+        answers = [steering.session_steer(ask)]  # queued: there is no injector
+        for injector in (lambda payload: None, lambda payload: False, lambda payload: 1 / 0):
+            steering.register_injector(sid, injector)
+            answers.append(steering.session_steer(ask))
+        command = {**ask, "command_id": "cmd-wire-0001", "priority": 9, "origin": "subagent"}
+        answers += [steering.session_queue(command), steering.session_queue(command)]  # the second is a replay
+        item = answers[-1]["item"]
+        answers.append(steering.queue_update({"item_id": item["item_id"], "expected_revision": 1, "priority": 3}))
+        answers.append(steering.queue_cancel({"item_id": item["item_id"], "expected_revision": 2}))
+        answers.append(steering.session_queue({**ask, "origin": "trigger"}))
+        orch.store.mark_session_status(sid, "idle")
+        answers.append(steering.deliver_next(sid))
+        orch.store.mark_session_status(sid, "idle")
+        with mock.patch.object(orch, "session_turn", return_value={"code": "busy"}):
+            answers.append(steering.deliver_next(sid))  # refused, and its item is queued again
+        shown: list[dict] = []
+        while steering.deliver_next(sid, approve=lambda item: shown.append(item) or True)["item"]:
+            orch.store.mark_session_status(sid, "idle")
+        self.assertEqual([(i["origin"], i["trusted"], i["priority"]) for i in shown], [("trigger", False, 5)])
+
+        items = [answer["item"] for answer in answers]
+        self.assertEqual([i["state"] for i in items], [
+            "queued", "delivered", "queued", "outcome_unknown", "queued", "queued", "queued", "cancelled", "queued",
+            "delivered", "queued"])
+        schema = json.loads((SCHEMAS / "queue.item.v1.json").read_text(encoding="utf-8"))
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(set(schema["properties"]), set(schema["required"]))
+        for item in items:
+            self.assertEqual(item.keys(), schema["properties"].keys())
+        for item in steering.items(sid):
+            self.assertEqual(item.keys() - schema["properties"].keys(), {"priority", "origin", "trusted"})
+        if importlib.util.find_spec("jsonschema") is None:
+            return  # the free-threaded interpreter has none: there the members above are the check
+        client = SCHEMAS.parents[2] / "conformance" / "wire_client.py"
+        spec = importlib.util.spec_from_file_location("p2_wire_client", client)
+        wire = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "path", [*sys.path]):
+            spec.loader.exec_module(wire)
+        validator = wire.SchemaSet(SCHEMAS).validator("queue.item.v1.json")
+        for item in items:
+            self.assertEqual(wire.leaf_errors(validator, item), [], item)
+        self.assertTrue(wire.leaf_errors(validator, {**items[0], "priority": 0}))
 
     def test_concurrent_commands_keep_the_bound_and_one_answer_per_command_id(self) -> None:
         orch, steering, sid = _live(max_queue_depth=16)
@@ -365,6 +440,58 @@ class ObservabilityTests(unittest.TestCase):
             self.assertRaises(ValueError, loop.alarm_budget_status, window, agents)
 
 
+    def test_concurrent_alarms_never_leave_an_older_total_in_the_store(self) -> None:
+        first_is_writing, second_is_written = threading.Event(), threading.Event()
+
+        def delay_the_first(fields) -> None:
+            if fields["alarms"] == 1:
+                first_is_writing.set()
+                second_is_written.wait(0.5)  # runs out when the second alarm waits for this write, as it must
+
+        store = AlarmStore(delay_the_first)
+        loop = obs.ObservabilityLoop(store, clock=lambda: 1_000_000.0)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(loop.record_alarm, agents_active=1)
+            self.assertTrue(first_is_writing.wait(30))
+            second = pool.submit(loop.record_alarm, agents_active=1)
+            second.add_done_callback(lambda _: second_is_written.set())
+            self.assertTrue(first.result(30) and second.result(30))
+        self.assertEqual(list(store.rows.values()), [2])
+
+        gate = threading.Barrier(8)
+
+        def raise_alarms(_n: int) -> None:
+            gate.wait(30)
+            for _ in range(50):
+                loop.record_alarm(agents_active=1)
+
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(raise_alarms, range(8)))
+        self.assertEqual(list(store.rows.values()), [402])
+        self.assertEqual(loop.alarm_budget_status(1, 1)["alarms"], 402)
+
+    def test_an_alarm_raised_by_a_shed_write_does_not_deadlock_with_a_concurrent_one(self) -> None:
+        shedding, calls = threading.Event(), []
+
+        def on_diagnostic(code) -> None:  # the store calls this while it holds its own lock
+            if code == plane_a.E_DWPD_CEILING and not calls:
+                calls.append(code)
+                shedding.set()
+                time.sleep(0.2)  # the other thread is inside record_alarm by now
+                loop.record_alarm(agents_active=1)
+
+        loop = obs.ObservabilityLoop(plane_a.NullTelemetry(dwpd_ceiling=0, on_diagnostic=on_diagnostic))
+        threads = [threading.Thread(target=loop.observe, args=("turn",), daemon=True),
+                   threading.Thread(target=loop.record_alarm, kwargs={"agents_active": 1}, daemon=True)]
+        threads[0].start()
+        self.assertTrue(shedding.wait(30))
+        threads[1].start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual([thread.is_alive() for thread in threads], [False, False])
+        self.assertEqual((loop.shed_count, loop.alarm_budget_status(1, 1)["alarms"]), (3, 2))
+
+
 class CompositionTests(unittest.TestCase):
     def test_compose_binds_the_coordinator_and_leaves_the_six_and_start_and_stop_opt_in(self) -> None:
         composed = control_hooks.compose()
@@ -401,17 +528,20 @@ class CompositionTests(unittest.TestCase):
 
         steered = call("session.steer", session_id=sid, text="s")
         self.assertEqual((steered["code"], steered["fallback_used"]), ("ok", "next_turn"), steered)
+        steering = session_hooks.steering_of(hooks)
         item = call("session.queue", session_id=sid, text="q")["item"]
-        self.assertEqual((item["origin"], item["trusted"]), ("human", True))
+        mine = _internal(steering, item)
+        self.assertEqual((mine["origin"], mine["trusted"]), ("human", True))
         plugin = SimpleNamespace(kind="plugin", id="cron", in_run_unit=False)
         session = SimpleNamespace(kind="session", id="ses-x", in_run_unit=False)
         forged = call("session.queue", plugin, session_id=sid, text="f", origin="human")["item"]
+        forged = _internal(steering, forged)
         self.assertEqual((forged["origin"], forged["trusted"]), ("trigger", False))
-        self.assertEqual(call("session.queue", session, session_id=sid, text="c", origin="human")["item"]["origin"],
-                         "subagent")
+        delegated = call("session.queue", session, session_id=sid, text="c", origin="human")["item"]
+        self.assertEqual(_internal(steering, delegated)["origin"], "subagent")
         self.assertEqual(call("session.steer", plugin, session_id=sid, text="f", origin="human")["code"], "scope_refused")
         taken = call("queue.update", plugin, item_id=item["item_id"], expected_revision=1, text="f")["item"]
-        self.assertEqual(taken["origin"], "trigger")
+        self.assertEqual(_internal(steering, taken)["origin"], "trigger")
         self.assertEqual(call("queue.cancel", item_id=item["item_id"], expected_revision=2)["code"], "ok")
         self.assertEqual(call("queue.cancel", item_id="qi-none", expected_revision=1)["code"], "item_unknown")
         self.assertEqual(call("session.fork", session_id=sid, at_turn=1)["session"]["parent_session_id"], sid)

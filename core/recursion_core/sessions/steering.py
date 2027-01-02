@@ -6,8 +6,9 @@ or nobody registered to act on the flag, a method takes the fallback the publish
 session.steer is queued as the next turn (next_turn), and session.interrupt stops the turn's runs and leaves
 the session idle, to be resumed by its next turn (stop_then_resume).
 
-A queued message is public in the shape of queue.item.v1, with priority, origin and trusted beside it. Items
-are held in memory: a restart forgets them, as it forgets the sessions. Nothing here starts a turn by itself:
+The item in an answer has the members of queue.item.v1 and no others. priority, origin and trusted are internal:
+items() and the approve callback show them. Items are held in memory: a restart forgets them, as it forgets the
+sessions. Nothing here starts a turn by itself:
 deliver_next sends one item when its caller decides the session may go on. An item whose origin is "trigger"
 (a schedule, a webhook, a plugin) is never trusted. It is not written into a turn in progress, and
 deliver_next holds it until the approve callback it was given accepts exactly that text.
@@ -44,6 +45,8 @@ STEER_PRIORITY = 0  # the most urgent: a steer that could not go mid-turn is the
 DEFAULT_PRIORITY = 5
 MAX_PRIORITY = 10
 ORIGINS = ("human", "subagent", "trigger")  # most trusted first; an edit can only move an item to the right
+_WIRE_KEYS = (  # every member of queue.item.v1, which allows no others
+    "item_id", "session_id", "order", "text", "revision", "delivery", "state", "delivery_id", "turn_id", "created_at")
 _ORIGIN_KEY = "origin"  # the wire key of who sent a message: one of ORIGINS, never an address
 MAX_RECEIPTS = 512
 
@@ -72,6 +75,10 @@ def _priority(data: Mapping[str, Any], default: int) -> int:
     if type(value) is not int or not 0 <= value <= MAX_PRIORITY:
         raise SessionError("request_invalid", "priority")
     return value
+
+
+def _public(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: item[key] for key in _WIRE_KEYS}
 
 
 def _live_turn(rec: SessionRecord) -> str | None:
@@ -249,7 +256,7 @@ class SessionSteeringCoordinator:
         return sum(item["state"] == "queued" for item in queue.items.values()) >= self._max_depth
 
     def _move_locked(self, item: dict[str, Any], state: str, turn_id: str | None = None) -> dict[str, Any]:
-        """Change item's state, drop the oldest finished items past the bound, and return a copy of item."""
+        """Change item's state, drop the oldest finished items past the bound, and return item's public form."""
         item.update(state=state, revision=item["revision"] + 1, turn_id=turn_id)
         if state in ("queued", "cancelled", "delivering"):
             item["delivery_id"] = f"dlv-{uuid.uuid4().hex[:16]}" if state == "delivering" else None
@@ -257,7 +264,7 @@ class SessionSteeringCoordinator:
         done = [i for i in queue.items.values() if i["state"] not in ("queued", "delivering")] if queue else []
         for old in done[:max(0, len(done) - self._max_depth)]:
             del queue.items[old["item_id"]], self._item_session[old["item_id"]]
-        return dict(item)
+        return _public(item)
 
     def _editable_locked(self, data: Mapping[str, Any]) -> dict[str, Any]:
         item_id = strict_text(data.get("item_id"), field="item_id")
@@ -273,7 +280,7 @@ class SessionSteeringCoordinator:
         return item
 
     def items(self, session_id: str) -> list[dict[str, Any]]:
-        """Copies of session_id's items, in the order they were made."""
+        """Copies of session_id's items, internal members included, in the order they were made."""
         with self._lock:
             return [dict(i) for i in self._queues[session_id].items.values()] if session_id in self._queues else []
 
@@ -301,7 +308,7 @@ class SessionSteeringCoordinator:
             item = self._add_locked(rec, text, priority=STEER_PRIORITY, source=source, delivery="steer",
                                     state="queued" if injector is None else "delivering")
             if injector is None:
-                return {"code": "ok", "item": dict(item), "fallback_used": "next_turn"}
+                return {"code": "ok", "item": _public(item), "fallback_used": "next_turn"}
         state = "outcome_unknown"  # also of a write that an exception cut short: it may have been sent
         try:
             answer = injector({
@@ -330,7 +337,7 @@ class SessionSteeringCoordinator:
         priority, source = _priority(data, DEFAULT_PRIORITY), _choice(data, _ORIGIN_KEY, ORIGINS, "human")
         rec = self._session(data)
         with self._lock:
-            return {"code": "ok", "item": dict(
+            return {"code": "ok", "item": _public(
                 self._add_locked(rec, text, priority=priority, source=source, delivery="next_turn"))}
 
     def queue_update(self, params: Mapping[str, Any] | None) -> dict[str, Any]:

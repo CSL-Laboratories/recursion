@@ -215,8 +215,7 @@ class ApprovalQueue:
     # -- composition -------------------------------------------------------------------------------------
 
     def attach(self, store, *, declare_tables: bool = True) -> None:
-        """Use this event store. Its tables are declared once per process (``register_tables``); a second
-        queue on the same store in one process (a restart in a test) passes ``declare_tables=False``."""
+        """Use this event store. Tables are declared once per process (a second queue: ``declare_tables=False``)."""
         if declare_tables:
             rows.register(store)
         self._store = store
@@ -267,16 +266,14 @@ class ApprovalQueue:
             running = self._running  # started and not stopped: a start now recovers nothing (see ``recover``)
         restarted = running and not self._worker_alive()
         if restarted:
-            # Its worker ended without a stop (an interruption raised inside a sweep): the queue still counts as
-            # started, so its drivers count as alive and nothing is recovered; the worker is started again below.
+            # An interruption inside a sweep ended it: its drivers still count as alive, so nothing is recovered.
             log.warning("the approval deadline worker had ended without a stop; it is started again, and nothing "
                         "the queue holds was ended")
         generation = _Generation()
         try:
             with self._lock:
                 # Held back until the worker runs: every surface subscribed now, and each one that subscribes while
-                # this start runs (subscribe_requested adds it), so no surface is offered anything during the
-                # start. Inside the guarded region, so a start interrupted even as this is taken lets them go.
+                # this start runs. Inside the guarded region, so a start interrupted even here lets them go.
                 self._late = list(self._requested)
             self._empty_at = None
             self.recover()
@@ -285,8 +282,7 @@ class ApprovalQueue:
             with self._lock:
                 if self._stops_here() != stops:
                     # A stop ran on this thread since this start was called (a subscriber that recovery told, or a
-                    # signal handler). It stands: no worker is published or launched, the surfaces are let
-                    # through, and the queue is left stopped.
+                    # signal handler). It stands: no worker is published, and the surfaces are let through.
                     self._late = None
                     return "stopped"
                 # Only the published generation can change readiness after this point.
@@ -302,9 +298,8 @@ class ApprovalQueue:
                 self._workers.append(worker)  # stop joins it, whatever start comes after
                 self.ready = True
             worker.start()
-            # Recovery has retired what a dead driver left, and the worker runs: the surfaces are let through here,
-            # INSIDE the guarded region, so a start interrupted before or as they are is withdrawn below, never
-            # left running with every surface held back.
+            # The worker runs: the surfaces are let through here, INSIDE the guarded region, so a start interrupted
+            # before or as they are is withdrawn below, never left running with every surface held back.
             with self._lock:
                 self._late = None
                 self._running = self._stops_here() == stops  # a stop since the publication left it stopped
@@ -319,11 +314,9 @@ class ApprovalQueue:
                     self._generation = None
             self._wake.set()
             raise
-        # Every surface subscribed now (before the start or during it, unless it unsubscribed) is offered what no
-        # surface took, once, here; from here a surface that subscribes is offered it when it subscribes. The queue
-        # has started: an interruption while this offers leaves it started, and what was not offered stays unshown.
-        # After a stop on this thread since the publication, nothing is offered: the queue is stopped. A stop a
-        # subscriber makes while this offers ends the offering, and the start then says it is stopped.
+        # Every surface subscribed now is offered what no surface took, once, here; a later one is offered it when it
+        # subscribes. An interruption while this offers leaves the queue started, and what was not offered stays
+        # unshown. A stop on this thread, since the publication or while this offers, ends the offering.
         if self._stops_here() != stops:
             return "stopped"
         if self._empty_at is not rows.insert_generation or not _standard_recovery(self):
@@ -453,6 +446,9 @@ class ApprovalQueue:
             if isinstance(exc, Exception) and not isinstance(exc, (ApprovalRefused, *_OUTCOME_UNKNOWN)):
                 raise ApprovalRefused("store_unavailable") from exc  # nothing was written
             raise  # an interruption, a refusal, or a COMMIT whose outcome is unknown, as it is
+        finally:
+            # Again after the COMMIT, before the offer: a start that read its snapshot in between sees a new insert.
+            rows.insert_generation = object()
         # Committed. Nothing below can fail this request: wake the deadline worker first, then tell.
         self._wake.set()
         self._offer(record)
@@ -665,11 +661,11 @@ class ApprovalQueue:
             running = self._running
         if running:
             return {"closed": closed, "retired": retired, "expired": [], "told": [], "at": now, "running": True}
+        gen_before = rows.insert_generation  # before the snapshot: an insert it misses always comes after this
         with self._store.transaction() as tx:
             if _standard_recovery(self) and not tx.execute(
-                "SELECT 1 FROM approvals_records WHERE state IN ('pending', 'approved') LIMIT 1"
-            ):
-                self._empty_at = rows.insert_generation
+                    "SELECT 1 FROM approvals_records WHERE state IN ('pending', 'approved') LIMIT 1"):
+                self._empty_at = gen_before
                 return {"closed": [], "retired": [], "expired": [], "told": [], "at": now, "running": False}
             engine = rows.unresolved_engine(tx)
         for approval_id in engine:

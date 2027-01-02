@@ -29,6 +29,10 @@ close_stop_wait_ms = 500
 # Accepted risks end after a day at most.
 longest_hours = 24
 
+[posture]
+# Start from the values suggested for a person who runs many agents at once.
+profile = "power"
+
 [tiers.first_tier]
 # The person keeps how plugins show themselves to themselves; the other classes as shipped, written out.
 look = "person_only"

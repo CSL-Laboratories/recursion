@@ -241,6 +241,48 @@ def _parse(data, *, profile=RFC, max_bytes=262144, max_depth=64):
     return obj
 
 
+def _compliance_seal_jsonl(data):
+    from recursion_core.events import compliance_export as export
+
+    if type(data) is not bytes:
+        data = _dispatch()._bytes(data)
+    try:
+        summary = export._compute_seal_py(data, compact_only=True)
+    except export.ComplianceExportError:
+        return None  # The full parser supplies the original error and precedence.
+    if summary is not None:
+        return summary["line_count"], summary["first_digest"], summary["last_digest"], summary["seal"]
+    return None
+
+
+def _dsse_p256_verify(pubkey, message, sig, prehashed=False):
+    from importlib import import_module
+
+    nd = _dispatch()
+    if type(prehashed) is not bool:
+        raise TypeError("expected a bool")
+    key, message, der = nd._bytes(pubkey, 65, "E_SIG_LEN"), nd._bytes(message), nd._bytes(sig, 72, "E_SIG_LEN")
+    try:
+        import_module("cryptography")
+        errors = import_module("cryptography.exceptions")
+        hashes = import_module("cryptography.hazmat.primitives.hashes")
+        ec = import_module("cryptography.hazmat.primitives.asymmetric.ec")
+        utils = import_module("cryptography.hazmat.primitives.asymmetric.utils")
+        try:
+            r, s = utils.decode_dss_signature(der)
+            order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+            if s > order // 2 or utils.encode_dss_signature(r, s) != der:
+                return False
+            public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key)
+            digest = hashes.SHA256()
+            public.verify(der, message, ec.ECDSA(utils.Prehashed(digest) if prehashed else digest))
+            return True
+        except (ValueError, errors.InvalidSignature):
+            return False
+    except ImportError:
+        raise nd.NativeDispatchError("E_MULTISIG_BACKEND_UNAVAILABLE", "P-256 requires cryptography") from None
+
+
 def _ed25519(pubkey, msg, sig):
     from . import signing
 
@@ -516,7 +558,7 @@ def _snap_call(pure, args, kwargs):
 
         return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
     if pure in (nd._hash, nd._parse_strict, nd._verify_and_hash, nd._ed25519, nd._mldsa,
-                nd._crc, nd._compress, nd._decompress):
+                nd._crc, nd._compress, nd._decompress, nd._dsse_p256_verify, nd._compliance_seal_jsonl):
         cap = nd._FRAME + 64
         if pure is nd._parse_strict and kwargs:
             max_bytes = kwargs.get("max_bytes")

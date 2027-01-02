@@ -4,7 +4,7 @@
   ``[not_before, overlap_until]``; then the outgoing one is retired on record. A seat has one open overlap at a time.
 * ``QuorumRevocationLog``: a majority of distinct revokers moves a full list forward, but never against a recovery key.
 * ``CompromiseRecoveryCeremony``: offline keys with no other role revoke keys and replace the policy in one transaction
-  bound to its digest. No half of a rotated-out key returns, and a role that ever was hybrid stays hybrid.
+  bound to its digest. No half of a key that left a role returns, and a role that ever was hybrid stays hybrid.
 
 A quorum counts seats: both keys of a rotated witness are one vote. In hex, a key is ``<ed25519>[/<mldsa65>]``, a
 signature ``<key id>/<ed25519>[/<mldsa65>]``. Only a time a verified statement bounds is ever a floor, so one wrong
@@ -353,8 +353,8 @@ class _Ratchet:
 
     def _get(self, name: str) -> str:
         row = self._db.execute("SELECT v FROM meta WHERE k=?", (name,)).fetchone()
-        _refuse(row is None, "revocation_store_invalid", "a field is missing")
-        return row[0]
+        wanted = r"[0-9]{1,16}" if name in ("epoch", "issued", "clock") else r"[\x00-\x7f]*"
+        return _text(row and row[0], wanted, f"{name} is missing or damaged", "revocation_store_invalid")[0]
 
     def _set(self, **values: object) -> None:
         self._db.executemany("REPLACE INTO meta VALUES (?, ?)", [(k, str(v)) for k, v in values.items()])
@@ -400,10 +400,9 @@ class _Ratchet:
             _refuse(old is None, "revocation_store_invalid", "a rotation names no key")
             held[step.outgoing_key_id] = old._replace(until=-1 if retired else step.overlap_until)  # -1: for good
             held[step.incoming_key.key_id] = _Seat(old.seat, step.incoming_key, step.not_before)
-        return {name: seat._replace(state="revoked" if not revoked.isdisjoint(seat.key.ids)
-                                    else "retired" if now > seat.until
-                                    else "not yet valid" if now < seat.since else "live")
-                for name, seat in held.items()}
+        return {name: seat._replace(
+            state="revoked" if not revoked.isdisjoint(seat.key.ids) else "retired" if now > seat.until
+            else "not yet valid" if now < seat.since else "live") for name, seat in held.items()}
 
     @staticmethod
     def _quorum(roster: dict, purpose: str, payload: bytes, signatures: object, need: int,
@@ -430,7 +429,8 @@ class _Ratchet:
         self._set(**{"pq_" + role: 1} if key.mldsa65 else {})  # never cleared: an emptied role is still held to hybrid
 
     def _write(self, items: list, epoch: int, issued: int, body: bytes, *, offline: bool, **policy: str) -> None:
-        self._db.executemany("INSERT OR IGNORE INTO revoked VALUES (?, ?, ?)", [(x, epoch, offline) for x in items])
+        self._db.executemany("INSERT INTO revoked VALUES (?, ?, ?) ON CONFLICT(item) DO UPDATE SET"
+                             " offline=MAX(offline, excluded.offline)", [(x, epoch, offline) for x in items])
         self._set(epoch=epoch, issued=issued, clock=max(issued, int(self._get("clock"))),
                   list_digest=sha256(body).hexdigest(), **policy)
 
@@ -555,6 +555,6 @@ class CompromiseRecoveryCeremony(_Ratchet):
                         "hybrid_key_invalid", "a hybrid role cannot return to classical keys")
                 for key in after:
                     _refuse(not revoked.isdisjoint(key.ids), "signer_key_revoked", "the new policy holds a revoked key")
-                    self._claim(key, role, new=False)
+                    self._claim(key, role, new=key.key_id not in before)
             self._write(items, epoch, issued, bundle, offline=True, policy=obj["policy"], policy_digest=policy.digest)
         return following

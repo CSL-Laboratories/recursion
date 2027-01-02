@@ -57,16 +57,14 @@ def sealed(purpose: str, body: bytes, *labels: str) -> tuple:
     return tuple(signer(label).seal(purpose, body) for label in labels)
 
 
-def attempt(call, *args, **kwargs) -> object:
-    """What a call returns, or the code it was refused with."""
+def attempt(call, *args, **kwargs) -> object:  # what the call returns, or the code it was refused with
     try:
         return call(*args, **kwargs)
     except Refused as refusal:
         return refusal.code
 
 
-def together(count: int, call) -> list:
-    """``attempt(call, i)`` in ``count`` threads at once."""
+def together(count: int, call) -> list:  # attempt(call, i), each in its own thread, at once
     barrier = threading.Barrier(count)
     with ThreadPoolExecutor(count) as pool:
         return list(pool.map(lambda i: (barrier.wait(), attempt(call, i))[1], range(count)))
@@ -104,8 +102,7 @@ class StoreTests(unittest.TestCase):
         self.clock.now = self.clock.now if at is None else at
         with self.assertRaises(Refused) as caught:
             call(*args, **kwargs)
-        self.assertEqual(caught.exception.code, code, caught.exception)
-        self.assertIn(detail, caught.exception.detail)
+        self.assertEqual((caught.exception.code, detail in caught.exception.detail), (code, True), caught.exception)
 
     def statement(self, old="p0", new="p1", role="publisher", epoch=1, start=T0, end=T0 + 100, pin=None) -> bytes:
         pin = pin or self.policy.digest
@@ -205,6 +202,7 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(self.manager.rotate(body, seal, cosigned), 1)
             self.assertTrue(self.uses("h1"))
             self.refused("hybrid_key_invalid", kl.signing_message, "recovery", object(), b"")
+        self.recover(*keys("h1"))  # a key rotated in is held, so a recovery can keep it
 
     def test_no_single_revoker_decides(self) -> None:
         for quorum, revokers in ((1, keys("r0")), (1, keys("r0", "r1")), (2, keys("r0", "r1", "r2", "r3"))):
@@ -259,30 +257,30 @@ class StoreTests(unittest.TestCase):
                 self.refused("revocations_invalid", self.observe, 1, [item], detail="recovery key")
             self.refused("revocations_invalid", self.observe, kl.MAX_INT, detail="epoch")  # no epoch comes after it
             *online, gone = (key.key_id for key in made.recovery_keys)
-            self.ceremony._db.executemany("INSERT INTO revoked VALUES (?, 0, 0)", [(item,) for item in online])
-            self.recover(*keys("h7"), revoked=[gone])  # rows an online list wrote all the same do not count
-            self.refused("checkpoint_quorum", self.recover, *keys("h8"), by=(label, label[0] + "2"))
+            self.ceremony._db.executemany("INSERT INTO revoked VALUES (?, 0, 0)", [(x,) for x in (*online, gone)])
+            self.recover(*keys("h7"), revoked=[gone])  # rows an online list wrote do not count, until revoked offline
             self.reopen(self.policy)
-            self.assertEqual(self.observe(2, [*online, gone]), 2)  # the online list goes on with those entries in it
+            self.assertEqual(self.observe(2, [*online, gone]), 2)  # the online list goes on, and undoes no offline row
+            self.refused("checkpoint_quorum", self.recover, *keys("h8"), by=(label, label[0] + "2"))
             self.recover(*keys("h8"))
 
-    def test_a_hybrid_role_left_empty_does_not_come_back_classical(self) -> None:
-        self.start(HYBRID)
-        self.recover()
-        for publishers in (keys("p1"), keys("p1", "h2")):
-            self.refused("hybrid_key_invalid", self.recover, *publishers)
-        self.recover(*keys("h2"))
-
-    def test_no_half_of_a_rotated_out_key_comes_back(self) -> None:
-        for made, label in ((RECOVERY, "p0"), (HYBRID, "h0")):
-            self.start(made)
-            self.rotate(label, "h1")
-            old, new = signer(label).key, signer("h2").key
-            again = (old, kl.LifecycleKey(new.ed25519, old.mldsa65)) if old.mldsa65 else ()
-            for key in (kl.LifecycleKey(old.ed25519, new.mldsa65), *again):
-                self.refused("trust_policy_invalid", self.recover, key, detail="reused")
-            self.recover()  # the role became hybrid by the rotation at the latest
-            self.refused("hybrid_key_invalid", self.recover, *keys("p1"))
+    def test_no_half_of_a_rotated_out_revoked_or_dropped_key_comes_back(self) -> None:
+        (new, spare), gone, reused = keys("h2", "h4"), dict(revoked=[signer("h0").id]), "trust_policy_invalid"
+        for old, whole, leave, fields in (
+                (signer("p0").key, "hybrid_key_invalid", lambda: self.rotate("p0", "h1"), {}),
+                (signer("h0").key, reused, lambda: self.rotate("h0", "h1"), {}),
+                (signer("h0").key, "signer_key_revoked", lambda: self.observe(1, **gone), {}),  # the pair's id only
+                (signer("h0").key, "signer_key_revoked", lambda: None, gone),  # by the bundle that brings a half back
+                (signer("h0").key, "signer_key_revoked", lambda: self.recover(spare, **gone), {}),
+                (signer("h0").key, reused, lambda: self.recover(spare), {})):  # dropped by a recovery, never revoked
+            self.start(HYBRID if old.mldsa65 else RECOVERY)
+            leave()
+            for ed, pq in ((old, new), (new, old))[:2 if old.mldsa65 else 1]:  # each half beside a new one
+                self.refused(reused, self.recover, kl.LifecycleKey(ed.ed25519, pq.mldsa65), detail="reused", **fields)
+            self.refused(whole, self.recover, old, **fields)
+            self.recover()  # the role is left empty; it became hybrid by the rotation at the latest, and stays so
+            for publishers in (keys("p1"), keys("p1", "h2")):
+                self.refused("hybrid_key_invalid", self.recover, *publishers)
             self.recover(new)
 
     def test_recovery_keys_hold_no_other_role(self) -> None:
@@ -331,6 +329,9 @@ class StoreTests(unittest.TestCase):
         self.refused("revocations_rollback", self.open, kl.CompromiseRecoveryCeremony, newer)
         with mock.patch.object(kl.stores, "_is_reparse", return_value=True):
             self.refused("revocation_store_invalid", self.open, kl.CompromiseRecoveryCeremony, RECOVERY)
+        for name in ("issued", "epoch", "policy", "clock"):  # damaged, in the reverse of the order they are read in
+            self.ceremony._set(**{name: "\u00e9"})
+            self.refused("revocation_store_invalid", self.execute, detail=name)
         self.path += ".absent"
         self.refused("revocation_store_missing", self.open, kl.CompromiseRecoveryCeremony, RECOVERY)
         self.assertFalse(os.path.exists(self.path))
@@ -399,14 +400,15 @@ class AnchorTests(unittest.TestCase):
     def test_the_old_anchor_signs_until_the_last_second_even_from_the_cache(self) -> None:
         self.charge(self.old, 1, "k0")
         self.rotate()
-        self.clock.now = T0 + 100
+        self.clock.now, other = T0 + 100, self.ledger(self.new)
         self.assertEqual(self.charge(self.old, 1, "k1"), 2)
         late = mock.MagicMock(__enter__=lambda _: setattr(self.clock, "now", T0 + 101), __exit__=lambda *_: None)
         self.refused("profile_signature_invalid", self.charge, self.old, 1, "k2", guard=late)  # ended while it waited
         with mock.patch.object(self.auth, "_db", mock.Mock(**{"execute.side_effect": sqlite3.OperationalError("io")})):
             self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3")  # its end could not be written
         self.refused("profile_signature_invalid", self.charge, self.old, 1, "k3", at=T0 + 50)  # over, and written now
-        self.refused("profile_signature_invalid", self.charge, self.old, 1, "k5", auth=self.ledger(self.new))
+        for auth in (other, self.ledger(self.new)):  # also for a handle that read the overlap before it was over
+            self.refused("profile_signature_invalid", self.charge, self.old, 1, "k5", auth=auth)
         self.assertEqual(self.charge(self.new, 1, "k4"), 3)
 
     def test_wrong_rotations_are_refused_and_change_nothing(self) -> None:
@@ -425,9 +427,8 @@ class AnchorTests(unittest.TestCase):
         self.refused("trust_clock_invalid", self.rotate, T0 - 1, at=T0 - 1)
         self.new = signer("a0")  # a retired anchor never returns
         self.refused("signer_key_revoked", self.rotate, T0 + 101, T0 + 200, at=T0 + 101)
-        sound = self.auth._db.execute("SELECT k, v FROM meta").fetchall()
-        previous, clock = "anchor_prev_key", "anchor_clock"  # a malformed one is a damaged ledger, held open or not
-        for row in ((previous, "zz"), (previous, self.old.public), (clock, "soon"), (clock, "-1")):
+        sound, previous, clock = [*self.auth._db.execute("SELECT k, v FROM meta")], "anchor_prev_key", "anchor_clock"
+        for row in ((previous, "zz"), (previous, self.old.public), (clock, "soon"), (clock, "-1")):  # damaged
             self.auth._db.executemany("REPLACE INTO meta VALUES (?, ?)", [*sound, row])
             self.refused("ledger_invalid", self.rotate)
             self.refused("ledger_invalid", self.ledger, self.old)
@@ -460,8 +461,7 @@ class AnchorTests(unittest.TestCase):
         generation, *charged = together(9, lambda i: self.rotate() if i == 0 else sum(type(attempt(
             self.charge, (self.old, self.new)[i % 2], 1, f"{i}-{n}")) is int for n in range(20)))
         spent, = self.auth._db.execute("SELECT SUM(amount_minor) FROM charges").fetchone()
-        self.assertEqual((generation, spent), (1, sum(charged)))
-        self.assertLessEqual(spent, 100)
+        self.assertEqual((generation, spent, spent <= 100), (1, sum(charged), True))
         self.assertGreaterEqual(sum(charged[1::2]), 20)  # the old anchor's charges passed before and after it
 
     def test_the_lazy_names_load_without_cryptography_or_the_modules_the_wheel_leaves_out(self) -> None:
@@ -469,8 +469,8 @@ class AnchorTests(unittest.TestCase):
                 "for name in ('hybrid_trust', '_hybrid_trust_primitives', '_hybrid_trust_merkle', '_merkle_batch'):\n"
                 "    sys.modules[base + name] = None\n"
                 "import recursion_core.plugin_security as ps\n"
-                "names = 'KeyRotationManager QuorumRevocationLog CompromiseRecoveryCeremony RotationStatement'\n"
-                "for name in (names + ' QuorumRevocationPolicy RecoveryPolicy create_lifecycle_store').split():\n"
+                "for name in ('KeyRotationManager QuorumRevocationLog CompromiseRecoveryCeremony RotationStatement'"
+                " ' QuorumRevocationPolicy RecoveryPolicy create_lifecycle_store').split():\n"
                 "    assert name in ps.__all__ and getattr(ps, name).__module__ == base + 'key_lifecycle', name\n"
                 "policy = ps.QuorumRevocationPolicy('log', tuple(c * 64 + '/' + c * 3904 for c in '12'), 2, 60)\n"
                 "assert ps.QuorumRevocationPolicy.decode(policy.encode()) == policy\n"

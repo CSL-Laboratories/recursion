@@ -383,8 +383,8 @@ class Authority:
                 if commit_guard is not None:
                     guarded.enter_context(commit_guard)
                 # Another handle or process can have changed the anchor since this one read it.
-                row = self._db.execute("SELECT v FROM meta WHERE k='anchor_generation'").fetchone()
-                if (row[0] if row else "0") != str(self._generation):
+                meta = dict(self._db.execute("SELECT k, v FROM meta WHERE k IN ('anchor_generation', 'anchor_prev')"))
+                if meta.get("anchor_generation", "0") != str(self._generation):
                     raise Refused("ledger_anchor_mismatch")
                 row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
                                        (profile["profile_id"],)).fetchone()
@@ -404,8 +404,8 @@ class Authority:
                     raise Refused("profile_not_yet_valid")
                 if now >= profile["expires_at"]:
                     raise Refused("profile_expired")
-                # The anchor ``_verify`` named can have been rotated out while the charge waited (True names none).
-                if signed_by[0] is not True and signed_by[0] not in self._accepted(now):
+                # The anchor ``_verify`` named can be out by now, here or by another handle's record (True names none).
+                if signed_by[0] is not True and signed_by[0] not in self._accepted(now)[:1 + ("anchor_prev" in meta)]:
                     raise Refused("profile_signature_invalid")
                 spent = self._db.execute("SELECT COALESCE(SUM(amount_minor), 0) FROM charges"
                                          " WHERE profile_id=?", (profile["profile_id"],)).fetchone()[0]

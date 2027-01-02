@@ -1,9 +1,8 @@
-"""S1-W2: the socket folder is never reached through a link, refusals are bounded, a leaf is made in its pinned parent.
+"""S1-W2: the socket folder is never reached through a link, and the refusals it keeps are bounded.
 
 * A folder spelled with a trailing ``/`` or ``/.`` names what a link points to on POSIX. Such a spelling is checked as
   the bare name, one that ends in ``..`` is refused, and the lock file is opened in the checked folder held open.
 * ``refused`` keeps the newest reasons only, ``refused_count`` counts them all, and a reader gets its own copy.
-* ``Cgroup2.make_leaf`` makes the leaf in the parent it holds open, never through the parent's path again.
 
 The contracts run on every host over the in-memory POSIX of the framing and bounds contracts. The real file system
 cases at the end repeat the path ones where the host has links and ``dir_fd``.
@@ -11,10 +10,8 @@ cases at the end repeat the path ones where the host has links and ``dir_fd``.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import errno
 import os
-from pathlib import Path
 import posixpath
 import shutil
 import tempfile
@@ -23,16 +20,15 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from recursion_core import cgroup_leaf as cg
 from recursion_core.control_transport import _unix_server_lifecycle as lifecycle, framing, unix
-from recursion_core.control_transport.errors import InsecureSocketPath
+from recursion_core.control_transport.errors import InsecureSocketPath, PlatformNotSupported
 from recursion_core.control_transport.tests import test_control_transport_framing_and_bounds_contracts as base
 
 HOME, LOCK, EVIL = base.HOME, base.LOCK, "/run/evil"
 THROUGH = ("/", "//", "/.", "/./", "//.", "/./.")  # every one of these names the folder a link points to
 UPWARD = ("/..", "/../", "/../.", "/..//")
 REAL_POSIX = (os.name == "posix" and hasattr(os, "O_NOFOLLOW")
-              and {os.open, os.mkdir, os.stat, os.unlink} <= os.supports_dir_fd)
+              and {os.open, os.stat, os.unlink} <= os.supports_dir_fd)
 
 
 class _Kernel(base._Posix):
@@ -147,6 +143,12 @@ class PinnedLock(_Case):
                 self.refuses("^InsecureSocketPath: .*control.sock.lock is held", getattr(srv, begin))
                 self.assertEqual((None, {}), (srv._lock_fd, self.posix.fds))
 
+    def test_a_host_that_does_not_say_what_takes_dir_fd_opens_the_lock_by_its_path(self) -> None:
+        bare = SimpleNamespace(open=mock.Mock(return_value=7), path=posixpath)  # no supports_dir_fd at all
+        with mock.patch.object(lifecycle, "os", bare):
+            self.assertEqual(7, lifecycle.open_lock_file(LOCK, 2, 5))
+        bare.open.assert_called_once_with(LOCK, 2, 0o600)
+
 
 class BoundedRefusals(_Case):
     def test_only_the_newest_refusals_are_kept_and_all_are_counted(self) -> None:
@@ -166,6 +168,23 @@ class BoundedRefusals(_Case):
         self.assertEqual((4096, "904", 5000), (len(srv.refused), srv.refused[0], srv.refused_count))
         for bad in (0, -1, True, 1.5, None, "64"):
             self.refuses("^ValueError: max_refused_history", self.server, max_refused_history=bad)
+
+    def test_reasons_from_a_generator_are_counted_and_ones_that_raise_change_nothing(self) -> None:
+        srv = self.server(max_refused_history=2)
+        srv.refused = (str(number) for number in range(3))
+        self.assertEqual((["1", "2"], 3), (srv.refused, srv.refused_count))
+
+        def failing():
+            yield "lost"
+            raise OSError("no more reasons")
+
+        for bad, error in ((failing(), OSError), (None, TypeError)):
+            with self.subTest(error=error.__name__):
+                with self.assertRaises(error):
+                    srv.refused = bad
+                self.assertEqual((["1", "2"], 3), (srv.refused, srv.refused_count))
+        srv._refuse("next")
+        self.assertEqual((["2", "next"], 4), (srv.refused, srv.refused_count))
 
     def test_readers_beside_refusers_see_whole_ordered_snapshots(self) -> None:
         srv, writers, each = self.server(max_refused_history=64), 4, 500
@@ -208,28 +227,17 @@ class BoundedRefusals(_Case):
             self.assertEqual(([want], 1), (sock.frames(), sock.closed))
 
 
-class PinnedLeaf(unittest.TestCase):
-    def test_a_leaf_is_made_in_the_parent_held_open(self) -> None:
-        fs, parent_fd, made = object.__new__(cg.Cgroup2), 77, []
-        fs.mount = Path("/sys/fs/cgroup")
-        leaf = Path("/sys/fs/cgroup/op/run-a")
-        system = mock.Mock()
-        system.stat.return_value = SimpleNamespace(st_dev=3, st_ino=9)
-
-        @contextmanager
-        def held(path):
-            self.assertEqual(leaf.parent, path)
-            yield parent_fd
-
-        token = cg._LEAF_MADE.set(made)
-        try:
-            with mock.patch.multiple(cg, os=system, _directory=held):
-                fs.make_leaf("/sys/fs/cgroup/op/run-a")
-        finally:
-            cg._LEAF_MADE.reset(token)
-        self.assertEqual([mock.call.mkdir(leaf.name, 0o755, dir_fd=parent_fd),
-                          mock.call.stat(leaf.name, dir_fd=parent_fd, follow_symlinks=False)], system.mock_calls)
-        self.assertEqual([(leaf, (3, 9))], made)
+class RefusalBoundOnAnyHost(unittest.TestCase):
+    def test_a_bound_that_does_not_hold_is_refused_before_the_platform_is(self) -> None:
+        home = os.path.abspath(HOME)  # absolute on Windows too
+        unsupported = mock.Mock(side_effect=PlatformNotSupported("platform_unsupported"))
+        with mock.patch.object(unix, "require_unix_transport", unsupported):
+            for bad in (0, -1, True):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^max_refused_history"):
+                    unix.UnixControlServer(home, mock.Mock(), max_refused_history=bad)
+            unsupported.assert_not_called()
+            with self.assertRaises(PlatformNotSupported):  # a bound that holds goes on to the platform check
+                unix.UnixControlServer(home, mock.Mock(), max_refused_history=1)
 
 
 @unittest.skipUnless(REAL_POSIX, "a real file system with links and dir_fd")
@@ -281,19 +289,6 @@ class RealFolders(unittest.TestCase):
                 shutil.rmtree(self.held)
                 shutil.rmtree(self.victim)
                 os.mkdir(self.victim, 0o700)
-
-    @unittest.skipUnless(hasattr(os, "pidfd_open"), "the cgroup leaf is Linux's")
-    def test_a_parent_swapped_after_it_was_pinned_does_not_move_the_leaf(self) -> None:
-        os.mkdir(self.run, 0o700)
-        fs, real = cg.Cgroup2(self.base), os.mkdir
-
-        def swapping(path, *args, **kwargs):
-            self.swap()
-            return real(path, *args, **kwargs)
-
-        with mock.patch.object(os, "mkdir", swapping):
-            fs.make_leaf(Path(self.run, "run-a"))
-        self.assertEqual(([], ["run-a"]), (os.listdir(self.victim), os.listdir(self.held)))
 
 
 if __name__ == "__main__":

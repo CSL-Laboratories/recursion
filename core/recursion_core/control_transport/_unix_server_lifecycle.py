@@ -19,6 +19,7 @@ import time
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from typing import Any
 
 from .errors import InsecureSocketPath
@@ -85,10 +86,11 @@ class RefusalHistory:
             return list(self._refused)
 
     @refused.setter
-    def refused(self, reasons: list[str]) -> None:
+    def refused(self, reasons: Iterable[str]) -> None:
+        items = list(reasons)  # read whole first, so reasons that raise change nothing
         with self._lock:
-            self._refused = collections.deque(reasons, maxlen=self._max_refused_history)
-            self.refused_count = len(reasons)
+            self._refused = collections.deque(items, maxlen=self._max_refused_history)
+            self.refused_count = len(items)
 
     def _refuse(self, reason: str) -> None:
         with self._lock:
@@ -120,7 +122,7 @@ def open_private_dir(directory: str) -> int:
 
 def open_lock_file(path: str, flags: int, dir_fd: int) -> int:
     """Open the lock file ``path`` names in the held folder ``dir_fd``, never through the folder's path again."""
-    if os.open in os.supports_dir_fd:
+    if os.open in getattr(os, "supports_dir_fd", ()):
         return os.open(os.path.basename(path), flags, 0o600, dir_fd=dir_fd)
     return os.open(path, flags, 0o600)  # a host without openat; Linux and macOS have it
 

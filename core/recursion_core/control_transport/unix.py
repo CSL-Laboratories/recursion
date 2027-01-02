@@ -478,6 +478,8 @@ class UnixControlServer(RefusalHistory):
         if isinstance(listen_backlog, bool) or not isinstance(listen_backlog, int) or listen_backlog < 1:
             raise ValueError(f"listen_backlog must be a whole number, 1 or more; found {listen_backlog!r}")
         self._listen_backlog = listen_backlog
+        self._lock = threading.Lock()  # before the refusal history, which it guards
+        self._keep_refused(max_refused_history)
         # Checked only when it is used: a server with no reserved slots ignores it, as before.
         if reserved_connections:
             reserved_timeout_s = _seconds("reserved_timeout_s", reserved_timeout_s)
@@ -512,7 +514,6 @@ class UnixControlServer(RefusalHistory):
         # The staged connections of each holder (the peer's pid at accept, None when it has none), oldest first.
         self._holders: dict[int | None, dict[int, _Staged]] = {}
         self._stop = threading.Event()
-        self._lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._sock: socket.socket | None = None
         self._lock_fd: int | None = None
@@ -523,7 +524,6 @@ class UnixControlServer(RefusalHistory):
         self._worker_conns: dict[threading.Thread, socket.socket] = {}
         self._conns: set[socket.socket] = set()
         self._next_conn_id = 0
-        self._keep_refused(max_refused_history)
         self.accepted = 0
 
     @property

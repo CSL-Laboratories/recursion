@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib, json, os, sqlite3, stat, sys, threading
-import importlib.machinery
-import importlib.util
+import hashlib, importlib.machinery, importlib.util, json, os, sqlite3, stat, sys, threading, weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -23,11 +21,9 @@ if TYPE_CHECKING:
 PluginHost: Any = None
 GilProbe: Any = None
 
-__all__ = [
-    "CrossOSPluginLoaderHost", "build_crossos_plugin_host", "compose_crossos_hooks",
-    "default_crossos_plugin_config_dir", "load_crossos_signed_plugins", "open_crossos_revocation_store",
-    "wire_crossos_plugin_security",
-]
+__all__ = ["CrossOSPluginLoaderHost", "build_crossos_plugin_host", "compose_crossos_hooks",
+           "default_crossos_plugin_config_dir", "load_crossos_signed_plugins",
+           "open_crossos_revocation_store", "wire_crossos_plugin_security"]
 
 _HOST_EXPORTS = {"CrossOSPluginLoaderHost", "harden_crossos_revocation_sidecars", "open_crossos_revocation_store"}
 _mod = sys.modules[__name__]
@@ -73,38 +69,118 @@ def _gil_probe_cls() -> Any:
         from recursion_core.plugin_security.runtime import GilProbe as probe_cls
     return probe_cls
 
-def _missing_registrant(name, load):
-    # Only shortcut ordinary source installs. Respect patched loaders, zip imports and custom finders.
+def _registrant_on_disk(name, load) -> bool | None:
+    """Whether the registrant's source is installed, decided without importing its parent package.
+
+    ``None`` is undecided: only ordinary source installs are answered here. An already imported registrant, a
+    patched loader, a zip import and any other finder go the normal way, through ``load``.
+    """
     find, machinery = importlib.util.find_spec, importlib.machinery
+    builtin, frozen, paths = machinery.BuiltinImporter, machinery.FrozenImporter, machinery.PathFinder
+    standard = [[builtin, frozen, paths]]
+    win_reg = getattr(machinery, "WindowsRegistryFinder", None)
+    if win_reg is not None:
+        standard.append([builtin, frozen, win_reg, paths])
     if (name in sys.modules or getattr(load, "__module__", None) != control_hooks.__name__
             or find is not _FIND_SPEC or getattr(find, "__globals__", None) is not vars(importlib.util)
-            or sys.meta_path != [machinery.BuiltinImporter, machinery.FrozenImporter, machinery.PathFinder]):
-        return False
+            or sys.meta_path not in standard):
+        return None
     root = os.path.dirname(os.path.dirname(__file__))
     if not os.path.isdir(root) or list(sys.modules["recursion_core"].__path__) != [root]:
-        return False
+        return None
     path = os.path.join(root, *name.split(".")[1:])
-    return not (os.path.exists(path + ".py") or os.path.exists(os.path.join(path, "__init__.py")))
+    return os.path.exists(path + ".py") or os.path.exists(os.path.join(path, "__init__.py"))
 
-def compose_crossos_hooks(
-    *, workspace_roots: tuple[str | os.PathLike[str], ...] = (),
-) -> control_hooks.Hooks:
+def _missing_registrant(name, load):
+    return _registrant_on_disk(name, load) is False
+
+class _LazyRoutingService:
+    name, ready = "routing", False
+    _handler, _lock = None, threading.Lock()
+
+    def start(self, context): self.ready = True
+    def stop(self, context): self.ready = False
+
+    def handle(self, ctx, params):
+        with self._lock:
+            if self._handler is None:
+                from recursion_core.routing.hooks import RoutingExplainService
+                self._handler = RoutingExplainService().handle
+        return self._handler(ctx, params)
+
+class _LazyPluginBrokerService:
+    """Stands in for ``plugin_security.host_hooks.PluginBrokerService`` until something asks for the broker."""
+    name = "plugin_broker"
+
+    def __init__(self, hooks):
+        self._hooks_ref = weakref.ref(hooks)  # the composition holds this service: no strong reference back
+        self._lock = threading.Lock()
+        self._real, self._ready, self._started_ctx = None, False, None
+
+    @property
+    def ready(self) -> bool:
+        real = self._real
+        return self._ready if real is None else real.ready
+
+    def start(self, context):
+        with self._lock:
+            if self._real is None:
+                self._ready, self._started_ctx = True, context
+            else:
+                self._real.start(context)
+
+    def stop(self, context):
+        with self._lock:
+            self._ready, self._started_ctx, real = False, None, self._real
+        if real is not None:
+            real.stop(context)  # waits for the plugin hosts to end, so not under the lock
+
+    def _materialize(self):
+        with self._lock:
+            if self._real is not None:
+                return self._real
+            from recursion_core.plugin_security import host_hooks
+            real = host_hooks.PluginBrokerService()
+            if self._ready:
+                real.start(self._started_ctx)
+            self._real, self._started_ctx = real, None
+            hooks = self._hooks_ref()
+            if hooks is not None:
+                host_hooks._SERVICES[hooks] = real
+            return real
+
+    def configure(self, **options):
+        self._materialize().configure(**options)
+
+    @property
+    def broker(self):
+        return self._materialize().broker
+
+def compose_crossos_hooks(*, workspace_roots: tuple[str | os.PathLike[str], ...] = ()) -> control_hooks.Hooks:
     """Compose all installed ``control/hooks.py`` registrants plus ``recursion_loop`` and cross-OS EventStore."""
     from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
-
     workspace_roots = _path_tuple(workspace_roots, "workspace_roots")
     opt_out_win32_ecoqos()
     hooks = control_hooks.Hooks()
     for name, load in control_hooks._LOADERS:
         try:
-            if _missing_registrant(name, load):
+            on_disk = _registrant_on_disk(name, load)
+            if on_disk is False:
+                continue
+            if on_disk and name == "recursion_core.plugin_security.host_hooks":
+                hooks.service(_LazyPluginBrokerService(hooks))
+                continue
+            if (name == "recursion_core.routing.hooks" and name not in sys.modules
+                    and getattr(load, "__module__", None) == control_hooks.__name__):
+                service = _LazyRoutingService()
+                hooks.service(service)
+                hooks.methods.register("route.explain", service.handle)
                 continue
             module = load()
             if module is None:
                 continue
             if name == "recursion_core.events.hooks":
                 from recursion_core.daemon._crossos_store import open_crossos_event_store
-
                 hooks.set("event_store", open_crossos_event_store)
             elif name == "recursion_core.routes.driver_hooks":
                 module.register(hooks, include_direct_loop=True)
@@ -121,7 +197,6 @@ def compose_crossos_hooks(
 
 class _LazyEmptyLinuxPluginHost:
     """Defer host construction while preserving the empty install observed at boot."""
-
     _is_lazy_empty_host = True
 
     def __init__(self, cfg_dir: Path, state_path: Path, opts: dict[str, Any]) -> None:
@@ -225,8 +300,7 @@ def _build_crossos_plugin_host(state_dir, *, config_dir, environ, plugin_dirs, p
         gate, gil_probe = opts.get("gate"), opts.get("gil_probe")
         from recursion_core.daemon.plugins import PluginRefused
         from recursion_core.plugin_security import (
-            CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore,
-        )
+            CoreHealth, PluginLoader, Refused as SecurityRefused, ReservedEffects, TrustStore)
         from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
         records, verification, poisoned = (), "available", False
         if extra_dirs:
@@ -269,7 +343,6 @@ def _build_crossos_plugin_host(state_dir, *, config_dir, environ, plugin_dirs, p
 def wire_crossos_plugin_security(hooks: control_hooks.Hooks, *, plugin_host: Any = None, gil_probe: Any = None) -> Any:
     """Require free threading. The provider supplies a real GilProbe when it builds the runtime."""
     from recursion_core.control.mcp import hooks as mcp_hooks
-
     provider = mcp_hooks.provider_of(hooks)
     if isinstance(plugin_host, _LazyEmptyLinuxPluginHost):
         with plugin_host._lock:
@@ -299,13 +372,10 @@ def _parse_install_bytes(raw: bytes | None, path_label: str) -> dict[str, Any]:
         return {"trusted_keys": cached["trusted_keys"].copy(), "grants": cached["grants"].copy(),
                 "reserved": cached["reserved"], "authority_anchor": cached["authority_anchor"],
                 "registry_labels": cached["registry_labels"].copy()}
-
     from recursion_core.daemon.plugins import (
-        SIGNER_KEY_ID_INVALID_TEXT, PluginRefused, _GRANT_KEYS, _INSTALL_KEYS, _registry_labels,
-    )
+        SIGNER_KEY_ID_INVALID_TEXT, PluginRefused, _GRANT_KEYS, _INSTALL_KEYS, _registry_labels)
     from recursion_core.plugin_security import Grant, Refused as SecurityRefused, ReservedEffects
     from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
-
     invalid = "plugin_install_config_invalid"
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_each_key_once)
@@ -387,7 +457,6 @@ def _win32_read_plugin_file(
     from recursion_core.daemon._local_endpoint_win32 import win32_read_verified_file_in_dir
     from recursion_core.plugin_security import Refused as SecurityRefused
     Win32Refused = _win32_refusal_type()
-
     try:
         return win32_read_verified_file_in_dir(real, dir_h, leaf, sid, allowed_owners, max_bytes,
                                                missing_ok=missing_ok, verified_volume_serial=vol_serial)
@@ -412,7 +481,6 @@ def _win32_verify_and_read_package_files(
     from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES
     from recursion_core.plugin_security.loader import _Win32PackageSnapshot
     Win32Refused = _win32_refusal_type()
-
     files_bytes: dict[str, bytes] = {}
     dir_entries: dict[str, list[tuple[str, bool]]] = {}
     open_subdirs: dict[str, object] = {}
@@ -463,9 +531,7 @@ def _decode_and_verify_signature(
     dir_name: str, manifest_bytes: bytes, sig_bytes: bytes | None, loader: PluginLoader,
 ) -> tuple[Any, str]:
     from recursion_core.plugin_security._signature_policy import (
-        REQUIRE_SIGNED, decode_signature_bytes, enforce_signature_policy,
-    )
-
+        REQUIRE_SIGNED, decode_signature_bytes, enforce_signature_policy)
     if sig_bytes is None:  # signature_missing precedence: no verify call without a signature
         enforce_signature_policy(policy=REQUIRE_SIGNED, signature_present=False, trust_state="unsigned",
                                  reason="signature_missing", label=dir_name)
@@ -485,7 +551,6 @@ def _win32_prepare_one_plugin(
     from recursion_core.plugin_security import Refused as SecurityRefused
     from recursion_core.plugin_security.limits import MAX_MANIFEST_BYTES
     Win32Refused = _win32_refusal_type()
-
     try:
         pkg_h = win32_open_verified_subdir(real, root_h, dir_name, sid, allowed_owners,
                                            verified_volume_serial=vol_serial, list_dir=True)
@@ -514,7 +579,6 @@ def _load_plugins_win32(
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
     from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
     Win32Refused = _win32_refusal_type()
-
     try:
         real, root_h, sid, allowed_owners, vol_serial = win32_open_verified_directory(plugins_root, list_dir=True)
     except (InsecureSocketPath, Win32Refused, OSError) as exc:
@@ -536,14 +600,12 @@ def _load_plugins_win32(
         loader = PluginLoader(trust, install["grants"], install["reserved"], health, gil_probe=probe,
                               signature_policy=REQUIRE_SIGNED)
         loaded_by_id: dict[str, LoadedPlugin] = {}
-
         try:
             entries = win32_list_verified_dir(root_h, fallback_path=plugins_root)
             candidate_dirs = [(name, os.path.join(plugins_root, name))
                               for name, is_dir, is_reparse in entries if is_dir or is_reparse]
         except OSError as exc:
             raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
-
         if len(candidate_dirs) >= 2 and parallel:
             pool = _get_win32_pool()
             n_tail = len(candidate_dirs) - 1
@@ -595,14 +657,11 @@ def _load_plugins_win32(
 def _load_plugins_posix(
     plugins_root: str, health: CoreHealth, probe: GilProbe, *, revocation_store: str | None = None,
 ) -> tuple[PluginLoader, dict[str, LoadedPlugin], Any]:
-    from recursion_core.daemon.plugins import (
-        MANIFEST, SIGNATURE, PluginRefused, plugin_directory_verdict, read_install,
-    )
+    from recursion_core.daemon.plugins import MANIFEST, SIGNATURE, PluginRefused, plugin_directory_verdict, read_install
     from recursion_core.plugin_security import PluginLoader, Refused as SecurityRefused, TrustStore
     from recursion_core.plugin_security._signature_policy import REQUIRE_SIGNED
     from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
     from recursion_core.plugin_security.loader import _FolderTree, _owned_by_operator, read_verified_posix_file
-
     root_path = Path(plugins_root)
     refusal = plugin_directory_verdict(root_path)
     if refusal is not None:
@@ -611,7 +670,6 @@ def _load_plugins_posix(
         install = read_install(root_path)
     except PluginRefused as exc:
         raise SecurityRefused(exc.code, exc.detail) from None
-
     try:
         trust = TrustStore(install["trusted_keys"], revocation_store=revocation_store)
     except (OSError, sqlite3.Error) as exc:
@@ -637,7 +695,6 @@ def _load_plugins_posix(
             root_fd = root_tree.folder("")
         except OSError as exc:
             raise SecurityRefused("plugin_dir_unreadable", type(exc).__name__) from None
-
         for dir_name in names:
             try:
                 mode = os.lstat(dir_name, dir_fd=root_fd).st_mode
@@ -681,24 +738,17 @@ def load_crossos_signed_plugins(
     registry: Any = None, gate: ApprovalGate | None = None, breaker: ConnectionBreaker | None = None,
     require_free_threaded: bool = True, gil_probe: Any = None,
 ) -> tuple[CrossOSPluginLoaderHost, dict[str, LoadedPlugin], int]:
-    """Load real Ed25519-signed plugins on free-threaded hosts with kernel ACL/ownership checks.
-
-    Check the GIL, ownership, permissions, install metadata and signatures before execution.
-    Optionally bind verified plugins to the tool registry.
-    """
+    """Verify ownership, permissions, metadata and Ed25519 signatures before loading and optional binding."""
     from recursion_core.daemon._win32_qos import opt_out_win32_ecoqos
     from recursion_core.daemon.plugins import PLUGINS_DIR
     from recursion_core.plugin_security import CoreHealth, Refused as SecurityRefused, signing
-
     opt_out_win32_ecoqos()
     health = CoreHealth()
     probe = gil_probe if gil_probe is not None else _gil_probe_cls()()
     if require_free_threaded and probe.gil_enabled():
         health.poison("gil_enabled_before_load")
-        raise SecurityRefused(
-            "core_poisoned_gil_enabled",
-            "cross-OS signed plugin loading requires free-threaded Python (-X gil=0)",
-        )
+        raise SecurityRefused("core_poisoned_gil_enabled",
+                              "cross-OS signed plugin loading requires free-threaded Python (-X gil=0)")
     if not signing.backend_available():
         exe = sys.executable or ""
         python = f'"{exe}"' if any(c.isspace() for c in exe) else exe or "<the Python that runs Recursion>"
@@ -712,7 +762,6 @@ def load_crossos_signed_plugins(
         loader, loaded_by_id, trust = _load_plugins_posix(plugins_root, health, probe, revocation_store=rev_path)
     else:
         raise SecurityRefused("platform_unsupported", "kernel ownership verification unavailable on simulated platform")
-
     try:
         records = tuple({
             "source": os.path.join(plugins_root, lp.plugin_id), "plugin_id": lp.plugin_id, "state": "loaded",

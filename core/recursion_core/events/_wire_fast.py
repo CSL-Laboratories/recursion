@@ -34,7 +34,7 @@ class _NotPlain(ValueError):
     """The turn is the reference's to answer."""
 
 
-def _own(value, depth: int):
+def _own(value, depth: int, budget: list):
     """An owned copy of a container, keys sorted as the canonical text has them; ``depth`` is its own depth."""
     kind = type(value)
     names = None
@@ -42,6 +42,7 @@ def _own(value, depth: int):
         value = value.copy()
         if not all([type(name) is str for name in value]):
             raise _NotPlain
+        C._charge(budget, sum(map(len, value)))
         if not all(map(str.isascii, value)):
             ''.join(value).encode('utf-8')          # refuses a surrogate (UnicodeEncodeError, a ValueError)
         names = sorted(value)
@@ -52,14 +53,19 @@ def _own(value, depth: int):
         raise _NotPlain
     if out and depth >= C.MAX_DEPTH:
         raise _NotPlain
+    # Match _check_value, charging each occurrence even for shared containers.
+    C._charge(budget, len(out))
     kind = type(out[0]) if out else None
     if kind is int and all([type(inner) is int for inner in out]):
         if min(out) < _LOW or max(out) > _HIGH:
             raise _NotPlain
-    elif kind is not str or not all([type(inner) is str and inner.isascii() for inner in out]):
+    elif kind is str and all([type(inner) is str and inner.isascii() for inner in out]):
+        C._charge(budget, sum(map(len, out)))
+    else:
         for index, inner in enumerate(out):
             kind = type(inner)
             if kind is str:
+                C._charge(budget, len(inner))
                 if not inner.isascii():
                     inner.encode('utf-8')
             elif kind is int:
@@ -69,7 +75,7 @@ def _own(value, depth: int):
                 if not isfinite(inner):
                     raise _NotPlain
             elif kind is not bool and inner is not None:
-                out[index] = _own(inner, depth + 1)
+                out[index] = _own(inner, depth + 1, budget)
     return out if names is None else dict(zip(names, out))
 
 
@@ -85,6 +91,8 @@ def _turn(turn: dict) -> dict:
     if len(payload) > C.MAX_FIELDS or not all([type(name) is str for name in payload]):
         raise _NotPlain
     field, own = C._FIELD.fullmatch, {}
+    budget = [C.MAX_LENGTH]
+    C._charge(budget, len(payload))
     for name in sorted(payload):
         if not field(name):
             raise _NotPlain
@@ -101,7 +109,7 @@ def _turn(turn: dict) -> dict:
             if not isfinite(value):
                 raise _NotPlain
         elif what is not bool and value is not None:
-            value = _own(value, 1)
+            value = _own(value, 1, budget)
         own[name] = value
     return {'kind': kind, 'payload': own, 'turn_id': turn_id}
 
@@ -112,7 +120,7 @@ def owned(turn) -> dict | None:
         return None
     try:
         return _turn(turn)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, RecursionError):
         return None
 
 

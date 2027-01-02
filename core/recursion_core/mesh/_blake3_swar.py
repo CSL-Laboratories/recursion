@@ -19,6 +19,8 @@ _CHECK_DOMAIN, _MAP_DOMAIN = b"csl.iblt.chk.v1\0", b"csl.iblt.map.v1\0"
 
 @lru_cache(maxsize=_BATCH)
 def _lanes(n):
+    if type(n) is not int or not 1 <= n <= _BATCH:
+        raise ValueError("invalid batch width")
     # One copy of each constant per lane. Struct padding is the carry guard.
     unit = ((1 << (40 * n)) - 1) // ((1 << 40) - 1)
     masks = tuple(unit * ((1 << width) - 1) for width in (32, 16, 12, 8, 7, 20, 24, 25))
@@ -127,7 +129,7 @@ def _split(size: int) -> int:
     return 1 << ((size - 1).bit_length() - 1)
 
 
-def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytearray | None) -> bytes:
+def _hash_span(buf, off, size, counter, root, out):
     if size <= 1024:
         return _one_chunk(buf, off, size, counter, root)
     # Split large spans only at complete subtrees. This bounds temporary
@@ -137,8 +139,8 @@ def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytea
         if out is not None:
             slot = len(out)
             out.extend(bytes(64))
-        left = _subtree_span(buf, off, cut, counter, False, out)
-        right = _subtree_span(buf, off + cut, size - cut, counter + cut // 1024, False, out)
+        left = _hash_span(buf, off, cut, counter, False, out)
+        right = _hash_span(buf, off + cut, size - cut, counter + cut // 1024, False, out)
         pair = left + right
         if out is not None:
             out[slot:slot + 64] = pair
@@ -166,19 +168,49 @@ def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytea
     return level[0]
 
 
+def _subtree_span(buf, off: int, size: int, counter: int, root: bool, out: bytearray | None) -> bytes:
+    if (type(off) is not int or off < 0 or type(size) is not int or size < 0
+            or type(counter) is not int or counter < 0 or counter + max(0, size - 1) // 1024 >= 1 << 64
+            or type(root) is not bool):
+        raise ValueError("invalid subtree span")
+    if type(buf) is bytes:
+        if off + size > len(buf):
+            raise ValueError("invalid subtree span")
+        return _hash_span(buf, off, size, counter, root, out)
+    with memoryview(buf) as view:
+        if off + size > view.nbytes:
+            raise ValueError("invalid subtree span")
+        # A read-only view can still alias a mutable exporter. Keep the zero-copy
+        # path for immutable bytes and take one snapshot before building any pairs.
+        if view.c_contiguous:
+            with view.cast("B") as raw:
+                if type(view.obj) is bytes:
+                    return _hash_span(raw, off, size, counter, root, out)
+                snapshot = raw[off:off + size].tobytes()
+        else:
+            snapshot = view.tobytes()[off:off + size]
+    return _hash_span(snapshot, 0, size, counter, root, out)
+
+
 def _subtree(data: memoryview, counter: int, root: bool, out: bytearray | None = None) -> bytes:
-    if type(data) is not bytes and not (isinstance(data, memoryview) and data.c_contiguous and data.itemsize == 1 and data.ndim == 1):
-        with memoryview(data) as view:
-            data = view.tobytes()
-    return _subtree_span(data, 0, len(data), counter, root, out)
+    if type(data) is bytes:
+        return _subtree_span(data, 0, len(data), counter, root, out)
+    with memoryview(data) as view:
+        return _subtree_span(view, 0, view.nbytes, counter, root, out)
 
 
 def _short_hashes(messages):
     """One batch of equal-length, single-chunk Merkle messages."""
+    if type(messages) is not tuple:
+        messages = tuple(islice(messages, _BATCH + 1))
     lanes = _lanes(len(messages))
     _, cv, _, layout = lanes
+    if type(messages[0]) is not bytes:
+        raise ValueError("invalid single-chunk batch")
     size = len(messages[0])
-    for pos in range(0, size, 64):
+    if size > 1024 or any(type(m) is not bytes or len(m) != size for m in messages):
+        raise ValueError("invalid single-chunk batch")
+    for pos in range(0, max(1, size), 64):
         flags = _START if pos == 0 else 0
         if size - pos <= 64:
             flags |= _END | _ROOT

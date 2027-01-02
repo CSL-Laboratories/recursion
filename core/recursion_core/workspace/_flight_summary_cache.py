@@ -9,13 +9,17 @@ import collections
 import hashlib
 import hmac
 import sys
-from collections.abc import Callable, Mapping
+import threading
+from collections.abc import Callable, ItemsView, Mapping, ValuesView
 from typing import Any
 
+from recursion_core.vfs import names as vfs_names
 from recursion_core.workspace._flight_schema import (
     FLIGHT_ENVELOPE_SCHEMA,
     _HEX64_RE,
     _VALID_OUTCOMES,
+    _snapshot_json,
+    _valid_utf8_str,
 )
 from recursion_core.workspace._types import BUNDLE_SCHEMA, clone_json_value, strict_json
 
@@ -90,20 +94,28 @@ def parse_summary_bytes(
             or not isinstance(write_set := braw.get("write_set", []), list)
         ):
             return None
+        run_id, source = zdr.get("run_id"), doc.get("source", "unknown")
+        hard_task, promoted = zdr.get("hard_task", False), doc.get("promoted", False)
+        if (not _valid_utf8_str(run_id, max_bytes=128) or not _valid_utf8_str(source, allow_empty=True)
+                or type(hard_task) is not bool or type(promoted) is not bool
+                or any(type(step) is not dict for step in steps)):
+            return None
+        hashes = {}
+        for field in ("pre_state_hash", "post_state_hash", "boundary_pre_hash", "boundary_post_hash"):
+            if field in braw and (type(braw[field]) is not str or not _HEX64_RE.fullmatch(braw[field])):
+                return None
+            hashes[field] = braw.get(field, "")
         return {
             "bundle_id": valid,
-            "run_id": str(zdr.get("run_id", valid)),
+            "run_id": run_id,
             "outcome": outcome,
-            "hard_task": bool(zdr.get("hard_task", False)),
-            "source": str(doc.get("source", "unknown")),
+            "hard_task": hard_task,
+            "source": source,
             "step_count": len(steps),
-            "touched_paths": sorted({str(p) for p in (*read_set, *write_set)}),
-            "pre_state_hash": str(braw.get("pre_state_hash", "")),
-            "post_state_hash": str(braw.get("post_state_hash", "")),
-            "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")),
-            "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
+            "touched_paths": sorted({vfs_names.canonical(p) for paths in (read_set, write_set) for p in paths}),
+            **hashes,
             "size_bytes": len(raw),
-            "promoted": bool(doc.get("promoted", False)),
+            "promoted": promoted,
         }
     except (ValueError, UnicodeDecodeError, TypeError, KeyError, RecursionError):
         return None
@@ -123,17 +135,23 @@ def estimate_summary_entry_bytes(
         total += sys.getsizeof(part)
     if row is None:
         return total
-    total += sys.getsizeof(row) + _DICT_ITEM_OVERHEAD_BYTES * len(row)
-    stack = list(row.values())
+    total += sys.getsizeof(row) + _DICT_ITEM_OVERHEAD_BYTES * len(row) + sum(map(sys.getsizeof, row))
+    stack = [(v, 1) for v in row.values()]
     while stack:
-        value = stack.pop()
+        value, depth = stack.pop()
+        if depth > 32:
+            raise ValueError("JSON nests too deep")
         total += sys.getsizeof(value)
         if isinstance(value, dict):
             total += _DICT_ITEM_OVERHEAD_BYTES * len(value) + sum(map(sys.getsizeof, value))
-            stack.extend(value.values())
+            stack.extend((v, depth + 1) for v in value.values())
         elif isinstance(value, (list, tuple)):
-            stack.extend(value)
+            stack.extend((v, depth + 1) for v in value)
     return total
+
+
+def _valid_signature(sig: Any) -> bool:
+    return type(sig) is tuple and len(sig) == 5 and all(type(part) is int for part in sig)
 
 
 class BoundedSummaryCache(collections.OrderedDict):
@@ -143,6 +161,7 @@ class BoundedSummaryCache(collections.OrderedDict):
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("max_summary_cache_bytes must be a non-negative int")
         super().__init__()
+        self._lock = threading.RLock()
         self._max_bytes = max_bytes
         self._entry_bytes: dict[str, int] = {}
         self._bytes_used = 0
@@ -153,7 +172,8 @@ class BoundedSummaryCache(collections.OrderedDict):
 
     @property
     def bytes_used(self) -> int:
-        return self._bytes_used
+        with self._lock:
+            return self._bytes_used
 
     def _effective_cap(self, limit: int | None) -> int:
         if limit is None:
@@ -165,11 +185,14 @@ class BoundedSummaryCache(collections.OrderedDict):
     def get_entry(
         self, bundle_id: str, sig: tuple[int, int, int, int, int], hmac_key: bytes,
     ) -> tuple[bool, dict[str, Any] | None]:
-        cached = super().get(bundle_id)
-        if cached is not None and cached[0] == sig and cached[1] == hmac_key:
+        if not _valid_signature(sig) or type(hmac_key) is not bytes:
+            return False, None
+        with self._lock:
+            cached = super().get(bundle_id)
+            if cached is None or cached[0] != sig or cached[1] != hmac_key:
+                return False, None
             self.move_to_end(bundle_id)
-            return True, clone_json_value(cached[2])
-        return False, None
+        return True, clone_json_value(cached[2])
 
     def put_entry(
         self,
@@ -181,26 +204,48 @@ class BoundedSummaryCache(collections.OrderedDict):
         limit: int | None = None,
     ) -> bool:
         cap = self._effective_cap(limit)
-        self.pop(bundle_id, None)
-        row = clone_json_value(row)  # the entry is the cache's own: a later change to the caller's row is not cached
-        cost = estimate_summary_entry_bytes(bundle_id, sig, row)
-        if cost > cap:
-            self.trim(cap)
-            return False
-        while self and (self._bytes_used + cost) > cap:
-            self.popitem(last=False)
-        super().__setitem__(bundle_id, (sig, hmac_key, row))
-        self._entry_bytes[bundle_id] = cost
-        self._bytes_used += cost
-        return True
+        if type(bundle_id) is not str or not _valid_signature(sig) or type(hmac_key) is not bytes:
+            raise ValueError("invalid summary cache key")
+        if row is not None and type(row) is not dict:
+            raise ValueError("invalid summary cache row")
+        row = _snapshot_json(row)
+        cost = estimate_summary_entry_bytes(bundle_id, sig, row) + sys.getsizeof(hmac_key)
+        with self._lock:
+            self.pop(bundle_id, None)
+            if cost > cap:
+                self.trim(cap)
+                return False
+            while self and (self._bytes_used + cost) > cap:
+                self.popitem(last=False)
+            super().__setitem__(bundle_id, (sig, hmac_key, row))
+            self._entry_bytes[bundle_id] = cost
+            self._bytes_used += cost
+            return True
 
     def trim(self, limit: int | None = None) -> int:
         cap = self._effective_cap(limit)
-        evicted = 0
-        while self and self._bytes_used > cap:
-            self.popitem(last=False)
-            evicted += 1
-        return evicted
+        with self._lock:
+            evicted = 0
+            while self and self._bytes_used > cap:
+                self.popitem(last=False)
+                evicted += 1
+            return evicted
+
+    def __getitem__(self, key: str) -> Any:
+        sig, hmac_key, row = super().__getitem__(key)
+        return sig, hmac_key, clone_json_value(row)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def items(self) -> ItemsView:
+        return ItemsView(self)
+
+    def values(self) -> ValuesView:
+        return ValuesView(self)
 
     def __setitem__(self, key: str, value: Any) -> None:
         if not (isinstance(value, tuple) and len(value) == 3):
@@ -208,10 +253,11 @@ class BoundedSummaryCache(collections.OrderedDict):
         self.put_entry(key, value[0], value[1], value[2])
 
     def setdefault(self, key: str, default: Any = None) -> Any:
-        if key in self:
-            return self[key]
-        self[key] = default
-        return self.get(key)
+        with self._lock:
+            if key in self:
+                return self[key]
+            self[key] = default
+            return self.get(key)
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         items = dict(*args, **kwargs)
@@ -223,22 +269,26 @@ class BoundedSummaryCache(collections.OrderedDict):
         return self
 
     def pop(self, key: str, *args: Any) -> Any:
-        had = key in self
-        result = super().pop(key, *args)
-        if had:
-            self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
-        return result
+        with self._lock:
+            had = key in self
+            result = super().pop(key, *args)
+            if had:
+                self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
+            return result
 
     def popitem(self, last: bool = True) -> tuple[str, Any]:
-        key, value = super().popitem(last=last)
-        self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
-        return key, value
+        with self._lock:
+            key, value = super().popitem(last=last)
+            self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
+            return key, value
 
     def __delitem__(self, key: str) -> None:
-        super().__delitem__(key)
-        self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
+        with self._lock:
+            super().__delitem__(key)
+            self._bytes_used = max(0, self._bytes_used - self._entry_bytes.pop(key, 0))
 
     def clear(self) -> None:
-        super().clear()
-        self._entry_bytes.clear()
-        self._bytes_used = 0
+        with self._lock:
+            super().clear()
+            self._entry_bytes.clear()
+            self._bytes_used = 0

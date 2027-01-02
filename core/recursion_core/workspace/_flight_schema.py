@@ -164,7 +164,7 @@ def _valid_utf8_str(value: Any, *, allow_empty: bool = False, max_bytes: int | N
         return False
     if not allow_empty and not value:
         return False
-    if "\x00" in value:
+    if (max_bytes is not None and len(value) > max_bytes) or "\x00" in value:
         return False
     try:
         encoded = value.encode("utf-8")
@@ -216,6 +216,20 @@ def _is_link_or_reparse(path: str | Path) -> bool:
     )
 
 
+def _workspace_roots(roots: tuple[str | Path, ...]) -> tuple[Path, ...]:
+    if isinstance(roots, (str, bytes, os.PathLike)):
+        raise ValueError("workspace_roots must be a collection of paths")
+    paths = []
+    for root in roots:
+        if not isinstance(root, (str, os.PathLike)):
+            raise ValueError("invalid workspace root")
+        path = os.fspath(root)
+        if type(path) is not str or not path or "\x00" in path:
+            raise ValueError("invalid workspace root")
+        paths.append(Path(os.path.abspath(path)))
+    return tuple(paths)
+
+
 def _relative_parts_under(root_abs: str, cand_abs: str) -> tuple[str, ...] | None:
     """Return path components of ``cand_abs`` strictly below ``root_abs``, or None if outside."""
     try:
@@ -251,7 +265,7 @@ def validate_contained_workspace_dir(
     """
     if not _valid_utf8_str(raw_path, allow_empty=False, max_bytes=4096):
         return None, {"code": "request_invalid", "detail": "workspace_dir"}
-    if not allowed_roots:
+    if not allowed_roots or isinstance(allowed_roots, (str, bytes)):
         return None, {"code": "scope_refused", "detail": "workspace_root_unconfigured"}
     raw_text = str(raw_path)
     raw_parts = re.split(r"[/\\]+", raw_text)
@@ -336,30 +350,37 @@ def validate_contained_workspace_dir(
     return None, {"code": "scope_refused", "detail": "workspace_path_outside_root"}
 
 
-def _check_json_finite(obj: Any, depth: int = 0) -> bool:
+def _snapshot_json(obj: Any, depth: int = 0) -> Any:
+    """Validate and copy in one traversal so only checked values reach the dispatcher."""
     if depth > 32:
-        return False
-    kind = type(obj)  # exact types, compared by identity: a subclass or a metaclass ``==`` can lie
-    if obj is None or kind is bool:
-        return True
-    if kind is int:
-        return obj.bit_length() <= _MAX_INT_BITS
-    if kind is float:
-        return math.isfinite(obj)
+        raise ValueError("JSON nests too deep")
+    kind = type(obj)
+    if obj is None or kind is bool or (kind is int and obj.bit_length() <= _MAX_INT_BITS):
+        return obj
+    if kind is float and math.isfinite(obj):
+        return obj
     if kind is str:
-        try:
+        if not obj.isascii():
             obj.encode("utf-8")
-        except UnicodeEncodeError:
-            return False
-        return True
+        return obj
     if kind is list:
-        return all(_check_json_finite(item, depth + 1) for item in obj)
+        return [_snapshot_json(v, depth + 1) for v in obj.copy()]
     if kind is dict:
-        return all(
-            type(k) is str and _check_json_finite(k, depth + 1) and _check_json_finite(v, depth + 1)
-            for k, v in obj.items()
-        )
-    return False
+        out = {}
+        for key, value in obj.copy().items():
+            if type(key) is not str:
+                raise ValueError("invalid JSON key")
+            out[_snapshot_json(key, depth + 1)] = _snapshot_json(value, depth + 1)
+        return out
+    raise ValueError("invalid JSON value")
+
+
+def _check_json_finite(obj: Any, depth: int = 0) -> bool:
+    try:
+        _snapshot_json(obj, depth)
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_rubric(raw: Any) -> tuple[_schema.split_rubric.SplitRubric | None, dict[str, Any] | None]:
@@ -375,6 +396,8 @@ def _parse_rubric(raw: Any) -> tuple[_schema.split_rubric.SplitRubric | None, di
     if not _valid_utf8_str(rubric_id, allow_empty=False, max_bytes=128):
         return None, {"code": "request_invalid", "detail": "rubric_id"}
     raw_checks = raw.get("checks")
+    if type(raw_checks) is list:
+        raw_checks = raw_checks[:MAX_RUBRIC_CHECKS + 1]
     if type(raw_checks) is not list or not (1 <= len(raw_checks) <= MAX_RUBRIC_CHECKS):
         return None, {"code": "request_invalid", "detail": "rubric_checks"}
     checks: list[split_rubric.RubricCheck] = []
@@ -440,7 +463,7 @@ def _parse_actions(
 ) -> tuple[tuple[_schema.replay.TrajectoryAction, ...] | None, dict[str, Any] | None]:
     from recursion_core.workspace import replay
 
-    if type(raw) is not list or len(raw) > MAX_STEPS:
+    if type(raw) is not list or len(raw := raw[:MAX_STEPS + 1]) > MAX_STEPS:
         return None, {"code": "request_invalid", "detail": field_name}
     actions: list[replay.TrajectoryAction] = []
     for idx, item in enumerate(raw):
@@ -462,8 +485,11 @@ def _parse_actions(
             except ValueError:
                 return None, {"code": "request_invalid", "detail": f"{field_name}_path:{idx}"}
         raw_args = item.get("args")
-        args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-        if (raw_args is not None and not isinstance(raw_args, Mapping)) or not _check_json_finite(args):
+        if raw_args is not None and not isinstance(raw_args, Mapping):
+            return None, {"code": "request_invalid", "detail": f"{field_name}_args:{idx}"}
+        try:
+            args = {} if raw_args is None else _snapshot_json(raw_args if type(raw_args) is dict else dict(raw_args))
+        except ValueError:
             return None, {"code": "request_invalid", "detail": f"{field_name}_args:{idx}"}
         if tool == "vfs.write":
             target = path or args.get("path")
@@ -473,10 +499,14 @@ def _parse_actions(
                 vfs_names.canonical(target)
             except ValueError:
                 return None, {"code": "request_invalid", "detail": f"{field_name}_write_path:{idx}"}
+            if type(args.get("is_binary", False)) is not bool:
+                return None, {"code": "request_invalid", "detail": f"{field_name}_args:{idx}"}
             if args.get("is_binary") or "content_b64" in args:
                 b64_val = args.get("content_b64")
                 if type(b64_val) is not str:
                     return None, {"code": "request_invalid", "detail": f"{field_name}_content_b64:{idx}"}
+                if len(b64_val) > 4 * ((MAX_BASE_FILE_BYTES + 2) // 3):
+                    return None, {"code": "request_invalid", "detail": f"{field_name}_content_too_large:{idx}"}
                 try:
                     raw_bytes = base64.b64decode(b64_val.encode("ascii"), validate=True)
                 except (ValueError, UnicodeEncodeError):
@@ -496,7 +526,7 @@ def _parse_actions(
             except ValueError:
                 return None, {"code": "request_invalid", "detail": f"{field_name}_vfs_path:{idx}"}
         elif tool == "vfs.ls":
-            target = path or args.get("path") or "/"
+            target = path or args.get("path", "/")
             if not _valid_utf8_str(target, allow_empty=False, max_bytes=1024):
                 return None, {"code": "request_invalid", "detail": f"{field_name}_vfs_path:{idx}"}
             try:
@@ -506,7 +536,7 @@ def _parse_actions(
         elif tool == "vfs.search":
             if not _valid_utf8_str(args.get("pattern"), allow_empty=False, max_bytes=256):
                 return None, {"code": "request_invalid", "detail": f"{field_name}_pattern:{idx}"}
-            prefix = args.get("prefix", path or "/")
+            prefix = args.get("prefix", path or args.get("path", "/"))
             if not _valid_utf8_str(prefix, allow_empty=False, max_bytes=1024):
                 return None, {"code": "request_invalid", "detail": f"{field_name}_prefix:{idx}"}
             try:
@@ -552,6 +582,7 @@ def _parse_ambient(raw: Any) -> tuple[AmbientBoundary | None, dict[str, Any] | N
     perms = raw.get("permissions", ())
     if (type(perms) is not list and type(perms) is not tuple) or len(perms) > 64:
         return None, {"code": "request_invalid", "detail": "ambient_permissions"}
+    perms = tuple(perms)
     for p in perms:
         if not _valid_utf8_str(p, allow_empty=False, max_bytes=128):
             return None, {"code": "request_invalid", "detail": "ambient_permissions"}
@@ -640,25 +671,32 @@ def _bundle_cache_ram_bytes(bundle: FlightBundle) -> int:
 
 
 def _parse_base_files(raw: Any, max_total_bytes: int) -> tuple[dict[str, bytes] | None, dict[str, Any] | None]:
-    if not isinstance(raw, Mapping) or len(raw) > MAX_BASE_FILES:
+    if (type(max_total_bytes) is not int or max_total_bytes < 0
+            or not isinstance(raw, Mapping) or len(raw) > MAX_BASE_FILES):
         return None, {"code": "request_invalid", "detail": "base_files"}
     out: dict[str, bytes] = {}
     total = 0
     for raw_path, val in raw.items():
+        if len(out) >= MAX_BASE_FILES:
+            return None, {"code": "request_invalid", "detail": "base_files"}
         if not _valid_utf8_str(raw_path, allow_empty=False, max_bytes=1024):
             return None, {"code": "request_invalid", "detail": "base_files_path"}
         try:
             canon = vfs_names.canonical(raw_path)
         except ValueError:
             return None, {"code": "request_invalid", "detail": "base_files_path"}
-        if canon == vfs_names.ROOT:
+        if canon == vfs_names.ROOT or canon in out:
             return None, {"code": "request_invalid", "detail": "base_files_path"}
         if type(val) is str:
+            if len(val) > MAX_BASE_FILE_BYTES:
+                return None, {"code": "request_invalid", "detail": "base_file_too_large"}
             try:
                 raw_bytes = val.encode("utf-8")
             except UnicodeEncodeError:
                 return None, {"code": "request_invalid", "detail": "base_files_encoding"}
         elif isinstance(val, Mapping) and set(val := dict(val)) == {"b64"} and type(val["b64"]) is str:
+            if len(val["b64"]) > 4 * ((MAX_BASE_FILE_BYTES + 2) // 3):
+                return None, {"code": "request_invalid", "detail": "base_file_too_large"}
             try:
                 raw_bytes = base64.b64decode(val["b64"].encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):

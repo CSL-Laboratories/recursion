@@ -45,7 +45,7 @@ from recursion_core.workspace._flight_schema import (
     validate_bundle_id,
     validate_contained_workspace_dir,
 )
-from recursion_core.workspace._types import FlightBundle, canonical_json
+from recursion_core.workspace._types import FlightBundle, canonical_json, clone_json_value
 
 __all__ = [
     "PrelimBundleQueue",
@@ -167,10 +167,12 @@ class PrelimBundleQueue:
                 del self._prelim_counts[valid_id]
 
     def submit(self, valid_id: str, snapshot: dict[str, Any], failed: bool, *, finalized: bool = False) -> bool:
-        if not self._ctrl._service.enter_flight_op():
-            return False
+        # Only metadata-only runs enter this queue. The caller may reuse its event dictionaries.
+        snapshot = clone_json_value(snapshot)
         now = time.monotonic()
         max_at = now + self._max_defer_s
+        if not self._ctrl._service.enter_flight_op():
+            return False
         ok = False
         interrupted: BaseException | None = None
         with self._lock:
@@ -190,13 +192,14 @@ class PrelimBundleQueue:
                 self._next_flush_at = now + self._coalesce_s
                 ok = True
                 if self._worker is None or not self._worker.is_alive():
-                    t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
-                    self._worker = t
+                    t = None
                     try:
+                        t = threading.Thread(target=self._run, name="flight-prelim-writer", daemon=True)
+                        self._worker = t
                         t.start()
                     except BaseException as exc:  # noqa: BLE001 - an item no worker takes holds its flight op open
                         interrupted = None if isinstance(exc, Exception) else exc
-                        if not t.is_alive():  # an interrupt can arrive after the thread began; it then takes the item
+                        if t is None or not t.is_alive():  # an interrupt can arrive after the thread began; it then takes the item
                             self._queue.pop()
                             self._remove_live_locked(valid_id, finalized)
                             self._pending -= 1
@@ -422,7 +425,7 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         if loaded_b is None and _load_err is not None and _load_err.get("detail") == "flight_drain_timeout":
             return _load_err
         if live_copy is None and loaded_b is None:
-            return {"code": "bundle_unknown", "bundle_id": target_id}
+            return _load_err or {"code": "bundle_unknown", "bundle_id": target_id}
         return {
             "code": "ok",
             "mode": "query",

@@ -8,10 +8,7 @@ VFS prefix (default ``/workspace``) with strict security and resource bounds:
 * Excludes noisy/secret paths (``.git/``, ``__pycache__/``, ``node_modules/``, ``.venv/``,
   ``.env*``, private key/cert files) and enforces per-file, file-count, and total-byte caps
   with explicit ``truncated`` / ``skipped_files`` manifests;
-* Computes deterministic ``t0 -> t1`` added/modified/deleted file diffs with SHA-256 digests and
-  lossless binary-safe payloads, plus HMAC-checked ``EvidenceProvenance`` serialization.
-
-Python standard library only; pure 7-bit ASCII, zero external network calls, 3.14t-safe.
+* Computes deterministic binary-safe diffs with SHA-256 digests and serializes provenance.
 """
 
 from __future__ import annotations
@@ -26,9 +23,9 @@ from typing import Any
 from recursion_core.vfs import capture as vfs_capture, guard as vfs_guard, names as vfs_names
 from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace._flight_schema import (
-    _HEX64_RE, _is_link_or_reparse, _relative_parts_under, _valid_utf8_str, validate_contained_workspace_dir,
+    _HEX64_RE, _MAX_INT_BITS, _is_link_or_reparse, _relative_parts_under, _valid_utf8_str, validate_contained_workspace_dir,
 )
-from recursion_core.workspace._types import EvidenceProvenance, canonical_json
+from recursion_core.workspace._types import EvidenceProvenance, canonical_json, utf8_safe
 
 __all__ = [
     "DEFAULT_MAX_FILES", "DEFAULT_MAX_FILE_BYTES", "DEFAULT_MAX_TOTAL_BYTES",
@@ -96,7 +93,7 @@ class WorkspaceTreeSnapshot:
     truncated: bool
     truncation_reason: str | None
     skipped_count: int
-    skipped_files: tuple[dict[str, Any], ...]
+    skipped_files: tuple[Mapping[str, Any], ...]
     skipped_paths: frozenset[str] = frozenset()
     scan_stopped_early: bool = False
 
@@ -160,7 +157,7 @@ class WorkspaceDiff:
     t1_truncated: bool
     t1_truncation_reason: str | None
     t1_skipped_count: int
-    t1_skipped_files: tuple[dict[str, Any], ...]
+    t1_skipped_files: tuple[Mapping[str, Any], ...]
 
     def to_manifest_dict(self) -> dict[str, Any]:
         return {
@@ -192,11 +189,8 @@ def is_secret_filename(name: str) -> bool:
 
 
 def _safe_ascii_rel(rel_path: str) -> str:
-    return rel_path.encode("ascii", "backslashreplace").decode("ascii")[:256]
-
-
-def _utf8(text: str) -> bytes:  # a lone surrogate has no UTF-8 form, so it is kept as a visible escape
-    return text.encode("utf-8", "backslashreplace")
+    text = rel_path[:256].encode("ascii", "backslashreplace").decode("ascii")
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in text)[:256]
 
 
 def _try_vpath(vdir: str, entry: str) -> str | None:
@@ -216,10 +210,8 @@ def _same_identity(a: os.stat_result, b: os.stat_result) -> bool:
 
 
 def _by_fd_supported() -> bool:
-    return (
-        os.name != "nt" and all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
-        and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.scandir in os.supports_fd
-    )
+    return (os.name != "nt" and all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+            and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.scandir in os.supports_fd)
 
 
 def _compute_ws_tree_sha256(entries: Mapping[str, WorkspaceFileEntry]) -> str:
@@ -296,7 +288,7 @@ class _ScanState:
 def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
     chunks, total = [], 0
     while True:
-        chunk = os.read(fd, 65536)
+        chunk = os.read(fd, min(65536, limit - total + 1))
         if not chunk:
             return b"".join(chunks)
         total += len(chunk)
@@ -420,21 +412,20 @@ def _walk_by_fd(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
                     continue
                 try:
                     if not _same_identity(os.fstat(child_fd), info):
-                        os.close(child_fd)
                         state.record_skip(rel_posix, "changed_during_capture", vpath=vname)
                         continue
                     child_names = _bounded_dir_names(child_fd, state, rel_posix, vname)
+                    if child_names:
+                        stack.append((child_fd, vname, rel_posix, child_names))
+                        child_fd = None  # the stack owns it now
                 except OSError:
-                    os.close(child_fd)
                     state.record_skip(rel_posix, "unreadable", vpath=vname)
-                    continue
-                if child_names:
-                    stack.append((child_fd, vname, rel_posix, child_names))
-                else:
-                    os.close(child_fd)
+                finally:
+                    if child_fd is not None:
+                        os.close(child_fd)
                 continue
             if not stat.S_ISREG(info.st_mode):
-                state.record_skip(rel_posix, "special_file")
+                state.record_skip(rel_posix, "special_file", vpath=_try_vpath(vdir, entry))
                 continue
             if not _admit_regular_file(
                 state, entry, vdir, rel_posix, info,
@@ -473,8 +464,6 @@ def _walk_by_path(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
                 if _is_link_or_reparse(cur_path) or not _same_identity(again, seen_stat):
                     raise WorkspaceCaptureRefused("changed_dir", f"directory changed during capture: {vdir}")
                 info = os.lstat(child)
-            except WorkspaceCaptureRefused:
-                raise
             except OSError as exc:
                 state.record_skip(rel_posix, "unreadable", vpath=None if exc.errno == errno.ENOENT else _try_vpath(vdir, entry))
                 continue
@@ -503,7 +492,7 @@ def _walk_by_path(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
                     stack.append((child, vname, rel_posix, info, child_names))
                 continue
             if not stat.S_ISREG(info.st_mode):
-                state.record_skip(rel_posix, "special_file")
+                state.record_skip(rel_posix, "special_file", vpath=_try_vpath(vdir, entry))
                 continue
             if not _admit_regular_file(
                 state, entry, vdir, rel_posix, info,
@@ -526,6 +515,8 @@ def capture_workspace_snapshot(
         raise ValueError("max_dir_depth must be a positive int")
     if type(max_scan_entries) is not int or max_scan_entries < 1:
         raise ValueError("max_scan_entries must be a positive int")
+    if by_fd is not None and type(by_fd) is not bool:
+        raise ValueError("by_fd must be a bool or None")
     try:
         canon_prefix = vfs_names.canonical(vfs_prefix)
     except ValueError:
@@ -534,25 +525,24 @@ def capture_workspace_snapshot(
     if type(root_str) is not str or not root_str or not os.path.isabs(root_str):
         raise WorkspaceCaptureRefused("not_directory", "workspace root must be an absolute path")
     try:
+        root_str = os.path.abspath(root_str)
         if _is_link_or_reparse(root_str):
             raise WorkspaceCaptureRefused("symlink_root", "workspace root is a symlink or reparse point")
-        root_real = os.path.realpath(os.path.abspath(root_str), strict=True)
-    except (OSError, UnicodeEncodeError):  # POSIX cannot encode most lone surrogates in a path
+        root_real = os.path.realpath(root_str, strict=True)
+    except (OSError, ValueError):  # embedded NUL or unencodable path
         raise WorkspaceCaptureRefused("unreadable_root", "workspace root does not exist or is unreadable") from None
     if _is_link_or_reparse(root_real):
         raise WorkspaceCaptureRefused("symlink_root", "resolved workspace root is a symlink or reparse point")
     state = _ScanState(max_files, max_file_bytes, max_total_bytes, max_dir_depth, max_scan_entries)
-    walk_by_fd = _by_fd_supported() if by_fd is None else bool(by_fd)
+    walk_by_fd = _by_fd_supported() if by_fd is None else by_fd
     try:
         (_walk_by_fd if walk_by_fd else _walk_by_path)(root_real, canon_prefix, state)
-    except WorkspaceCaptureRefused:
-        raise
     except OSError as exc:
         raise WorkspaceCaptureRefused("unreadable_root", f"workspace read failed: {errno.errorcode.get(exc.errno, 'io_error')}") from None
     frozen = MappingProxyType(dict(sorted(state.files.items())))
     return WorkspaceTreeSnapshot(
         canon_prefix, frozen, _compute_ws_tree_sha256(frozen), len(frozen), state.total_bytes,
-        state.truncated, state.truncation_reason, state.skipped_count, tuple(state.skipped_files),
+        state.truncated, state.truncation_reason, state.skipped_count, tuple(map(MappingProxyType, state.skipped_files)),
         frozenset(state.skipped_paths), state.scan_stopped_early,
     )
 
@@ -622,14 +612,20 @@ def build_t0_provenance(t0: WorkspaceTreeSnapshot) -> EvidenceProvenance | None:
 
 def snapshot_ram_bytes(snap: WorkspaceTreeSnapshot | None) -> int:
     """Estimate resident RAM bytes held by a live ``WorkspaceTreeSnapshot``."""
-    return 0 if snap is None else snap.total_bytes + snap.file_count * 256 + 512
+    if snap is None:
+        return 0
+    skipped = sum(len(path) + 96 for path in snap.skipped_paths) + sum(len(row["path"]) + 256 for row in snap.skipped_files)
+    return snap.total_bytes + snap.file_count * 256 + skipped + 512
 
 
 def effective_capture_max_bytes(*, budget_bytes: int, max_cache_ram_bytes: int, max_bundle_file_bytes: int) -> int:
     """Compute a per-snapshot byte cap so t0 + t1 + base64 + step args fit bundle and RAM limits."""
-    ceil_bytes = min(int(budget_bytes), int(max_cache_ram_bytes), int(max_bundle_file_bytes))
+    limits = (budget_bytes, max_cache_ram_bytes, max_bundle_file_bytes)
+    if any(type(v) is not int or v < 0 for v in limits):
+        raise ValueError("capture budgets must be non-negative ints")
+    ceil_bytes = min(limits)
     reserve = min(256 * 1024, max(0, ceil_bytes // 4))
-    return min(DEFAULT_MAX_TOTAL_BYTES, max(1024, (ceil_bytes - reserve) // 5))
+    return min(DEFAULT_MAX_TOTAL_BYTES, ceil_bytes, max(1024, (ceil_bytes - reserve) // 5))
 
 
 def extract_workspace_dir_from_run(params: Any) -> str | None:
@@ -654,7 +650,7 @@ def capture_contained_t0(
     if ws_err is not None or ws_dir is None:
         return None, None, str((ws_err or {}).get("detail", "workspace_path_outside_root"))
     try:
-        snap = capture_workspace_snapshot(os.fspath(ws_dir), max_total_bytes=max(1024, int(max_total_bytes)))
+        snap = capture_workspace_snapshot(os.fspath(ws_dir), max_total_bytes=max_total_bytes)
     except WorkspaceCaptureRefused as exc:
         return None, None, exc.code
     return ws_dir, snap, None
@@ -671,9 +667,7 @@ def capture_contained_t1_diff(
     if ws_err is not None or verified_dir is None:
         return None, str((ws_err or {}).get("detail", "workspace_t1_refused"))
     try:
-        t1_snap = capture_workspace_snapshot(
-            os.fspath(verified_dir), vfs_prefix=t0_snap.vfs_prefix, max_total_bytes=max(1024, int(max_total_bytes)),
-        )
+        t1_snap = capture_workspace_snapshot(verified_dir, vfs_prefix=t0_snap.vfs_prefix, max_total_bytes=max_total_bytes)
     except WorkspaceCaptureRefused as exc:
         return None, exc.code
     return compute_workspace_diff(t0_snap, t1_snap), None
@@ -681,24 +675,27 @@ def capture_contained_t1_diff(
 
 def safe_extract_result_metadata(result: Any, *, max_prose_bytes: int) -> tuple[bool, dict[str, Any] | None, str, str]:
     """Return ``(failed, safe_result_dict, bounded_claim, bounded_cot)`` from a run result."""
+    if type(max_prose_bytes) is not int or max_prose_bytes < 0:
+        raise ValueError("max_prose_bytes must be a non-negative int")
     if not isinstance(result, Mapping):
         return False, None, "", ""
-    raw_exit = result.get("exit_code")
-    failed = result.get("status") == "error" or result.get("code") is not None or (type(raw_exit) is int and raw_exit != 0)
-    safe_result: dict[str, Any] = {
-        "status": _utf8(str(result.get("status", ""))).decode("utf-8"),
-        "code": _utf8(str(result.get("code", ""))).decode("utf-8") if result.get("code") is not None else None,
-    }
-    if type(raw_exit) is int:
-        safe_result["exit_code"] = raw_exit
+
+    def _text(value: Any) -> str:
+        try:
+            return utf8_safe(str(value))
+        except (ValueError, RecursionError):
+            return ""
 
     def _bound(raw: Any) -> str:
-        if type(raw) is not str or not raw or "\x00" in raw:
-            return ""
-        return _utf8(raw)[:max_prose_bytes].decode("utf-8", "ignore")
+        return utf8_safe(raw[:max_prose_bytes], max_prose_bytes) if type(raw) is str and "\x00" not in raw else ""
 
-    claim_raw = result.get("assistant_claim") if type(result.get("assistant_claim")) is str else result.get("text")
-    return failed, safe_result, _bound(claim_raw), _bound(result.get("cot_trace"))
+    raw_exit, status, code = result.get("exit_code"), result.get("status", ""), result.get("code")
+    failed = status == "error" or code is not None or (type(raw_exit) is int and raw_exit != 0)
+    safe_result: dict[str, Any] = {"status": _text(status), "code": _text(code) if code is not None else None}
+    if type(raw_exit) is int and raw_exit.bit_length() <= _MAX_INT_BITS:
+        safe_result["exit_code"] = raw_exit
+    claim = result.get("assistant_claim")
+    return failed, safe_result, _bound(claim if type(claim) is str else result.get("text")), _bound(result.get("cot_trace"))
 
 
 def prepare_run_mount_and_provenance(state_record: Mapping[str, Any]) -> tuple[Mount, EvidenceProvenance | None, int]:
@@ -780,15 +777,19 @@ def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]
         raise ValueError("provenance_contents_invalid")
     known_contents = tuple((vfs_names.canonical(p[0]), p[1]) for p in kc_raw)
     known_absent = tuple(vfs_names.canonical(p) for p in ka_raw)
-    known_dirs: list[tuple[str, tuple[tuple[str, str], ...]]] = []
+    if any(type(d) is not str for d in kd_raw):
+        raise ValueError("provenance_dirs_invalid")
+    known_dirs = []
     for d, ents in sorted(kd_raw.items()):
-        if type(d) is not str or not isinstance(ents, list) or any(
-            not isinstance(i, list) or len(i) != 2 or not _valid_utf8_str(i[0]) or i[1] not in ("file", "dir") for i in ents
+        if not isinstance(ents, list) or any(
+            not isinstance(i, list) or len(i) != 2 or not _valid_utf8_str(i[0]) or type(i[1]) is not str or i[1] not in ("file", "dir") for i in ents
         ):
             raise ValueError("provenance_dirs_invalid")
         known_dirs.append((vfs_names.canonical(d), tuple((i[0], i[1]) for i in ents)))
     known_blobs: list[tuple[str, bytes]] = []
-    for sha in sorted({str(s) for s in shas_raw}):
+    if isinstance(boundary_shas, (str, bytes)) or any(type(s) is not str or not _HEX64_RE.fullmatch(s) for s in shas_raw):
+        raise ValueError("provenance_blob_entry_invalid")
+    for sha in sorted(set(shas_raw)):
         data = content_blobs.get(sha, extra_blobs.get(sha))
         if data is None:
             raise ValueError(f"provenance_blob_missing:{_safe_ascii_rel(sha)}")
@@ -796,4 +797,4 @@ def deserialize_provenance_envelope(raw: Any, content_blobs: Mapping[str, bytes]
     blob_sha_set = {sha for sha, _ in known_blobs}.union(boundary_shas)
     if any(sha not in blob_sha_set for _, sha in known_contents):
         raise ValueError("provenance_content_blob_missing")
-    return EvidenceProvenance(known_contents, known_absent, tuple(known_dirs), tuple(known_blobs))
+    return EvidenceProvenance(known_contents, known_absent, tuple(known_dirs), tuple(known_blobs)).checked()

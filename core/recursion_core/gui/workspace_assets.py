@@ -293,10 +293,21 @@ function paint(view, st) {
   }), st.widgets && st.widgets.length ? widgetSet(st.widgets, prevWidgets) : "", traceCard(st, openTrace));
 }
 
+// A run that cannot be drawn says so. Its poll goes on, and so does the rest of the thread.
+function drawRun(slot, st) {
+  try {
+    paint(slot.view, st);
+  } catch (_) {
+    slot.view.content.replaceChildren();
+    slot.view.lastText = undefined;
+    note(slot.view.content, "This run could not be drawn.", "err");
+  }
+}
+
 function track(runId, view, t0, isMain) {
   if (!runId) return;
   const cached = S.views.get(runId);
-  if (cached && view) paint(view, cached);
+  if (cached && view) drawRun({ view }, cached);
   const existing = S.polls.get(runId);
   if (existing) {
     if (view) {
@@ -328,7 +339,7 @@ function track(runId, view, t0, isMain) {
     const row = S.lineage.get(runId);
     if (row) row.state = st.state;
     if (slot.view && slot.view.content.isConnected) {
-      paint(slot.view, st);
+      drawRun(slot, st);
       if (slot.isMain && S.focusRun === runId) scrollDown();
     }
     updateMetrics();
@@ -353,7 +364,7 @@ function renderTurn(thread, turn, t0) {
 function spawnView(parentView, sub, t0) {
   const m = meta(sub.engine);
   const v = assistantMsg(sub.engine);
-  const box = h("section", { class: "subagent fam-" + m.family, "aria-label": "Subagent " + safeField(m.label) },
+  const box = h("section", { class: "subagent " + familyClass(m.family), "aria-label": "Subagent " + safeField(m.label) },
     h("div", { class: "subagent-head" }, "Cross-family subagent (" + safeField(m.family_label || "other family") + ")"),
     v.head, v.content, v.extra, v.foot);
   parentView.subs.append(box);

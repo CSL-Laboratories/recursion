@@ -19,14 +19,17 @@ import math
 import unicodedata
 from typing import NamedTuple
 
+from ._text_scan import decode_strict, deeper_than, well_formed
+
 __all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_of"]
 
 MAX_TEXT = 65536
 MAX_TOOLS = 64
 MAX_TOOL_TEXT = 4096
+MAX_INDENTED = 16  # Deeper tool JSON is not indented: that can make a small record huge.
+MAX_IDENT = 256  # Longest tool or item id, and tool name, that is kept.
 _TAIL_LINES = 50  # daemon.control_adapter.OUTPUT_TAIL_LINES
 _TAIL_BYTES = 64 * 1024  # daemon.control_adapter.OUTPUT_TAIL_BYTES
-MAX_TAIL_WINDOW = 256
 _MAX_READINGS = 256  # Give up on a doubt that stays open with more readings than this.
 _COUNT_MAX = 2 ** 53 - 1
 _FLOAT_USAGE_FIELDS = frozenset(("cost_usd", "duration_ms"))
@@ -37,7 +40,8 @@ def _clip(value, limit=MAX_TOOL_TEXT) -> str:
     """Clip text to at most ``limit`` prefix characters, appending an omission marker outside ``limit``."""
     if type(value) is not str:
         try:
-            value = json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False)
+            value = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                               indent=None if deeper_than(value, MAX_INDENTED) else 2)
         except (TypeError, ValueError, RecursionError):
             value = repr(type(value).__name__)
     if type(limit) is not int or limit < 0:
@@ -48,9 +52,8 @@ def _clip(value, limit=MAX_TOOL_TEXT) -> str:
     while cut > 0 and (unicodedata.combining(value[cut]) or unicodedata.category(value[cut]) in ("Mn", "Me")):
         cut -= 1
     head = value[:cut]
-    omitted = len(value) - cut
     sep = "" if not head or head.endswith("\n") else "\n"
-    return f"{head}{sep}[... {omitted} more characters]"
+    return f"{head}{sep}[... {len(value) - cut} more characters]"
 
 
 def _count(value, *, allow_float: bool = False):
@@ -61,6 +64,11 @@ def _count(value, *, allow_float: bool = False):
     if allow_float and type(value) is float and math.isfinite(value) and 0.0 <= value <= float(_COUNT_MAX):
         return 0.0 if value == 0.0 else value
     return None
+
+
+def _ident(value) -> str:
+    """An id to match records by. One too long to keep is no id, as a missing one is."""
+    return value if type(value) is str and len(value) <= MAX_IDENT else ""
 
 
 def _usage_value(key: str, value):
@@ -176,8 +184,8 @@ class _Reader:
             self._finish_rollback()
         if len(self.tools) >= MAX_TOOLS:
             return None
-        entry = {"id": ident if type(ident) is str else "", "name": name if type(name) is str else "tool",
-                 "input": _clip(given), "output": "", "status": "running"}
+        entry = {"id": _ident(ident), "name": name[:MAX_IDENT] if type(name) is str else "tool", "input": _clip(given),
+                 "output": "", "status": "running"}
         self.tools.append(entry)
         if entry["id"]:
             if self._tx_active:
@@ -202,9 +210,7 @@ class _Reader:
         elif kind == "user":
             for block in content:
                 if type(block) is dict and block.get("type") == "tool_result":
-                    tool_use_id = block.get("tool_use_id")
-                    entry = self.by_id.get(tool_use_id) if type(tool_use_id) is str and tool_use_id else None
-                    if entry is not None:
+                    if (entry := self.by_id.get(_ident(block.get("tool_use_id")))) is not None:
                         status = "error" if block.get("is_error") is True else "done"
                         self._set_tool_result(entry, _clip(block.get("content")), status)
         elif kind == "result":
@@ -226,7 +232,7 @@ class _Reader:
         if type(item) is not dict:
             return
         sort = item.get("type")
-        ident = item.get("id") if type(item.get("id")) is str else ""
+        ident = _ident(item.get("id"))
         if sort in ("agent_message", "agentMessage"):
             if completed and type(item.get("text")) is str:
                 if ident in self.deltas:
@@ -270,8 +276,7 @@ class _Reader:
         if method in ("item/started", "item/completed"):
             self._codex_item(method == "item/completed", params.get("item"))
         elif method == "item/agentMessage/delta" and type(params.get("delta")) is str:
-            key = params.get("itemId") if type(params.get("itemId")) is str else ""
-            self._append_delta(key, params["delta"])
+            self._append_delta(_ident(params.get("itemId")), params["delta"])
         elif method == "thread/tokenUsage/updated":
             token_usage = params.get("tokenUsage") if type(params.get("tokenUsage")) is dict else {}
             span = token_usage.get("last") if type(token_usage.get("last")) is dict else token_usage.get("total")
@@ -342,7 +347,7 @@ class _Reader:
         if self._rollback_pending:
             self._finish_rollback()
         try:
-            line = json.loads(raw)
+            line = decode_strict(raw)
         except (TypeError, ValueError, RecursionError):
             return
         if type(line) is not dict:
@@ -396,11 +401,10 @@ class _Reader:
                     parts.append(joined)
         return "\n\n".join(parts)
 
-
     def snapshot(self, complete: bool) -> dict:
         if self._rollback_pending:
             self._finish_rollback()
-        text = self.full_text()
+        text = well_formed(self.full_text())
         if len(text) > MAX_TEXT:
             text = text[:MAX_TEXT] + "\n[... answer shortened by the workspace]"
         return {
@@ -713,7 +717,7 @@ class StreamAccumulator:
                     if fresh:
                         max_k = len(lines) - fresh
             for k in range(max_k, 0, -1):
-                if base_lines[-k:] == lines[:k]:
+                if base_lines[-1] == lines[k - 1] and base_lines[-k:] == lines[:k]:
                     base_overlap = k
                     break
         slid = len(base_lines) - base_overlap
@@ -741,7 +745,7 @@ class StreamAccumulator:
                 if consumed == len(lines):
                     self._pending = None
                     self._line_bytes, self._ends = end_bytes, ends
-                    self._prev_lines = lines[-MAX_TAIL_WINDOW:]
+                    self._prev_lines = lines  # all of them: a shorter copy would not match the same tail again
                 else:
                     self._pending = (list(lines), consumed, end_bytes, ends)
         if doubt is not None and (grew or retry):

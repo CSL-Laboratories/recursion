@@ -93,9 +93,12 @@ export function pill(state) {
   const text = state ? safeField(state).replace(/_/g, " ") : "unknown";
   return h("span", { class: "pill", "data-tone": tone(state) }, text);
 }
+// The only data that reaches a class name.
+export function familyClass(family) {
+  return "fam-" + (typeof family === "string" && /^[a-z]+$/.test(family) ? family : "other");
+}
 export function familyBadge(label, family) {
-  const name = typeof family === "string" && /^[a-z]+$/.test(family) ? family : "other";
-  return h("span", { class: "badge fam-" + name }, safeField(label || "engine"));
+  return h("span", { class: "badge " + familyClass(family) }, safeField(label || "engine"));
 }
 
 export function copyButton(getText, label = "Copy") {
@@ -169,7 +172,8 @@ function prose(text, into) {
       into.append(h("h3", null, inline(lines[0].replace(/^#{1,4}\s+/, ""))));
     } else {
       const p = h("p");
-      lines.forEach((l, n) => { if (n) p.append(h("br")); p.append(...inline(l)); });
+      // One call per part: a long line has more parts than one call can take arguments.
+      lines.forEach((l, n) => { if (n) p.append(h("br")); for (const part of inline(l)) p.append(part); });
       into.append(p);
     }
   }
@@ -189,31 +193,60 @@ function codeView(lang, body) {
     h("pre", null, h("code", null, cleanBody)));
 }
 
+// A deleted "-- x" reads "--- x" and an added "++ b/y" reads "+++ b/y", as file headers do. The counts in "@@" say
+// which lines are content, so such a line stays a row: it is never dropped and never renames the file.
+const MAX_LINE_NO = 999999999;
 export function parseDiff(body) {
-  const files = [];
-  let file = null, oldN = 0, newN = 0;
-  const open = (name) => { file = { name: name || "", old: "", add: 0, del: 0, rows: [] }; files.push(file); };
-  for (const line of body.split("\n")) {
+  const files = [], lines = body.split("\n");
+  let file = null, oldN = 0, newN = 0, oldLeft = 0, newLeft = 0;
+  const open = (name) => {
+    file = { name: name || "", old: "", add: 0, del: 0, rows: [] };
+    files.push(file);
+    oldLeft = newLeft = 0;
+  };
+  const rename = (line) => {
+    const name = line.slice(4).replace(/^b\//, "");
+    file.name = name === "/dev/null" ? file.old : name;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], fresh = !file || !file.rows.length;
     if (line.startsWith("diff --git ")) { open((/ b\/(.+)$/.exec(line) || [])[1]); continue; }
     if (line.startsWith("--- ")) {
-      if (!file || file.rows.length) open("");
-      file.old = line.slice(4).replace(/^a\//, "");
-      continue;
+      // Inside a hunk a pair is a header only if "@@" follows too early: the counts were wrong.
+      const pair = i + 1 < lines.length && lines[i + 1].startsWith("+++ ") && ((oldLeft <= 0 && newLeft <= 0) ||
+        ((oldLeft !== 1 || newLeft !== 1) && i + 2 < lines.length && lines[i + 2].startsWith("@@ -")));
+      if (pair || fresh) {
+        if (!file || !fresh) open("");
+        file.old = line.slice(4).replace(/^a\//, "");
+        if (pair) rename(lines[++i]);
+        continue;
+      }
     }
-    if (line.startsWith("+++ ")) {
+    if (fresh && line.startsWith("+++ ")) {
       if (!file) open("");
-      const name = line.slice(4).replace(/^b\//, "");
-      file.name = name === "/dev/null" ? file.old : name;
+      rename(line);
       continue;
     }
-    if (/^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename (from|to) )/.test(line)) continue;
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (fresh && /^(index |new file mode|deleted file mode|old mode|new mode|similarity index|rename (from|to) )/.test(line)) continue;
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
     if (!file) open("");
-    if (hunk) { oldN = +hunk[1]; newN = +hunk[2]; file.rows.push({ k: "hunk", t: line }); }
-    else if (line.startsWith("+")) { file.add++; file.rows.push({ k: "add", o: "", n: newN++, s: "+", t: line.slice(1) }); }
-    else if (line.startsWith("-")) { file.del++; file.rows.push({ k: "del", o: oldN++, n: "", s: "-", t: line.slice(1) }); }
-    else if (line.startsWith("\\")) file.rows.push({ k: "meta", o: "", n: "", s: "", t: line });
-    else if (line !== "" || file.rows.length) file.rows.push({ k: "ctx", o: oldN++, n: newN++, s: " ", t: line.replace(/^ /, "") });
+    if (hunk) {
+      oldN = Math.min(+hunk[1], MAX_LINE_NO);
+      newN = Math.min(+hunk[3], MAX_LINE_NO);
+      oldLeft = hunk[2] === undefined ? 1 : +hunk[2];
+      newLeft = hunk[4] === undefined ? 1 : +hunk[4];
+      file.rows.push({ k: "hunk", t: line });
+    } else if (line.startsWith("+")) {
+      file.add++; newLeft--;
+      file.rows.push({ k: "add", o: "", n: newN++, s: "+", t: line.slice(1) });
+    } else if (line.startsWith("-")) {
+      file.del++; oldLeft--;
+      file.rows.push({ k: "del", o: oldN++, n: "", s: "-", t: line.slice(1) });
+    } else if (line.startsWith("\\")) file.rows.push({ k: "meta", o: "", n: "", s: "", t: line });
+    else if (line !== "" || file.rows.length) {
+      oldLeft--; newLeft--;
+      file.rows.push({ k: "ctx", o: oldN++, n: newN++, s: " ", t: line.replace(/^ /, "") });
+    }
   }
   return files.filter((f) => f.rows.length || f.name);
 }
@@ -509,14 +542,15 @@ function drawCommand(ctx, c, region) {
   }
 }
 
+const MAX_CANVAS_PX = 16384;  // surface_render_plan.MAX_VIEWPORT_PX
 export function paintPlan(plan, canvas, patch) {
   const vp = plan.viewport || {};
   const scale = (vp.dpr_milli || 1000) / 1000;
   const cmds = Array.isArray(plan.commands) ? plan.commands : [];
   let maxY = 0;
   for (const c of cmds) if (hasDrawBounds(c) && c.layer !== "chrome") maxY = Math.max(maxY, c.rect[1] + c.rect[3]);
-  const targetW = Math.max(1, vp.width | 0);
-  const targetH = Math.max(24, Math.min(vp.height | 0, Math.ceil(maxY + 8 * scale)));
+  const targetW = Math.max(1, Math.min(vp.width | 0, MAX_CANVAS_PX));
+  const targetH = Math.max(24, Math.min(vp.height | 0, Math.ceil(maxY + 8 * scale), MAX_CANVAS_PX));
   const canPatch = Boolean(
     patch && patch.full === false && Array.isArray(patch.regions) && patch.regions.every(validRegion) &&
     typeof plan.digest === "string" && patch.curr_digest === plan.digest &&

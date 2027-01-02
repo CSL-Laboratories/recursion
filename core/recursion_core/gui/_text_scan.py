@@ -1,5 +1,10 @@
-"""Sparse scans for S1 text. Only printable ASCII is independent of the Unicode profile."""
+"""Sparse scans for S1 text. Only printable ASCII is independent of the Unicode profile.
 
+Also what the workspace's stream reader needs for engine records: a strict decoder, a depth check and
+surrogate repair.
+"""
+
+import json
 import re
 
 # The admitted projections also need whole-string checks for their ASCII shortcuts.
@@ -12,7 +17,9 @@ _ESCAPE_RUN = re.compile(f"[^{_LITERAL}]+")
 
 
 def all_displayable(text: str, displayable) -> bool:
-    """Check an exact string, stopping at the first refusal even for large max_len."""
+    """Check a string, stopping at the first refusal even for large max_len."""
+    if type(text) is not str:
+        text = str.__str__(text)  # a subclass may answer len() and comparisons as it likes
     if len(text) == 1:
         return " " <= text <= "~" or displayable(text)
     for match in _NON_PRINTABLE_ASCII.finditer(text):
@@ -35,6 +42,8 @@ def escape_char(ch, ascii_only, displayable):
 
 
 def escape_sparse(text: str, ascii_only: bool, displayable) -> str:
+    if type(text) is not str:
+        text = str.__str__(text)  # or isascii(), isprintable() and replace()
     # A single replace also handles long runs of backslashes in printable ASCII.
     if text.isascii() and text.isprintable():
         return text.replace("\\", "\\\\")
@@ -63,3 +72,46 @@ def escape_iterable(text, ascii_only, displayable) -> str:
     for ch in text:
         out.append(escape_char(ch, ascii_only, displayable))
     return "".join(out)
+
+
+def well_formed(text: str) -> str:
+    """``text`` with split surrogate pairs joined and every lone surrogate as U+FFFD, so it always encodes."""
+    if text.isascii():
+        return text
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return text
+
+
+def deeper_than(value, levels: int) -> bool:
+    """Whether dicts and lists nest more than ``levels`` deep in ``value``. Never recurses."""
+    nodes = [value] if type(value) is dict or type(value) is list else []
+    for _ in range(levels):
+        nodes = [kid for node in nodes for kid in (node.values() if type(node) is dict else node)
+                 if type(kid) is dict or type(kid) is list]
+        if not nodes:
+            return False
+    return bool(nodes)
+
+
+def _unique(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _no_constant(_token):
+    raise ValueError("not JSON")
+
+
+_DECODE = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_no_constant).decode  # built once, not per record
+
+
+def decode_strict(raw):
+    """``json.loads`` for one str or bytes record, with ValueError for a repeated key, NaN or Infinity too."""
+    if type(raw) is str:
+        return _DECODE(raw)
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_no_constant)

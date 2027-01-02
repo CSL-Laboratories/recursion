@@ -262,10 +262,13 @@ class NewRunTests(unittest.TestCase):
                 for _ in range(3):
                     self.bridge.refresh_from_registry()
                 self.assertEqual(self.sessions(), kept)
-                if name != "backwards":  # past the ids kept, an older start is all that tells a forgotten run
-                    self.assertEqual(self.finish(500, clock, "more"), [])
+                self.assertEqual(self.finish(500, clock, "more"), [])
+                kept = self.sessions()
+                for _ in range(3):
+                    self.bridge.refresh_from_registry()
+                self.assertEqual(self.sessions(), kept)
                 self.assertLessEqual(max(_sizes(self.bridge)), 17)
-                self.assertLessEqual(len(self.bridge._pruned), 3 * 16)
+                self.assertLessEqual(len(self.bridge._pruned), 16)
 
     def test_start_times_that_are_no_finite_number_are_unknown(self):
         for value in (None, True, False, math.inf, -math.inf, math.nan, 10**400, "5", [5]):
@@ -286,6 +289,64 @@ class NewRunTests(unittest.TestCase):
             for run_id, at in (("run-concurrent", 1000.5), ("run-clock-stepped-back", 3.0)):
                 self.bridge.sync_run_record(self.registry.row(run_id, at))
                 self.assertEqual(self.store.get_session(run_id).status, "ended")
+            self.assertEqual(self.bridge._pruned_filters, [])  # none is made while the ids kept suffice
+
+    def spill(self, *runs):
+        """Report runs, then enough later ones that the first are no longer among the ids kept."""
+        for run_id, at in runs:
+            self.bridge.sync_run_record(self.registry.row(run_id, at))
+        self.assertEqual(self.finish(100, lambda number: 1000.0 + number, "later"), [])
+        self.assertTrue({run_id for run_id, _ in runs}.isdisjoint({*self.bridge._pruned, *self.bridge._run_states}))
+
+    def made(self, run_id, at):
+        """Whether the bridge makes a session of this record."""
+        self.bridge.sync_run_record(self.registry.row(run_id, at))
+        return self.store.get_session(run_id) is not None
+
+    def test_a_backdated_run_is_new_after_the_ids_kept_overflow(self):
+        self.bridge.attach()
+        self.assertEqual(self.finish(100, lambda number: 1000.0 + number), [])
+        self.assertNotIn("run-00000", self.bridge._pruned)
+        self.assertLessEqual(len(self.bridge._pruned), 16)
+        self.assertTrue(self.made("new-backdated", 3.0))
+        self.assertEqual(self.store.get_session("new-backdated").status, "ended")
+        self.bridge.detach()
+        self.registry.row("new-detached", 3.0)
+        self.bridge.attach()
+        self.assertIn("new-detached", self.sessions())
+        self.assertEqual(self.store.get_session("new-detached").status, "ended")
+        for _ in range(3):
+            self.bridge.refresh_from_registry()
+        self.assertEqual(sorted(self.sessions()), ["new-backdated", "new-detached"])
+
+    def test_a_spilled_run_is_told_from_a_later_launch_under_its_id(self):
+        self.spill(("run-reused", 1000.0), ("run-zero", -0.0), ("run-undated", None))
+        for run_id, at in (("run-reused", 1000.0), ("run-reused", 1000), ("run-reused", None), ("run-zero", 0.0),
+                           ("run-zero", -0.0), ("run-undated", None), ("run-undated", 5.0)):
+            self.assertFalse(self.made(run_id, at), (run_id, at))
+        for run_id in ("run-reused", "run-zero"):
+            self.assertTrue(self.made(run_id, 3.0), run_id)
+            self.assertEqual(self.store.get_session(run_id).status, "ended")
+
+    def test_a_spilled_id_that_is_no_valid_utf8_breaks_neither_prune_nor_refresh(self):
+        self.bridge._managed_runs["run-\ud800"] = ("subagent", "gone", "default")
+        self.spill(("run-\ud800", 1.0))
+        kept = self.sessions()
+        self.bridge.refresh_from_registry()
+        self.assertNotIn("run-\ud800", self.bridge._run_states)
+        self.assertEqual(self.sessions(), kept)
+
+    def test_the_filters_are_bounded_and_drop_the_oldest_first(self):
+        tokens = [b"run-%d" % number for number in range(40)]
+        with mock.patch.multiple(bridge_mod, _PRUNED_FILTER_SLICE_CAP=4, _PRUNED_FILTER_MAX_SLICES=2):
+            for count, token in enumerate(tokens, 1):
+                self.assertFalse(self.bridge._bloom_has_locked(token))
+                self.bridge._bloom_add_locked(token)
+                self.assertTrue(self.bridge._bloom_has_locked(token))
+                self.assertEqual(len(self.bridge._pruned_filters), min((count + 3) // 4, 2))
+        self.assertEqual([token for token in tokens if self.bridge._bloom_has_locked(token)], tokens[-8:])
+        self.assertEqual({len(part) for part in self.bridge._pruned_filters}, {256 * 1024})
+        self.assertNotEqual(self.bridge._bloom_bits(b"run"), _bridge()[0]._bloom_bits(b"run"))  # keyed per bridge
 
     def test_a_live_start_and_a_session_the_store_has_are_never_dropped(self):
         self.finish(100)

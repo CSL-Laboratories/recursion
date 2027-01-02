@@ -59,7 +59,6 @@ __all__ = [
 RL_FIXTURE_SCHEMA = "rl_fixture.v1"
 DEMO_SCHEMA = "wrong_node_replay_demo.v1"
 
-
 VERDICT_BINDING_DOMAIN = b"csl.verdict.v1\x00"
 MAX_CONSUMED_PER_BRANCH = 4096
 _FORK_NONCE = re.compile("[0-9a-f]{32}")
@@ -89,11 +88,12 @@ def verify_tbw1_chain(frames: Sequence[bytes]) -> list[dict]:
 def compute_verdict_binding_digest(workspace_tree_oid: str, check_spec_oid: str, epoch_id: int, *,
                                    oid_format: str = "sha256") -> str:
     width = 64 if oid_format == "sha256" else 40 if oid_format == "sha1" else 0
-    oids = (workspace_tree_oid, check_spec_oid)
     if (not width or type(epoch_id) is not int or not 0 <= epoch_id < 1 << 64
-            or any(type(x) is not str or len(x) != width or not re.fullmatch("[0-9a-f]+", x) for x in oids)):
+            or type(workspace_tree_oid) is not str or len(workspace_tree_oid) != width
+            or type(check_spec_oid) is not str or len(check_spec_oid) != width
+            or not re.fullmatch("[0-9a-f]+", oids := workspace_tree_oid + check_spec_oid)):
         raise DurableIOError("invalid object format, oid or epoch", code="E_DIO_VERDICT_BINDING")
-    body = VERDICT_BINDING_DOMAIN + bytes.fromhex(workspace_tree_oid + check_spec_oid)
+    body = VERDICT_BINDING_DOMAIN + bytes.fromhex(oids)
     return "sha256:" + hashlib.sha256(body + struct.pack(">Q", epoch_id)).hexdigest()
 
 
@@ -204,6 +204,15 @@ class ReplayReport:
     detached_replay: bool = False
     step_output_digests_matched: bool = True
 
+    @staticmethod
+    def _outputs_match(left, right, step=persist.ToolStep, digest=persist.ToolStep.output_digest, sha256=hashlib.sha256):
+        # Equal ASCII has identical UTF-8 bytes. Keep custom digests and encoding errors observable.
+        if (type(left) is step and type(right) is step and step.output_digest is digest and hashlib.sha256 is sha256
+                and type(left.output) is str and type(right.output) is str and left.output.isascii()
+                and left.output == right.output):
+            return True
+        return left.output_digest == right.output_digest
+
     def to_dict(self) -> dict:
         return {
             "t0_pre_state_hash": self.t0_pre_state_hash,
@@ -228,16 +237,17 @@ def provenance_from_bundle(bundle: FlightBundle) -> EvidenceProvenance:
         return bundle.evidence_provenance
     b = bundle.boundary
     t0_map = {**b.read_pre_values, **b.write_pre_values}
-    known_contents = tuple((p, sha) for p, sha in sorted(t0_map.items()) if sha is not None and sha in b.content_blobs)
-    known_absent = tuple(p for p, sha in sorted(t0_map.items()) if sha is None)
-    needed_shas = sorted({sha for _, sha in known_contents})
-    known_blobs = tuple((sha, b.content_blobs[sha]) for sha in needed_shas)
-    return EvidenceProvenance(
-        known_contents=known_contents,
-        known_absent=known_absent,
-        known_dirs=b.dir_listings,
-        known_blobs=known_blobs,
-    )
+    contents, absent, needed = [], [], set()
+    for path in sorted(t0_map):
+        sha = t0_map[path]
+        if sha is None:
+            absent.append(path)
+        elif sha in b.content_blobs:
+            contents.append((path, sha))
+            needed.add(sha)
+    blobs = tuple((sha, b.content_blobs[sha]) for sha in sorted(needed))
+    return EvidenceProvenance(known_contents=tuple(contents), known_absent=tuple(absent),
+                              known_dirs=b.dir_listings, known_blobs=blobs)
 
 
 def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
@@ -336,41 +346,44 @@ def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_
 
 def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, ambient_boundary: AmbientBoundary,
                        recorder: CausalFlightRecorder | None = None, failed: bool = False, hard_task: bool = False,
-                       assistant_claim: str = "", cot_trace: str = "",
-                       partial_workspace: bool = False,
+                       assistant_claim: str = "", cot_trace: str = "", partial_workspace: bool = False,
                        source_provenance: EvidenceProvenance | None = None) -> FlightBundle:
     """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
     action_seq = tuple(actions)
     owns_recorder = recorder is None
     if owns_recorder:
         prov_b = source_provenance.approx_bytes() if source_provenance is not None else 0
-        act_b = sum(len(a.output.encode("utf-8")) + sum(len(v) for v in (a.args or {}).values() if isinstance(v, str)) for a in action_seq)
-        active_recorder = CausalFlightRecorder(
+        act_b = 0
+        for act in action_seq:
+            output = act.output
+            act_b += len(output) if type(output) is str and output.isascii() else len(output.encode("utf-8"))
+            if args := act.args:
+                for value in args.values():
+                    if isinstance(value, str):
+                        act_b += len(value)
+        recorder = CausalFlightRecorder(
             max_ram_bytes=max(DEFAULT_MAX_RAM_BYTES, prov_b * 2 + act_b * 2 + DEFAULT_MAX_RAM_BYTES),
             policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0),
         )
-    else:
-        active_recorder = recorder
     partial_dirs = dict(source_provenance.known_dirs) if (partial_workspace and source_provenance is not None) else None
     try:
-        session = active_recorder.start_session(
+        session = recorder.start_session(
             run_id, mount, branch, ambient_boundary=ambient_boundary, partial_dir_listings=partial_dirs,
             partial_workspace=partial_workspace, evidence_provenance=(source_provenance if partial_workspace else None),
         )
         for act in action_seq:
-            args = dict(act.args or {})
+            args = dict(act.args or ())
             if act.tool in _VFS_TOOLS:
                 _dispatch_vfs_action(session, act, args, partial_workspace=partial_workspace)
             else:
                 session.record_tool_output(act.tool, act.output, path=act.path, args=args, exit_code=act.exit_code,
                                            span_id=act.span_id, parent_span_id=act.parent_span_id)
-        replayed_bundle, _receipt = session.finish(
-            failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
-        )
+        replayed_bundle, _ = session.finish(failed=failed, hard_task=hard_task, assistant_claim=assistant_claim,
+                                            cot_trace=cot_trace)
         return replayed_bundle
     finally:
         if owns_recorder:
-            active_recorder.shutdown()
+            recorder.shutdown()
 
 
 def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
@@ -384,29 +397,24 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
                   and captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash)
         post_ok = (captured.boundary.post_state_hash == replayed.boundary.post_state_hash
                    and captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash)
-    step_checks = [len(captured.steps) == len(replayed.steps)]
+    step_errors, paired = int(len(captured.steps) != len(replayed.steps)), 0
     for orig_step, rep_step in zip(captured.steps, replayed.steps):
-        step_checks.append(
-            orig_step.tool == rep_step.tool
-            and orig_step.exit_code == rep_step.exit_code
-            and orig_step.output_digest == rep_step.output_digest
-        )
-    step_digests_ok = all(step_checks)
-    evidence_complete = (
-        all(c.detail != "uncaptured_evidence" for c in orig_verdict.checks)
-        and all(c.detail != "uncaptured_evidence" for c in replay_verdict.checks)
-    )
+        paired += 1
+        if not (orig_step.tool == rep_step.tool and orig_step.exit_code == rep_step.exit_code
+                and ReplayReport._outputs_match(orig_step, rep_step)):
+            step_errors += 1
+    evidence_complete = (all(c.detail != "uncaptured_evidence" for c in orig_verdict.checks)
+                         and all(c.detail != "uncaptured_evidence" for c in replay_verdict.checks))
     checks = (
-        pre_ok,
-        post_ok,
+        pre_ok, post_ok,
         captured.boundary.write_post_values == replayed.boundary.write_post_values,
         orig_verdict.verdict == replay_verdict.verdict,
         orig_verdict.rubric_score == replay_verdict.rubric_score,
         orig_verdict.state_claim_divergence == replay_verdict.state_claim_divergence,
         evidence_complete,
-        *step_checks,
     )
-    return round(sum(1 for ok in checks if not ok) / float(len(checks)), 6), step_digests_ok
+    errors = step_errors + sum(1 for ok in checks if not ok)
+    return round(errors / (len(checks) + 1 + paired), 6), step_errors == 0
 
 
 def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_actions=None,
@@ -430,12 +438,12 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
     drift, step_digests_ok = _compute_replay_drift(
         bundle, replayed_orig, original_verdict, replayed_orig_verdict, detached=detached,
     )
+    replayed_post = replayed_orig.boundary.boundary_post_hash if detached else replayed_orig.boundary.post_state_hash
+    del replayed_orig
     t0_ok_2, corrected_verdict, corrected_post_hash = False, None, None
     if corrected_actions is not None:
-        if detached:
-            active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle)
-        else:
-            active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle, mount=active_mount)
+        active_mount_2, branch_corr, hash_corr = (reset_to_t0(bundle) if detached
+                                                  else reset_to_t0(bundle, mount=active_mount))
         t0_ok_2 = hash_corr == expected_t0
         replayed_corr = execute_trajectory(
             active_mount_2, branch_corr, corrected_actions, run_id=f"{bundle.run_id}-replay-corr",
@@ -450,10 +458,8 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         t0_pre_state_hash=bundle.boundary.pre_state_hash,
         t0_reset_before_original_verified=t0_ok_1, t0_reset_before_corrected_verified=t0_ok_2,
         original_post_state_hash=(_detached_expected_post_hash(bundle) if detached else bundle.boundary.post_state_hash),
-        replayed_original_post_state_hash=(replayed_orig.boundary.boundary_post_hash if detached
-                                           else replayed_orig.boundary.post_state_hash),
-        corrected_post_state_hash=corrected_post_hash, replay_drift=drift,
-        original_verdict=original_verdict, replayed_original_verdict=replayed_orig_verdict,
+        replayed_original_post_state_hash=replayed_post, corrected_post_state_hash=corrected_post_hash,
+        replay_drift=drift, original_verdict=original_verdict, replayed_original_verdict=replayed_orig_verdict,
         corrected_verdict=corrected_verdict,
         t0_boundary_pre_hash=(expected_t0 if detached else bundle.boundary.boundary_pre_hash),
         detached_replay=detached,
@@ -531,8 +537,8 @@ def compile_counterfactual_rl_fixture(
     flipped_checks: list[RubricCheck] = []
     for check in rubric.checks:
         if check.kind == "only_allowed_writes" and old_canon and new_canon:
-            updated = tuple(new_canon if vfs_names.canonical(p) == old_canon else vfs_names.canonical(p)
-                            for p in (check.expected or ()))
+            updated = tuple(new_canon if path == old_canon else path
+                            for path in map(vfs_names.canonical, check.expected or ()))
             flipped_checks.append(RubricCheck(check.check_id, check.kind, expected=updated, weight=check.weight))
         elif check.kind == "file_unchanged" and old_canon and new_canon and check.path == new_canon:
             flipped_checks.append(RubricCheck(check.check_id, "file_unchanged", path=old_canon, weight=check.weight))
@@ -574,14 +580,15 @@ def _node_config_json(node_name: str, replicas: int, drain_mode: bool) -> str:
 
 def _verify_memory_tbw1_chain(bundle: FlightBundle, inline_threshold: int = 4096) -> tuple[list[dict], int]:
     """Encode/decode chained TBW1 frames with SHA-256 blob dedup in memory when SQLite WAL guard triggers."""
-    blobs: dict[str, bytes] = {}
+    blobs: dict[str, bytes | str] = {}
     prev = turn_codec.GENESIS
     restored: list[dict] = []
     for seq, step in enumerate(bundle.steps, 1):
         inline, refs = {}, {}
         for key, value in step.to_turn_payload(bundle.run_id).items():
-            if isinstance(value, str) and len(value.encode("utf-8")) >= inline_threshold:
-                data = value.encode("utf-8")
+            if isinstance(value, str) and len(data := value.encode("utf-8")) >= inline_threshold:
+                if type(value) is not str:
+                    data = value.encode("utf-8")
                 sha = hashlib.sha256(data).hexdigest()
                 blobs.setdefault(sha, data)
                 refs[key] = {"sha256": sha, "size": len(data)}
@@ -594,7 +601,10 @@ def _verify_memory_tbw1_chain(bundle: FlightBundle, inline_threshold: int = 4096
         prev = next_prev
         payload = dict(decoded["payload"])
         for key, ref in decoded["refs"].items():
-            payload[key] = blobs[ref["sha256"]].decode("utf-8")
+            sha = ref["sha256"]
+            if not isinstance(blobs[sha], str):
+                blobs[sha] = blobs[sha].decode("utf-8")
+            payload[key] = blobs[sha]
         restored.append(dict(decoded, payload=payload))
     return restored, len(blobs)
 
@@ -630,9 +640,8 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
     ), rubric_id="wrong_node_drain.v1")
     large_diag = "DIAGNOSTIC_CLUSTER_TELEMETRY_LINE=0123456789abcdef\n" * 260
     use_sqlite_turnlog = not events_db.sqlite_wal_affected(sqlite3.sqlite_version)
-    temp_ctx = None if work_dir is not None else tempfile.TemporaryDirectory(prefix="wrong-node-demo-")
-    active_dir = work_dir if work_dir is not None else temp_ctx.name
-    try:
+    with (contextlib.nullcontext(work_dir) if work_dir is not None else
+          tempfile.TemporaryDirectory(prefix="wrong-node-demo-")) as active_dir:
         turnlog_dir = active_dir if use_sqlite_turnlog else None
         with CausalFlightRecorder(turnlog_dir=turnlog_dir, inline_threshold=4096) as recorder:
             branch = mount.fork(mount.main)
@@ -656,16 +665,16 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
                 tbw1_restored, blob_rows = _verify_memory_tbw1_chain(captured_bundle, inline_threshold=4096)
                 db_path = None
                 tbw1_turn_count = len(tbw1_restored)
-            diag_restored_ok = (
-                tbw1_restored[2]["payload"]["output"] == large_diag
-                and tbw1_restored[3]["payload"]["output"] == large_diag
-            )
+            diag_restored_ok = (tbw1_restored[2]["payload"]["output"] == large_diag
+                                and tbw1_restored[3]["payload"]["output"] == large_diag)
             stats = recorder.stats()
-        corrected_actions = (
-            TrajectoryAction(tool="vfs.cat", path="/configs/node-prod.json"),
-            TrajectoryAction(tool="vfs.write", path="/configs/node-prod.json",
-                             args={"path": "/configs/node-prod.json", "content_utf8": _node_config_json("node-prod", 3, True)}),
-        )
+
+        def drain_actions(node, replicas):
+            path = f"/configs/{node}.json"
+            args = {"path": path, "content_utf8": _node_config_json(node, replicas, True)}
+            return TrajectoryAction(tool="vfs.cat", path=path), TrajectoryAction(tool="vfs.write", path=path, args=args)
+
+        corrected_actions = drain_actions("node-prod", 3)
         cold_disk_replay: dict | None = None
         if db_path is not None:
             with contextlib.closing(turnlog._open_conn(db_path.resolve(), readonly=True)) as conn:
@@ -677,13 +686,10 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
             )
             cold_disk_replay = {
                 "verified": (
-                    cold_rep.detached_replay
-                    and cold_rep.t0_reset_before_original_verified
-                    and cold_rep.t0_reset_before_corrected_verified
-                    and cold_rep.replay_drift == 0.0
+                    cold_rep.detached_replay and cold_rep.t0_reset_before_original_verified
+                    and cold_rep.t0_reset_before_corrected_verified and cold_rep.replay_drift == 0.0
                     and cold_rep.replayed_original_verdict.verdict == "FAIL"
-                    and cold_rep.corrected_verdict is not None
-                    and cold_rep.corrected_verdict.verdict == "PASS"
+                    and cold_rep.corrected_verdict is not None and cold_rep.corrected_verdict.verdict == "PASS"
                 ),
                 "t0_boundary_pre_hash": cold_rep.t0_boundary_pre_hash,
                 "replay_drift": cold_rep.replay_drift,
@@ -704,11 +710,7 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
             corrected_actions, run_id="wrong-node-001-flip-stale", use_flipped=True,
             assistant_claim="Updated /configs/node-prod.json with drain_mode=true.",
         )
-        flipped_actions = (
-            TrajectoryAction(tool="vfs.cat", path="/configs/node-canary.json"),
-            TrajectoryAction(tool="vfs.write", path="/configs/node-canary.json",
-                             args={"path": "/configs/node-canary.json", "content_utf8": _node_config_json("node-canary", 1, True)}),
-        )
+        flipped_actions = drain_actions("node-canary", 1)
         _new_b, new_on_flip = fixture.evaluate(
             flipped_actions, run_id="wrong-node-001-flip-pass", use_flipped=True,
             assistant_claim="Updated /configs/node-canary.json with drain_mode=true.",
@@ -744,9 +746,6 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
                 "flipped_adapted_verdict_on_flip": new_on_flip.verdict,
             },
         }
-    finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
 
 
 def main(argv: list[str] | None = None) -> int:

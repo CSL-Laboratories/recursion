@@ -257,6 +257,38 @@ class PlacementTests(RoutingCase):
         self.assertEqual((new.node_id, new.node_epoch), ("a", 2))
         self.refused(nr.E_NODE_LEASE_STALE, self.router.check, old, now_s=2)
 
+    def test_a_full_lease_table_keeps_a_pending_failover_until_it_expires(self) -> None:
+        self.make(heartbeat_ttl_s=1000.0)
+        gpu = TaskRequirements(capabilities=("gpu",))
+        with patch.object(nr, "MAX_LEASES", 1):
+            self.enroll(node("a", 1, capabilities=("gpu",)))
+            self.enroll(node("b", 2))  # room for an unrelated task, and never for the gpu one
+            old = self.router.place(gpu, now_s=0)
+            self.book.fence_stop("a", 1)
+            self.refused(nr.E_NODE_LEASE_STALE, self.router.failover, "lease-none", reason="node_lost", now_s=1)
+            self.refused(nr.E_NODE_STOP_FENCED, self.router.failover, old.lease_id, reason="node_lost", now_s=1)
+            self.refused(nr.E_NODE_CAPACITY_EXCEEDED, self.router.place, ANY, now_s=2)
+            self.enroll(node("c", 3, capabilities=("gpu",)), now=3)
+            new = self.router.failover(old.lease_id, reason="node_lost", now_s=3)
+            self.assertEqual((new.node_id, new.lease_id), ("c", old.lease_id))
+            self.router.check(new, now_s=3)
+            self.assertTrue(self.router.release(new))  # a released lease leaves its place at once
+            lost = self.router.place(gpu, now_s=4)
+            self.book.fence_stop("c", 1)
+            self.refused(nr.E_NODE_STOP_FENCED, self.router.failover, lost.lease_id, reason="node_lost", now_s=5)
+            self.refused(nr.E_NODE_CAPACITY_EXCEEDED, self.router.place, ANY, now_s=103.9)
+            self.assertEqual(self.router.place(ANY, now_s=104).node_id, "b")  # an expired one is dropped
+            self.refused(nr.E_NODE_LEASE_STALE, self.router.failover, lost.lease_id, reason="node_lost", now_s=104)
+
+    def test_a_full_lease_table_keeps_a_stopped_nodes_lease_for_its_failover(self) -> None:
+        self.enroll(node("a", 1))
+        self.enroll(node("b", 2))
+        old = self.router.place(ANY, now_s=0)
+        self.assertEqual(self.book.fence_stop("a", 1), (old,))
+        with patch.object(nr, "MAX_LEASES", 1):
+            self.refused(nr.E_NODE_CAPACITY_EXCEEDED, self.router.place, ANY, now_s=1)
+            self.assertEqual(self.router.failover(old.lease_id, reason="node_lost", now_s=1).node_id, "b")
+
     def test_racing_observers_of_one_failure_move_the_lease_once(self) -> None:
         for name, number in (("a", 1), ("b", 2), ("c", 3)):
             self.enroll(node(name, number, slots=100))

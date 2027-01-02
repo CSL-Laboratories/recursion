@@ -29,6 +29,10 @@ What it checks:
   names other rights (``--rights``). A key for a paired device (``--device``) is held to what pairing
   allows (``pairing.device_scopes``); a key that names no device holds more only where the person's own
   forced command names it, all four (``--rights read,run,approve,manage``) included.
+* THE STEP-UP, only when the caller of ``Relay`` gives a ``stepup_verifier`` (``stepup_seam``; ``main`` gives
+  none): every frame is decided against the live device (``attenuate_relay_principal``), and a ``run`` or
+  ``approve`` frame is forwarded only after a ``relay_stepup`` frame brought an assertion signed for exactly
+  that frame. Any other is refused ``scope_refused``, not delivered, its detail naming why (``stepup:...``).
 * CAPS on the forwarded stream, each a setting with a first value (the block below): at most
   ``max_frames`` frames forwarded in any ``window_s`` seconds (a sliding window on a monotonic clock),
   and a frame of at most ``max_frame_bytes``. The window holds for the KEY (``cap_scope`` ``key``): every
@@ -87,7 +91,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, BinaryIO, TextIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 
 from recursion_core.control.client import DEFAULT_TIMEOUT_S, socket_path as default_socket_path, state_directory
 from recursion_core.control_transport.errors import (FrameError, InsecureSocketPath, PeerNotAdmitted,
@@ -103,10 +107,13 @@ from recursion_core.remote.codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_O
                                          ascii_text, copyable_id, daemon_reply, fitted, frame_refusal, read_message,
                                          relay_error, relay_error_of, write_message)
 from recursion_core.remote.codec import HELLO_MAX_FRAME_BYTES
-from recursion_core.remote.pairing import DEVICE_SCOPES, PairingRefused, device_scopes
+from recursion_core.remote.pairing import DANGEROUS_ACTIONS, DEVICE_SCOPES, PairingRefused, device_scopes, read_clock
 from recursion_core.remote.relay_store import (KeyWindow, RefusalRecord, RelayStateRefused, relay_folder,
                                                window_time)
-from recursion_core.remote.rights import NEEDS_ALL, key_rights, needs
+from recursion_core.remote.rights import NEEDS_ALL, frame_method, key_rights, needs
+
+if TYPE_CHECKING:  # at run time only a relay that is given a verifier loads the module
+    from recursion_core.remote.stepup_seam import CheckFactor, StepUpReceipt, StepUpVerifier
 
 # What the client asks sshd to run; under a forced command it arrives as SSH_ORIGINAL_COMMAND.
 RELAY_COMMAND = "recursiond relay"
@@ -132,6 +139,7 @@ RELAY_MAX_STOP_FRAMES = 30
 # The method the daemon serves on its reserved slot (daemon.control_adapter.is_stop_request), and the relay
 # counts in the Stop's own window.
 STOP_METHOD = "run.stop"
+STEPUP_OP = "relay_stepup"  # brings one signed assertion; the relay answers it and never forwards it
 RELAY_MAX_FRAME_BYTES = MAX_FRAME_BYTES
 CAP_SCOPES = ("key", "session")
 RELAY_CAP_SCOPE = "key"
@@ -267,7 +275,8 @@ class Relay:
     the caps and the rights make is written to the record on the daemon's machine, at most
     ``record_max`` lines of this key (``None``: no limit; ``0``: none), and told to ``record(event)`` (a dict; it may
     not raise into the relay). ``state_dir`` is the daemon's state folder (default:
-    ``control.client.state_directory(environ)``).
+    ``control.client.state_directory(environ)``). ``stepup_verifier`` turns the step-up on for the paired device
+    ``device_id``; ``stepup_check`` is then its ``check_factor``, the check of the device's signature.
     """
 
     def __init__(
@@ -290,6 +299,8 @@ class Relay:
         record_max: int | None = RELAY_RECORD_MAX,
         state_dir: str | None = None,
         max_stop_frames: int | None = RELAY_MAX_STOP_FRAMES,
+        stepup_verifier: StepUpVerifier | None = None,
+        stepup_check: CheckFactor | None = None,
     ) -> None:
         environ = dict(os.environ if environ is None else environ)
         path = default_socket_path(environ) if socket_path is None else socket_path
@@ -318,6 +329,14 @@ class Relay:
         self.record_max = _cap(record_max, "record_max", 0)
         self.device_id = check_device_id(device_id)
         self.rights = relay_rights(rights, self.device_id)
+        if stepup_verifier is not None or stepup_check is not None:
+            from recursion_core.remote import stepup_seam
+            if (type(stepup_verifier) is not stepup_seam.StepUpVerifier or not callable(stepup_check)
+                    or self.device_id is None):
+                raise ValueError("a step-up needs a StepUpVerifier, a stepup_check and a paired device's device_id")
+            self._seam = stepup_seam
+        self._stepup_verifier, self._stepup_check = stepup_verifier, stepup_check
+        self._receipt: StepUpReceipt | None = None  # the session's last step-up; its verifier lets it be spent once
         self.directory = os.path.dirname(self.socket_path)
         self._uid = os.geteuid() if uid is None else uid
         try:
@@ -443,10 +462,15 @@ class Relay:
             if isinstance(op, str) and op.startswith(RELAY_OP_PREFIX):
                 if op == HELLO_OP:
                     return self.hello(request), False
+                if op == STEPUP_OP and self._stepup_verifier is not None:
+                    return self._take_step_up(request), False
                 return relay_error("unknown_relay_op", delivered=False, detail=op[:64], request=request), False
             if isinstance(request, RefusedFrame):
                 # A body the socket refuses on read: never forwarded, whatever a later duplicate key made of it.
                 return relay_error("bad_frame", delivered=False, detail=request.detail, request=request), False
+            if self._stepup_verifier is not None:
+                refusal = self._stepped_up_refusal(request)
+                return self._forward(request) if refusal is None else (refusal, False)
             missing = needs(self.rights, request)
             if missing is not None:
                 # The relay's own lock: refused here, before the frame can reach the daemon.
@@ -459,6 +483,51 @@ class Relay:
         except Exception as exc:  # noqa: BLE001 - a relay that fails must still answer, and truthfully
             return relay_error("relay_internal_error", delivered="unknown", detail=type(exc).__name__,
                                request=request), "unknown"
+
+    def _refuse_step_up(self, request: Message, detail: str, **fields: str) -> Message:
+        self._note({"refused": "scope_refused", "stepup": detail,
+                    **{name: ascii_text(word, 64) for name, word in fields.items()}})
+        return relay_error("scope_refused", delivered=False, detail=f"stepup:{detail}", request=request, fields=fields)
+
+    def _take_step_up(self, request: Message) -> Message:
+        """Verify the assertion of a ``relay_stepup`` frame (its signature in hex) and hold the receipt, in place
+        of the one before. It is read as this relay's own device's, so another device's signature never passes."""
+        try:
+            sent = request["assertion"]
+            assertion = self._seam.StepUpAssertion(
+                self.device_id, signature=bytes.fromhex(sent["signature"]),
+                **{name: sent[name] for name in ("action", "card_digest", "nonce", "hardware_factor", "issued_at")})
+            self._receipt = self._stepup_verifier.verify(assertion, check_factor=self._stepup_check)
+        except Exception as exc:  # noqa: BLE001 - what could not be verified is no step-up
+            return self._refuse_step_up(request, exc.code if isinstance(exc, PairingRefused) else "assertion_invalid")
+        has_id, value = copyable_id(request)
+        return {"ok": True, "op": STEPUP_OP, **({"id": value} if has_id else {})}
+
+    def _stepped_up_refusal(self, request: Message) -> Message | None:
+        """``None`` when the live device, its key and the receipt held cover the frame, else the refusal. One that
+        asks for a step-up gives ``issued_at``, the verifier's time to sign. A receipt is spent here, whatever
+        then becomes of the frame."""
+        name, right = frame_method(request)
+        book, asked = self._stepup_verifier._book, {}
+        try:
+            with book._lock:
+                device = book._devices.get(self.device_id)
+            held = self._seam.attenuate_relay_principal(device_record=device, relay_key_rights=self.rights,
+                                                        frame=request, stepup_receipt=self._receipt)
+            if held.stepup_method is not None:
+                return None  # the verifier checked the live device when it took the receipt
+            if held.allowed:
+                admission = book.admit(self.device_id, name if name in held.scopes else right)
+                if admission.ok:
+                    return None
+                detail = admission.code
+            else:
+                detail = held.stepup_refused or ("method_not_in_table" if right == NEEDS_ALL else f"needs_{right}")
+                if right in DANGEROUS_ACTIONS:
+                    asked["issued_at"] = repr(read_clock(self._stepup_verifier._clock))
+        except Exception as exc:  # noqa: BLE001 - what could not be decided is not forwarded
+            detail = exc.code if isinstance(exc, PairingRefused) else type(exc).__name__
+        return self._refuse_step_up(request, detail, method=name, needs=right, **asked)
 
     def _forward(self, request: Message) -> tuple[Message, bool | str]:
         refusal = frame_refusal(request, max_bytes=self._max_frame_bytes)

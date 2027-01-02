@@ -357,7 +357,9 @@ class TaskPlacementRouter:
         with book._lock:
             now = book._tick(now_s)
             if len(book._leases) >= MAX_LEASES:
-                for lease_id in [key for key, placed in book._leases.items() if not book._live(placed, now)]:
+                # Only what has expired: release() deletes its lease itself, so one with time left still names a
+                # task, and when its holder is fenced or stopped a later failover needs it to place that task.
+                for lease_id in [key for key, placed in book._leases.items() if now >= placed.lease.expires_at_s]:
                     del book._leases[lease_id]
                 if len(book._leases) >= MAX_LEASES:
                     raise NodeRoutingError(E_NODE_CAPACITY_EXCEEDED, "too many leases")

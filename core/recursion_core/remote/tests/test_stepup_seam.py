@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import io
 import math
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from pathlib import Path
 from unittest import mock
 
 from recursion_core import remote
+from recursion_core.control_transport.framing import encode_frame
+from recursion_core.remote import codec, relay
 from recursion_core.remote import stepup_seam as seam
 from recursion_core.remote.device_state import DeviceBook
 from recursion_core.remote.pairing import DANGEROUS_ASSERTION_TTL_S, DEVICE_SCOPES, PairingGrant, PairingRefused
@@ -326,6 +329,119 @@ class AttenuationTests(StepUpCase):
         encode.assert_not_called()
 
 
+class RelayStepUpTests(StepUpCase):
+    """The live relay with a verifier: frames in on a stream, the daemon's client at the other end.
+
+    The relay's POSIX checks are stood in for, so every test runs on every host."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, value in (("require_unix_transport", lambda: None), ("refuse_remote_bind", lambda path: path),
+                            ("check_socket_directory", lambda *_, **__: None)):
+            patcher = mock.patch.object(relay, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sent, self.events = [], []
+        self.door = self.make()
+
+    def make(self, **options) -> relay.Relay:
+        def request(frame: dict) -> dict:
+            self.sent.append(frame)
+            return {"ok": True, "result": {"code": "ok"}}
+
+        options = {"device_id": "dev_one", "stepup_verifier": self.verifier, "stepup_check": check_factor, **options}
+        return relay.Relay("/run/recursion/control.sock", environ={}, uid=0, cap_scope="session", record_max=0,
+                           connect=lambda path, timeout_s: mock.Mock(request=request), record=self.events.append,
+                           **options)
+
+    def ask(self, *frames: dict) -> list[dict]:
+        out = io.BytesIO()
+        code = self.door.serve(io.BytesIO(b"".join(encode_frame(frame) for frame in frames)), out)
+        self.assertEqual(code, relay.EXIT_OK)
+        out.seek(0)
+        return [codec.read_message(out) for _ in frames]
+
+    @staticmethod
+    def step_up(assertion: StepUpAssertion, **changes) -> dict:
+        fields = {name: getattr(assertion, name) for name in
+                  ("action", "card_digest", "nonce", "hardware_factor", "issued_at")}
+        return {"op": "relay_stepup", "id": 7,
+                "assertion": {**fields, "signature": assertion.signature.hex(), **changes}}
+
+    def assert_refused(self, reply: dict, detail: str) -> None:
+        error = reply["error"]
+        self.assertEqual((error["code"], error["layer"], error["delivered"], error["detail"]),
+                         ("scope_refused", "relay", False, detail))
+
+    def test_a_protected_frame_is_forwarded_only_with_its_step_up_and_once(self) -> None:
+        (bare,) = self.ask(RUN)
+        self.assert_refused(bare, "stepup:needs_run")
+        self.assertEqual((bare["error"]["method"], bare["error"]["needs"]), ("run.start", "run"))
+        self.assertEqual(self.sent, [])
+        # The refusal is the challenge: it gives the verifier's time for the device to sign.
+        assertion = signed(issued_at=float(bare["error"]["issued_at"]))
+        taken, other, allowed, again = self.ask(self.step_up(assertion), control("run.start", prompt="other"), RUN, RUN)
+        self.assertEqual(taken, {"ok": True, "op": "relay_stepup", "id": 7})
+        self.assert_refused(other, "stepup:assertion_mismatch")
+        self.assertEqual(allowed, {"ok": True, "result": {"code": "ok"}})
+        self.assert_refused(again, "stepup:assertion_replayed")
+        self.assertEqual(self.sent, [RUN])  # the frame itself, unchanged, one time
+        self.assertEqual([event["stepup"] for event in self.events],
+                         ["needs_run", "assertion_mismatch", "assertion_replayed"])
+
+    def test_a_bad_step_up_is_refused_and_opens_nothing(self) -> None:
+        good = signed()
+        for message, code in ((self.step_up(good, signature="00"), "assertion_unverified"),
+                              (self.step_up(signed(device_id="dev_two")), "assertion_unverified"),
+                              (self.step_up(signed(action="manage")), "scope_refused"),
+                              (self.step_up(good, signature="zz"), "assertion_invalid"),
+                              (self.step_up(good, issued_at="now"), "assertion_invalid"),
+                              (self.step_up(signed(issued_at=START - 60)), "assertion_expired"),
+                              ({"op": "relay_stepup"}, "assertion_invalid"),
+                              ({"op": "relay_stepup", "assertion": [1]}, "assertion_invalid")):
+            with self.subTest(code=code, message=str(message)[:80]):
+                taken, run = self.ask(message, RUN)
+                self.assert_refused(taken, f"stepup:{code}")
+                self.assert_refused(run, "stepup:needs_run")
+        self.assertEqual(self.sent, [])
+
+    def test_the_principal_is_attenuated_and_follows_the_live_book(self) -> None:
+        listing, publish = control("run.list"), control("workspace.publish")
+        self.door = self.make(rights=["read"])  # the device holds Stop, this key of it does not
+        replies = self.ask(listing, {"op": "ping"}, STOP, publish, control("config.set"))
+        self.assertEqual([reply["ok"] for reply in replies], [True, True, False, False, False])
+        for reply, detail in zip(replies[2:], ("needs_run", "needs_manage", "method_not_in_table")):
+            self.assert_refused(reply, f"stepup:{detail}")
+        self.door = self.make()
+        self.assertTrue(self.ask(self.step_up(signed()), STOP)[1]["ok"])  # a Stop never spends the step-up
+        self.assertEqual(self.sent, [listing, {"op": "ping"}, STOP])
+        self.book.revoke("dev_one")
+        for reply in self.ask(RUN, listing, STOP):
+            self.assert_refused(reply, "stepup:device_revoked")
+        self.door = self.make(device_id="dev_two")
+        self.now = START + 5000
+        self.assert_refused(self.ask(listing)[0], "stepup:device_expired")
+        self.door = self.make(device_id="dev_none")
+        self.assert_refused(self.ask(listing)[0], "stepup:device_unknown")
+        self.assertEqual(len(self.sent), 3)
+
+    def test_a_step_up_that_cannot_be_decided_sends_nothing(self) -> None:
+        with mock.patch.object(seam, "attenuate_relay_principal", side_effect=OSError("gone")):
+            self.assert_refused(self.ask(control("run.list"))[0], "stepup:OSError")
+        self.assertEqual(self.sent, [])
+
+    def test_the_settings_are_checked_and_without_a_verifier_nothing_changes(self) -> None:
+        for change in ({"device_id": None}, {"stepup_check": None}, {"stepup_verifier": object()},
+                       {"stepup_verifier": None}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.make(**change)
+        self.door = self.make(stepup_verifier=None, stepup_check=None)
+        taken, run, listing = self.ask(self.step_up(signed()), RUN, control("run.list"))
+        self.assertEqual((taken["error"]["code"], run["error"]["detail"]), ("unknown_relay_op", "needs_run"))
+        self.assertTrue(listing["ok"])
+        self.assertEqual(self.sent, [control("run.list")])
+
+
 class ExportTests(unittest.TestCase):
     def fresh(self, code: str) -> str:
         """What ``code`` prints in an interpreter that has imported nothing of the package yet."""
@@ -352,6 +468,10 @@ class ExportTests(unittest.TestCase):
                 "r.StepUpVerifier; bad = [m for m in ('broker', 'hand_frames', 'ssh_transport') "
                 "if 'recursion_core.remote.' + m in sys.modules]; print(lazy, bad)")
         self.assertEqual(self.fresh(code), "[] []")
+
+    def test_the_relay_loads_the_seam_only_when_it_is_given_a_verifier(self) -> None:
+        code = "import recursion_core.remote.relay; print('recursion_core.remote.stepup_seam' in sys.modules)"
+        self.assertEqual(self.fresh(code), "False")
 
 
 if __name__ == "__main__":

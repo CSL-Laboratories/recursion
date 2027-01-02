@@ -24,7 +24,8 @@ class CompareError(ValueError):
 
 
 def _finite(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    # Exact types only: a subclass can answer float() and comparisons with other values.
+    if type(value) is not int and type(value) is not float:
         raise CompareError(f"{label} is not a number")
     try:
         number = float(value)
@@ -37,23 +38,25 @@ def _finite(value: Any, label: str) -> float:
 
 def report_medians(payload: dict[str, Any], label: str) -> dict[str, float]:
     """Validate the report even when CI has no base to compare against."""
-    if not isinstance(payload, dict):
+    if type(payload) is not dict:
         raise CompareError(f"{label} report is not an object")
-    if payload.get("schema") != SCHEMA:
-        raise CompareError(f"{label} report schema is {payload.get('schema')!r}")
+    schema = payload.get("schema")
+    if type(schema) is not str or schema != SCHEMA:
+        raise CompareError(f"{label} report schema is {schema!r}")
     rows = payload.get("benchmarks")
-    if not isinstance(rows, list) or not rows:
+    if type(rows) is not list or not rows:
         raise CompareError(f"{label} report has no benchmarks")
     found: dict[str, float] = {}
     for row in rows:
-        if not isinstance(row, dict):
+        if type(row) is not dict:
             raise CompareError(f"{label} benchmark row is not an object")
         name = row.get("name")
-        if not isinstance(name, str) or not name:
+        if type(name) is not str or not name:
             raise CompareError(f"{label} benchmark is missing a name")
         if name in found:
             raise CompareError(f"{label} benchmark {name} is duplicated")
-        if row.get("unit", "s/op") != "s/op":
+        unit = row.get("unit", "s/op")
+        if type(unit) is not str or unit != "s/op":
             raise CompareError(f"{label} benchmark {name} must use s/op")
         median = _finite(row.get("median_s"), f"{label} benchmark {name} median_s")
         if median <= 0:
@@ -138,7 +141,7 @@ def compare_reports(
 
 def job_exit_code(*, bench_ok: bool) -> int:
     """A slow result is a warning. Only a broken harness fails the job."""
-    return 0 if bench_ok else 1
+    return 0 if bench_ok is True else 1
 
 
 def format_seconds(seconds: float) -> str:

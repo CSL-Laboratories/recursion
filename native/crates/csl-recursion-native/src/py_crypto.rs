@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt};
 
 // A checksum or MAC may include the frame prefix and authentication tag.
-const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
+pub(crate) const MAX_INPUT: usize = MAX_FRAME_BYTES + 64;
 
 pub fn bounded_input(obj: &Bound<'_, PyAny>, cap: usize, code: &'static str) -> PyResult<Input> {
     bounded_input_with(obj, cap, code, contract_err)
@@ -58,6 +58,27 @@ impl<'py> InputRef<'py> {
     }
 }
 
+// Match the reference's exact bool check even for third-party scalar types.
+fn prehash_flag(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast_exact::<pyo3::types::PyBool>()?.is_true())
+}
+
+#[pyfunction(signature = (pubkey, message, sig, prehashed = false))]
+pub fn dsse_p256_verify(
+    py: Python<'_>, pubkey: &Bound<'_, PyAny>, message: &Bound<'_, PyAny>,
+    sig: &Bound<'_, PyAny>, #[pyo3(from_py_with = prehash_flag)] prehashed: bool,
+) -> PyResult<bool> {
+    ensure_not_forked(py)?;
+    // SEC1 compressed/uncompressed points and two DER INTEGERs with sign padding.
+    let key = InputRef::new(pubkey, 65, "E_SIG_LEN")?;
+    let data = InputRef::new(message, MAX_INPUT, "E_ALLOC_BOUND")?;
+    let signature = InputRef::new(sig, 72, "E_SIG_LEN")?;
+    let (key, message, sig) = (key.as_bytes(), data.as_bytes(), signature.as_bytes());
+    let verify = || crypto::dsse_multisig::dsse_p256_verify(key, message, sig, prehashed);
+    (if message.len() >= 4096 { py.detach(verify) } else { verify() })
+        .map_err(|err| contract_err(py, err.code(), "DSSE P-256"))
+}
+
 #[pyfunction]
 pub fn ed25519_verify_strict(
     py: Python<'_>,
@@ -101,7 +122,7 @@ pub fn mldsa65_verify(
 
 // Defer invalid lengths until after the key/context check, including values
 // too large for usize. Zero is outside the permitted output range.
-fn hash_out_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+pub(crate) fn hash_out_len(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     Ok(value.cast_exact::<PyInt>().ok().and_then(|n| n.extract().ok()).unwrap_or_default())
 }
 
@@ -145,12 +166,12 @@ pub fn crc32c_masked(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<u32> {
 
 // Defer type and range checks until after fork validation:
 // None => non-int (TypeError); Some(MAX_FRAME_BYTES + 1) => out-of-range int (E_LZ4_BOUND).
-fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+pub(crate) fn lz4_length(value: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
     let Ok(n) = value.cast::<PyInt>() else { return Ok(None); };
     Ok(Some(n.extract::<usize>().ok().filter(|&v| v <= MAX_FRAME_BYTES).unwrap_or(MAX_FRAME_BYTES + 1)))
 }
 
-fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
+pub(crate) fn require_lz4_int(value: Option<usize>) -> PyResult<usize> {
     value.ok_or_else(|| pyo3::exceptions::PyTypeError::new_err("expected an int"))
 }
 
@@ -168,7 +189,7 @@ pub fn lz4_compress_bounded(
     }
     let input = InputRef::new(data, MAX_FRAME_BYTES, "E_LZ4_BOUND")?;
     let bytes = input.as_bytes();
-    let compress = || boundary::compress_bounded(bytes, max_out).status();
+    let compress = || crate::turn_lz4::Encoder::default().compress(bytes, max_out);
     output(py, if bytes.len() > 4096 { py.detach(compress) } else { compress() })
 }
 

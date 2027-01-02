@@ -170,13 +170,15 @@ def _network(text: str, where: str) -> tuple[str, str]:
     if not sep or not (port == "*" or _PORT.fullmatch(port)):
         raise _refuse(INVALID_RULE, where, "a destination is host:port, the port 1 to 65535 or *")
     name = host[2:] if host.startswith("*.") else host
-    if host != "*" and not _HOSTNAME.fullmatch(name):
+    if host != "*" and (len(host) > 253 or not _HOSTNAME.fullmatch(name)):
         raise _refuse(INVALID_RULE, where, "a host is a lower-case DNS name, *.name or *; never an address")
     return host, port
 
 
 def _text_rule(axis: str, text: str, where: str) -> str:
     if axis == "exec" and (text == "*" or _PROGRAM.fullmatch(text)):
+        if _WINDOWS_DEVICE.fullmatch(text) or _MORE_DEVICES.fullmatch(text):
+            raise _refuse(INVALID_RULE, where, "a Windows device name is not a program")
         return text
     if axis == "env" and (text == "*" or _ENV.fullmatch(text)):
         return text
@@ -307,16 +309,23 @@ def _sort_key(axis: str, rule):
 def _keys(value: dict, allowed: frozenset, where: str) -> dict:
     """A private copy of ``value``, holding exactly the ``allowed`` keys. Only the copy is read afterwards: another
     thread can change the caller's, and what is compared and hashed must be what was checked."""
-    value = value.copy()
-    for key in value:
-        if type(key) is not str:
-            raise _refuse(MALFORMED_RECORD, where, "a key is text")
-    unknown = [key for key in value if key not in allowed]
-    if unknown:
-        raise _refuse(UNKNOWN_CAPABILITY, where, f"{len(unknown)} unknown key(s)")
-    if len(value) != len(allowed):
+    # Don't rebuild a sparse dict with untrusted, potentially colliding keys.
+    # Only the small, fixed set of recognized keys can enter the snapshot.
+    result = {}
+    try:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _refuse(MALFORMED_RECORD, where, "a key is text")
+            if key not in allowed:
+                raise _refuse(UNKNOWN_CAPABILITY, where, "unknown key")
+            if key in result:
+                raise _refuse(MALFORMED_RECORD, where, "duplicate key")
+            result[key] = item
+    except RuntimeError:
+        raise _refuse(MALFORMED_RECORD, where, "record changed while reading") from None
+    if len(result) != len(allowed):
         raise _refuse(MALFORMED_RECORD, where, "a required key is missing")
-    return value
+    return result
 
 
 def _axis(axis: str, items: object, where: str) -> tuple:
@@ -472,7 +481,7 @@ class CapabilityDiff:
 
     @property
     def auto_upgrade(self) -> bool:
-        return self.decision in (Decision.UNCHANGED, Decision.NARROWED)
+        return self.decision is Decision.UNCHANGED or self.decision is Decision.NARROWED
 
     @property
     def consent_items(self) -> tuple[Change, ...]:
@@ -546,7 +555,7 @@ def diff_upgrade(installed: object, candidate: object) -> CapabilityDiff:
     try:
         installed_sha256 = hashlib.sha256(canonical(_wire(old))).hexdigest()
         candidate_sha256 = hashlib.sha256(canonical(_wire(new))).hexdigest()
-    except Refused:
+    except (Refused, RecursionError):
         # Unreachable while every check above holds; if one is ever weakened, still refuse.
         return _rejected(MALFORMED_RECORD, "record: a value outside the canonical form")
     if old["plugin_id"] != new["plugin_id"]:

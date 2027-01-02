@@ -1,8 +1,11 @@
 //! Interpreter boundary. Keep the wire model independent of Python.
 
 mod alloc_guard;
+mod py_batch;
 mod py_crypto;
+mod turn_lz4;
 mod py_jcs;
+mod py_mesh;
 mod py_ring;
 
 use csl_ffi_kani as boundary;
@@ -86,6 +89,7 @@ macro_rules! statuses {
 statuses!(
     boundary::ShmError, boundary::CodecError, boundary::Lz4Error,
     csl_ring_verus::RingError, csl_crypto_jcs::HashError,
+    csl_crypto_jcs::BaoIbltError, csl_ring_verus::RslFenceError,
     csl_crypto_jcs::SigError, csl_crypto_jcs::JcsError, csl_crypto_jcs::CborError
 );
 
@@ -108,11 +112,33 @@ fn csl_recursion_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NativeContractError", m.py().get_type::<NativeContractError>())?;
     m.add_class::<py_ring::NativeSpscRing>()?;
     m.add_class::<py_ring::NativeLease>()?;
+    m.add_function(wrap_pyfunction!(py_jcs::canonicalize_jcs_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_jcs::canonicalize_cbor_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::blake3_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::compliance_seal_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::crc32c_masked_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::lz4_compress_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_batch::lz4_decompress_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_parse_strict, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::jcs_verify_and_hash, m)?)?;
     m.add_function(wrap_pyfunction!(py_jcs::cbor_canonicalize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::expected_outboard_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::check_outboard_ratio, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_create_outboard, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_encode_range, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::bao_verify_range, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_key_checksum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_encode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::iblt_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::check_iblt_speedup, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::merkle_root_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::merkle_walk_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_entry_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_fence_check, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mesh::rsl_verify_chain, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::ed25519_verify_strict, m)?)?;
+    m.add_function(wrap_pyfunction!(py_crypto::dsse_p256_verify, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::mldsa65_verify, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::blake3_hash, m)?)?;
     m.add_function(wrap_pyfunction!(py_crypto::crc32c_masked, m)?)?;

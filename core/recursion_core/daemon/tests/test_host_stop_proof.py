@@ -75,18 +75,13 @@ class FakeSystem:
     def __init__(self, test, *, after_kill=GONE, after_stop=GONE, hello=True, limit=None):
         self.after_kill, self.after_stop, self.hello = after_kill, after_stop, hello
         self.limit = hs.HOSTS_PER_TEST if limit is None else limit  # the hard count on the hosts of one test
-        self.killed, self.stops, self.reads, self.ends, self.started = [], [], [], [], []
+        self.killed, self.stops, self.reads, self.started = [], [], [], []
+        self.lock, self.ends, self.threads = threading.Lock(), {}, {}
         self.states, self.listed, self.fail_reads = {}, [], False
         self.stop_requests, self.stop_waits = [], False  # each request of the system's stop; whether it waits it out
         test.addCleanup(self.hang_up_all)
 
     def start_piped(self, unit, argv, channel, *, properties=(), working_directory=None):
-        if len(self.started) >= self.limit:
-            raise AssertionError('this test started more hosts than its count allows')
-        self.started.append(unit)
-        end = channel.dup()
-        self.ends.append((unit, end))
-
         def host():
             try:
                 if self.hello:
@@ -95,8 +90,18 @@ class FakeSystem:
                     pass
             except OSError:
                 pass
+            finally:
+                with self.lock:
+                    del self.ends[unit]
+                    end.close()
 
-        threading.Thread(target=host, daemon=True).start()
+        with self.lock:
+            if len(self.started) >= self.limit:
+                raise AssertionError('this test started more hosts than its count allows')
+            self.started.append(unit)
+            self.ends[unit] = end = channel.dup()
+            self.threads[unit] = threading.Thread(target=host, daemon=True)
+            self.threads[unit].start()
         return hs.StandInProcess()
 
     def unit_identity(self, unit, timeout_s=None):
@@ -104,13 +109,13 @@ class FakeSystem:
 
     def kill_cgroup(self, group, unit):
         self.killed.append(unit)
-        for name, end in self.ends:
-            if name == unit:
-                try:
-                    end.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+        self.hang_up(unit)
         return True
+
+    def hang_up(self, unit):
+        with self.lock:
+            if unit in self.ends:
+                self.ends[unit].shutdown(socket.SHUT_RDWR)
 
     def unit_state(self, unit, timeout_s):
         self.reads.append(unit)
@@ -138,12 +143,14 @@ class FakeSystem:
         return list(self.listed)
 
     def hang_up_all(self):
-        for _, end in self.ends:
-            try:
+        with self.lock:
+            threads = [self.threads[unit] for unit in self.ends]
+            for end in self.ends.values():
                 end.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            end.close()
+        for thread in threads:
+            thread.join(hs.JOIN_S)
+            if thread.is_alive():
+                raise AssertionError('host did not exit after shutdown')
 
 
 class SilentSystem(FakeSystem):
@@ -518,43 +525,19 @@ class RacingSystem(FakeSystem):
 
     def __init__(self, test, **options):
         super().__init__(test, limit=10 ** 6, **options)
-        self.hold, self.inside, self.lock, self.threads = 0.0, threading.Event(), threading.Lock(), {}
+        self.hold, self.inside = 0.0, threading.Event()
 
     def start_piped(self, unit, argv, channel, **options):
-        end = channel.dup()
-        with self.lock:
-            self.started.append(unit)
-            self.ends.append((unit, end))
-
-        def host():
-            try:
-                end.sendall(hc.encode(hs.HELLO))
-                while end.recv(1 << 16):
-                    pass
-            except OSError:
-                pass
-            end.close()
-
-        thread = threading.Thread(target=host, daemon=True)
-        self.threads[unit] = thread
-        thread.start()
+        process = super().start_piped(unit, argv, channel, **options)
         self.inside.set()
         if self.hold:
             time.sleep(random.uniform(0, self.hold))
-        return hs.StandInProcess()
-
-    def own_fault(self, unit):
-        """The host of ``unit`` ends by its own fault: its end of the channel shuts, with no kill."""
-        for name, end in list(self.ends):
-            if name == unit:
-                try:
-                    end.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+        return process
 
     def alive(self, unit):
-        thread = self.threads.get(unit)
-        return thread is not None and thread.is_alive()
+        with self.lock:
+            thread = self.threads.get(unit)
+            return thread is not None and thread.is_alive()
 
 
 @unittest.skipUnless(LINUX, 'the launcher is Linux only')
@@ -582,7 +565,7 @@ class AStartInsideTheMakingOfItsUnitIsSeenByTheStop(_Folder):
             units.start('stand.run', *hs.package(hs.POLITE, 'stand.run'))
             system.inside.clear()
             if through_a_call:  # its host ends by its own fault, and the next call starts a new one
-                system.own_fault(units.unit_of('stand.run').unit)
+                system.hang_up(units.unit_of('stand.run').unit)
                 with self.assertRaises(host_units.HostUnavailable):
                     units.call('stand.run', 'operator', {'command': 'one'})
                 system.inside.clear()
@@ -604,8 +587,8 @@ class AStartInsideTheMakingOfItsUnitIsSeenByTheStop(_Folder):
             self.assertFalse(thread.is_alive())
             if 'value' in box and not through_a_call and box['value'].unit not in system.killed:
                 handed.append(box['value'].unit)  # a host given to its caller that the Stop did not end
+            units.close()  # release channels the first Stop deferred while the worker held its turn
             system.hang_up_all()
-            system.ends.clear()
         return unseen, handed
 
     def test_the_plain_race_of_a_start_with_the_daemons_stop_leaves_no_host_alive_and_unnamed(self):
@@ -701,42 +684,15 @@ class AStartInsideTheMakingOfItsUnitIsSeenByTheStop(_Folder):
         self.assert_named_then_ended(lambda units: units.stop('stand.in'))
 
     def test_idle_stop_and_start_cycles_release_ended_sockets_without_close(self):
-        class ClosingFakeSystem(FakeSystem):
-            def __init__(self, test, **options):
-                super().__init__(test, **options)
-                self.threads = []
-
-            def start_piped(self, unit, argv, channel, **options):
-                assert len(self.started) < self.limit, f'too many hosts started: {self.started}'
-                self.started.append(unit)
-                end = channel.dup()
-                self.ends.append((unit, end))
-
-                def host():
-                    try:
-                        if self.hello:
-                            end.sendall(hc.encode(hs.HELLO))
-                        while end.recv(1 << 16):
-                            pass
-                    except OSError:
-                        pass
-                    finally:
-                        end.close()
-
-                thread = threading.Thread(target=host, daemon=True)
-                self.threads.append(thread)
-                thread.start()
-                return hs.StandInProcess()
-
-        system = ClosingFakeSystem(self, limit=6)
+        system = FakeSystem(self, limit=6)
         units = self.units(system)
         stopped_hosts = []
         baseline_fds = None
         for cycle in range(5):
             host = units.start('stand.in', *hs.package(hs.POLITE))
             self.assertEqual(units.stop('stand.in'), [])
-            system.threads[-1].join(hs.JOIN_S)
-            self.assertFalse(system.threads[-1].is_alive())
+            system.threads[host.unit].join(hs.JOIN_S)
+            self.assertFalse(system.threads[host.unit].is_alive())
             stopped_hosts.append(host)
             if cycle == 0:
                 baseline_fds = len(os.listdir('/proc/self/fd'))

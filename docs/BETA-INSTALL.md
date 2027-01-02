@@ -1,5 +1,16 @@
 # Install and verify Recursion v0.1.0b1
 
+One pure-Python wheel serves all three systems. This is what differs.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Start here | Section 1 | Section 1 | Section 3 with Smart App Control, otherwise section 1 |
+| Runtime | `local-serve`, or the systemd user daemon | `local-serve` | `local-serve` |
+| Control transport | Unix socket with `SO_PEERCRED` | Unix socket with `LOCAL_PEERCRED` | `loopback_auth` on `127.0.0.1` |
+| `recursion-control` | Supported | Supported | `--help` and `--version` only |
+| Service commands such as `install` and `up` | Supported with systemd | `platform_unsupported` | `platform_unsupported` |
+| Native wheel | Optional, planned for a later beta | Optional, planned for a later beta | Optional, planned for a later beta |
+
 ## 1. Pin the exact prerelease
 
 Use these commands once the beta is on PyPI. If the pin is unavailable, check
@@ -104,11 +115,11 @@ OS persistence lock, starts local control and serves an authenticated GUI on
 shuts down cleanly and exits `0`. The owner-only `gui-device-token` file and
 the listener are gone by then. Omit `--once` to keep them live.
 
-| OS | Default state and runtime locations | Automatic control transport |
+| OS | Default state and runtime locations without XDG overrides | Automatic control transport |
 | --- | --- | --- |
 | Windows | `%LOCALAPPDATA%\Recursion\state\Recursion` and `%LOCALAPPDATA%\Recursion\runtime` | `loopback_auth` |
 | macOS | `~/Library/Application Support/Recursion/{state,runtime}` | `unix` |
-| Linux | `~/.local/state/recursion` and `$XDG_RUNTIME_DIR/recursion` | `unix` |
+| Linux | `~/.local/state/recursion` and `/run/user/<uid>/recursion` | `unix` |
 
 On Windows the default state input is `%LOCALAPPDATA%\Recursion\state`.
 The runtime appends `\Recursion` unless the last component already equals
@@ -118,10 +129,25 @@ supports `--help` and `--version` but cannot connect to `loopback_auth`, so
 use the authenticated `/workspace` check in the [demo walkthrough](BETA-DEMO-WALKTHROUGH.md)
 to verify the Windows local runtime.
 
-On Linux and macOS, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` take precedence
-when set. Without `XDG_RUNTIME_DIR`, Linux uses a per-user directory under the
-system temporary directory. Override these defaults with `RECURSION_STATE_DIR`
-and `RECURSION_RUNTIME_DIR` or pass `--state-dir` and `--runtime-dir` separately.
+When `XDG_RUNTIME_DIR` is unset or empty, `recursiond local-serve` and the
+`recursion-control` commands `ping`, `status` and `stop` share these defaults.
+
+- Linux uses `/run/user/<uid>/recursion/control.sock`, where `<uid>` is your
+  numeric user ID.
+- macOS uses `~/Library/Application Support/Recursion/runtime/control.sock`.
+
+To use a different location, set `XDG_RUNTIME_DIR` to the same private
+directory (mode `0700`) in both shells. Both tools then use
+`$XDG_RUNTIME_DIR/recursion/control.sock`. Do this if Linux has no writable
+`/run/user/<uid>` or if you use other control commands such as `list` on
+macOS, as in the [SSH walkthrough](several-machines.md).
+
+`XDG_STATE_HOME` selects `$XDG_STATE_HOME/recursion` for state on Linux and
+macOS. The daemon's `RECURSION_STATE_DIR` and `RECURSION_RUNTIME_DIR` override
+these defaults. The flags `--state-dir` and `--runtime-dir` take priority.
+`RECURSION_RUNTIME_DIR` and `--runtime-dir` name the socket directory itself.
+They affect only the daemon, so choose the directory the client expects.
+
 `--gui-port` defaults to `0` (an available port). Leave
 `--transport {auto,unix,loopback_auth}` on `auto` unless you need a specific
 backend. Linux requires `unix`.

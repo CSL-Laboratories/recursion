@@ -69,7 +69,9 @@ import socket
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from socket import SocketType
 
 from .errors import Refused
 
@@ -119,7 +121,7 @@ def handover_shown(platform: str | None = None, sock_module=None) -> bool:
     """
     platform = sys.platform if platform is None else platform
     module = socket if sock_module is None else sock_module
-    if not platform.startswith("linux"):
+    if type(platform) is not str or platform != "linux":
         return False
     return all(hasattr(module, name) for name in ("SCM_RIGHTS", "MSG_CMSG_CLOEXEC", "SO_PEERCRED"))
 
@@ -148,7 +150,8 @@ def _pid_behind(host_pidfd: int) -> int:
     except OSError:
         raise Refused(PLATFORM_CODE, NOT_SHOWN) from None
     pids = [line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("Pid:")]
-    if len(pids) != 1 or not pids[0].lstrip("-").isdigit():  # not a process descriptor, or a kernel that shows none
+    if (len(pids) != 1 or len(pids[0]) > 10 or not pids[0].isascii()
+            or not pids[0].removeprefix("-").isdigit()):
         raise Refused(PLATFORM_CODE, NOT_SHOWN)
     pid = int(pids[0])
     if pid < 0:  # the process has ended and been reaped
@@ -185,6 +188,22 @@ def _check_host(host_pidfd: int) -> None:
         raise Refused(REFUSED_CODE, OTHER_USER_NAMESPACE)
 
 
+def _connected_stream(sock: socket.socket) -> bool:
+    try:
+        sock.getpeername()
+        return sock.type == socket.SOCK_STREAM and not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    except OSError:
+        return False
+
+
+def _wrap_fd(fd: int) -> socket.socket:
+    try:
+        return socket.socket(fileno=fd)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _hold(sock: socket.socket) -> socket.socket:
     """The core's own duplicate of ``sock``, taken once; refused unless it is a connected stream socket.
 
@@ -196,27 +215,24 @@ def _hold(sock: socket.socket) -> socket.socket:
         raise ValueError("sock is closed") from None
     try:
         blocking = os.get_blocking(fd)
-        held = socket.socket(fileno=fd)
     except BaseException:
         os.close(fd)
         raise
-    if os.get_blocking(fd) != blocking:  # a process-wide default timeout set the mode: put it back
-        os.set_blocking(fd, blocking)
+    held = _wrap_fd(fd)
     try:
-        held.getpeername()
-        connected_stream = (held.type == socket.SOCK_STREAM
-                            and not held.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
-    except OSError:
-        connected_stream = False
-    if not connected_stream:
+        if os.get_blocking(fd) != blocking:  # restore the mode after a process-wide default timeout
+            os.set_blocking(fd, blocking)
+        if not _connected_stream(held):
+            raise ValueError("sock must be a connected stream socket")
+        return held
+    except BaseException:
         held.close()
-        raise ValueError("sock must be a connected stream socket")
-    return held
+        raise
 
 
 def _cut_fd(fd: int) -> None:
     """shutdown(SHUT_RDWR) on the kept copy, then close it. A peer already gone is no error."""
-    sock = socket.socket(fileno=fd)
+    sock = _wrap_fd(fd)
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError as exc:
@@ -226,21 +242,52 @@ def _cut_fd(fd: int) -> None:
         sock.close()
 
 
+def _check_id(host_id: str) -> None:
+    if type(host_id) is not str or not host_id.strip() or not host_id.isprintable():
+        raise TypeError("host_id must be a non-empty printable str")
+
+
+def _timeout(value: object) -> bool:
+    return (type(value) is int or type(value) is float) and 0 <= value <= threading.TIMEOUT_MAX
+
+
+def _check_channel(channel: socket.socket) -> None:
+    if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
+        raise ValueError("channel must be a Unix stream socket")
+
+
 class HandoverTable:
     """The core's own copies of the sockets it handed to plugin hosts, one table per host."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._hosts: dict[str, dict[int, int]] = {}
-        self._host_locks: dict[str, threading.Lock] = {}
+        self._host_locks: dict[str, tuple[threading.Lock, int]] = {}
         self._next = 1
 
-    def _host_lock(self, host_id: str) -> threading.Lock:
+    @contextmanager
+    def _host_lock(self, host_id: str):
+        """Count both owners and waiters. Retire the lock only when neither remains."""
+        _check_id(host_id)
         with self._lock:
-            return self._host_locks.setdefault(host_id, threading.Lock())
+            lock, users = self._host_locks.get(host_id, (None, 0))
+            if lock is None:
+                lock = threading.Lock()
+            self._host_locks[host_id] = lock, users + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._lock:
+                _, users = self._host_locks[host_id]
+                if users == 1:
+                    del self._host_locks[host_id]
+                else:
+                    self._host_locks[host_id] = lock, users - 1
 
     def handed(self, host_id: str) -> tuple[int, ...]:
         """The handles of the sockets this table keeps for ``host_id``."""
+        _check_id(host_id)
         with self._lock:
             return tuple(sorted(self._hosts.get(host_id, {})))
 
@@ -255,16 +302,14 @@ class HandoverTable:
         ``send_timeout_s``, whatever timeout ``channel`` carries; nothing was handed or kept and
         ``sock`` is still the caller's. Every refusal closes ``sock``.
         """
-        if not isinstance(host_id, str) or not host_id:
-            raise TypeError("host_id must be a non-empty str")
+        _check_id(host_id)
         if not isinstance(channel, socket.socket) or not isinstance(sock, socket.socket):
             raise TypeError("channel and sock must be sockets")
-        if not isinstance(payload, bytes) or not payload:
+        if type(payload) is not bytes or not payload:
             raise TypeError("payload must be non-empty bytes")
-        if isinstance(host_pidfd, bool) or not isinstance(host_pidfd, int) or host_pidfd < 0:
+        if type(host_pidfd) is not int or not 0 <= host_pidfd < (1 << 31):
             raise TypeError("host_pidfd must be a process descriptor (an int, 0 or more)")
-        if (isinstance(send_timeout_s, bool) or not isinstance(send_timeout_s, (int, float))
-                or not 0 <= send_timeout_s <= threading.TIMEOUT_MAX):
+        if not _timeout(send_timeout_s):
             raise TypeError("send_timeout_s must be a number of seconds, 0 or more")
         if sock.fileno() < 0:
             raise ValueError("sock is closed")
@@ -274,49 +319,69 @@ class HandoverTable:
         except Refused:
             sock.close()
             raise
+        _check_channel(channel)
+        if channel is sock:
+            raise ValueError("channel cannot be handed to itself")
+        # Pin the process descriptor too. Its caller may close it while we
+        # wait for the host lock, before the namespace and liveness checks.
         try:
-            os.fstat(host_pidfd)
-        except OSError:
-            raise ValueError("host_pidfd is not an open descriptor") from None
-        held = _hold(sock)
-        sender = None
-        sent = False
-        registered = False
+            pidfd = os.dup(host_pidfd)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                raise ValueError("host_pidfd is not an open descriptor") from None
+            raise
         try:
-            with self._host_lock(host_id):  # before the check: a cut_host waits for this hand-over
-                _check_host(host_pidfd)
-                sender = _sender(channel)
-                outcome = self._send(channel, sender, held, payload, send_timeout_s)
-                if outcome == HOST_SLOW:
-                    held.close()
-                    return HandoverResult(HOST_SLOW)
-                sent = True
-                if sender is not None and sender is not channel:
-                    to_close, sender = sender, None
-                    to_close.close()
-                with self._lock:
-                    handle = self._next
-                    self._next += 1
-                    host_map = self._hosts.setdefault(host_id, {})
-                    host_map[handle] = held.detach()
-                    registered = True
-            sock.close()
-            return HandoverResult(HANDED, handle)
-        except BaseException:  # every refusal and every other error after _hold releases held and sock
-            if not registered:
+            held = _hold(sock)
+        except BaseException:
+            os.close(pidfd)
+            raise
+        try:
+            with self._host_lock(host_id):
                 try:
-                    if sent:
-                        fd = held.detach()
-                        if fd >= 0:
-                            _cut_fd(fd)
-                    else:
+                    _check_host(pidfd)
+                finally:
+                    closing, pidfd = pidfd, None
+                    os.close(closing)
+                sender = _sender(channel)
+                try:
+                    # An interruption in sendmsg itself can follow kernel
+                    # delivery. Only HOST_SLOW guarantees no descriptor went.
+                    try:
+                        outcome = self._send(channel, sender, held, payload, send_timeout_s)
+                    finally:
+                        if sender is not channel:
+                            sender.close()
+                    if outcome == HOST_SLOW:
                         held.close()
-                finally:  # sock is closed even when the cut raises
+                        return HandoverResult(HOST_SLOW)
+                    sock.close()
+                    with self._lock:
+                        handle = self._next
+                        self._next += 1
+                        result = HandoverResult(HANDED, handle)
+                        host_map = self._hosts.setdefault(host_id, {})
+                        fd = held.detach()
+                        try:
+                            host_map[handle] = fd
+                        except BaseException:
+                            host_map.pop(handle, None)
+                            _cut_fd(fd)
+                            raise
+                    return result
+                except BaseException:
+                    if held.fileno() >= 0:
+                        _cut_fd(held.detach())
+                    raise
+        except BaseException:
+            try:
+                held.close()
+            finally:
+                if sock.fileno() >= 0:
                     sock.close()
             raise
         finally:
-            if sender is not None and sender is not channel:
-                sender.close()
+            if pidfd is not None:
+                os.close(pidfd)
 
     def _send(self, channel: socket.socket, sender: socket.socket, sock: socket.socket, payload: bytes,
               send_timeout_s: float) -> str:
@@ -337,34 +402,26 @@ class HandoverTable:
                     return HOST_SLOW
             except (BrokenPipeError, ConnectionResetError):
                 raise Refused(REFUSED_CODE, HOST_GONE) from None
-        if sent <= 0:
+        if type(sent) is not int or not 0 < sent <= len(payload):
             raise Refused(REFUSED_CODE, CHANNEL_BROKEN)
-        try:
-            rest = payload[sent:]
-            while rest:  # the descriptor went with the first byte; the rest of the message must follow
-                if time.monotonic() >= deadline:  # sends that never block still end at the cap
-                    _cut_fd(sock.detach())
+        if sent == len(payload):
+            return HANDED
+        rest = memoryview(payload)[sent:]
+        while rest:
+            if time.monotonic() >= deadline:
+                raise Refused(REFUSED_CODE, CHANNEL_BROKEN)
+            try:
+                wrote = sender.send(rest, flags)
+                if type(wrote) is not int or not 0 < wrote <= len(rest):
+                    raise Refused(REFUSED_CODE, CHANNEL_BROKEN)
+                rest = rest[wrote:]
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
                     raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
-                try:
-                    wrote = sender.send(rest, flags)
-                    if wrote <= 0:  # nothing written: the rest can never follow
-                        _cut_fd(sock.detach())
-                        raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
-                    rest = rest[wrote:]
-                except BlockingIOError:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        _cut_fd(sock.detach())
-                        raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
-                    _wait_writable(channel, min(left, _POLL_SLICE_S))
-                except OSError:
-                    _cut_fd(sock.detach())
-                    raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
-        except BaseException:  # whatever the error: the descriptor went, so the connection is cut
-            fd = sock.detach()
-            if fd >= 0:  # not cut already on the way here
-                _cut_fd(fd)
-            raise
+                _wait_writable(channel, min(left, _POLL_SLICE_S))
+            except OSError:
+                raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
         return HANDED
 
     def cut(self, host_id: str, handle: int) -> bool:
@@ -373,7 +430,12 @@ class HandoverTable:
             return False
         with self._host_lock(host_id):  # a cut_host of this host waits until the shutdown is done
             with self._lock:
-                fd = self._hosts.get(host_id, {}).pop(handle, None)
+                host_map = self._hosts.get(host_id)
+                if host_map is None:
+                    return False
+                fd = host_map.pop(handle, None)
+                if not host_map:
+                    del self._hosts[host_id]
             if fd is None:
                 return False
             _cut_fd(fd)
@@ -404,12 +466,7 @@ def _sender(channel: socket.socket) -> socket.socket:
     """
     if not channel.gettimeout():
         return channel
-    dup_fd = os.dup(channel.fileno())
-    try:
-        sender = socket.socket(fileno=dup_fd)
-    except BaseException:
-        os.close(dup_fd)
-        raise
+    sender = _wrap_fd(os.dup(channel.fileno()))
     try:
         sender.settimeout(0.0)
     except BaseException:
@@ -432,40 +489,56 @@ def receive_handover(channel: socket.socket, bufsize: int, *, timeout: float | N
     descriptor, a cut control message, or a descriptor that is not a socket closes every
     descriptor it brought and raises ``Refused(handover_refused, <reason>)``.
     """
-    if isinstance(bufsize, bool) or not isinstance(bufsize, int) or bufsize <= 0:
-        raise TypeError("bufsize must be a positive int")
-    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-                                or not 0 <= timeout <= threading.TIMEOUT_MAX):
+    if type(bufsize) is not int or not 0 < bufsize < (1 << 31):
+        raise TypeError("bufsize must be a positive int within the receive limit")
+    if timeout is not None and not _timeout(timeout):
         raise TypeError("timeout must be None or a number of seconds, 0 or more")
     require_handover_platform()
-    itemsize = array.array("i").itemsize
+    # Reject incompatible native sockets before a potentially blocking read.
+    # A recvmsg adapter is checked before returning anything it supplied.
+    native = isinstance(channel, SocketType)
+    if native:
+        _check_channel(channel)
+    fds = array.array("i")
+    itemsize = fds.itemsize
     data, ancdata, msg_flags, _ = channel.recvmsg(
         bufsize, socket.CMSG_SPACE(_ANCILLARY_FDS * itemsize), socket.MSG_CMSG_CLOEXEC)
-    fds: list[int] = []
-    for level, kind, cdata in ancdata:
-        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-            got = array.array("i")
-            got.frombytes(cdata[:len(cdata) - (len(cdata) % itemsize)])
-            fds.extend(got)
-    reason = None
-    if msg_flags & socket.MSG_CTRUNC:
-        reason = CONTROL_TRUNCATED
-    elif len(fds) > 1:
-        reason = DESCRIPTOR_COUNT
-    if reason is not None:
+    try:
+        truncated = msg_flags & socket.MSG_CTRUNC
+        for level, kind, cdata in ancdata:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                end = len(cdata) - len(cdata) % itemsize
+                fds.frombytes(cdata[:end])
+                truncated |= end != len(cdata)
+        if truncated:
+            raise Refused(REFUSED_CODE, CONTROL_TRUNCATED)
+        if len(fds) > 1:
+            raise Refused(REFUSED_CODE, DESCRIPTOR_COUNT)
+        if not fds:
+            if not native:
+                _check_channel(channel)
+            return data, None
+        try:
+            sock = _wrap_fd(fds.pop())
+        except OSError:
+            raise Refused(REFUSED_CODE, NOT_A_SOCKET) from None
+        try:
+            sock.settimeout(timeout)
+            if not native:
+                _check_channel(channel)
+            if not _connected_stream(sock):
+                raise Refused(REFUSED_CODE, NOT_A_SOCKET)
+            return data, sock
+        except BaseException:
+            sock.close()
+            raise
+    finally:
+        first_error = None
         for fd in fds:
-            os.close(fd)
-        raise Refused(REFUSED_CODE, reason)
-    if not fds:
-        return data, None
-    try:
-        sock = socket.socket(fileno=fds[0])
-    except OSError:
-        os.close(fds[0])
-        raise Refused(REFUSED_CODE, NOT_A_SOCKET) from None
-    try:
-        sock.settimeout(timeout)
-    except BaseException:
-        sock.close()
-        raise
-    return data, sock
+            try:
+                os.close(fd)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error

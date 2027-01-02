@@ -30,15 +30,18 @@ import hashlib
 import json
 import math
 import re
+import sys as _sys
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from io import BytesIO as _BytesIO
 
 from ..plugin_host import polyglot_abi
 from ..plugin_host.polyglot_abi import HostGrant
+from ._codemode_builtins import _BoundedBuiltins
 from ._codemode_guards import (MAX_ALLOC_BYTES, MAX_INT_BITS, MAX_JSON_DEPTH, _aug_guard, _arith_guard,
                                _CellGuards, _literal_cost, _Refusal)
 
@@ -117,9 +120,6 @@ class CellOutcome:
     refused: str | None
 
 
-# ---------------------------------------------------------------------------------------------
-# Canonical JSON, exact types only.
-
 def _check_json(value, depth, code):
     if depth > MAX_JSON_DEPTH:
         raise _Refusal(code)
@@ -145,16 +145,15 @@ def _check_json(value, depth, code):
 def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESULT_BYTES",
                     deadline_check=None) -> bytes:
     """Incrementally validate and serialize canonical ASCII JSON, refusing over ``max_bytes`` early."""
-    chunks: list[bytes] = []
-    total = 0
-    nodes = 0
+    output = _BytesIO()
+    total = nodes = 0
 
     def emit(piece: bytes) -> None:
         nonlocal total
         total += len(piece)
         if total > max_bytes:
             raise _Refusal(limit_code)
-        chunks.append(piece)
+        output.write(piece)
 
     def walk(item, depth: int) -> None:
         nonlocal nodes
@@ -169,8 +168,9 @@ def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESU
             if n and total + 6 * n + 1 > max_bytes:
                 raise _Refusal(limit_code)
             keys = list(item.keys())
-            if not all(type(k) is str for k in keys):
-                raise _Refusal(code)
+            for key in keys:
+                if type(key) is not str:
+                    raise _Refusal(code)
             keys.sort()
             emit(b"{")
             for idx, k in enumerate(keys):
@@ -218,7 +218,9 @@ def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESU
         walk(value, 0)
     except (RecursionError, ValueError):
         raise _Refusal(code) from None
-    return b"".join(chunks)
+    finally:
+        del walk  # Break the recursive closure's reference to the buffer and deadline callback.
+    return output.getvalue()
 
 
 def canonical_json(value, code="NOT_JSON") -> bytes:
@@ -235,9 +237,6 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# ---------------------------------------------------------------------------------------------
-# Static lint and step instrumentation.
-
 def lint(source) -> ast.Module:
     """Parse a cell and refuse anything outside the subset. Raises ``_Refusal`` with a LINT_ code."""
     if type(source) is not str or len(source) > MAX_SOURCE_CHARS or not source.isascii():
@@ -246,9 +245,23 @@ def lint(source) -> ast.Module:
         tree = ast.parse(source, "<cell>", "exec")
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         raise _Refusal("LINT_SYNTAX") from None
-    nodes = list(ast.walk(tree))
+    # Grow a breadth-first queue in place. Size wins over every node error, and
+    # the level boundaries give us depth without another walk of ordinary cells.
+    nodes = [tree]
     if len(nodes) > MAX_NODES:
         raise _Refusal("LINT_SIZE")
+    level_end = 1
+    depth = 0
+    for index, node in enumerate(nodes):
+        if index == level_end:
+            depth += 1
+            level_end = len(nodes)
+        if node._fields:
+            for child in ast.iter_child_nodes(node):
+                nodes.append(child)
+                if len(nodes) > MAX_NODES:
+                    raise _Refusal("LINT_SIZE")
+    has_control = False
     for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise _Refusal("LINT_IMPORT")
@@ -275,6 +288,17 @@ def lint(source) -> ast.Module:
             if any(isinstance(a, ast.Starred) for a in node.args) or any(
                     k.arg is None or not isinstance(k.value, ast.Constant) for k in node.keywords):
                 raise _Refusal("LINT_CALL_ARGS")
+        elif isinstance(node, (ast.Break, ast.Continue)):
+            has_control = True
+    if has_control:
+        _check_loop_control(tree)
+    elif depth > 64:
+        raise _Refusal("LINT_DEPTH")
+    return tree
+
+
+def _check_loop_control(tree):
+    # With break/continue, depth and control errors compete in reverse child order.
     stack = [(tree, 0, 0)]
     while stack:
         node, loop_depth, ast_depth = stack.pop()
@@ -287,7 +311,6 @@ def lint(source) -> ast.Module:
             for child in value if isinstance(value, list) else [value]:
                 if isinstance(child, ast.AST):
                     stack.append((child, nested, ast_depth + 1))
-    return tree
 
 
 # Statement lists that get a step charge before each statement.
@@ -310,6 +333,9 @@ def _charge(cost):
     return ast.Expr(ast.Call(ast.Name("_step", ast.Load()), [ast.Constant(cost)] if cost else [], []))
 
 
+_DEFAULT_CHARGE = _charge
+
+
 class _Instrument(ast.NodeTransformer):
     def __init__(self):
         self._tmp = 0
@@ -318,14 +344,31 @@ class _Instrument(ast.NodeTransformer):
         self._tmp += 1
         return "_c%d" % self._tmp
 
+    def visit_Constant(self, node):
+        return node
+
+    def visit_Name(self, node):
+        return node
+
     def generic_visit(self, node):
         fields = _CHARGED_FIELDS.get(type(node), ())
+        if not fields:
+            return super().generic_visit(node)
         costs = {field: [_literal_cost(stmt) for stmt in getattr(node, field)] for field in fields}
         super().generic_visit(node)
         for field in fields:
+            # Only the default zero-cost step is reusable. Siblings inherit the
+            # same location, but a custom charge can vary by statement.
+            step = None
             charged = []
             for cost, stmt in zip(costs[field], getattr(node, field), strict=True):
-                charged += [_charge(cost), stmt]
+                if cost or _charge is not _DEFAULT_CHARGE:
+                    charged.append(_charge(cost))
+                else:
+                    if step is None:
+                        step = _charge(cost)
+                    charged.append(step)
+                charged.append(stmt)
             setattr(node, field, charged)
         return node
 
@@ -474,9 +517,6 @@ def _elide(raw: bytes, cap: int, store: SpanStore):
     return summary(text), span
 
 
-# ---------------------------------------------------------------------------------------------
-# run_cell
-
 def _capabilities(grant) -> frozenset:
     """The grant's names, refusing the whole cell on any tier S0 name (polyglot_abi.is_reserved)."""
     if type(grant) is not HostGrant or type(grant.capabilities) is not frozenset:
@@ -492,8 +532,10 @@ def _capabilities(grant) -> frozenset:
     return frozenset(names)
 
 
-class _Cell(_CellGuards):
+class _Cell(_BoundedBuiltins, _CellGuards):
     """The per-call state of one cell. Nothing here is shared between calls."""
+
+    _policy = _sys.modules[__name__]
 
     def __init__(self, budget, caps, tools, clock, store):
         self.budget, self.caps, self.tools, self.clock, self.store = budget, caps, tools, clock, store
@@ -516,385 +558,6 @@ class _Cell(_CellGuards):
         self._check_deadline()
         if cost:
             self.charge(cost)
-
-    def bounded_range(self, *args):
-        r = range(*args)
-        try:
-            size = len(r)
-        except OverflowError:
-            raise _Refusal("STEP_LIMIT") from None
-        if size > self.budget.max_steps + 1:
-            raise _Refusal("STEP_LIMIT")
-        return r
-
-    def bounded_str(self, obj="", *args):
-        if args:
-            raise _Refusal("CELL_ERROR")
-        limit = self.budget.max_result_bytes
-        t0 = type(obj)
-        if t0 is str:
-            if len(obj) > limit:
-                raise _Refusal("RESULT_BYTES")
-            return obj
-        if t0 is int:
-            if obj.bit_length() > MAX_INT_BITS:
-                raise _Refusal("RESULT_BYTES")
-            try:
-                out = str(obj)
-            except ValueError:
-                raise _Refusal("RESULT_BYTES") from None
-            if len(out) > limit:
-                raise _Refusal("RESULT_BYTES")
-            return self.held(out)
-        if obj is None or t0 in (bool, float):
-            return str(obj)
-        est = 0
-        nodes = 0
-        stack = [(obj, 0)]
-        while stack:
-            item, depth = stack.pop()
-            if depth > MAX_JSON_DEPTH:
-                raise _Refusal("RESULT_BYTES")
-            nodes += 1
-            if (nodes & 63) == 0:
-                self._check_deadline()
-            t = type(item)
-            if t is list or t is tuple or t is set:
-                n = len(item)
-                est += 2 * n if n else 2
-                if est > limit:
-                    raise _Refusal("RESULT_BYTES")
-                for elem in item:
-                    stack.append((elem, depth + 1))
-            elif t is dict:
-                n = len(item)
-                est += 4 * n if n else 2
-                if est > limit:
-                    raise _Refusal("RESULT_BYTES")
-                for k, v in item.items():
-                    stack.append((k, depth + 1))
-                    stack.append((v, depth + 1))
-            elif t is str:
-                est += len(item) + 2
-                if est > limit:
-                    raise _Refusal("RESULT_BYTES")
-            elif t is int:
-                if item.bit_length() > MAX_INT_BITS:
-                    raise _Refusal("RESULT_BYTES")
-                est += max(1, (item.bit_length() * 3) // 10)
-                if est > limit:
-                    raise _Refusal("RESULT_BYTES")
-            elif item is None or t in (bool, float):
-                est += 1
-                if est > limit:
-                    raise _Refusal("RESULT_BYTES")
-            else:
-                raise _Refusal("RESULT_BYTES")
-        try:
-            out = str(obj)
-        except (ValueError, RecursionError):
-            raise _Refusal("RESULT_BYTES") from None
-        if len(out) > limit:
-            raise _Refusal("RESULT_BYTES")
-        return self.held(out)
-
-    def bounded_isinstance(self, obj, classinfo):
-        unwrap_map = (
-            (self.bounded_str, str),
-            (self.bounded_int, int),
-            (self.bounded_range, range),
-            (self.bounded_set, set),
-            (self.bounded_dict, dict),
-            (self.bounded_list, list),
-            (self.bounded_tuple, tuple),
-        )
-        cap = min(self.budget.max_result_bytes, MAX_KEY_NODES)
-        seen = set()
-        nodes = 0
-        stack = [(classinfo, 0)]
-        while stack:
-            tp, depth = stack.pop()
-            if depth > MAX_JSON_DEPTH:
-                raise _Refusal("ARITH_LIMIT")
-            nodes += 1
-            if nodes > cap:
-                raise _Refusal("ARITH_LIMIT")
-            if (nodes & 63) == 0:
-                self._check_deadline()
-            if type(tp) is tuple:
-                tid = id(tp)
-                if tid in seen:
-                    continue
-                seen.add(tid)
-                if nodes + len(tp) > cap:
-                    raise _Refusal("ARITH_LIMIT")
-                for elem in reversed(tp):
-                    stack.append((elem, depth + 1))
-                continue
-            target = tp
-            for bound_fn, real_cls in unwrap_map:
-                if tp == bound_fn:
-                    target = real_cls
-                    break
-            if isinstance(obj, target):
-                return True
-        return False
-
-    def _consume_bounded(self, iterable):
-        limit = self.budget.max_result_bytes
-        out = []
-        est = 2
-        for idx, item in enumerate(iterable):
-            if (idx & 63) == 0:
-                self._check_deadline()
-            t = type(item)
-            if t is str:
-                est += len(item) + 3
-            elif t is tuple or t is list or t is set:
-                est += 32 + 2 * len(item)
-            elif t is dict:
-                est += 32 + 4 * len(item)
-            else:
-                est += 2
-            if est > limit:
-                raise _Refusal("RESULT_BYTES")
-            out.append(item)
-        self._check_deadline()
-        return self.held(out)
-
-    def bounded_list(self, iterable=()):
-        return self._consume_bounded(iterable)
-
-    def bounded_tuple(self, iterable=()):
-        return tuple(self._consume_bounded(iterable))
-
-    def bounded_sum(self, iterable, start=0):
-        limit = self.budget.max_result_bytes
-        ts = type(start)
-        if ts in (str, bytes, bytearray):
-            raise _Refusal("CELL_ERROR")
-        if ts is list or ts is tuple:
-            acc = list(start)
-            if len(acc) > limit:
-                raise _Refusal("ARITH_LIMIT")
-            count = 0
-            for item in iterable:
-                count += 1
-                if (count & 63) == 0:
-                    self._check_deadline()
-                if type(item) is not ts:
-                    raise _Refusal("CELL_ERROR")
-                if len(acc) + len(item) > limit:
-                    raise _Refusal("ARITH_LIMIT")
-                acc.extend(item)
-            return self.held(acc if ts is list else tuple(acc))
-        if ts is bool:
-            total = int(start)
-        elif ts in (int, float):
-            total = start
-        else:
-            raise _Refusal("CELL_ERROR")
-        count = 0
-        for item in iterable:
-            count += 1
-            if (count & 63) == 0:
-                self._check_deadline()
-            if type(item) not in (int, float, bool):
-                raise _Refusal("CELL_ERROR")
-            total = total + item
-            if type(total) is int and total.bit_length() > MAX_INT_BITS:
-                raise _Refusal("ARITH_LIMIT")
-        return total
-
-    def bounded_filter_substr(self, rows, field, needle):
-        limit = self.budget.max_result_bytes
-        out = []
-        count = 0
-        for r in rows:
-            count += 1
-            if (count & 63) == 0:
-                self._check_deadline()
-            if type(r) is dict and type(r.get(field)) is str and needle in r[field]:
-                out.append(r)
-                if len(out) > limit:
-                    raise _Refusal("RESULT_BYTES")
-        return self.held(out)
-
-    def bounded_project_fields(self, rows, fields):
-        limit = self.budget.max_result_bytes
-        field_list = []
-        for idx, f in enumerate(fields):
-            if (idx & 63) == 0:
-                self._check_deadline()
-            field_list.append(f)
-            if len(field_list) > limit:
-                raise _Refusal("RESULT_BYTES")
-        out = []
-        entries = 0
-        steps = 0
-        for r in rows:
-            steps += 1
-            if (steps & 63) == 0:
-                self._check_deadline()
-            if type(r) is not dict:
-                continue
-            row = {}
-            for f in field_list:
-                steps += 1
-                if (steps & 63) == 0:
-                    self._check_deadline()
-                if f in r:
-                    row[f] = r[f]
-                    entries += 1
-                    if entries > limit:
-                        raise _Refusal("RESULT_BYTES")
-            out.append(self.held(row))
-            if len(out) > limit:
-                raise _Refusal("RESULT_BYTES")
-        return self.held(out)
-
-    def bounded_group_by(self, rows, field):
-        limit = self.budget.max_result_bytes
-        groups = {}
-        count = 0
-        kept = 0
-        for r in rows:
-            count += 1
-            if (count & 63) == 0:
-                self._check_deadline()
-            if type(r) is dict and field in r:
-                groups.setdefault(self.bounded_str(r[field]), []).append(r)
-                kept += 1
-                if kept > limit:
-                    raise _Refusal("RESULT_BYTES")
-        for group in groups.values():
-            self.held(group)
-        return self.held(groups)
-
-    def bounded_top_k_numeric(self, rows, field, k):
-        if type(k) is not int or k < 0:
-            raise _Refusal("REDUCER_ARGS")
-        limit = self.budget.max_result_bytes
-        scored = []
-        for i, r in enumerate(rows):
-            if (i & 63) == 0:
-                self._check_deadline()
-            if type(r) is dict and (type(r.get(field)) is int or (
-                    type(r.get(field)) is float and math.isfinite(r[field]))):
-                scored.append(r)
-                if len(scored) > limit:
-                    raise _Refusal("RESULT_BYTES")
-        self._bound_order([r[field] for r in scored], passes=max(1, len(scored).bit_length()))
-        scored.sort(key=lambda r: r[field], reverse=True)  # a reversed sort is still stable
-        return self.held(scored[:k])
-
-    def _bound_hashable(self, obj):
-        t0 = type(obj)
-        if obj is None or t0 in (bool, int, float, str):
-            return obj
-        cap = min(self.budget.max_result_bytes, MAX_KEY_NODES)
-        nodes = 0
-        stack = [(obj, 0)]
-        while stack:
-            item, depth = stack.pop()
-            if depth > MAX_JSON_DEPTH:
-                raise _Refusal("ARITH_LIMIT")
-            nodes += 1
-            if nodes > cap:
-                raise _Refusal("ARITH_LIMIT")
-            if (nodes & 63) == 0:
-                self._check_deadline()
-            t = type(item)
-            if t is tuple:
-                if nodes + len(item) > cap:
-                    raise _Refusal("ARITH_LIMIT")
-                for elem in item:
-                    stack.append((elem, depth + 1))
-            elif t in (list, dict, set):
-                raise _Refusal("CELL_ERROR")
-        self._check_deadline()
-        return obj
-
-    def bounded_key(self, key):
-        return self._bound_hashable(key)
-
-    def bounded_set_literal(self, elts):
-        limit = self.budget.max_result_bytes
-        out = set()
-        for idx, elem in enumerate(elts):
-            if (idx & 63) == 0:
-                self._check_deadline()
-            self._bound_hashable(elem)
-            out.add(elem)
-            if len(out) > limit:
-                raise _Refusal("ARITH_LIMIT")
-        return self.held(out)
-
-    def bounded_set(self, iterable=()):
-        return self.bounded_set_literal(iterable)
-
-    def bounded_dict_literal(self, entries):
-        limit = self.budget.max_result_bytes
-        out = {}
-        count = 0
-        for entry in entries:
-            count += 1
-            if (count & 63) == 0:
-                self._check_deadline()
-            if len(entry) == 1:
-                mapping = entry[0]
-                if not isinstance(mapping, Mapping):
-                    raise _Refusal("CELL_ERROR")
-                for k, v in mapping.items():
-                    count += 1
-                    if (count & 63) == 0:
-                        self._check_deadline()
-                    self._bound_hashable(k)
-                    out[k] = v
-                    if len(out) > limit:
-                        raise _Refusal("ARITH_LIMIT")
-            else:
-                k, v = entry
-                self._bound_hashable(k)
-                out[k] = v
-                if len(out) > limit:
-                    raise _Refusal("ARITH_LIMIT")
-        return self.held(out)
-
-    def bounded_dict(self, *args, **kwargs):
-        if len(args) > 1:
-            raise _Refusal("CELL_ERROR")
-        limit = self.budget.max_result_bytes
-        out = {}
-        count = 0
-        if args:
-            src = args[0]
-            if isinstance(src, Mapping):
-                for k, v in src.items():
-                    count += 1
-                    if (count & 63) == 0:
-                        self._check_deadline()
-                    self._bound_hashable(k)
-                    out[k] = v
-                    if len(out) > limit:
-                        raise _Refusal("ARITH_LIMIT")
-            else:
-                for item in src:
-                    count += 1
-                    if (count & 63) == 0:
-                        self._check_deadline()
-                    pair = tuple(item)
-                    if len(pair) != 2:
-                        raise _Refusal("CELL_ERROR")
-                    self._bound_hashable(pair[0])
-                    out[pair[0]] = pair[1]
-                    if len(out) > limit:
-                        raise _Refusal("ARITH_LIMIT")
-        for k, v in kwargs.items():
-            out[k] = v
-            if len(out) > limit:
-                raise _Refusal("ARITH_LIMIT")
-        return self.held(out)
 
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""

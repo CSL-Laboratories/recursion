@@ -9,6 +9,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from recursion_core.approvals import _effect_card_native as _codec
 from recursion_core.approvals.effects import (
     CALL_MAX, LINES_MAX, MAX_DEPTH, MAX_INT, EffectRefused, bind, read_json_strict, text_of,
 )
@@ -73,9 +74,14 @@ def _value(v, depth=0):
         for item in v: _value(item, depth + 1)
     else: _check(v is None or type(v) in (str, bool))
 
+_VALUE, _TEXT_OF, _CHECK = _value, text_of, _check
+
 def jcs_bytes(value) -> bytes:
-    _value(value)
-    try: return text_of(value).encode("utf-8")
+    custom = _value is not _VALUE or text_of is not _TEXT_OF or _check is not _CHECK
+    if custom: _value(value)
+    try:
+        if custom: return text_of(value).encode("utf-8")
+        return _codec.encode(value, MAX_DEPTH, MAX_INT, _check, text_of)
     except (UnicodeError, EffectRefused) as exc: raise EffectCardError(_SCHEMA) from exc
 
 def _reject_float(token): raise EffectCardError(_SCHEMA, "float")
@@ -85,8 +91,8 @@ def parse_strict_jcs(raw_bytes: bytes) -> dict:
     try:
         text = raw_bytes.decode("utf-8")
         doc = read_json_strict(text)
-        # The engine parser normalizes integral floats. Reject even those tokens.
-        if re.search(r"[0-9][.Ee]", text): json.loads(text, parse_float=_reject_float)
+        # Check normalized floats only after the engine's duplicate and range refusals.
+        if _codec.float_candidate(raw_bytes): json.loads(text, parse_float=_reject_float)
     except EffectRefused as exc:
         raise EffectCardError({"duplicate_key": "E_CARD_DUP_KEY", "integer_out_of_range": "E_CARD_INT_RANGE"}.get(exc.code, _SCHEMA)) from exc
     except (ValueError, RecursionError) as exc: raise EffectCardError(_SCHEMA) from exc
@@ -100,11 +106,10 @@ def bound_call_digest(source, effect):
     return "sha256:" + bind(source, effect).digest
 
 def _closed(obj, fields, optional=""):
-    keys = set(fields.split())
-    _check(type(obj) is dict and keys <= obj.keys() <= keys.union(optional.split()))
+    required, allowed = _codec.field_sets(fields, optional)
+    _check(type(obj) is dict and required <= obj.keys() <= allowed)
 
 def _match(pattern, value): _check(type(value) is str and re.fullmatch(pattern, value))
-
 
 def _principal(who, kind):
     _closed(who, "principal_kind principal_id key_alg pubkey_b64u")
@@ -116,13 +121,11 @@ def _principal(who, kind):
     width = 2603 if who["key_alg"] == "ml-dsa-65" else 43
     _match(r"[A-Za-z0-9_-]{%d}" % width, who["pubkey_b64u"])
 
-
 def _pinned(who, registry, code):
     pin = registry.get(who["principal_id"]) if isinstance(registry, Mapping) and registry else None
     _check(isinstance(pin, tuple) and len(pin) == 2 and pin[0] == who["key_alg"]
            and type(pin[1]) is str and pin[1].isascii() and hmac.compare_digest(pin[1], who["pubkey_b64u"]), code)
     return pin
-
 
 @functools.cache
 def _validator():
@@ -136,49 +139,8 @@ def _schema(d):
     _closed(d, "schema canon card_id issued_at_ms proposer effect gate prose plan_assumptions binding card_digest signatures")
     _check(d["schema"] == CARD_SCHEMA and d["canon"] == CANON_PROFILE and type(d["issued_at_ms"]) is int)
     _principal(d["proposer"], "agent")
-    e, gate, prose, binding = d["effect"], d["gate"], d["prose"], d["binding"]
-    _closed(e, "action target params params_digest call_digest reversible")
-    _match(_ACTION, e["action"])
-    _check(type(e["params"]) is dict and type(e["reversible"]) is bool)
-    target = e["target"]
-    _closed(target, "kind ref", "oid")
-    _check(target["kind"] in ("file", "dir", "branch", "commit", "url", "process", "window", "credential"))
-    _check(type(target["ref"]) is str and len(target["ref"]) <= 4096)
-    if target.get("oid") is not None: _match("[0-9a-f]{40}|[0-9a-f]{64}", target["oid"])
-    _closed(gate, "kind risk")
-    _check(gate["kind"] in ("security", "merge", "filesystem", "network", "process", "cua", "credential", "other"))
-    _check(gate["risk"] in ("low", "medium", "high", "critical"))
-    _closed(prose, "policy line_count digest", "lines")
-    _check(prose["policy"] in ("collapsed", "redacted", "shown") and type(prose["line_count"]) is int)
-    lines = prose.get("lines", [])
-    _check(type(lines) is list and all(type(s) is str and len(s) <= 400 for s in lines))
-    _closed(binding, "session_id branch_id fork_nonce epoch_id verdict_binding_digest")
-    _match("[0-9a-f]{32}", binding["fork_nonce"])
-    for v in (d["card_id"], binding["session_id"], binding["branch_id"], binding["epoch_id"]):
-        _match("0|[1-9][0-9]{0,19}", v); _check(int(v) <= U64_MAX)
-    for v in (d["card_digest"], e["params_digest"], e["call_digest"], prose["digest"], binding["verdict_binding_digest"]):
-        _match(_SHA, v)
-    assumptions = d["plan_assumptions"]
-    _check(type(assumptions) is list and len(assumptions) <= 32)
-    for item in assumptions:
-        _closed(item, "id code subject expected check_id status")
-        _match("A[0-9]{1,2}", item["id"]); _match("[A-Z][A-Z0-9_]{2,47}", item["code"])
-        _match(r"[a-z]+:\S{1,511}", item["subject"]); _match(_ACTION, item["check_id"])
-        v = item["expected"]
-        _check(v is None or type(v) in (int, bool) or type(v) is str and len(v) <= 256)
-        _check(item["status"] in ("unchecked", "held", "violated"))
-    _check(type(d["signatures"]) is list and 1 <= len(d["signatures"]) <= 2)
-    for sig in d["signatures"]:
-        _closed(sig, "principal_id key_alg sig_b64u")
-        _check(type(sig["principal_id"]) is str and sig["key_alg"] in ("ed25519", "ml-dsa-65"))
-        _match("[A-Za-z0-9_-]{86,4500}", sig["sig_b64u"])
-    if (validator := _validator()) is not None:
-        for err in validator.iter_errors(d):
-            # Defer conditional prose policy failures until after authentication.
-            _check(err.absolute_schema_path[0] == "allOf" or
-                   (tuple(err.absolute_path) in (("prose", "lines"), ("prose", "line_count")) and
-                    err.validator in ("maxItems", "minimum", "maximum")))
-
+    _codec.check_fields(d, _closed, _check, _match, _ACTION, _SHA, U64_MAX)
+    _codec.check_constraints(d, _validator(), _check)
 
 def _encode(raw): return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
@@ -202,7 +164,6 @@ def _verify(pin, signature, msg):
 
 def _unsigned(d): return {k: v for k, v in d.items() if k not in ("card_digest", "signatures")}
 
-
 def sign_card(unsigned_card: dict, private_key_or_signer, *, principal_id: str | None = None) -> bytes:
     body = _unsigned(unsigned_card)
     who = body["proposer"]
@@ -212,11 +173,9 @@ def sign_card(unsigned_card: dict, private_key_or_signer, *, principal_id: str |
     signatures = [dict(principal_id=principal_id or who["principal_id"], key_alg=who["key_alg"], sig_b64u=sig)]
     return jcs_bytes(dict(body, card_digest=digest, signatures=signatures))
 
-
 def _snapshot(key):
     """Read a private copy of a field from the immutable canonical bytes."""
     return property(lambda record: json.loads(record.canonical)[key])
-
 
 @dataclass(frozen=True)
 class EffectCard:
@@ -228,12 +187,10 @@ class EffectCard:
     prose, proposer = _snapshot("prose"), _snapshot("proposer")
     plan_assumptions = _snapshot("plan_assumptions")
 
-
 def _restricted(model):
     gate = model.get("gate")
     kinds = (gate.get("kind") if type(gate) is dict else gate, model.get("gate_kind"))
     return any(type(k) is str and k.strip().lower() in ("security", "merge") for k in kinds)
-
 
 def verify(card_bytes: bytes, *, expected_call_digest: str | None = None, verify_signatures: bool = True,
            trusted_proposers: Mapping[str, tuple[str, str]] | None = None) -> EffectCard:
@@ -289,7 +246,6 @@ def render_model(card: EffectCard, *, hem05_state: str = "READY", enforce_narrat
                 card_digest=card.card_digest, params_digest=e["params_digest"], params_rows=rows,
                 prose_state=prose, prose=prose, narration_conflict=conflict, hem05_state=hem05_state)
 
-
 @dataclass(frozen=True)
 class EffectApproval:
     card_digest: str
@@ -303,7 +259,6 @@ class EffectApproval:
     approver, nonce = _snapshot("approver"), _snapshot("nonce")
     issued_at_ms, ttl_ms = _snapshot("issued_at_ms"), _snapshot("ttl_ms")
 
-
 def sign_approval(unsigned_approval, private_key_or_signer, *, approver=None, decision="approve",
                   dwell_ms=0, reread_passed=False, hem05_state="READY", nonce=None,
                   issued_at_ms=None, ttl_ms=300_000) -> bytes:
@@ -315,7 +270,6 @@ def sign_approval(unsigned_approval, private_key_or_signer, *, approver=None, de
     body.setdefault("issued_at_ms", _now(issued_at_ms)); body.setdefault("ttl_ms", ttl_ms)
     body["sig_b64u"] = _sign(private_key_or_signer, APPROVAL_SIGN_PREFIX + jcs_bytes(body))
     return jcs_bytes(body)
-
 
 @contextmanager
 def _ledger_file_lock(path: Path, latch: TaintLatch):
@@ -412,7 +366,6 @@ class ApprovalReplayGate:
             result = self._consume_locked(key, path, before_commit=before_commit)
         return after_commit() if after_commit is not None else result
 
-
 def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: FatigueGovernor | None = None,
                     trusted_approvers: Mapping[str, tuple[str, str]] | None = None,
                     replay_ledger: Path | ApprovalReplayGate | None = None,
@@ -477,7 +430,6 @@ def verify_approval(approval_bytes: bytes, card: EffectCard, *, governor: Fatigu
         state = gate.consume(card.card_digest, who["principal_id"], d["nonce"], after_commit=commit_custom)
     return EffectApproval(card.card_digest, d["decision"], who["principal_id"], d["dwell_ms"],
                           d["reread_passed"], state, jcs_bytes(dict(d, sig_b64u=signature)))
-
 
 def _now(ms): return time.time_ns() // 1_000_000 if ms is None else ms
 
@@ -556,7 +508,6 @@ class FatigueGovernor:
                 typed_digest_suffix=typed_digest_suffix, reread_passed=reread_passed, lock_err=lock_err, path=path,
             )()
 
-
 GAIN_COST_KINDS = frozenset({"files_touched", "tests_delta", "contract_clauses_satisfied",
                              "contract_clauses_violated", "blast_radius_paths", "reverts_option_ids"})
 BANNED_AFFORDANCE_KEYS = frozenset({"whatif", "heatmap", "logprob", "logprobs"})
@@ -578,11 +529,9 @@ _ROOT_CTX_MAP = {
 _ELEM_CTX_MAP = {"assumptions": "assumption", "options": "option", "gain_cost": "gain_cost_item", "data": "data"}
 NARRATION_LABEL = "agent narration (unverified)"
 
-
 def _boundary_start(s: str, pos: int) -> bool:
     return (pos == 0 or (s[pos - 1].islower() and s[pos].isupper())
             or (s[pos].isupper() and pos + 1 < len(s) and s[pos + 1].islower()))
-
 
 def _term_in_chunk(chunk: str, low: str, term: str) -> bool:
     n, m, all_low, pos = len(chunk), len(term), chunk.islower(), low.find(term)
@@ -591,7 +540,6 @@ def _term_in_chunk(chunk: str, low: str, term: str) -> bool:
             return True
         pos = low.find(term, pos + 1)
     return False
-
 
 def _has_banned_affordance_text(text: str) -> bool:
     if text.isascii(): variants = (text,)
@@ -611,7 +559,6 @@ def _has_banned_affordance_text(text: str) -> bool:
                    and (len(rw) == len(right) or right[len(rw)].isupper()) for lw, rw in _BANNED_TOKEN_PAIRS):
                 return True
     return False
-
 
 def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> None:
     if isinstance(payload, Mapping): root_ctx = "root"
@@ -644,7 +591,6 @@ def assert_no_banned_affordances(payload, *, on_plane_b=None, options=False) -> 
             seen.add(marker); elem_ctx = _ELEM_CTX_MAP.get(ctx, "strict")
             pending.extend((item, elem_ctx) for item in node)
 
-
 def validate_gain_cost_options(options, *, on_plane_b=None) -> list[dict]:
     assert_no_banned_affordances(options, on_plane_b=on_plane_b, options=True)
     require = lambda ok: _check(ok, "E_CARD_UNSOURCED_FIELD", on_plane_b, "gain or cost")
@@ -658,7 +604,6 @@ def validate_gain_cost_options(options, *, on_plane_b=None) -> list[dict]:
                     and type(item["kind"]) is str and item["kind"] in GAIN_COST_KINDS
                     and type(item["source_event_id"]) is str and item["source_event_id"].strip())
     return options
-
 
 def narration_forged(*models) -> bool:
     """Apply the strictest gate declaration to every card and story wrapper."""
@@ -683,7 +628,6 @@ def narration_forged(*models) -> bool:
                 return True
     return False
 
-
 def validate_card_narration(payload, *, on_plane_b=None) -> None:
     assert_no_banned_affordances(payload, on_plane_b=on_plane_b)
     require = lambda ok: _check(ok, "E_EFFECT_CARD_NARRATION_FORGED", on_plane_b, "narration")
@@ -694,14 +638,12 @@ def validate_card_narration(payload, *, on_plane_b=None) -> None:
     if "options" in payload: validate_gain_cost_options(payload["options"], on_plane_b=on_plane_b)
     require(not narration_forged(payload))
 
-
 def effect_card_to_approval_lines(card_model: dict, *, options=None) -> list[dict]:
     model = card_model if options is None else dict(card_model, options=options)
     validate_card_narration(model)
     fields = ("action", "target", "params_rows", "options", "plan_assumptions", "params_digest")
     return [dict(text=f"{key}: {json.dumps(value, sort_keys=True)}", trust="trusted") for key in fields if key in model
             for value in (model[key] if type(model[key]) is list else [model[key]])]
-
 
 class SupervisoryHem05Gate:
     def __init__(self, *, on_plane_b=None):

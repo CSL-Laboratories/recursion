@@ -40,6 +40,12 @@ fn fill_xof(data: &[u8], key: Option<&[u8; KEY_LEN]>, ctx: Option<&str>, out: &m
     state.update(data).finalize_xof().fill(out);
 }
 
+/// Independent unkeyed leaf digests in input order, with one allocation
+/// for the entire output. No framing, concatenation or tree reduction.
+pub fn blake3_batch(leaves: &[&[u8]]) -> Vec<[u8; OUT_LEN]> {
+    leaves.iter().map(|data| *blake3::hash(data).as_bytes()).collect()
+}
+
 pub fn blake3_hash(
     data: &[u8],
     key: Option<&[u8]>,
@@ -194,6 +200,19 @@ pub fn verify_record_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_preserves_leaf_boundaries() -> Result<(), HashError> {
+        let data = [7; 2049];
+        let leaves: &[&[u8]] = &[b"", &data[..64], &data[..1024], &data, b"", &data[..1025]];
+        assert!(blake3_batch(&[]).is_empty());
+        let hashes = blake3_batch(leaves);
+        assert_eq!(hashes.len(), leaves.len());
+        for (digest, leaf) in hashes.iter().zip(leaves) {
+            assert_eq!(digest.as_slice(), blake3_hash(leaf, None, None, OUT_LEN)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn modes_and_bounds() -> Result<(), HashError> {

@@ -17,9 +17,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import zipfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -69,10 +70,37 @@ def real(path):
     return Path(os.path.realpath(path, strict=True))
 
 
+class _Cleanroom(tempfile.TemporaryDirectory):
+    """On Windows a folder can be held for a moment after its process was killed. The removal then fails, which
+    would replace the reason of the failure, or it is accepted and the folder stays until the holder is gone."""
+
+    def cleanup(self):
+        for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+            with suppress(PermissionError):
+                super().cleanup()
+                if not os.path.lexists(self.name):
+                    return
+            time.sleep(delay)
+        super().cleanup()
+
+
+@contextmanager
+def _output_file():
+    """A temporary file that is gone on return, although a killed child can keep its handle for a moment."""
+    try:
+        with tempfile.TemporaryFile() as stream:
+            yield stream
+    finally:
+        for delay in (0.005, 0.01, 0.05, 0.1, 0.2, 0.4):
+            if not isinstance(stream.name, str) or not os.path.lexists(stream.name):
+                break
+            time.sleep(delay)
+
+
 def cleanroom():
     base = real(tempfile.gettempdir())
     require(not base.is_relative_to(beta.REPO), "temporary directory inside checkout")
-    return tempfile.TemporaryDirectory(dir=base)
+    return _Cleanroom(dir=base)
 
 
 def _posix_run(argv, cwd, env, timeout):
@@ -90,6 +118,10 @@ def _posix_run(argv, cwd, env, timeout):
         with suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=0.5)
         raise
+    else:
+        # Like the Windows job object: nothing the command left in the background outlives it.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
     finally:
         proc.stdout.close()
         proc.stderr.close()
@@ -121,7 +153,7 @@ if os.name == "nt":
 
     def _windows_run(argv, cwd, env, timeout):
         # File handles avoid pipe reader threads waiting for EOF from a descendant.
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with _output_file() as out, _output_file() as err:
             job = _kernel.CreateJobObjectW(None, None)
             if not job:
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -163,7 +195,8 @@ def run(argv, cwd, env, label, expected=0, *, timeout=90):
     except OSError as exc:
         raise ValueError(f"{label} could not start ({type(exc).__name__})") from None
     require("Traceback" not in result.stdout + result.stderr, f"{label} produced a traceback")
-    require(result.returncode == expected, f"{label} exited {result.returncode}, expected {expected}")
+    allowed = expected if isinstance(expected, tuple) else (expected,)
+    require(result.returncode in allowed, f"{label} exited {result.returncode}, expected {expected}")
     return result
 
 
@@ -207,7 +240,7 @@ blocked = []
 def offline(event, args):
     if event in ("socket.connect", "socket.create_connection", "urllib.Request",
                  "urllib.request", "socket.getaddrinfo", "socket.gethostbyname",
-                 "socket.gethostbyaddr", "socket.sendto", "socket.sendmsg"):
+                 "socket.gethostbyaddr", "socket.getnameinfo", "socket.sendto", "socket.sendmsg"):
         blocked.append(event)
         raise RuntimeError("blocked outbound " + event)
 
@@ -240,8 +273,23 @@ if blocked:
 """
 
 
+PROBE_FIELDS = {"platform", "python_version", "utf8_mode", "gil_enabled", "daemon_build", "optional_extras_absent",
+                "version", "origin", "library", "isolated"}
+
+
+def receipt(text):
+    """Decode the probe's one object. The probed package can print too, so take exactly its fields, once each."""
+    def unique(pairs):
+        require(len(dict(pairs)) == len(pairs), "runtime probe repeated a field")
+        return dict(pairs)
+
+    data = json.loads(text, object_pairs_hook=unique)
+    require(isinstance(data, dict) and data.keys() == PROBE_FIELDS, "unexpected runtime probe fields")
+    return data
+
+
 def probe(command, tmp, cwd, env, mode, version, cell):
-    data = json.loads(run([*command, "-c", PROBE], cwd, env, "runtime probe").stdout)
+    data = receipt(run([*command, "-c", PROBE], cwd, env, "runtime probe").stdout)
     origin = real(data.pop("origin"))
     library = real(data.pop("library"))
     isolated = data.pop("isolated")
@@ -259,9 +307,32 @@ def probe(command, tmp, cwd, env, mode, version, cell):
     return "linux_free_threaded" if daemon_build else "build_not_free_threaded"
 
 
+def script_path(command, tmp, cell, name):
+    return beta._executable(tmp, name) if cell["install_method"] == "pip" else command[0].parent / name
+
+
+def check_native_doctor(command, script, tmp, cwd, env):
+    """Without the optional native wheel, the doctor still answers valid JSON and opens no outside connection."""
+    guard = tmp / "doctor-guard"
+    loaded = beta.write_network_guard(guard, guard / "blocked.log")
+    env = {k: v for k, v in env.items() if not k.upper().startswith("RECURSION_")} | {"PYTHONPATH": str(guard)}
+    result = run([*command, script, "local-doctor", "--show-native", "--json", "--state-dir", tmp / "s",
+                  "--runtime-dir", tmp / "r"], cwd, env, "recursion local-doctor", (0, 1))
+    require(loaded.is_file() and not (guard / "blocked.log").stat().st_size, "local-doctor network guard failed")
+    report = json.loads(result.stdout)
+    native = report["native"]
+    require(native["module"] == "csl_recursion_native" and native["loaded"] is False and native["disabled"] is False,
+            "unexpected native status without the optional wheel")
+    # The only accepted refusal is a host SQLite that is unsafe in WAL mode. That is no fault of the wheel.
+    failed = {row["id"] for row in report["checks"] if row["state"] == "fail"}
+    refused = "storage.sqlite" in failed and failed <= {"storage.sqlite", "storage.event_store"}
+    require(report["ok"] is (result.returncode == 0) and (refused if result.returncode else not failed),
+            f"local-doctor exited {result.returncode} with failed checks {sorted(failed)}")
+
+
 def check_scripts(command, tmp, cwd, env, cell):
     def invoke(name, *args, expected=0):
-        script = beta._executable(tmp, name) if cell["install_method"] == "pip" else command[0].parent / name
+        script = script_path(command, tmp, cell, name)
         require(script.is_file() and os.access(script, os.X_OK), f"missing script {name}")
         # Windows pip launchers contain a runnable Python zip. Passing the
         # installed script to Python keeps -X in force on both platforms.
@@ -305,6 +376,7 @@ def check_cell(exe, mode, wheel, version):
             command = [beta._executable(tmp, "python"), *flags]
             cell["daemon_contract"] = probe(command, tmp, cwd, env, mode, version, cell)
             check_scripts(command, tmp, cwd, env, cell)
+            check_native_doctor(command, script_path(command, tmp, cell, "recursion"), tmp, cwd, env)
             require(not any(cwd.iterdir()), "console command wrote to empty directory")
         cell["ok"] = True
     except Exception as exc:
@@ -351,10 +423,11 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:
-        print(report["error"] or f'{report["wheel"]} sha256={report["sha256"]}')
+        lines = [report["error"] or f'{report["wheel"]} sha256={report["sha256"]}']
         for cell in report["cells"]:
             status = "PASS" if cell["ok"] else "FAIL " + cell["error"]
-            print(f'{cell["python"]} utf8={cell["utf8_mode"]} {status}')
+            lines.append(f'{cell["python"]} utf8={cell["utf8_mode"]} {status}')
+        print("\n".join(lines).encode("ascii", "backslashreplace").decode("ascii"))
     return 0 if report["ok"] else 1
 
 

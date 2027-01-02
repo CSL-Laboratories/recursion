@@ -33,12 +33,11 @@ def dsse_pae(payload_type: str, payload: bytes) -> bytes:
     return b"DSSEv1 " + str(len(pt)).encode("ascii") + b" " + pt + b" " + str(len(payload)).encode("ascii") + b" " + payload
 
 
-def b64url_encode_nopad(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+def b64url_encode_nopad(raw: bytes) -> str: return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def b64url_decode(text: str) -> bytes:
-    """Accept only canonical unpadded base64url, including zero unused bits."""
+    # Accept only canonical unpadded base64url, including zero unused bits.
     if type(text) is not str or len(text) % 4 == 1: raise ValueError("invalid base64url")
     raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     # The round trip also rejects padding and characters ignored by the decoder.
@@ -89,14 +88,14 @@ class QuorumVerifyReceipt:
     verified_keyids: tuple[str, ...]
     pae_sha256_hex: str
     elapsed_us: float
+    verified_sign_counts: tuple[tuple[str, int], ...] = ()  # (keyid, counter) of each verified assertion
 
 
 _SCREEN_FIELDS = frozenset({"payloadType", "payload_type", "threshold_scheme", "scheme", "alg", "threshold"})
 _SKIP_BANNED = frozenset({"principal", "principals", "keyid", "policy_rsl_entry"})
 
 
-def _is_map(value) -> bool:
-    return type(value) is dict or isinstance(value, Mapping)
+def _is_map(value) -> bool: return type(value) is dict or isinstance(value, Mapping)
 
 
 def dsse_policy_pae(payload_type: str, payload_jcs: bytes, policy) -> bytes:
@@ -113,26 +112,21 @@ def _reject_banned(envelope) -> None:
         if isinstance(item, str):
             if screen:
                 low = item.lower()
-                if ("frost" in low or "bls" in low) and _BANNED.search(low):
-                    raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
+                if ("frost" in low or "bls" in low) and _BANNED.search(low): raise MeshError(E_MULTISIG_BANNED_THRESHOLD, "unsupported threshold scheme")
         elif ((is_map := _is_map(item)) or isinstance(item, (list, tuple))) and (id(item), screen) not in visited:
             visited.add((id(item), screen))
             if is_map:
                 for key, value in item.items():
                     stack.append((key, True))
-                    if isinstance(key, str) and (key.endswith("_b64") or key in _SKIP_BANNED):
-                        continue
+                    if isinstance(key, str) and (key.endswith("_b64") or key in _SKIP_BANNED): continue
                     stack.append((value, key in _SCREEN_FIELDS))
-            else:
-                stack.extend((value, screen) for value in item)
+            else: stack.extend((value, screen) for value in item)
 
 
-def _matches(value, pattern) -> bool:
-    return type(value) is str and pattern.fullmatch(value) is not None
+def _matches(value, pattern) -> bool: return type(value) is str and pattern.fullmatch(value) is not None
 
 
-def _encoded(value, minimum: int, maximum: int) -> bool:
-    return type(value) is str and minimum <= len(value) <= maximum and _B64.fullmatch(value) is not None
+def _encoded(value, minimum: int, maximum: int) -> bool: return type(value) is str and minimum <= len(value) <= maximum and _B64.fullmatch(value) is not None
 
 
 def _validate_signature(sig) -> None:
@@ -304,21 +298,18 @@ def _ed25519_valid_point(raw: bytes) -> bool:
 def _canonical_key(pin):
     try:
         raw = b64url_decode(pin.ed25519_pubkey_b64)
-        if pin.alg == "ed25519" and _ed25519_valid_point(raw):
-            return raw
+        if pin.alg == "ed25519" and _ed25519_valid_point(raw): return raw
         if pin.alg == "p256":
             p = _P256_P
             if len(raw) == 33 and raw[0] in (2, 3):
                 x = int.from_bytes(raw[1:], "big")
                 rhs = (x * x * x - 3 * x + _P256_B) % p
-                if x < p and pow(rhs, (p - 1) // 2, p) == 1:
-                    return raw
+                if x < p and pow(rhs, (p - 1) // 2, p) == 1: return raw
             elif len(raw) == 65 and raw[0] == 4:
                 x, y = int.from_bytes(raw[1:33], "big"), int.from_bytes(raw[33:], "big")
                 if x < p and y < p and (y * y - (x * x * x - 3 * x + _P256_B)) % p == 0:
                     return bytes([2 + (y & 1)]) + raw[1:33]
-    except ValueError:
-        pass
+    except ValueError: pass
     raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid pinned public key")
 
 
@@ -339,7 +330,7 @@ def _pinned_keys(record: PolicyRslRecord):
     return keys
 
 
-def _check_pin(sig, record, keys):
+def _check_pin(sig, record, keys, p256_enabled=False):
     pin, identity = keys.get((sig["keyid"], sig["principal"]), (None, None))
     if pin is None or pin.principal not in record.principals or pin.alg != sig["alg"] or pin.authenticator != sig["authenticator"]:
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "untrusted hardware key")
@@ -347,11 +338,12 @@ def _check_pin(sig, record, keys):
         try: attestation = b64url_decode(sig["attestation_b64"])
         except ValueError: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid attestation") from None
         if hashlib.sha256(attestation).hexdigest() != pin.attestation_sha256: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "attestation mismatch")
-    if pin.alg == "p256": raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "unsupported hardware verifier")
+    if pin.alg == "p256" and not p256_enabled: raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "unsupported hardware verifier")
     return pin, identity
 
 
-def _assertion_message(sig, pin: PinnedHardwareKey, expected_challenge: str) -> bytes:
+def _assertion_message(sig, pin: PinnedHardwareKey, expected_challenge: str, sign_counts: dict[str, int] | None = None) -> bytes:
+    # The counter goes to sign_counts, unproven until the returned bytes verify.
     from recursion_core.approvals.effects import EffectRefused, read_json_strict
 
     try:
@@ -368,28 +360,47 @@ def _assertion_message(sig, pin: PinnedHardwareKey, expected_challenge: str) -> 
             or auth_data[:32] != rp_hash or (auth_data[32] & 0x05) != 0x05):
         raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "WebAuthn binding failed")
     if client_data.get("challenge") != expected_challenge: raise MeshError(E_DSSE_JCS_CANONICAL_MISMATCH, "challenge mismatch")
+    if sign_counts is not None: sign_counts[pin.keyid] = int.from_bytes(auth_data[33:37], "big")
     # WebAuthn signs the hash of the exact received bytes, including whitespace.
     return auth_data + hashlib.sha256(client_data_raw).digest()
+
+
+# The admitted native verifier where there is one, else the strict Python seam; a missing seam is a typed refusal.
+def _verify_p256_default(pub_bytes: bytes, sig_bytes: bytes, signed_msg: bytes) -> bool:
+    from recursion_core.plugin_security import signing
+    admitted = None if (mod := _engine()) is None else _nd()._admit_probed(mod)
+    # The native ABI takes the message second, and whether it is already hashed last.
+    if callable(native := getattr(admitted, "dsse_p256_verify", None)): return native(pub_bytes, signed_msg, sig_bytes, False)
+    return signing.p256_verifier()(pub_bytes, sig_bytes, signed_msg)
+
+
+# A verified counter must pass the last one seen, unless that was 0: else the authenticator was cloned or rolled back.
+def _advanced_count(keyid: str, count: int, floors) -> int:
+    floor = 0 if floors is None else floors.get(keyid, 0) if _is_map(floors) else None
+    if type(floor) is not int or floor < 0: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "invalid minimum sign count")
+    if floor and count <= floor: raise MeshError(E_DSSE_KEY_NOT_HW_ATTESTED, "authenticator counter did not advance")
+    return count
 
 
 def _verify_signature(sig, pub_bytes: bytes, signed_msg: bytes, verify) -> bool:
     from recursion_core.plugin_security.errors import Refused
     try:
         sig_bytes = b64url_decode(sig["sig_b64"])
-        if len(sig_bytes) != 64: raise ValueError("invalid signature length")
+        if not (8 <= len(sig_bytes) <= 72 and sig_bytes[0] == 0x30 if sig["alg"] == "p256" else len(sig_bytes) == 64): raise ValueError("invalid signature shape")
     except ValueError: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "invalid signature encoding") from None
-    try:
-        return verify(pub_bytes, sig_bytes, signed_msg) is True
+    try: return verify(pub_bytes, sig_bytes, signed_msg) is True
     except (Refused, ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
         if _is_native_fault(exc, _nd()): raise
-        raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "Ed25519 verifier refused") from None
+        raise MeshError(E_MULTISIG_BACKEND_UNAVAILABLE, "signature verifier refused") from None
 
 
 def verify_dsse_multisig(
     envelope: Mapping[str, object], policy_store: Mapping[str, PolicyRslRecord], *,
     ed25519_verify=None, egress_guard=None, plane_b_sink=None, enforce_perf_budget=False,
+    min_sign_counts: Mapping[str, int] | None = None, p256_verify_enabled: bool = False,
 ) -> QuorumVerifyReceipt:
     """Verify every assertion, counting distinct hardware signers in wire order."""
+    # min_sign_counts holds the last counter seen per key id. P-256 is refused unless p256_verify_enabled is True.
     start = time.perf_counter_ns()
     _check_offline(egress_guard, plane_b_sink, "dsse_multisig")
     try:
@@ -401,17 +412,17 @@ def verify_dsse_multisig(
         expected_challenge = b64url_encode_nopad(pae_sha)
         keys = _pinned_keys(record)
         verify = _verify_ed25519_default if ed25519_verify is None else ed25519_verify
-        seen_principals = {}
+        seen_principals, reported, verified_counts = {}, {}, {}
         seen_keyids, seen_pubkeys = set(), set()
         for sig in envelope["signatures"]:
-            pin, identity = _check_pin(sig, record, keys)
-            signed_msg = _assertion_message(sig, pin, expected_challenge) if pin.authenticator == "fido2" else pae
-            if not _verify_signature(sig, identity[1], signed_msg, verify): continue
+            pin, identity = _check_pin(sig, record, keys, p256_verify_enabled is True)
+            signed_msg = _assertion_message(sig, pin, expected_challenge, reported) if pin.authenticator == "fido2" else pae
+            if not _verify_signature(sig, identity[1], signed_msg, _verify_p256_default if pin.alg == "p256" else verify): continue
             if pin.principal in seen_principals or pin.keyid in seen_keyids or identity in seen_pubkeys:
                 raise MeshError(E_DSSE_DUPLICATE_PRINCIPAL, "repeated signer or key")
+            if pin.authenticator == "fido2": verified_counts[pin.keyid] = _advanced_count(pin.keyid, reported[pin.keyid], min_sign_counts)
             seen_principals[pin.principal] = pin.keyid
-            seen_keyids.add(pin.keyid)
-            seen_pubkeys.add(identity)
+            seen_keyids.add(pin.keyid); seen_pubkeys.add(identity)
         if len(seen_principals) < record.m: raise MeshError(E_MULTISIG_THRESHOLD_UNMET, "insufficient verified signers")
         elapsed_us = (time.perf_counter_ns() - start) / 1000.0
         if enforce_perf_budget and elapsed_us > DSSE_PERF_BUDGET_US: raise MeshError(E_PERF_DSSE_MULTISIG, "verification exceeded budget")
@@ -422,7 +433,7 @@ def verify_dsse_multisig(
 
     receipt = QuorumVerifyReceipt(
         record.policy_rsl_entry, record.m, record.n, tuple(seen_principals),
-        tuple(seen_principals.values()), pae_sha.hex(), elapsed_us,
+        tuple(seen_principals.values()), pae_sha.hex(), elapsed_us, tuple(verified_counts.items()),
     )
     _emit(plane_b_sink, "dsse_multisig", policy_rsl_entry=receipt.policy_rsl_entry,
           verified_principals=receipt.verified_principals, pae_sha256_hex=receipt.pae_sha256_hex)

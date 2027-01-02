@@ -295,8 +295,21 @@ CREATE TABLE rotations (role TEXT NOT NULL, epoch INTEGER NOT NULL, outgoing TEX
 _RETIRE_SQL = "UPDATE rotations SET retired=1 WHERE retired=0 AND overlap_until<?"
 
 
+def _fsync_dir(folder: str) -> None:
+    if os.name == "nt" and not hasattr(os, "O_DIRECTORY"):
+        return  # Native Windows cannot open a directory for fsync with os.open.
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def create_lifecycle_store(db_path: str, policy: QuorumRevocationPolicy | RecoveryPolicy) -> None:
-    """Installer step: a new store for a first policy (and recovery keys), built aside and linked in whole or not."""
+    """Installer step: a new store for a first policy (and recovery keys), built aside and linked in whole or not.
+
+    Last, its folder is synced. If that fails, the OSError comes through with the whole store in place, its folder
+    entry not known to be on disk."""
     active, recovery = (policy.active, policy.digest) if type(policy) is RecoveryPolicy else (policy, "")
     _refuse(type(active) is not QuorumRevocationPolicy, "trust_policy_invalid", "policy")
     parts = [(part, role) for role, key in policy.holders for part in set(key.ids)]
@@ -305,12 +318,13 @@ def create_lifecycle_store(db_path: str, policy: QuorumRevocationPolicy | Recove
             **{"pq_" + r: int(any(key.mldsa65 for x, key in active.holders if x == r)) for r in _ROLE_FIELDS}}
     _refuse(not isinstance(db_path, str), "revocation_store_invalid", "the path is not text")
     _refuse(any(os.path.lexists(db_path + end) for end in _FILES), "revocation_store_invalid", "the path is taken")
+    folder = os.path.dirname(db_path)
     try:
         _open(db_path).close()  # makes nothing: it checks the path, the folders above it, its folder, then the file
     except Refused as refusal:  # with its folder there, the file is all that is missing
-        if refusal.code != "revocation_store_missing" or not os.path.isdir(os.path.dirname(db_path)):
+        if refusal.code != "revocation_store_missing" or not os.path.isdir(folder):
             raise
-    temporary = os.path.join(os.path.dirname(db_path), f".{os.urandom(16).hex()}.tmp")
+    temporary = os.path.join(folder, f".{os.urandom(16).hex()}.tmp")
     try:
         os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         with contextlib.closing(_open(temporary, new=True)) as db:
@@ -326,6 +340,7 @@ def create_lifecycle_store(db_path: str, policy: QuorumRevocationPolicy | Recove
         for end in _FILES:
             with contextlib.suppress(OSError):
                 os.unlink(temporary + end)
+    _fsync_dir(folder)  # after the link and the removals, so that one sync puts both on disk
 
 
 class _Seat(NamedTuple):

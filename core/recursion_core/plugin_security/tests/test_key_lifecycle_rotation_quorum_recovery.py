@@ -4,9 +4,9 @@ The pure signers of test_hybrid_trust sign, and hybrid_trust's pure verifier sta
 
 from __future__ import annotations
 
-import os, sqlite3, subprocess, sys, threading, unittest
+import errno, os, sqlite3, subprocess, sys, threading, types, unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
@@ -408,9 +408,10 @@ class StoreTests(LifecycleCase):
                   mock.patch.object(kl, "Path", host_path), mock.patch.object(kl.os, "open", wraps=os.open) as opened):
                 kl.create_lifecycle_store(path, POLICY)
                 self.check_mode(path)
-                (made, *how), options = opened.call_args  # the mode is given as the file is made, not set later
-                self.assertEqual((opened.call_count, os.path.dirname(made), how, options),
-                                 (1, folder, [flags, 0o600], {}))
+                (made, *how), options = opened.call_args_list[0]  # its mode is given as it is made, not set later
+                synced = [mock.call(folder, os.O_RDONLY | os.O_DIRECTORY)] if hasattr(os, "O_DIRECTORY") else []
+                self.assertEqual((os.path.dirname(made), how, options, opened.call_args_list[1:]),
+                                 (folder, [flags, 0o600], {}, synced))
 
     def test_only_a_real_windows_host_may_report_the_wider_mode(self) -> None:
         for name, version, right, wrong in (("posix", [], 0o600, 0o666), ("nt", [], 0o600, 0o666),
@@ -455,6 +456,35 @@ class StoreTests(LifecycleCase):
         self.assertEqual(os.listdir(folder), [])
         self.assertEqual(sorted(map(str, together(4, lambda i: make(path, POLICY)))), ["None"] + [bad] * 3)
         self.assertEqual(os.listdir(folder), ["keys.db"])
+
+    def make_watched(self, name: str, number: int = 0) -> None:
+        """Make a store over an os of kl's own, every call checked; a host that opens no folder lends devnull's fd."""
+        folder, fds, real, lent = temp_dir(self), [], hasattr(os, "O_DIRECTORY"), (os.devnull, os.O_RDONLY)
+        path, flag, call = os.path.join(folder, "keys.db"), getattr(os, "O_DIRECTORY", 0x10000), mock.call
+        act = dict(open=lambda *how: fds.append(os.open(*(how if real or how[0] != folder else lent))) or fds[-1],
+                   fsync=OSError(number, "no sync") if number else os.fsync if real else os.fstat,
+                   link=os.link, unlink=os.unlink, close=os.close)
+        log = mock.Mock(**{f"{key}.side_effect": act[key] for key in act})
+        host = types.SimpleNamespace(**dict(vars(os), name=name, O_DIRECTORY=flag, **{k: getattr(log, k) for k in act}))
+        if name == "nt":
+            del host.O_DIRECTORY
+        with mock.patch.object(kl, "os", host), self.assertRaisesRegex(OSError, "no sync") if number else nullcontext():
+            kl.create_lifecycle_store(path, POLICY)
+        made, fd = log.open.call_args_list[0].args[0], fds[-1]
+        self.assertEqual((os.listdir(folder), log.mock_calls), (["keys.db"], [
+            call.open(made, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), call.close(fds[0]),
+            call.link(made, path, follow_symlinks=False), *(call.unlink(made + end) for end in kl._FILES),
+            *([call.open(folder, os.O_RDONLY | flag), call.fsync(fd), call.close(fd)] if name == "posix" else [])]))
+        kl.KeyRotationManager(POLICY, clock=self.clock, db_path=path).close()  # whole, a failed sync or not
+        self.refused("revocation_store_invalid", kl.create_lifecycle_store, path, POLICY, detail="the path is taken")
+
+    def test_the_folder_is_synced_after_the_link_and_the_removal_where_the_host_can_open_it(self) -> None:
+        for name in ("posix", "nt"):
+            self.make_watched(name)
+
+    def test_a_folder_sync_that_fails_is_raised_and_leaves_the_whole_store(self) -> None:
+        for number in (errno.EIO, errno.EBADF, errno.EINVAL):
+            self.make_watched("posix", number)
 
 
 class AnchorTests(LifecycleCase):

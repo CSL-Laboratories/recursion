@@ -54,7 +54,7 @@ from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, FRAME_HZ_DEFAULT,
 from recursion_core.tui.events import speech_lines
 from recursion_core.tui.keymap import Keymap, default_toml, load
 from recursion_core.tui.keys import ESC_WAIT_S, Key, KeyDecoder
-from recursion_core.tui.sanitize import field
+from recursion_core.tui.sanitize import cell_width, field
 from recursion_core.tui.view import InlinePainter, to_ansi
 
 PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"  # bracketed paste mode (xterm), off again on every exit
@@ -80,9 +80,13 @@ def export_accessibility_registry(keymap: Keymap | None = None):
 
 
 def keys_path(environ: Mapping[str, str]) -> str | None:
-    """Where the user's binding file is looked for when ``--keys`` is not given (it may not exist)."""
+    """Where the user's binding file is looked for when ``--keys`` is not given (it may not exist). As for
+    ``settings.toml``, a relative folder is ignored: it would take the bindings from whatever folder this runs in."""
 
-    base = environ.get("XDG_CONFIG_HOME") or (os.path.join(environ["HOME"], ".config") if environ.get("HOME") else "")
+    base = environ.get("XDG_CONFIG_HOME") or ""
+    if not os.path.isabs(base):
+        home = environ.get("HOME") or ""
+        base = os.path.join(home, ".config") if os.path.isabs(home) else ""
     return os.path.join(base, *KEYS_FILE) if base else None
 
 
@@ -127,6 +131,28 @@ def load_keymap(path: str | None, *, explicit: bool) -> Keymap:
         return fallback(f"could not be parsed ({type(err).__name__})")
 
 
+def _encodable(text: str, stream: TextIO, errors: str) -> str:
+    """``text`` with what the encoding of ``stream`` lacks replaced as ``errors`` says: its write just refused it."""
+
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    return text.encode(encoding, errors).decode(encoding)
+
+
+def _screen_fallback(text: str, stream: TextIO) -> str:
+    """Replace only unencodable characters, keeping the cells already allocated by layout."""
+
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    replacements = {}
+    for ch in set(text):  # check each distinct character once per paint
+        if ch.isascii():
+            continue
+        try:
+            ch.encode(encoding)
+        except UnicodeEncodeError:
+            replacements[ord(ch)] = "?" * cell_width(ch)
+    return text.translate(replacements)
+
+
 class LogReader:
     """Reads the app's event log from where it last stopped: the linear renderer's lines."""
 
@@ -151,7 +177,10 @@ def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
 
     def flush() -> None:
         for line in reader.new_lines():
-            print(line, file=stdout, flush=True)
+            try:
+                print(line, file=stdout, flush=True)
+            except UnicodeEncodeError:  # nothing of it was written; an engine's text must not end the TUI
+                print(_encodable(line, stdout, "backslashreplace"), file=stdout, flush=True)
 
     def commands() -> Iterable[str]:
         with contextlib.suppress(KeyboardInterrupt):
@@ -290,6 +319,8 @@ class Tty:
             return None
         try:
             return os.read(self.fd, READ_BYTES)
+        except BlockingIOError:  # O_NONBLOCK, left on by another program, and the input gone since: none yet
+            return None
         except OSError as err:
             if err.errno != errno.EIO:  # only a hangup is the end of input; any other failure is raised
                 raise
@@ -502,7 +533,10 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         if not text or gone[0]:
             return
         try:
-            stdout.write(text)
+            try:
+                stdout.write(text)
+            except UnicodeEncodeError:
+                stdout.write(_screen_fallback(text, stdout))
             stdout.flush()
         except OSError as err:  # on a terminal, EIO is the hangup itself; every other failure is raised
             if err.errno != errno.EIO:

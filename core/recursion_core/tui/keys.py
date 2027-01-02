@@ -33,7 +33,7 @@ from __future__ import annotations
 import codecs
 from dataclasses import dataclass
 
-from recursion_core.tui.sanitize import visible
+from recursion_core.tui.sanitize import exact_text, visible
 
 ESC_WAIT_S = 0.05  # how long a lone ESC waits for the rest of a sequence (Neovim's default ttimeoutlen)
 PASTE_CAP = 65_536  # characters of one paste that are kept; the rest are counted in Paste.dropped
@@ -162,7 +162,7 @@ class KeyDecoder:
         return bool(self._utf8.getstate()[0]) and not self.in_paste or self.waiting
 
     def feed(self, data: bytes | str) -> list[Key]:
-        text = self._utf8.decode(data) if isinstance(data, (bytes, bytearray)) else data
+        text = self._utf8.decode(data) if isinstance(data, (bytes, bytearray)) else exact_text(data)
         out: list[Key] = []
         i = 0
         while i < len(text):

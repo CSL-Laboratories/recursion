@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from recursion_core.tui.sanitize import cell_width
+from recursion_core.tui.sanitize import cell_width, exact_text
 
 COMPACT_AFTER = 1024  # dropped entries kept before the lists are compacted
 
@@ -37,14 +37,22 @@ def _whole(name: str, value: object) -> int:
     return int.__index__(value)  # not int(value): a subclass may override that, as it may any operator
 
 
+def _entry(text: str) -> str:
+    """An entry as a plain ``str``, so that its height and its rows are read from the same characters."""
+
+    if not isinstance(text, str):  # an empty list or bytes would count as one row, and fail when it is drawn
+        raise TypeError(f"an entry must be text, not {type(text).__name__}")
+    return exact_text(text)
+
+
 def row_height(text: str, width: int) -> int:
     """``len(wrap(text, width))``, without making the rows for ASCII text."""
 
+    width = _whole("width", width)
     if type(text) is str and text.isascii():
         step = width if width > 1 else 1
         return max(1, -(-len(text) // step))
-    if not isinstance(text, str):  # an empty list or bytes would count as one row, and fail when it is drawn
-        raise TypeError(f"an entry must be text, not {type(text).__name__}")
+    text = _entry(text)
     rows, used, occupied = 1, 0, False
     for ch in text:
         size = cell_width(ch)
@@ -123,6 +131,7 @@ class RowIndex:
     def append(self, text: str) -> int:
         """Add one entry; returns its 0-based live index. O(log N)."""
 
+        text = _entry(text)
         return self._add(text, row_height(text, self._width))
 
     def _add(self, text: str, h: int) -> int:
@@ -140,7 +149,9 @@ class RowIndex:
     def extend(self, texts: Iterable[str]) -> None:
         """Add every entry, or none when one of them is not text."""
 
-        texts = list(texts)
+        if isinstance(texts, str):  # it would be added as one entry for each character
+            raise TypeError("extend takes entries, not one text")
+        texts = [_entry(text) for text in texts]
         heights = [row_height(text, self._width) for text in texts]  # a bad text raises before any is added
         if len(texts) > len(self) + 64:  # a large batch: one O(N) build beats N appends
             self._refresh()

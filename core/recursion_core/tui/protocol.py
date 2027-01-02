@@ -41,6 +41,7 @@ LABELS = (UNAVAILABLE_LABEL, UNRECONCILED, STALE, REFUSED, UNCERTAIN)
 # list_all_runs: the most pages one walk follows, and the code it answers when a walk cannot finish.
 LIST_FOLLOW_MAX_PAGES = 100_000
 LIST_INCOMPLETE = "list_incomplete"
+MAX_COMMAND_CHARS = 1 << 18  # one command line: shlex takes time that grows with the square of a word's length
 
 
 class CommandError(ValueError):
@@ -48,6 +49,9 @@ class CommandError(ValueError):
 
 
 class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, allow_abbrev=False, **kwargs)  # as the CLI's: "--ten" is not "--tenant"
+
     def error(self, message: str):
         raise CommandError(message)
 
@@ -75,6 +79,10 @@ def parse_command(line: str) -> tuple[str, dict]:
 
     ``conditions`` parses to ``("conditions", {})``, which is not a control API method."""
 
+    if not isinstance(line, str):
+        raise CommandError(f"a command is text, not {type(line).__name__}")
+    if len(line) > MAX_COMMAND_CHARS:
+        raise CommandError(f"the command is too long (limit {MAX_COMMAND_CHARS} characters)")
     try:
         argv = shlex.split(line)
     except ValueError as exc:
@@ -118,15 +126,16 @@ def keyed_conditions(answer: Mapping) -> list[tuple[str, str, str]]:
     or clears."""
 
     code = answer.get("code")
+    known = code if isinstance(code, str) else None  # a list or an object cannot be looked up in a set: refused
     found: list[tuple[str, str, str]] = []
     if code == UNAVAILABLE:
         found.append((UNAVAILABLE_LABEL, "api",
                       f"control API unavailable: {field(answer.get('detail', 'no answer'))}"))
-    elif code in UNCERTAIN_CODES:
+    elif known in UNCERTAIN_CODES:
         found.append((UNCERTAIN, f"run={answer.get('run_id')}",
                       f"stop not confirmed for run={field(answer.get('run_id'))}: "
                       f"reason={field(answer.get('reason', 'unknown'))}; run may still be running"))
-    elif code not in SUCCESS:
+    elif known not in SUCCESS:
         what = answer.get("detail", answer.get("run_id", ""))
         found.append((REFUSED, "answer", f"{field(code)} {field(what)}".strip()))
     if answer.get("stale") is True:
@@ -200,6 +209,15 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
             return answer
 
 
+def _unique(pairs: list[tuple[str, object]]) -> dict:
+    """One JSON object: keys that differ in the answer (1 and "1") but not in JSON would hide a value."""
+
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate key")
+    return found
+
+
 def call_api(api, method: str, params: dict) -> dict:
     """One control API call. A transport failure becomes a typed answer, not a crash."""
 
@@ -211,6 +229,7 @@ def call_api(api, method: str, params: dict) -> dict:
     if not isinstance(answer, dict):
         return {"code": UNAVAILABLE, "detail": "answer_not_object"}
     try:
-        return json.loads(json.dumps(answer, default=str))  # keep the view independent of API state
-    except (TypeError, ValueError, OverflowError, RecursionError):
+        # Keep the view independent of API state. NaN and infinities are not JSON: the socket refuses them too.
+        return json.loads(json.dumps(answer, default=str, allow_nan=False), object_pairs_hook=_unique)
+    except Exception:  # noqa: BLE001 - RecursionError, or whatever a value's own __str__ raises
         return {"code": UNAVAILABLE, "detail": "answer_not_serializable"}

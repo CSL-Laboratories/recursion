@@ -65,6 +65,17 @@ _NAMED = {"\x07": "BEL", "\x08": "BS", "\x7f": "DEL", "\x0b": "VT", "\x0c": "FF"
 _GROUND, _ESC, _ESC_INT, _CSI, _STR, _STR_ESC = range(6)
 
 
+def exact_text(text: str) -> str:
+    """``text`` as a plain ``str``: a subclass may answer ``len()``, a slice or a search as it likes, and so hand
+    over characters no rule has looked at. Anything that is not text is refused."""
+
+    if type(text) is str:
+        return text
+    if not isinstance(text, str):  # a list of characters would be read as if it were text
+        raise TypeError(f"expected text, not {type(text).__name__}")
+    return str.__str__(text)
+
+
 def _marker(name: str) -> str:
     return f"\u27e6{name}\u27e7"
 
@@ -108,7 +119,7 @@ def printable_only(text: str) -> str:
     character the sanitizer would mark (controls, ESC, bidi and invisible characters) is dropped, so
     nothing in a paste can act as a key or hide part of the line."""
 
-    text = text.replace("\r\n", "\n")
+    text = exact_text(text).replace("\r\n", "\n")
     if _PLAIN_PASTE.search(text) is None:  # every character is kept; each line break or tab becomes a space
         return text.translate(_PASTE_SPACES)
     return "".join(" " if ch in "\r\n\t" else ch for ch in text if ch in "\r\n\t" or not _marked(ch))
@@ -178,7 +189,7 @@ class OutputSanitizer:
     def _feed_locked(self, chunk: str | bytes, plain: int = 0) -> str:
         """``plain``: how many characters at the start of a str are already known to be copied as they are."""
 
-        text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
+        text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else exact_text(chunk)
         out: list[str] = [text[:plain]] if plain else []
         i, n = plain, len(text)
         while i < n:
@@ -371,6 +382,14 @@ def cell_width(ch: str) -> int:
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
+def _bounded(width: int) -> int:
+    """``width``, unless it is NaN or infinite: no row would ever be full, so a whole line would be one row."""
+
+    if not width < float("inf"):
+        raise ValueError("a width must be a finite number of cells")
+    return width
+
+
 def wrap(line: str, width: int) -> list[str]:
     """Split one sanitized line into rows of at most ``width`` terminal cells."""
 
@@ -379,6 +398,7 @@ def wrap(line: str, width: int) -> list[str]:
         # slices of ``width`` characters; a width under 1 gives one character a row, as the loop does.
         step = width if width > 1 else 1
         return [line[i:i + step] for i in range(0, len(line), step)] or [""]
+    width = _bounded(width)
     rows, cur, used = [], [], 0
     for ch in line:
         w = 1 if ch < "\x80" else cell_width(ch)  # ASCII is one cell (cell_width says so too)
@@ -398,6 +418,7 @@ def clip(line: str, width: int) -> str:
         return ""
     if type(line) is str and type(width) is int and line.isascii():
         return line[:width if width > 1 else 1]
+    width = _bounded(width)
     cur, used = [], 0
     for ch in line:
         w = 1 if ch < "\x80" else cell_width(ch)
@@ -411,7 +432,7 @@ def clip(line: str, width: int) -> str:
 def fit_row(row: str, width: int) -> str:
     """A clipped row held to ``width`` cells: a wide character that does not fit gives way to the ellipsis."""
 
-    if width <= 0:
+    if _bounded(width) <= 0:
         return ""
     if type(row) is str and type(width) is int and row.isascii():
         if len(row) <= width:

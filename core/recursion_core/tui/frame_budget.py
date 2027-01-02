@@ -45,19 +45,31 @@ LANES = (INPUT_ECHO, STOP_CONFIRM, VIEWPORT, PREFETCH, HOUSEKEEPING)  # strict p
 Run = Callable[[int, int], None]  # run(offset, count): do ``count`` ops starting at ``offset``
 
 
+def _positive(name: str, value: object, note: str = "") -> int:
+    """``value`` as a plain ``int`` above 0: a subclass may do its own arithmetic, and hold a lane up for ever."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or int.__index__(value) <= 0:
+        raise ValueError(f"{name} must be a positive integer{note}")
+    return int.__index__(value)
+
+
 class VirtualClock:
     """A clock for tests: ``clock()`` is the time in nanoseconds; only ``advance`` moves it."""
 
     def __init__(self, start_ns: int = 0) -> None:
-        self.now_ns = int(start_ns)
+        if isinstance(start_ns, bool) or not isinstance(start_ns, int):
+            raise ValueError("start_ns must be an integer")
+        self.now_ns = int.__index__(start_ns)
 
     def __call__(self) -> int:
         return self.now_ns
 
     def advance(self, ns: int) -> int:
-        if ns < 0:
+        if isinstance(ns, bool) or not isinstance(ns, int):  # 0.9 would move it by nothing, and say nothing
+            raise ValueError("ns must be an integer")
+        if int.__index__(ns) < 0:
             raise ValueError("a clock does not go back")
-        self.now_ns += int(ns)
+        self.now_ns += int.__index__(ns)
         return self.now_ns
 
 
@@ -109,13 +121,9 @@ class FrameScheduler:
     def __init__(self, period_ns: int = SLOT_NS_120HZ, cost_ns_per_op: int | None = None,
                  clock: Callable[[], int] | None = None, *, budget_ops: int | None = None,
                  quantum: int = DEFAULT_QUANTUM, history: int = 65536) -> None:
-        if isinstance(period_ns, bool) or not isinstance(period_ns, int) or period_ns <= 0:
-            raise ValueError("period_ns must be a positive integer")
-        if cost_ns_per_op is not None and (isinstance(cost_ns_per_op, bool) or not isinstance(cost_ns_per_op, int)
-                                           or cost_ns_per_op <= 0):
-            raise ValueError("cost_ns_per_op must be a positive integer or None")
-        if isinstance(quantum, bool) or not isinstance(quantum, int) or quantum <= 0:
-            raise ValueError("quantum must be a positive integer")
+        period_ns, quantum = _positive("period_ns", period_ns), _positive("quantum", quantum)
+        if cost_ns_per_op is not None:
+            cost_ns_per_op = _positive("cost_ns_per_op", cost_ns_per_op, " or None")
         if cost_ns_per_op is not None and cost_ns_per_op > period_ns:  # no op would ever fit: every lane would starve
             raise ValueError("cost_ns_per_op must fit in period_ns")
         # None would keep every frame for the life of the process.
@@ -126,9 +134,7 @@ class FrameScheduler:
         self._clock = clock or time.monotonic_ns
         if budget_ops is None:
             budget_ops = max(1, period_ns // cost_ns_per_op) if cost_ns_per_op else DEFAULT_BUDGET_OPS
-        if isinstance(budget_ops, bool) or not isinstance(budget_ops, int) or budget_ops <= 0:
-            raise ValueError("budget_ops must be a positive integer")
-        self.budget_ops = budget_ops
+        self.budget_ops = _positive("budget_ops", budget_ops)
         self.quantum = quantum
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
@@ -188,8 +194,9 @@ class FrameScheduler:
         if lane not in self._lanes:
             raise ValueError(f"unknown lane {lane!r}")
         lane = LANES[LANES.index(lane)]  # a plain str: a subclass may hash and compare as it likes
-        if isinstance(ops, bool) or not isinstance(ops, int) or ops <= 0:
-            raise ValueError("ops must be a positive integer")
+        ops = _positive("ops", ops)
+        if not callable(run):  # refused to the caller here, not raised on the presenting thread in a later frame
+            raise TypeError("run must be callable")
         with self._lock:
             chosen = self._open(epoch)
             if chosen is None:

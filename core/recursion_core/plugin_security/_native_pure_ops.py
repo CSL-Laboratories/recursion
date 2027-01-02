@@ -6,6 +6,8 @@ also apply to composed operations, batches and shadow comparisons.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 from .. import plugin_security
 from .canonical import CANONICAL_PROFILE_JCS as RFC
 
@@ -36,9 +38,17 @@ def _i64(value):
     return val
 
 
+def _buffer_view(nd, value):
+    # A caller-owned memoryview is already an export. Creating and releasing
+    # nested views concurrently can invalidate the shared export on 3.14t.
+    if type(value) is memoryview:
+        return nullcontext(value)
+    return getattr(nd, "memoryview", memoryview)(value)
+
+
 def _bytes(value, cap=_FRAME + 64, err="E_ALLOC_BOUND"):
     nd = _dispatch()
-    with getattr(nd, "memoryview", memoryview)(value) as buf:
+    with _buffer_view(nd, value) as buf:
         if not buf.c_contiguous:
             raise BufferError("contiguous input required")
         nd._require(buf.nbytes <= cap, err)
@@ -487,7 +497,7 @@ def _snap_buf(v, cap=_FRAME + 64):
     if v is None or kind is bytes or kind is str or kind is int or kind is float or kind is bool:
         return v
     try:
-        with getattr(nd, "memoryview", memoryview)(v) as mv:
+        with _buffer_view(nd, v) as mv:
             return mv.tobytes() if mv.c_contiguous and mv.nbytes <= cap else v
     except (TypeError, ValueError, BufferError):
         return v
@@ -539,6 +549,19 @@ def _snap_call(pure, args, kwargs):
                 if id(item) not in buffers:
                     buffers[id(item)] = nd._snap_buf(item)
             return tuple(buffers[id(item)] for item in items)
+
+        return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
+    if pure in (nd._native_wave3_ops._wal_scan_frames, nd._native_wave3_ops._vfs_tree_digest):
+        wal = pure is nd._native_wave3_ops._wal_scan_frames
+
+        def freeze(k, v):
+            if wal:
+                return nd._snap_buf(v, 64 * nd._FRAME) if k in (0, "raw") else v
+            if k in (0, "tag"):
+                return nd._snap_buf(v, 4096)
+            if k in (1, 2, 3, 4, "paths", "digests", "sizes", "modes") and type(v) is list:
+                return tuple(v[:nd._MAX_ITEMS + 1])
+            return v
 
         return tuple(freeze(i, v) for i, v in enumerate(args)), {k: freeze(k, v) for k, v in kwargs.items()}
     if pure is nd._canonicalize or pure is nd._cbor_canonicalize:

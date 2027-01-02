@@ -11,12 +11,15 @@ Bounds, each a refusal (``VfsError``) rather than a partial answer:
   counted before any byte is scanned. The matcher is a Thompson NFA run as a lazily built DFA over bytes:
   each byte costs one table step, so the time is linear in the bytes scanned whatever the pattern, and
   no pattern backtracks. Patterns whose automaton is over ``SEARCH_MAX_STATES`` states are refused.
+  A byte string that every match must hold is read off the parsed pattern and found with ``bytes.find``
+  first: only the lines that hold it are cut out and matched, so a file without it is never split.
   The syntax: literals, ``.``, ``[...]`` and ``[^...]`` classes, ``\\d \\w \\s`` and their capitals,
   escaped punctuation, ``^`` and ``$`` (per line), groups ``(...)`` and ``(?:...)``, ``|``, and the
   quantifiers ``* + ?`` and ``{m}``, ``{m,}``, ``{m,n}`` with ``m, n <= 255``. Back references,
   look-around, lazy quantifiers and inline flags are refused.
 * ``glob``: ``*`` and ``?`` within one component, ``[...]`` classes, ``**`` as a whole component for any
   depth; the matcher is a bounded dynamic program, at most ``GLOB_MAX_MATCHES`` names are returned.
+  Only the names beneath the pattern's leading literal components are visited.
 * ``cat``: at most ``CAT_MAX_BYTES`` per call.
 * ``apply_patch``: a unified diff of at most ``PATCH_MAX_BYTES``. Each hunk must match its stated
   position exactly on both sides: no fuzz, no offset search, so a hunk one line off is refused. Every file
@@ -245,18 +248,88 @@ def glob(target, pattern) -> tuple:
     if any(part == "" or part in (".", "..") for part in raw):
         raise VfsError("bad_pattern", "a glob has no empty, '.' or '..' component")
     parts = tuple(_glob_component(part) for part in raw)
+    literal = 0
+    while literal < len(raw) and not any(ch in raw[literal] for ch in "*?["):
+        literal += 1
+    root = "/" + "/".join(raw[:literal])
+    tail = parts[literal:]
     found = []
-    for name, _ in view.iter_files(names.ROOT):
-        if _glob_matches(parts, name[1:].split("/")):
+    # iter_files is strictly beneath root. A tail of no component, or of ** alone, also matches root itself.
+    if literal and all(part == "**" for part in tail) and view.lookup(root) is not None:
+        found.append(root)
+    skip = len(root) + 1 if literal else 1
+    for name, _ in view.iter_files(root) if tail else ():
+        if _glob_matches(tail, name[skip:].split("/")):
             found.append(name)
             if len(found) > GLOB_MAX_MATCHES:
-                raise VfsError("too_many_matches", "a glob returns at most %d names" % GLOB_MAX_MATCHES)
+                break
+    if len(found) > GLOB_MAX_MATCHES:
+        raise VfsError("too_many_matches", "a glob returns at most %d names" % GLOB_MAX_MATCHES)
     return tuple(found)
 
 
 # -- search: a linear-time matcher ------------------------------------------------------------------------------
 
 _CHAR, _SPLIT, _BOL, _EOL, _MATCH = range(5)
+_REPEAT_RUN = 64
+
+
+def _single_byte(bits: int, ignore_case: bool):
+    """The one byte in the set ``bits`` (an ASCII letter in both cases is its lower case), or None."""
+    if bits == 0:
+        return None
+    if bits & (bits - 1) == 0:
+        return bits.bit_length() - 1
+    if ignore_case:
+        upper = (bits & -bits).bit_length() - 1
+        if 65 <= upper <= 90 and bits == (1 << upper) | (1 << (upper + 32)):
+            return upper + 32
+    return None
+
+
+def _literal_run(node, ignore_case: bool):
+    """The one byte string that ``node`` matches, or None. A line holds no newline, so neither does a run."""
+    if node[0] == "set":
+        byte = _single_byte(node[1], ignore_case)
+        return None if byte is None or byte == 10 else bytes((byte,))
+    if node[0] == "cat":
+        runs = [_literal_run(child, ignore_case) for child in node[1]]
+        return None if None in runs else b"".join(runs)
+    return None
+
+
+def _exact_literal(tree, ignore_case: bool):
+    """``(bol, literal, eol)`` when the whole pattern is one literal with optional outer anchors, or None."""
+    items = tree[1] if tree[0] == "cat" else (tree,)
+    bol = items[:1] == (("bol",),)
+    if bol:
+        items = items[1:]
+    eol = items[-1:] == (("eol",),)
+    if eol:
+        items = items[:-1]
+    literal = _literal_run(("cat", items), ignore_case)
+    return None if literal is None else (bol, literal, eol)
+
+
+def _required_literal(node, ignore_case: bool) -> bytes:
+    """The longest byte string found that every match of ``node`` holds; empty when none is known."""
+    run = _literal_run(node, ignore_case)
+    if run is not None:
+        return run
+    if node[0] == "rep" and node[2] >= 1:
+        run = _literal_run(node[1], ignore_case)
+        return _required_literal(node[1], ignore_case) if run is None else run * min(node[2], _REPEAT_RUN)
+    best = run = b""
+    if node[0] == "cat":
+        for child in node[1]:
+            piece = _literal_run(child, ignore_case)
+            if piece is None:
+                run = b""
+                piece = _required_literal(child, ignore_case)
+            else:
+                run = piece = run + piece
+            best = max(best, piece, key=len)
+    return best
 
 
 class _Matcher:
@@ -276,6 +349,11 @@ class _Matcher:
             if kind == _EOL:
                 self.eol_states |= 1 << index
         self._reset_dfa()
+        # Every check above has passed. ``required`` is in every matching line; ``exact`` decides one alone.
+        self.exact = _exact_literal(tree, ignore_case)
+        self.required = self.exact[1] if self.exact else _required_literal(tree, ignore_case)
+        # bytes.lower folds A-Z alone, as _fold does. lower then find stays linear; an IGNORECASE regex does not.
+        self.folds = ignore_case and self.required != self.required.upper()
 
     def _add(self, kind, bits, out) -> int:
         if len(self.kinds) >= SEARCH_MAX_STATES:
@@ -394,7 +472,53 @@ class _Matcher:
             return False
         return bool(self._close(pending, empty_line, True) & self.match_bit)
 
+    def matching_lines(self, data: bytes):
+        """``(number, line)`` for each matching line of a file, in order."""
+        need, folds = self.required, self.folds
+        folded = data.lower() if folds else data
+        pos = folded.find(need)
+        if pos < 0:
+            return
+        decided = self.exact is not None and not (self.exact[0] or self.exact[2])
+        check = self._exact_matches if self.exact else self._walk
+        # Once most lines hold the literal, one split costs less than cutting each line out.
+        if not need or data.count(b"\n") < 2 * folded.count(need):
+            lines = data.split(b"\n")
+            if data.endswith(b"\n"):
+                lines.pop()
+            for number, line in enumerate(lines, 1):
+                # find, not "in": bytes.__contains__ raises and clears an exception on each call.
+                held = not need or (line.lower() if folds else line).find(need) >= 0
+                if held and (decided or check(line)):
+                    yield number, line
+            return
+        number, start = 1, 0
+        while pos >= 0:
+            number += data.count(b"\n", start, pos)
+            start = data.rfind(b"\n", 0, pos) + 1
+            end = data.find(b"\n", pos)
+            if end < 0:
+                end = len(data)
+            line = data[start:end]
+            if decided or check(line):
+                yield number, line
+            start = end
+            pos = folded.find(need, end + 1)
+
     def line_matches(self, line: bytes) -> bool:
+        if self.exact:
+            return self._exact_matches(line)
+        return self.required in (line.lower() if self.folds else line) and self._walk(line)
+
+    def _exact_matches(self, line: bytes) -> bool:
+        bol, literal, eol = self.exact
+        if self.folds:
+            line = line.lower()
+        if bol:
+            return line == literal if eol else line.startswith(literal)
+        return line.endswith(literal) if eol else literal in line
+
+    def _walk(self, line: bytes) -> bool:
         if not line:
             return self._ends_in_match(self.start_line, True)
         state = self.start_line
@@ -464,13 +588,9 @@ def search(target, pattern, *, prefix=names.ROOT, ignore_case=False, max_bytes=S
         raise VfsError("file_budget", "the completed selection exceeds max_files")
     found = []
     for name, blob in chosen:
-        lines = blob.data.split(b"\n")
-        if blob.data.endswith(b"\n"):
-            lines.pop()
-        for number, line in enumerate(lines, 1):
-            if matcher.line_matches(line):
-                shown = line[:SEARCH_LINE_SHOWN].decode("ascii", "backslashreplace")
-                found.append(Match(name, number, shown))
+        for number, line in matcher.matching_lines(blob.data):
+            shown = line[:SEARCH_LINE_SHOWN].decode("ascii", "backslashreplace")
+            found.append(Match(name, number, shown))
     return SearchResult(tuple(found), len(chosen), total)
 
 

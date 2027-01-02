@@ -38,8 +38,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass
+from itertools import chain, islice
 
 from recursion_core.approvals.record import effect_problem
 from recursion_core.plugin_security.canonical import canonical as _csl_cj_v0
@@ -76,6 +79,76 @@ class EffectRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+# -- the optional native RFC 8785 codec --------------------------------------------------------------------
+# It only speeds up a value that is accepted. What it refuses (E_JCS_*) is judged again by the Python rules, so a
+# refusal keeps its code and its precedence. Its own faults (E_NATIVE_*, E_FT_*) propagate.
+
+_ORIG_LOADS = json.loads
+
+
+def _native_wanted(large: bool, useful: bool) -> bool:
+    """Whether to ask for the backend: ``large`` is worth loading it for, ``useful`` once it is loaded or required."""
+    mode = os.environ.get("RECURSION_NATIVE", "").strip()
+    return mode != "0" and (large or (useful and (mode == "1" or sys.modules.get("csl_recursion_native") is not None)))
+
+
+def _native_jcs_op(name: str):
+    """``(operation, profile)`` of the admitted backend, or None. The dispatcher is imported on first use only."""
+    if os.environ.get("RECURSION_NATIVE", "").strip() == "0":
+        return None
+    from recursion_core.plugin_security import _native_dispatch as nd
+
+    raw, mode = nd._raw_and_mode()
+    op = nd._native_or_none(name, mode, raw)
+    return (op, nd.RFC) if op is not None and op is not nd._PURE[name] else None
+
+
+def _native_jcs(name: str, value, **limits):
+    """``(accepted, result)`` of one native call, or None where no backend is admitted."""
+    native = _native_jcs_op(name)
+    try:
+        return native and (True, native[0](value, profile=native[1], **limits))
+    except Exception as exc:
+        if not str(getattr(exc, "code", "")).startswith("E_JCS_"):
+            raise
+        return False, None
+
+
+def _outside_bound_form(value) -> bool:
+    """Whether ``value`` holds what the native codec takes and the bound form does not: a float whose value is
+    integral (``1.0`` is written ``1``) or a tuple (written as a list). It reads a level at a time; past MAX_DEPTH
+    levels, or CALL_MAX members in one, the answer is yes: a value may hold itself, and the Python rules judge it."""
+    level = [value]
+    for _ in range(MAX_DEPTH + 1):
+        kinds = set(map(type, level))
+        if tuple in kinds or (float in kinds and True in [x.is_integer() for x in level if type(x) is float]):
+            return True
+        if dict not in kinds and list not in kinds:
+            return False
+        inner = [x.values() if type(x) is dict else x for x in level if type(x) is dict or type(x) is list]
+        level = list(islice(chain.from_iterable(inner), CALL_MAX + 1))
+        if len(level) > CALL_MAX:
+            return True
+    return bool(level)
+
+
+def _reject_integral_floats(value) -> None:
+    """The native reader returns an integral number in range as an int: one that is still a float is not."""
+    if _outside_bound_form(value):
+        raise EffectRefused("integer_out_of_range")
+
+
+def _native_bytes(value):
+    """The canonical bytes of a value in its bound form, or None where the Python rules must judge or write it."""
+    if text_of is not _ORIG_TEXT_OF or type(value) is not dict or not (
+            _native_wanted(False, True) or (_native_wanted(True, True) and any(
+                type(item) in (str, list, dict) and len(item) >= 256
+                for group in (value, value.get("input")) if type(group) is dict for item in group.values()))):
+        return None
+    native = None if _outside_bound_form(value) else _native_jcs("jcs_canonicalize", value)
+    return native[1] if native is not None and type(native[1]) is bytes else None
 
 
 # -- reading an engine's call ------------------------------------------------------------------------------
@@ -131,6 +204,19 @@ def read_json_strict(text: object):
     """JSON text read strictly, or refused with a typed code; the result is in its bound form."""
     if not isinstance(text, str):
         raise EffectRefused("not_json")
+    native = None
+    if (type(text) is str and json.loads is _ORIG_LOADS and len(text) <= CALL_MAX
+            and _native_wanted(len(text) >= 1024, len(text) >= 256)):
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raw = None  # half a surrogate pair: the Python rules below refuse it, in their order
+        if raw is not None and len(raw) <= CALL_MAX:
+            native = _native_jcs("jcs_parse_strict", raw, max_bytes=len(raw))
+    if native is not None and native[0]:
+        if b"." in raw or b"e" in raw or b"E" in raw:  # without one of these no number is a float
+            _reject_integral_floats(native[1])
+        return native[1]
     try:
         value = json.loads(text, object_pairs_hook=_no_duplicates, parse_int=_strict_integer,
                            parse_float=_strict_number, parse_constant=_not_a_number)
@@ -141,6 +227,8 @@ def read_json_strict(text: object):
     except ValueError:
         raise EffectRefused("not_json") from None
     _check_value(value, 0)
+    if native is not None:  # the native reader refused what these rules take: fail closed
+        raise EffectRefused("not_json")
     return value
 
 
@@ -206,10 +294,7 @@ def check_call(call) -> None:
         raise EffectRefused("tool")
     if cwd is not None and (type(cwd) is not str or not cwd):
         raise EffectRefused("cwd")
-    _check_value(call, 0)
-    if _unnormalised(call):
-        raise EffectRefused("not_normalised")
-    if len(text_of(call).encode("utf-8")) > CALL_MAX:
+    if len(_effect_bytes("rfc8785/v1", call)) > CALL_MAX:
         raise EffectRefused("too_large")
 
 
@@ -349,10 +434,15 @@ def text_of(value, display: bool = False) -> str:
     raise EffectRefused("not_a_json_value")
 
 
+_ORIG_TEXT_OF = text_of  # the native encoder stands in for this function only, never for a replacement
+
+
 # -- the bytes, the digest, the lines -----------------------------------------------------------------------
 
 def _effect_bytes(digest_form: str, effect) -> bytes:
     if digest_form == "rfc8785/v1":
+        if (raw := _native_bytes(effect)) is not None:
+            return raw
         _check_value(effect, 0)
         if _unnormalised(effect):
             raise EffectRefused("not_normalised")

@@ -6,6 +6,7 @@ pub mod cbor;
 pub mod dsse_multisig;
 pub mod ed25519_strict;
 pub mod jcs;
+pub mod tbw1_frame;
 pub mod wal_sha256;
 
 pub use bao_iblt::{BaoIbltError, IbltCell, IbltDiff, IbltSketch};
@@ -23,6 +24,7 @@ pub use jcs::{
     canonicalize_value, cmp_utf16_be, parse_strict, validate_decimal_u64_id_field, JcsError,
     JcsProfile, JcsValue, MAX_SAFE_INT,
 };
+pub use tbw1_frame::{crc32_ieee, tbw1_validate_canonical, Tbw1Error, Tbw1Meta};
 pub use wal_sha256::{sha256_bytes, vfs_tree_digest, wal_scan_frames, WalHashError, WalScanResult};
 
 pub const DEFAULT_MAX_BYTES: usize = 262_144;

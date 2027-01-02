@@ -290,6 +290,7 @@ def _diverge(module, name, args, kwargs, other, err):
 
 
 _BATCH = {"canonicalize_jcs_batch": _jcs_batch, "canonicalize_cbor_batch": _cbor_batch,
+          "tbw1_verify_lz4_chain_batch": _native_wave3_ops._tbw1_verify_lz4_chain_batch,
           "sha256_batch": _native_wave3_ops._sha256_batch,
           "blake3_batch": _hash_batch, "crc32c_masked_batch": _crc_batch,
           "lz4_compress_batch": _compress_batch, "lz4_decompress_batch": _decompress_batch}

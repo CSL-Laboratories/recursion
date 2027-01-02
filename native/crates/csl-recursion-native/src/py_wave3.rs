@@ -172,3 +172,134 @@ pub fn vfs_tree_digest(
     (if n >= 64 { py.detach(compute) } else { compute() })
         .map_err(|code| contract_err(py, code, "VFS tree"))
 }
+
+const HEADER: usize = 45;
+const TBW_ARGS: &str = crypto::Tbw1Error::Args.code();
+type Digest = [u8; 32];
+type Encoded = (Py<PyBytes>, Py<PyBytes>);
+type Verified<T> = Vec<(u64, String, T)>;
+
+fn tbw_digest(value: &Bound<'_, PyAny>) -> PyResult<Digest> {
+    InputRef::new(value, 32, TBW_ARGS)?.as_bytes().try_into()
+        .map_err(|_| contract_err(value.py(), TBW_ARGS, "32-byte digest"))
+}
+
+fn tbw_frame<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<InputRef<'py>>> {
+    let cap = MAX_FRAME_BYTES + HEADER;
+    if obj.is_exact_instance_of::<PyBytes>() && obj.len()? > cap { return Ok(None); }
+    // Other exporters can have non-byte elements or override __len__. InputRef
+    // checks the byte count of the actual export before copying any payload.
+    match InputRef::new(obj, cap, ALLOC) {
+        Ok(frame) => Ok(Some(frame)),
+        Err(err) if err.is_instance_of::<crate::NativeContractError>(obj.py())
+            && err.value(obj.py()).getattr("code")?.eq(ALLOC)? => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[pyfunction]
+pub fn tbw1_encode_lz4_frame(
+    py: Python<'_>, canonical_json: &Bound<'_, PyAny>, prev_digest: &Bound<'_, PyAny>,
+) -> PyResult<Encoded> {
+    alloc_guard::ensure_not_forked(py)?;
+    let input = InputRef::new(canonical_json, MAX_FRAME_BYTES, ALLOC)?;
+    let data = input.as_bytes();
+    if data.is_empty() { return Err(contract_err(py, TBW_ARGS, "empty record")); }
+    let prev = tbw_digest(prev_digest)?;
+    py.check_signals()?;
+    let (frame, digest) = py.detach(|| -> Status<_> {
+        let body = crate::turn_lz4::Encoder::default().compress(data, MAX_FRAME_BYTES)?;
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(HEADER + body.len()).map_err(|_| ALLOC)?;
+        frame.extend_from_slice(b"TBW1\x02");
+        frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crypto::crc32_ieee(data).to_le_bytes());
+        frame.extend_from_slice(&prev);
+        frame.extend_from_slice(&body);
+        let digest = crypto::sha256_bytes(&frame);
+        Ok((frame, digest))
+    }).map_err(|code| contract_err(py, code, "TBW1 encoding"))?;
+    Ok((PyBytes::new(py, &frame).unbind(), PyBytes::new(py, &digest).unbind()))
+}
+
+fn verify_chunk(
+    inputs: &[(&[u8], Digest)], prev: &mut Digest, left: &mut usize,
+) -> Status<Option<Verified<Vec<u8>>>> {
+    use crypto::{tbw1_frame::CanonicalCheck, Tbw1Error as E};
+    let mut scratch = Vec::new();
+    let mut records = Vec::new();
+    records.try_reserve_exact(inputs.len()).map_err(|_| ALLOC)?;
+    for &(frame, digest) in inputs {
+        if frame.len() < HEADER { return Err(E::Truncated.code()); }
+        if &frame[..4] != b"TBW1" { return Err(E::Magic.code()); }
+        if frame[4] == 1 { return Ok(None); }
+        if frame[4] != 2 { return Err(TBW_ARGS); }
+        let len = u32::from_le_bytes([frame[5], frame[6], frame[7], frame[8]]) as usize;
+        if len > MAX_FRAME_BYTES { return Ok(None); }
+        if frame[13..HEADER] != *prev { return Err(E::Prev.code()); }
+        if crypto::sha256_bytes(frame) != digest { return Err(E::Digest.code()); }
+        *left = left.checked_sub(len).ok_or("E_BATCH_BOUND")?;
+        if scratch.len() < len {
+            scratch.try_reserve_exact(len - scratch.len()).map_err(|_| ALLOC)?;
+            scratch.resize(len, 0);
+        }
+        let data = &mut scratch[..len];
+        crate::boundary::decompress_into(&frame[HEADER..], data, len, MAX_FRAME_BYTES).status()?;
+        if crypto::crc32_ieee(data).to_le_bytes() != frame[9..13] { return Err(E::Crc.code()); }
+        let CanonicalCheck::Valid(meta) = crypto::tbw1_validate_canonical(data, *prev == [0; 32]).status()?
+            else { return Ok(None); };
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(len).map_err(|_| ALLOC)?;
+        copy.extend_from_slice(data);
+        records.push((meta.seq, meta.turn_id, copy));
+        *prev = digest;
+    }
+    Ok(Some(records))
+}
+
+#[pyfunction]
+pub fn tbw1_verify_lz4_chain_batch(
+    py: Python<'_>, frames: &Bound<'_, PyAny>, expected_digests: &Bound<'_, PyAny>,
+    genesis_prev: &Bound<'_, PyAny>,
+) -> PyResult<Option<Verified<Py<PyBytes>>>> {
+    alloc_guard::ensure_not_forked(py)?;
+    let mut prev = tbw_digest(genesis_prev)?;
+    let frames = snapshot(frames)?;
+    let digests = snapshot(expected_digests)?;
+    if frames.len() != digests.len() { return Err(contract_err(py, TBW_ARGS, "column lengths")); }
+    let mut out = reserved(py, frames.len())?;
+    let mut left = MAX_OUTPUT;
+    while out.len() < frames.len() {
+        py.check_signals()?;
+        let count = (frames.len() - out.len()).min(128);
+        let mut owners = reserved(py, count)?;
+        let mut size = 0;
+        let mut fault = None;
+        for i in out.len()..out.len() + count {
+            // Leave room for the next maximum-sized frame and its digest.
+            if size > 3 * MAX_FRAME_BYTES - HEADER - 32 { break; }
+            let frame = match tbw_frame(&frames.as_slice()[i]) {
+                Ok(Some(data)) => data,
+                Ok(None) => { fault = Some(Ok(None)); break; }
+                Err(err) => { fault = Some(Err(err)); break; }
+            };
+            let digest = match tbw_digest(&digests.as_slice()[i]) {
+                Ok(value) => value,
+                Err(err) => { fault = Some(Err(err)); break; }
+            };
+            size += frame.as_bytes().len() + 32;
+            owners.push((frame, digest));
+        }
+        // Validate the prefix before surfacing any later buffer fault or fallback.
+        let mut slices = reserved(py, owners.len())?;
+        slices.extend(owners.iter().map(|(frame, digest)| (frame.as_bytes(), *digest)));
+        let result = py.detach(|| verify_chunk(&slices, &mut prev, &mut left))
+            .map_err(|code| contract_err(py, code, "TBW1 verification"))?;
+        let Some(records) = result else { return Ok(None); };
+        if let Some(result) = fault { return result; }
+        for (seq, id, data) in records {
+            out.push((seq, id, PyBytes::new(py, &data).unbind()));
+        }
+    }
+    Ok(Some(out))
+}

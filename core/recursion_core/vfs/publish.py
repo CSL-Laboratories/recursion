@@ -439,8 +439,9 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                     continue
                 backup = "b%d" % index
                 os.rename(leaf, backup, src_dir_fd=parent, dst_dir_fd=stage_fd)
-                undo.append(("displaced", parts, parent_id, leaf, (backup, mode)))
+                undo.append(("displaced", parts, parent_id, leaf, (backup, None)))
                 verify_displaced(backup, change)
+                undo[-1] = ("displaced", parts, parent_id, leaf, (backup, mode))  # now known to be the original
                 if method != "exchange":
                     method = "replace"
                 renamed = False
@@ -540,7 +541,14 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
                     raise OSError(errno.EEXIST, "concurrent replacement")
             elif kind == "displaced":
                 entry, mode = extra
-                os.chmod(entry, mode, dir_fd=stage_fd)
+                if mode is not None:
+                    fd = os.open(entry, read_flags, dir_fd=stage_fd)  # a chmod by name would follow a link
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise OSError(errno.ESTALE, "the backup is not a plain file", entry)
+                        os.fchmod(fd, mode)
+                    finally:
+                        os.close(fd)
                 os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
                 os.unlink(entry, dir_fd=stage_fd)
             elif kind == "added":
@@ -676,10 +684,11 @@ def _publish_path_guarded(plan, nonce, guard):
         expected_id = check()
         if change.action == "modify":
             displace()
-        same_file(temp, staged)
+        check_file(temp, staged, change.new_sha256)
         if displaced is not None:
             os.chmod(temp, mode)
         move_without_overwrite(temp, target)
+        check_file(target, staged, change.new_sha256)  # an edit since the last check must not cost the original
         if displaced is not None:
             same_file(backup, expected_id)
             discard(backup)

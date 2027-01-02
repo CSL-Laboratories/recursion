@@ -112,3 +112,20 @@ def __getattr__(name):
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return globals().setdefault(name, getattr(module, name))
+
+
+# Explicit loaders, not __getattr__ names: "from . import X" probes the package first, so an
+# __getattr__ branch that runs it for X would call itself.
+def load_engine_user():
+    from . import engine_user
+    return engine_user
+
+
+def load_host_units():
+    from . import host_units
+    return host_units
+
+
+def load_cgroup_leaf():
+    from recursion_core import cgroup_leaf
+    return cgroup_leaf

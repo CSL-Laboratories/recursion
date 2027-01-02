@@ -449,3 +449,8 @@ def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
                 _VERIFY_CACHE.pop(next(iter(_VERIFY_CACHE)))
             _VERIFY_CACHE[cache_key] = True
     return ok
+
+
+def load_hybrid_trust():
+    from . import hybrid_trust  # it imports this module, so only on first use
+    return hybrid_trust

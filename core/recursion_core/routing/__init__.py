@@ -41,3 +41,9 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
+
+def load_privacy_cost_router():
+    """Import the privacy and cost router on first use; no start path calls it yet."""
+    from recursion_core.routing import privacy_cost_router
+    return privacy_cost_router

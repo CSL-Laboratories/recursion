@@ -714,3 +714,9 @@ def _start_lock_key(slot: tuple[str, str]) -> str:
 
 def _run_lock_key(run_id: str) -> str:
     return f"b-run:{run_id}"
+
+
+def load_operator_reads_socket():
+    """Import the operator-read socket client and server on first use."""
+    from recursion_core.control import operator_reads_socket
+    return operator_reads_socket

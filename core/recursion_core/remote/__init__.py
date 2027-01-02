@@ -19,3 +19,9 @@ with the daemon. A relay tested against today's socket proves the transport; it 
 later scope and security claims (scopes are lane CONTROL's; the device store and the phone page come in
 this lane's later slices). README.md has the authorized_keys line and the design notes.
 """
+
+
+def load_broker():
+    """Import the capability broker and its snapshot frames on first use."""
+    from . import broker
+    return broker

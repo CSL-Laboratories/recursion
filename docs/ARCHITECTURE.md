@@ -80,16 +80,16 @@ and its optional Rust micro-kernel workspace.
     Bao/IBLT two-store sync (`two_store_sync.py`), STORM/RSL contracts
     (`storm_rsl.py`), hardware-attested DSSE quorum checks (`hw_dsse_multisig.py`),
     and fleet composition.
-- **Staged in-repo modules (excluded from the `v0.1.0b1` wheel):** Listed under
-  `[tool.uv.build-backend].wheel-exclude` in `pyproject.toml`, these modules are
-  tested in-repo and excluded from the shipped pure-Python wheel until wired
-  into the live runtime. They include `core/recursion_core/cgroup_leaf/` (Linux
-  same-uid cgroup v2 leaf helpers),
-  `core/recursion_core/remote/{broker,hand_frames,ssh_transport}.py`,
-  `core/recursion_core/plugin_host/ring_lease.py`,
-  `core/recursion_core/daemon/engine_user.py`, `daemon/host_units.py`,
+- **Staged in-repo module (excluded from the `v0.1.0b1` wheel):**
+  `core/recursion_core/remote/{ssh_transport}.py`, listed under
+  `[tool.uv.build-backend].wheel-exclude` in `pyproject.toml`, is tested in-repo
+  and stays out of the wheel until wired into the live runtime. The wheel ships
+  `plugin_host/ring_lease.py`, which the ring host bridge imports, and these
+  modules behind lazy `load_*` functions that no start path calls yet:
+  `cgroup_leaf/` (Linux same-uid cgroup v2 leaf helpers), `remote/broker.py`,
+  `remote/hand_frames.py`, `daemon/engine_user.py`, `daemon/host_units.py`,
   `approvals/soundgate.py`, `control/operator_reads*.py`,
-  `routing/privacy_cost_router.py`, and staged `plugin_security/` helpers.
+  `routing/privacy_cost_router.py`, and the `plugin_security/` hybrid trust files.
 - **`native/`** -- Four-crate Rust workspace (`csl-crypto-jcs`, `csl-ffi-kani`,
   `csl-ring-verus`, `csl-recursion-native`), fuzz targets, and Callgrind
   benchmarks. See [native/README.md](../native/README.md).

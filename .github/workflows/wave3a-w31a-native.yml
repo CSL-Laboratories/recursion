@@ -6,6 +6,8 @@ on:
     paths:
       - native/**
       - core/recursion_core/plugin_security/_native_dispatch.py
+      - core/recursion_core/plugin_security/_native_pure_ops.py
+      - core/recursion_core/events/tests/test_compliance_seal_native_parity.py
       - tests/native_parity/**
       - .github/workflows/wave3a-w31a-native.yml
   merge_group:
@@ -51,7 +53,7 @@ jobs:
             run=false
             while IFS= read -r path; do
               case "$path" in
-                native/*|core/recursion_core/plugin_security/_native_dispatch.py|tests/native_parity/*|.github/workflows/wave3a-w31a-native.yml)
+                native/*|core/recursion_core/plugin_security/_native_dispatch.py|tests/native_parity/*|.github/workflows/wave3a-w31a-native.yml|core/recursion_core/plugin_security/_native_pure_ops.py|core/recursion_core/events/tests/test_compliance_seal_native_parity.py)
                   run=true
                   break
                   ;;
@@ -144,8 +146,8 @@ jobs:
           crate_limits = {
               "csl-ring-verus": 1880,
               "csl-ffi-kani": 1000,
-              "csl-crypto-jcs": 2200,
-              "csl-recursion-native": 1800,
+              "csl-crypto-jcs": 3060,
+              "csl-recursion-native": 2320,
           }
           limits = {
               "csl-ring-verus": {
@@ -156,13 +158,15 @@ jobs:
                   "lib.rs": 40, "shm_view.rs": 360, "frame_codec.rs": 330, "lz4_bounded.rs": 270,
               },
               "csl-crypto-jcs": {
-                  "lib.rs": 40, "jcs.rs": 480, "cbor.rs": 330,
+                  "lib.rs": 60, "jcs.rs": 480, "cbor.rs": 330,
                   "ed25519_strict.rs": 280, "blake3_crc32c.rs": 170,
                   "bao_iblt.rs": 480, "dsse_multisig.rs": 420,
+                  "tbw1_frame.rs": 300, "ed25519_batch.rs": 320, "wal_sha256.rs": 220,
               },
               "csl-recursion-native": {
-                  "lib.rs": 150, "py_ring.rs": 320, "py_jcs.rs": 460, "py_crypto.rs": 260,
+                  "lib.rs": 180, "py_ring.rs": 320, "py_jcs.rs": 460, "py_crypto.rs": 260,
                   "alloc_guard.rs": 140, "py_batch.rs": 200, "py_mesh.rs": 220, "turn_lz4.rs": 120,
+                  "py_wave3.rs": 420,
               },
           }
           subtotals = dict.fromkeys(crate_limits, 0)
@@ -199,16 +203,16 @@ jobs:
               elif benches in path.parents:
                   assert path == benches / "Cargo.toml" and len(lines) <= 40, name
               elif name.startswith("tests/native_parity/"):
-                  tests += len(lines)
+                  tests += sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in lines)
               elif name.endswith("_native_dispatch.py"):
                   code = sum(bool(line.strip()) and not line.lstrip().startswith(b"#") for line in lines)
                   assert code <= 380 and len(lines) <= 550
           for crate, subtotal in subtotals.items():
               assert subtotal <= crate_limits[crate], (crate, subtotal)
           production = sum(subtotals.values())
-          assert 3200 <= production <= 6500, production
+          assert 3200 <= production <= 8000, production
           assert fuzz <= 480, fuzz
-          assert 900 <= tests + fuzz <= 3000, tests + fuzz
+          assert 900 <= tests + fuzz <= 4500, tests + fuzz
           PY
       - name: Check verifier and allocator isolation
         run: |
@@ -263,15 +267,16 @@ jobs:
           python -X utf8 -B tools/check_beta_packaging.py --json
           python -X utf8 -B tools/check_wheel_reachability.py --json
           python -X utf8 -B -m unittest tools/test_beta_packaging.py tools/test_ci_scheduling.py
-          python -X utf8 -B tests/native_parity/test_allocator_and_abi_guards.py
-          python -X utf8 -B tests/native_parity/test_native_differential.py
-          python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+          for t in tests/native_parity/test_*.py; do
+            python -X utf8 -B "$t"
+          done
           python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           PYTHONPATH=core python -X utf8 -B -m unittest \
             recursion_core.control.tests.test_recovery \
             recursion_core.shown_address.tests.test_shown_address \
             recursion_core.plugin_security.tests.test_lazy_backend \
-            recursion_core.setup.tests.test_packaging
+            recursion_core.setup.tests.test_packaging \
+            recursion_core.events.tests.test_compliance_seal_native_parity
 
   build-wheels-and-abi:
     needs: [changes]
@@ -336,10 +341,12 @@ jobs:
             python -X utf8 -B -W error::RuntimeWarning -c 'import sys, csl_recursion_native; assert sys._is_gil_enabled() is False'
             python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
             python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_ring_crypto_hardening.py
+            python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_soundness_hardening.py
             python -X utf8 -B -W error::RuntimeWarning tests/test_native_ring_jcs_crypto_hardening.py
           else
             python -X utf8 -B tests/native_parity/test_allocator_and_abi_guards.py
             python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+            python -X utf8 -B tests/native_parity/test_native_soundness_hardening.py
             python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           fi
           python -I -B - <<'PY'
@@ -432,10 +439,12 @@ jobs:
       - name: Check shadow parity and both ring backends
         run: |
           set -euo pipefail
-          python -X utf8 -B tests/native_parity/test_native_differential.py
-          python -X utf8 -B tests/native_parity/test_native_ring_crypto_hardening.py
+          for t in tests/native_parity/test_*.py; do
+            python -X utf8 -B "$t"
+          done
           python -X utf8 -B tests/test_native_ring_jcs_crypto_hardening.py
           export PYTHONPATH=core
+          python -X utf8 -B -m unittest recursion_core.events.tests.test_compliance_seal_native_parity
           RECURSION_NATIVE=0 python -X utf8 -B -m unittest recursion_core.plugin_host.tests.test_shm_ring
           RECURSION_NATIVE=1 python -X utf8 -B - <<'PY'
           import unittest
@@ -543,10 +552,11 @@ jobs:
           import csl_recursion_native
           assert sys._is_gil_enabled() is False
           PY
-          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_allocator_and_abi_guards.py
-          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_differential.py
-          python -X utf8 -B -W error::RuntimeWarning tests/native_parity/test_native_ring_crypto_hardening.py
+          for t in tests/native_parity/test_*.py; do
+            python -X utf8 -B -W error::RuntimeWarning "$t"
+          done
           python -X utf8 -B -W error::RuntimeWarning tests/test_native_ring_jcs_crypto_hardening.py
+          PYTHONPATH=core python -X utf8 -B -W error::RuntimeWarning -m unittest recursion_core.events.tests.test_compliance_seal_native_parity
 
   stage-b-tsan:
     needs: [changes]

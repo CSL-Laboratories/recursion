@@ -14,6 +14,7 @@ from .cow_substrate import (
     CowHandle, CowRefused, CowTier, Isolation, ProbeResult, TIER_FILE_THRESHOLD,
     is_drvfs_path, resolve_confined, verify_sentinel,
 )
+from .guard import PathGuard
 
 FSCTL_DUPLICATE_EXTENTS_TO_FILE = 0x00098344
 
@@ -34,7 +35,8 @@ def _volume(path):
     return kind.value, serial.value
 
 
-def _duplicate(src, dest):
+def _duplicate(inp, dest):
+    """Clone the extents of ``inp``, an open and already confined file, into the new file ``dest``."""
     c, dll = _kernel()
     import msvcrt
 
@@ -42,13 +44,13 @@ def _duplicate(src, dest):
         _fields_ = [("source", c.c_void_p), ("start", c.c_int64),
                     ("target", c.c_int64), ("length", c.c_int64)]
 
-    with src.open("rb") as inp, dest.open("xb+") as out:
+    with dest.open("xb+") as out:
         size = os.fstat(inp.fileno()).st_size
         if not size:
             return
         # ReFS supports 4 KiB and 64 KiB clusters. A range may end at the final cluster.
         unit, sector, free, total = (c.c_uint() for _ in range(4))
-        if not dll.GetDiskFreeSpaceW(src.absolute().anchor, c.byref(unit), c.byref(sector), c.byref(free), c.byref(total)):
+        if not dll.GetDiskFreeSpaceW(dest.absolute().anchor, c.byref(unit), c.byref(sector), c.byref(free), c.byref(total)):
             raise c.WinError(c.get_last_error())
         cluster = unit.value * sector.value
         end = (size + cluster - 1) // cluster * cluster
@@ -183,18 +185,26 @@ class WinDevDriveRefsPoolBackend:
                 raise CowRefused("E_COW_ESCAPE")
             def fail(exc):
                 raise exc
-            for parent, dirs, files in os.walk(src, onerror=fail):
-                rel = Path(parent).relative_to(src)
-                for name in dirs:
-                    resolve_confined(src, rel / name)
-                    (root / rel / name).mkdir()
-                for name in files:
-                    path = resolve_confined(src, rel / name)
-                    self._duplicate(path, root / rel / name)
+            with PathGuard(os.fspath(src)) as guard:
+                for parent, dirs, files in os.walk(src, onerror=fail):
+                    rel = Path(parent).relative_to(src)
+                    for name in dirs:  # each is pinned before os.walk lists it
+                        guard.pin(os.fspath(resolve_confined(src, rel / name)))
+                        (root / rel / name).mkdir()
+                    for name in files:
+                        path = resolve_confined(src, rel / name)
+                        with path.open("rb") as inp:
+                            guard.verify_fd(inp.fileno())
+                            if not os.path.samestat(os.fstat(inp.fileno()), path.lstat()):
+                                raise CowRefused("E_COW_ESCAPE")
+                            self._duplicate(inp, root / rel / name)
+                guard.verify()
         except BaseException as exc:
             shutil.rmtree(root)
             if isinstance(exc, OSError):
-                raise CowRefused("E_COW_TIER_UNAVAILABLE", "extent duplication failed") from exc
+                # PathGuard sets no errno on a confinement failure; a failed system call has one.
+                code = "E_COW_TIER_UNAVAILABLE" if exc.errno else "E_COW_ESCAPE"
+                raise CowRefused(code, "extent duplication failed") from exc
             raise
         return CowHandle(self.tier, src, root, Isolation.ADVERSARIAL, n_files, _backend=self)
 

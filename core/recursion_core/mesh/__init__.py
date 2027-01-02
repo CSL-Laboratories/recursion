@@ -90,10 +90,15 @@ def _verify(doc):
     return dict(ok=True, policy_rsl_entry=r.policy_rsl_entry, m=r.m, n=r.n, pae_sha256_hex=r.pae_sha256_hex,
                 verified_principals=list(r.verified_principals), verified_keyids=list(r.verified_keyids))
 
+def _node_route(doc):
+    from . import node_routing
+    return node_routing.route_document(doc)
+
 def cli_main(argv: list[str] | None = None) -> int:
     import json, sys
     args, rc = (sys.argv[1:] if argv is None else argv), 0
-    commands = {"transport-probe": _transport, "sync-status": _sync, "check-fence": _fence, "verify-dsse": _verify}
+    commands = {"transport-probe": _transport, "sync-status": _sync, "check-fence": _fence, "verify-dsse": _verify,
+                "node-route": _node_route}
     try:
         if args in (["status"], ["--status"]):
             from . import pq_transport, storm_rsl, two_store_sync

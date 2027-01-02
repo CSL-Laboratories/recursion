@@ -183,7 +183,8 @@ def build_argv(model: str, *, binary: str | None = None) -> list[str]:
     ``binary`` is the binary option composition gives (argv[0] is it, else ``DEFAULT_EXECUTABLE``). 1.19.5 reads a
     piped standard input as the message (run.ts:417-418), so no prompt can be read as an option.
     """
-    if binary is not None and (not isinstance(binary, str) or not binary or _CONTROL.search(binary)):
+    if binary is not None and (type(binary) is not str or not binary or _CONTROL.search(binary)
+                               or _SURROGATE.search(binary)):
         raise ValueError("binary")
     if not model_ok(model):
         raise ValueError("model")
@@ -194,9 +195,10 @@ def model_ok(model: object) -> bool:
     """The one rule for a model OpenCode is given (``build_argv``) or reports usage for (``Parser``).
 
     ``<provider>/<model>``: both parts not empty, at most 256 characters in all, no leading dash, and no space,
-    control character or half of a surrogate pair. A further ``/`` inside the model part is allowed.
+    control character or half of a surrogate pair. A further ``/`` inside the model part is allowed. Only an exact
+    ``str`` is read: a subclass can answer the dash check with a text it does not hold.
     """
-    if not isinstance(model, str) or len(model) > 256 or model.startswith("-") or "/" not in model:
+    if type(model) is not str or len(model) > 256 or model.startswith("-") or "/" not in model:
         return False
     if "" in model.split("/", 1) or _CONTROL.search(model) or _SURROGATE.search(model):
         return False
@@ -442,11 +444,12 @@ class Parser:
         limit = reset_at = None
         if status == LIMIT_STATUS:   # both clocks are read before anything is kept (see ``feed``)
             now = self._wall()     # read once: an HTTP date's wait and the reset share this one reading
-            wait = wait_of(now)
+            wait = wait_of(now) if c.finite_number(now) else None
             reset_at = _timestamp(now + wait) if wait is not None else None
-            if reset_at is None:
-                wait = None   # a wait too far off to write is not known: the event and the breaker agree
-            limit = c.limit_signal("connection", source, reset_at=self._clock() + wait if wait is not None else None)
+            base = self._clock() if reset_at is not None else None
+            if not c.finite_number(base):
+                reset_at = None   # a wait too far off to write, or a clock that gives no number, is not known
+            limit = c.limit_signal("connection", source, reset_at=base + wait if reset_at is not None else None)
         self._errors.append({"tag": tag if tag in KNOWN_ERRORS else "error", "status": status, "auth": auth,
                              "quota_text": c.sounds_like_quota(message)})
         if limit is None:

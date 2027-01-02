@@ -1,6 +1,9 @@
 """Socket validation and direct-loop MCP admission without importing bridge dependencies."""
 
+from collections.abc import Mapping
+import dataclasses
 import json
+import math
 import re
 import sys
 
@@ -16,6 +19,35 @@ class McpInjectionError(c.RouteError):
 
     def __init__(self, detail: str, *, code: str = c.LAUNCH_REFUSED) -> None:
         super().__init__(code, detail)
+
+
+class ReadOnlyEnv(Mapping):
+    """A copy of a mapping that nothing can write to. ``dataclasses.asdict()`` and ``deepcopy`` give a plain dict of it."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items) -> None:
+        self._items = dict(items)
+
+    def __getitem__(self, key):
+        return self._items[key]
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __repr__(self) -> str:
+        return repr(self._items)
+
+    def __deepcopy__(self, _memo) -> dict:
+        return dict(self._items)
+
+
+def reduce_by_fields(self) -> tuple:
+    """``__reduce__`` for a frozen dataclass: a copy runs ``__post_init__``, so its mapping is read-only as well."""
+    return type(self), tuple(getattr(self, item.name) for item in dataclasses.fields(self))
 
 
 def _has_bad_chars(value: str) -> bool:
@@ -42,13 +74,22 @@ def _unique_object(pairs: list) -> dict:
     return out
 
 
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):  # NaN and Infinity are not JSON, and 1e999 reads as an infinity
+        raise ValueError("not a finite number")
+    return number
+
+
 def loads_unique(text: str) -> object:
-    """``json.loads`` that answers ``ValueError`` for a repeated key and for nesting past the recursion limit.
+    """``json.loads`` that answers ``ValueError`` for a repeated key, a number that is not finite and nesting past
+    the recursion limit.
 
     Readers disagree on which of two equal keys counts, so a document that repeats one has no single meaning.
     """
     try:
-        return json.loads(text, object_pairs_hook=_unique_object)
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_finite_float,
+                          parse_float=_finite_float)
     except RecursionError:
         raise ValueError("nested too deeply") from None
 

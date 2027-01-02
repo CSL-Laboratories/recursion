@@ -69,6 +69,8 @@ class WrapperRouteAdapter(RouteAdapter):
                 or not isinstance(pin[3], AntigravityPin)
             ):
                 raise TypeError("antigravity pin must be (version, binary_path, launcher_path, AntigravityPin)")
+        if not callable(argv) or not callable(driver):  # a missing driver would show only once the engine runs
+            raise TypeError("argv and driver must be callable")
         if pre_launch is not None and not callable(pre_launch):
             raise TypeError("pre_launch must be a 0-arg callable or None")
         check_operator_home(operator_home)

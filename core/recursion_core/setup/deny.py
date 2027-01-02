@@ -8,9 +8,8 @@ A path here is a file or a directory prefix.
 A path value goes through one decoding step first: a ``str`` (a subclass too), ``bytes``, or an
 ``os.PathLike`` giving either (a ``pathlib`` path, a folder entry of a str or of a bytes listing)
 comes out as one ``str``, bytes decoded as the file system decodes them (``os.fsdecode``). A value
-of any other type is refused with ``TypeError`` and a path that holds a NUL character, or bytes
-that cannot be decoded, with ``ValueError``, each naming the type it was given as: neither is
-answered as not denied.
+of any other type raises ``TypeError``. A NUL character, undecodable bytes or unencodable
+text raise ``ValueError``. Both errors name the input type.
 
 A path is denied when one of its names is a denied entry or lies inside one, each name of the
 path against each name of the entry: the name made absolute, with a leading ``//`` read as ``/``
@@ -83,11 +82,20 @@ def denied_paths(home: str) -> tuple[str, ...]:
     home = _home_text(home)
     if not home:
         return ()
-    return _kept(("paths", home), lambda: _denied_paths(home))
-
-
-def _denied_paths(home: str) -> tuple[str, ...]:
+    # A relative home can name different stores even within one scope.
     root = _fold(os.path.abspath(home))
+    entries = _kept(("paths", root), lambda: _denied_paths(root))
+    # abspath collapses link/.. by text. The OS can reach a different home
+    # through that spelling, so retain the stores under both names.
+    if os.pardir in home.replace("/", os.sep).split(os.sep):
+        resolved = _fold(os.path.realpath(home))
+        if resolved != root:
+            extra = _kept(("paths", resolved), lambda: _denied_paths(resolved))
+            return tuple(dict.fromkeys(entries + extra))
+    return entries
+
+
+def _denied_paths(root: str) -> tuple[str, ...]:
     found: list[str] = []
     seen: set[str] = set()
 
@@ -172,9 +180,8 @@ def _streamless(name: str) -> str:
     # The colon of a drive letter is kept: a name here is absolute and its device prefix is already read off.
     cut = 2 if name[1:2] == ":" else 0
     drive, rest = name[:cut], name[cut:]
-    if ":" not in rest:
-        return name
-    return drive + os.sep.join(part.split(":", 1)[0] for part in rest.split(os.sep))
+    # A Win32 component can also lose trailing dots and spaces before stream selection.
+    return drive + os.sep.join(part.split(":", 1)[0].rstrip(". ") for part in rest.split(os.sep))
 
 
 def _fold(text: str) -> str:
@@ -254,4 +261,8 @@ def _decode(path) -> str:
     value = str.__str__(value)
     if "\0" in value:
         raise ValueError(f"the deny check refuses the path given as {kind}: it holds a NUL character")
+    try:
+        os.fsencode(value)
+    except ValueError:
+        raise ValueError(f"the deny check cannot encode the path given as {kind}") from None
     return value

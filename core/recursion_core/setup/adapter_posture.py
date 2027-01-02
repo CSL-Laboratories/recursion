@@ -169,11 +169,13 @@ def _truthy(value) -> bool:
 
 
 def _on_path(which, command: str) -> bool:
+    from recursion_core.setup.open_guard import nameable
+
     try:
         found = which(command)
     except Exception:
         return False
-    return type(found) is str and os.path.isabs(found)
+    return nameable(found) and os.path.isabs(found)
 
 
 def _override_dir(env: _Env, name: str):
@@ -184,10 +186,12 @@ def _override_dir(env: _Env, name: str):
     names the parent of the link's target, so folding it by text could name another folder.
     """
 
+    from recursion_core.setup.open_guard import nameable
+
     raw = env.get(name)
     if raw is None or raw == "":
         return "unset", None
-    if len(raw) > _MAX_DIR_CHARS or "\x00" in raw or not os.path.isabs(raw):
+    if len(raw) > _MAX_DIR_CHARS or not nameable(raw) or not os.path.isabs(raw):
         return "bad", None
     return "ok", raw
 
@@ -199,12 +203,12 @@ def _load(path: str, root: str, home: str, read, kind: str):
     """
 
     from recursion_core.setup.deny import is_denied
-    from recursion_core.setup.value_rule import toml_keys_bounded
+    from recursion_core.setup.value_rule import finite_float, toml_keys_bounded
 
     try:
         if is_denied(path, home):
             raise _Unreadable("denied")
-    except (TypeError, ValueError, OSError):
+    except (TypeError, ValueError, OSError, RecursionError):
         raise _Unreadable("denied") from None
     try:
         info = os.lstat(path)
@@ -220,7 +224,10 @@ def _load(path: str, root: str, home: str, read, kind: str):
         raise _Unreadable("aliased")
     if info.st_size > MAX_CONFIG_BYTES:
         raise _Unreadable("oversized")
-    data = read(path, root, home)
+    try:
+        data = read(path, root, home)
+    except (OSError, ValueError, RecursionError):
+        raise _Unreadable("unreadable") from None
     if type(data) is not bytes:
         raise _Unreadable("unreadable")
     if len(data) > MAX_CONFIG_BYTES:
@@ -233,7 +240,8 @@ def _load(path: str, root: str, home: str, read, kind: str):
             parsed = tomllib.loads(text)
         else:
             text = _strip_comments(text) if kind == "jsonc" else text
-            parsed = json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
+            parsed = json.loads(text, object_pairs_hook=_no_repeats, parse_constant=finite_float,
+                                parse_float=finite_float)
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         raise _Unreadable("malformed") from None
     if type(parsed) is not dict:
@@ -288,10 +296,6 @@ def _no_repeats(pairs) -> dict:
             raise ValueError("repeated key")
         found[key] = value
     return found
-
-
-def _no_constant(_name: str) -> None:
-    raise ValueError("NaN and Infinity are not JSON values")
 
 
 def _table(mapping: dict, key: str) -> dict:

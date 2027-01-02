@@ -40,6 +40,7 @@ the parts in one dotted key and which has no limit of its own on the older suppo
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 
@@ -83,6 +84,14 @@ _TOML_TEXT = re.compile(
     r"|'[^'\n]*+'?"
     r"|#[^\n]*+", re.DOTALL)
 _TOML_LONG_KEY = re.compile(r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]++[ \t]*+\.[ \t]*+){%d}" % MAX_KEY_PARTS)
+
+
+def finite_float(text: str) -> float:
+    """Reject both nonstandard JSON constants and exponents that overflow a float."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite number")
+    return value
 
 
 def toml_keys_bounded(text: str) -> bool:
@@ -130,13 +139,26 @@ def random_shaped(value: str) -> bool:
     return False
 
 
+def _strings(values):
+    """Return an iterator or None for a scalar or a buffer masquerading as a collection."""
+    if isinstance(values, (str, bytes, bytearray, memoryview)):
+        return None
+    try:
+        return iter(values)
+    except TypeError:
+        return None
+
+
 def model_allowed(value: str, others) -> bool:
     """True when ``value`` is an allowed model name (distinct from ``WITHHELD``).
 
     ``others`` is a collection of strings. One string is not: read as its letters, it would hide what it holds.
     """
 
-    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value) or isinstance(others, (str, bytes)):
+    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value):
+        return False
+    others = _strings(others)
+    if others is None:
         return False
     for other in others:
         if type(other) is not str:
@@ -155,9 +177,18 @@ def model_value(value: str, others) -> str:
 def mode_value(value: str, words) -> str:
     """An approval or sandbox mode from ``words``, a collection of whole words, else ``unknown``."""
 
-    if credential_shaped(value) or isinstance(words, (str, bytes)) or value not in words:
+    if credential_shaped(value):
         return UNKNOWN
-    return value
+    words = _strings(words)
+    if words is None:
+        return UNKNOWN
+    matched = False
+    for word in words:
+        if type(word) is not str:
+            return UNKNOWN
+        if value == word:
+            matched = True
+    return value if matched else UNKNOWN
 
 
 def name_value(value: str) -> str:

@@ -15,7 +15,7 @@ per part, each opened with ``O_NOFOLLOW`` and ``O_DIRECTORY``, and opens the
 file relative to its parent's descriptor. The file opened is the file checked.
 The file is opened with ``O_NONBLOCK``, so a FIFO swapped in at its name cannot
 block the open; fstat then refuses it as not a regular file.
-Where ``O_NOFOLLOW``, ``O_DIRECTORY``, ``O_NONBLOCK``, ``geteuid`` or a ``dir_fd``
+Where ``O_NOFOLLOW``, ``O_DIRECTORY``, ``O_NONBLOCK``, ``O_CLOEXEC``, ``geteuid`` or a ``dir_fd``
 open is missing, the read is refused (``platform_unsupported``) before any open.
 The check is not dropped.
 """
@@ -42,7 +42,7 @@ def _walk_flags():
 
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "geteuid"):
         return None
-    if not hasattr(os, "O_NONBLOCK"):
+    if not hasattr(os, "O_NONBLOCK") or not hasattr(os, "O_CLOEXEC"):
         return None
     if os.open not in os.supports_dir_fd:
         return None
@@ -51,10 +51,10 @@ def _walk_flags():
     return dir_access | common | os.O_DIRECTORY, os.O_RDONLY | common | os.O_NONBLOCK
 
 
-def nameable(text: str) -> bool:
+def nameable(text: object) -> bool:
     """True when the file system can be asked about ``text``: no NUL, and it encodes (a lone surrogate may not)."""
 
-    if "\0" in text:
+    if type(text) is not str or "\0" in text:
         return False
     try:
         os.fsencode(text)
@@ -87,11 +87,11 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
     flags = _walk_flags()
     if flags is None:
         raise GateRefused("platform_unsupported")
-    if type(path) is not str or type(root) is not str or not os.path.isabs(root):
+    if type(path) is not str or not nameable(root) or not os.path.isabs(root):
         raise GateRefused("outside")
     if type(home) is not str or not home or not nameable(home):
         raise GateRefused("denied")
-    if type(max_bytes) is not int or not nameable(path):
+    if type(max_bytes) is not int or max_bytes < 0 or not nameable(path):
         raise GateRefused("unreadable")
     try:
         info = os.lstat(path)
@@ -113,7 +113,11 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
     real = _real(path)
     if real is None or not _inside_real(real, root):
         raise GateRefused("outside")
-    if _real_denied(path, home, real) or (denied_ids and (info.st_dev, info.st_ino) in denied_ids):
+    try:
+        denied = _real_denied(path, home, real)
+    except (OSError, ValueError, RecursionError):
+        raise GateRefused("denied") from None
+    if denied or (denied_ids and (info.st_dev, info.st_ino) in denied_ids):
         raise GateRefused("denied")
     refused = _foreign(info)
     if refused is not None:
@@ -141,13 +145,14 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
         refused = _foreign(held)
         if refused is not None:
             raise GateRefused(refused)
-        if held.st_size > max_bytes:
+        if (held.st_mode & 0o400) == 0 or held.st_size > max_bytes:
             raise GateRefused("unreadable")
         chunks = []
         total = 0
         while True:
             try:
-                block = os.read(fd, 65536)
+                # A growing file needs only one byte beyond the cap to prove overflow.
+                block = os.read(fd, min(65536, max_bytes - total + 1))
             except OSError:
                 raise GateRefused("unreadable") from None
             if not block:
@@ -156,16 +161,29 @@ def read_regular_file(path: str, *, root: str, home: str, max_bytes: int, denied
             if total > max_bytes:
                 raise GateRefused("unreadable")
             chunks.append(block)
-        return b"".join(chunks)
-    finally:
+    except BaseException:
+        _close_after_failure(fd)
+        raise
+    try:
         os.close(fd)
+    except OSError:
+        raise GateRefused("unreadable") from None
+    return b"".join(chunks)
+
+
+def _close_after_failure(fd: int) -> None:
+    """Release once without losing the refusal or interruption already in flight."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _open_walk(real: str, dir_flags: int, file_flags: int) -> int:
     """Open ``real`` from the root, one no-follow directory descriptor per part."""
 
     parts = [part for part in real.split(os.sep) if part]
-    if not parts or any(part in {".", ".."} for part in parts):
+    if not real.startswith(os.sep) or not parts or any(part in {".", ".."} for part in parts):
         raise OSError("not a plain absolute path")
     current = os.open(os.sep, dir_flags)
     try:
@@ -175,15 +193,17 @@ def _open_walk(real: str, dir_flags: int, file_flags: int) -> int:
             prev, current = current, child
             os.close(prev)
     except BaseException:
-        os.close(current)
+        _close_after_failure(current)
         raise
     return current
 
 
 def _real(path: str) -> str | None:
+    if not nameable(path):
+        return None
     try:
         real = os.path.realpath(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if type(real) is not str or not os.path.isabs(real):
         return None
@@ -213,11 +233,11 @@ def _norm_compare(path: str) -> str:
 
 
 def _inside_real(real: str, root: str) -> bool:
-    if type(root) is not str or not os.path.isabs(root):
+    if not nameable(root) or not os.path.isabs(root):
         return False
     try:
         real_root = os.path.realpath(root)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     if type(real) is not str or type(real_root) is not str or not real_root:
         return False

@@ -6,23 +6,34 @@ import errno
 import os
 import stat
 
+from recursion_core.setup.open_guard import nameable
+
+
+def _tail(path: str, os_mod) -> str:
+    # Only strip a drive letter. Keep checking dot parts within a UNC or device prefix.
+    drive, rest = os_mod.path.splitdrive(path)
+    return rest if len(drive) == 2 and drive.endswith(":") else path
+
 
 def has_dot_part(path: str, os_mod=os) -> bool:
     """True when ``path`` holds a '.' or '..' segment after Windows separator folding."""
 
-    return any(part in {".", ".."} for part in os_mod.path.normcase(path).split(os_mod.sep))
+    tail = _tail(path, os_mod)
+    return any(part in {".", ".."} for part in os_mod.path.normcase(tail).split(os_mod.sep))
 
 
 def same_norm_path(left: str, right: str, os_mod=os) -> bool:
     """True when two paths match after normalization and platform case folding."""
 
+    if not nameable(left) or not nameable(right) or not left or not right:
+        return False
     return os_mod.path.normcase(os_mod.path.normpath(left)) == os_mod.path.normcase(os_mod.path.normpath(right))
 
 
 def text_under(path: str, root: str, os_mod=os) -> bool:
     """Lexical containment check normalized for platform case and alternate separators."""
 
-    if type(path) is not str or type(root) is not str or not root:
+    if not nameable(path) or not nameable(root) or not path or not root:
         return False
     norm_path = os_mod.path.normcase(os_mod.path.normpath(path))
     norm_root = os_mod.path.normcase(os_mod.path.normpath(root))
@@ -54,6 +65,14 @@ def real_dir(path: str, os_mod=os) -> bool:
     return os_mod.path.isdir(path) and not is_link(path, os_mod)
 
 
+def _plain_path(path: str, os_mod) -> None:
+    if not nameable(path) or not path:
+        raise OSError(errno.EINVAL, "not a plain path")
+    tail = _tail(path, os_mod).replace("/", os_mod.sep)
+    if ".." in tail.split(os_mod.sep):
+        raise OSError(errno.EINVAL, "not a plain path", path)
+
+
 def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) -> None:
     """Refuse when any existing component of ``path`` below ``base`` is a symlink or a junction.
 
@@ -61,14 +80,12 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
     system would follow is never looked at. A component that cannot be looked at is an error, not an absent one.
     """
 
-    given = os_mod.path.splitdrive(path)[1]
-    if os_mod.sep != "/":
-        given = given.replace("/", os_mod.sep)
-    if "\0" in path or ".." in given.split(os_mod.sep):
-        raise OSError(errno.EINVAL, "not a plain path", path)
+    _plain_path(path, os_mod)
+    if base is not None:
+        _plain_path(base, os_mod)
     norm_path = os_mod.path.abspath(path)
-    if base is not None and text_under(norm_path, os_mod.path.abspath(base), os_mod):
-        norm_base = os_mod.path.abspath(base)
+    norm_base = os_mod.path.abspath(base) if base is not None else None
+    if norm_base is not None and text_under(norm_path, norm_base, os_mod):
         current = os_mod.path.realpath(norm_base)
         rel = os_mod.path.relpath(norm_path, norm_base)
         parts = [] if rel == "." else [part for part in rel.split(os_mod.sep) if part]
@@ -80,11 +97,10 @@ def refuse_linked_component(path: str, *, base: str | None = None, os_mod=os) ->
         current = os_mod.path.join(current, part)
         if is_link(current, os_mod):
             raise OSError(errno.ELOOP, "link", current)
-        if os_mod.path.lexists(current):
-            continue
-        try:
-            os_mod.lstat(current)
-        except (FileNotFoundError, NotADirectoryError):
-            return
+        if not os_mod.path.lexists(current):
+            try:
+                os_mod.lstat(current)
+            except FileNotFoundError:
+                return
         if is_link(current, os_mod):  # made since the look above
             raise OSError(errno.ELOOP, "link", current)

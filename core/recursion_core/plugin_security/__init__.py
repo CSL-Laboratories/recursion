@@ -13,10 +13,9 @@ __all__ = [
     "TYPED_LIMITS", "ApprovalGate", "Authority", "CompromiseRecoveryCeremony", "ConnectionBreaker",
     "CoreHealth", "CoreService", "GilProbe", "Grant", "KeyRotationManager", "LoadedPlugin", "PluginLoader",
     "QuorumRevocationLog", "QuorumRevocationPolicy", "RecoveryPolicy", "Refused",
-    "ReservedEffects", "RotationStatement", "TrustStore", "canonical", "check_effect", "create_breaker_store", "create_ledger",
-    "create_revocation_store",
-    "effect_digest",
-    "parse", "parse_manifest", "require_production_runtime", "runtime_report",
+    "ReservedEffects", "RotationStatement", "TrustStore", "canonical", "check_effect", "create_breaker_store",
+    "create_ledger", "create_lifecycle_store", "create_revocation_store", "effect_digest", "parse", "parse_manifest",
+    "require_production_runtime", "runtime_report",
 ]
 
 class _PluginSecurityModule(types.ModuleType):
@@ -52,11 +51,11 @@ def __getattr__(name: str):
         from .errors import Refused
     elif name in {
         "CompromiseRecoveryCeremony", "KeyRotationManager", "QuorumRevocationLog", "QuorumRevocationPolicy",
-        "RecoveryPolicy", "RotationStatement",
+        "RecoveryPolicy", "RotationStatement", "create_lifecycle_store",
     }:
         from .key_lifecycle import (
             CompromiseRecoveryCeremony, KeyRotationManager, QuorumRevocationLog, QuorumRevocationPolicy,
-            RecoveryPolicy, RotationStatement,
+            RecoveryPolicy, RotationStatement, create_lifecycle_store,
         )
     elif name in {"CoreHealth", "LoadedPlugin", "PluginLoader"}:
         from .loader import CoreHealth, LoadedPlugin, PluginLoader

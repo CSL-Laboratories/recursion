@@ -1,17 +1,14 @@
 """Key rotation with an overlap window, quorum revocation and offline compromise recovery, over one SQLite store.
 
-* ``KeyRotationManager``: a ``RotationStatement`` replaces one key of a role, signed by the outgoing key AND a
-  majority of the witnesses. Both keys verify inside ``[not_before, overlap_until]``; after it the outgoing key is
-  retired, and that is written down, so a clock set back does not undo it.
-* ``QuorumRevocationLog``: a full revocation list moves forward only on a majority of distinct revokers.
-* ``CompromiseRecoveryCeremony``: offline recovery keys, which hold no other role, revoke keys and replace the
-  policy in one transaction bound to the digest of the policy they replace.
+* ``KeyRotationManager``: the outgoing key AND a witness majority sign a ``RotationStatement``. Both keys verify inside
+  ``[not_before, overlap_until]``; then the outgoing one is retired on record. A seat has one open overlap at a time.
+* ``QuorumRevocationLog``: a majority of distinct revokers moves a full list forward, but never against a recovery key.
+* ``CompromiseRecoveryCeremony``: offline keys with no other role revoke keys and replace the policy in one transaction
+  bound to its digest. No half of a rotated-out key returns, and a role that ever was hybrid stays hybrid.
 
-A quorum counts seats, not keys: during an overlap the two keys of one rotated witness are one vote. On the wire, in
-lowercase hex, a key is ``<ed25519>[/<mldsa65>]`` and a signature is ``<key id>/<ed25519>[/<mldsa65>]``; a hybrid key
-needs both. Times are whole seconds, kept as a floor only when a verified statement bounds them, so one wrong clock
-reading cannot lock the store. Opening never creates a store (``create_lifecycle_store``, the installer's step), and
-code running as the same user can rewrite it (``authority.py``, B17). Nothing here signs."""
+A quorum counts seats: both keys of a rotated witness are one vote. In hex, a key is ``<ed25519>[/<mldsa65>]``, a
+signature ``<key id>/<ed25519>[/<mldsa65>]``. Only a time a verified statement bounds is ever a floor, so one wrong
+clock reading cannot lock the store. Code of this user can rewrite it (``authority.py``, B17). Nothing here signs."""
 
 from __future__ import annotations
 
@@ -19,6 +16,7 @@ import contextlib
 import os
 import re
 import sqlite3
+import sys
 import threading
 from dataclasses import dataclass, fields
 from hashlib import sha256
@@ -34,7 +32,8 @@ __all__ = ["CompromiseRecoveryCeremony", "KeyRotationManager", "LifecycleKey", "
 
 PROFILE, STORE_MAGIC = "csl-cj/v0", "csl-key-lifecycle/v0"
 REVOCATION_SCHEMA, RECOVERY_SCHEMA = "csl-key-revocations/v1", "csl-key-recovery/v1"
-MAX_KEYS, MAX_REVOKED, MAX_WIRE_BYTES, MAX_OVERLAP_S = 64, 4096, 1 << 20, 30 * 86400
+MAX_KEYS, MAX_REVOKED, MAX_WIRE_BYTES, MAX_OVERLAP_S, MAX_EPOCH_STEP = 64, 4096, 1 << 20, 30 * 86400, 1 << 20
+_FILES = ("", "-wal", "-shm", "-journal")  # a store's file, then the ones SQLite keeps beside it
 _ROLE_FIELDS = {"publisher": "publishers", "witness": "witnesses", "revoker": "revokers", "anchor": "anchors"}
 _PURPOSES = frozenset({"rotation-continuity", "rotation-cosign", "revocations", "recovery", *_ROLE_FIELDS})
 _ITEM = re.compile(r"ed25519:(?:[0-9a-f]{32}|[0-9a-f]{64})|(?:mldsa65|hybrid|artifact):[0-9a-f]{64}")
@@ -46,8 +45,8 @@ def _refuse(wrong: bool, code: str, detail: str = "") -> None:
         raise Refused(code, detail)
 
 
-def _count(value: object, low: int, what: str, code: str = "trust_policy_invalid") -> int:
-    _refuse(type(value) is not int or not low <= value <= MAX_INT, code, what)
+def _count(value: object, low: int, what: str, code: str = "trust_policy_invalid", high: int = MAX_INT) -> int:
+    _refuse(type(value) is not int or not low <= value <= high, code, what)
     return value
 
 
@@ -126,11 +125,8 @@ def _as_key(value: object) -> LifecycleKey:
         return value
     if type(value) is str:
         return LifecycleKey(*value.split("/", 1))
-    try:
-        from .hybrid_trust import HybridKey  # not in the wheel: no such key can exist there
-    except ImportError:
-        HybridKey = None
-    _refuse(HybridKey is None or type(value) is not HybridKey, "hybrid_key_invalid", "not a public key")
+    module = sys.modules.get(f"{__package__}.hybrid_trust")  # not in the wheel; not loaded, no such key can exist
+    _refuse(module is None or type(value) is not module.HybridKey, "hybrid_key_invalid", "not a public key")
     return LifecycleKey(value.ed25519.hex(), value.mldsa65.hex())
 
 
@@ -203,10 +199,6 @@ class RotationStatement(_Statement):
         check_window(self.not_before, self.overlap_until, MAX_INT)
         _text(self.policy_digest, r"[0-9a-f]{64}", "policy digest")
 
-    @property
-    def incoming_key_id(self) -> str:
-        return self.incoming_key.key_id
-
 
 @dataclass(frozen=True, slots=True)
 class QuorumRevocationPolicy(_Statement):
@@ -229,8 +221,8 @@ class QuorumRevocationPolicy(_Statement):
                    "witnesses": _count(self.witness_quorum, 0, "witness quorum") or (0 if self.witnesses else None)}
         for name in _ROLE_FIELDS.values():
             object.__setattr__(self, name, _as_keys(getattr(self, name), name, quorums.get(name)))
-        for name in ("max_age_s", "max_overlap_s", "policy_epoch"):
-            _count(getattr(self, name), 1, name)
+        for name, high in (("max_age_s", MAX_INT), ("max_overlap_s", MAX_OVERLAP_S), ("policy_epoch", MAX_INT)):
+            _count(getattr(self, name), 1, name, high=high)
         _distinct(self.holders)
 
     @property
@@ -279,8 +271,8 @@ def _open(db_path: str, *, new: bool = False) -> sqlite3.Connection:
     """Hold the file to the rules of every plugin store (``stores.check_store``), then open it, never creating it."""
     db = None
     try:
+        refuse_sqlite_wal_bug()  # first, so that create_lifecycle_store asks it too before it makes a file
         stores.check_store(db_path, stores.REVOCATION_MAGIC)  # only picks its codes; this store's magic is read below
-        refuse_sqlite_wal_bug()
         db = sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True, isolation_level=None,
                              check_same_thread=False, timeout=30)
         db.execute("PRAGMA synchronous=FULL")
@@ -295,33 +287,44 @@ def _open(db_path: str, *, new: bool = False) -> sqlite3.Connection:
         raise
 
 
-_TABLES = """PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;
-CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL); CREATE TABLE revoked (item TEXT PRIMARY KEY, epoch INTEGER);
-CREATE TABLE key_parts (part TEXT PRIMARY KEY, role TEXT NOT NULL);
+_TABLES = """PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE revoked (item TEXT PRIMARY KEY, epoch INTEGER NOT NULL, offline INTEGER NOT NULL);
+CREATE TABLE key_parts (part TEXT PRIMARY KEY, role TEXT NOT NULL, retired INTEGER NOT NULL);
 CREATE TABLE rotations (role TEXT NOT NULL, epoch INTEGER NOT NULL, outgoing TEXT NOT NULL UNIQUE,
  overlap_until INTEGER NOT NULL, retired INTEGER NOT NULL, policy_digest TEXT NOT NULL, body TEXT NOT NULL);"""
 
 
 def create_lifecycle_store(db_path: str, policy: QuorumRevocationPolicy | RecoveryPolicy) -> None:
-    """Installer step: a new store bound to its first policy and, for a ``RecoveryPolicy``, the recovery keys."""
+    """Installer step: a new store for a first policy (and recovery keys), built aside and linked in whole or not."""
     active, recovery = (policy.active, policy.digest) if type(policy) is RecoveryPolicy else (policy, "")
     _refuse(type(active) is not QuorumRevocationPolicy, "trust_policy_invalid", "policy")
-    parts = [(part, role) for role, key in policy.holders for part in key.ids[1:]]
+    parts = [(part, role) for role, key in policy.holders for part in set(key.ids)]
     meta = {"magic": STORE_MAGIC, "policy": active.encode().decode("ascii"), "policy_digest": active.digest,
-            "recovery_digest": recovery, "epoch": "0", "issued": "0", "list_digest": "", "clock": "0"}
-    refuse_sqlite_wal_bug()  # before the file is made
-    taken = any(os.path.lexists(f"{db_path}{end}") for end in ("", *stores._SIDE_FILES))
-    _refuse(taken, "revocation_store_invalid", "something is already at the store's path")
-    os.close(os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            "recovery_digest": recovery, "epoch": "0", "issued": "0", "list_digest": "", "clock": "0",
+            **{"pq_" + r: int(any(key.mldsa65 for x, key in active.holders if x == r)) for r in _ROLE_FIELDS}}
+    _refuse(not isinstance(db_path, str), "revocation_store_invalid", "the path is not text")
+    _refuse(any(os.path.lexists(db_path + end) for end in _FILES), "revocation_store_invalid", "the path is taken")
     try:
-        with contextlib.closing(_open(db_path, new=True)) as db:
+        _open(db_path).close()  # makes nothing: it checks the path, the folders above it, its folder, then the file
+    except Refused as refusal:  # with its folder there, the file is all that is missing
+        if refusal.code != "revocation_store_missing" or not os.path.isdir(os.path.dirname(db_path)):
+            raise
+    temporary = os.path.join(os.path.dirname(db_path), f".{os.urandom(16).hex()}.tmp")
+    try:
+        os.close(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        with contextlib.closing(_open(temporary, new=True)) as db:
             db.executescript(_TABLES)
-            db.executemany("INSERT INTO key_parts VALUES (?, ?)", parts)
+            db.executemany("INSERT INTO key_parts VALUES (?, ?, 0)", parts)
             db.executemany("INSERT INTO meta VALUES (?, ?)", meta.items())
             db.execute("COMMIT")
-    except BaseException:
-        stores._remove_temporaries(db_path)  # this call made the file
-        raise
+        _refuse(os.path.lexists(temporary + "-wal"), "revocation_store_invalid", "the new store left a -wal file")
+        os.link(temporary, db_path, follow_symlinks=False)  # exclusive: it never replaces what came there since
+    except (OSError, sqlite3.Error) as error:
+        raise Refused("revocation_store_invalid", f"cannot make the store: {type(error).__name__}") from None
+    finally:
+        for end in _FILES:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary + end)
 
 
 class _Seat(NamedTuple):
@@ -334,12 +337,10 @@ class _Seat(NamedTuple):
 
 class _Ratchet:
     """One connection and one lock. Every decision reads the store inside its own write transaction."""
-
     def __init__(self, policy: QuorumRevocationPolicy, *, clock: Callable[[], int], db_path: str) -> None:
         _refuse(type(policy) is not QuorumRevocationPolicy or not callable(clock), "trust_policy_invalid", "policy")
         self._policy, self._digest, self._clock = policy, policy.digest, clock
-        self._lock, self._seen = threading.Lock(), 0
-        self._db = _open(db_path)
+        self._lock, self._seen, self._db = threading.Lock(), 0, _open(db_path)
         try:
             self.state  # refuses here, not at first use, when the store holds another policy
         except BaseException:
@@ -359,7 +360,9 @@ class _Ratchet:
         self._db.executemany("REPLACE INTO meta VALUES (?, ?)", [(k, str(v)) for k, v in values.items()])
 
     def _now(self) -> int:
-        now = self._clock()
+        now = None
+        with contextlib.suppress(Exception):  # a clock that raises is refused below
+            now = self._clock()
         _refuse(type(now) is not int or not max(self._seen, int(self._get("clock"))) <= now <= MAX_INT,
                 "trust_clock_invalid", "not a whole second, or earlier than one already seen")
         self._seen = now
@@ -382,21 +385,21 @@ class _Ratchet:
                     raise Refused("revocation_not_durable", type(error).__name__) from None
                 raise
 
-    def _revoked(self) -> frozenset:
-        return frozenset(_short(row[0]) for row in self._db.execute("SELECT item FROM revoked"))
+    def _revoked(self, offline: bool = False) -> frozenset:
+        """Every revoked id or, when ``offline``, only those the recovery keys revoked."""
+        return frozenset(_short(x) for x, in self._db.execute("SELECT item FROM revoked WHERE offline>=?", (offline,)))
 
     def _roster(self, policy: QuorumRevocationPolicy | RecoveryPolicy, role: str, now: int) -> dict[str, _Seat]:
         """Every key of a role under this policy, rotations applied in order, and whether each may sign now."""
-        revoked = self._revoked()
-        keys = [key for holder, key in policy.holders if holder == role]
-        held = {key.key_id: _Seat(seat, key) for seat, key in enumerate(keys)}
+        revoked = self._revoked(offline=role == "recovery")
+        held = {key.key_id: _Seat(i, key) for i, key in enumerate(x for holder, x in policy.holders if holder == role)}
         for body, retired in self._db.execute("SELECT body, retired FROM rotations WHERE role=? AND policy_digest=?"
                                               " ORDER BY epoch", (role, policy.digest)).fetchall():
             step = RotationStatement.decode(body.encode("ascii"))
             old = held.get(step.outgoing_key_id)
             _refuse(old is None, "revocation_store_invalid", "a rotation names no key")
             held[step.outgoing_key_id] = old._replace(until=-1 if retired else step.overlap_until)  # -1: for good
-            held[step.incoming_key_id] = _Seat(old.seat, step.incoming_key, step.not_before)
+            held[step.incoming_key.key_id] = _Seat(old.seat, step.incoming_key, step.not_before)
         return {name: seat._replace(state="revoked" if not revoked.isdisjoint(seat.key.ids)
                                     else "retired" if now > seat.until
                                     else "not yet valid" if now < seat.since else "live")
@@ -419,18 +422,17 @@ class _Ratchet:
         _refuse(counted < need, "checkpoint_quorum", f"{purpose}: {counted} of {need}")
 
     def _claim(self, key: LifecycleKey, role: str, *, new: bool) -> None:
-        """Record each half of a key for its role. A half another role (or, when ``new``, any key) had refuses."""
-        for part in key.ids[1:]:
-            row = self._db.execute("SELECT role FROM key_parts WHERE part=?", (part,)).fetchone()
-            _refuse(row is not None and (new or row[0] != role), "trust_policy_invalid", "a key part is reused")
-            self._db.execute("INSERT OR IGNORE INTO key_parts VALUES (?, ?)", (part, role))
-        gone = self._db.execute("SELECT 1 FROM rotations WHERE outgoing=?", (key.key_id,)).fetchone()
-        _refuse(gone is not None, "trust_policy_invalid", "a key that was rotated out is reused")
+        """Record a key and its halves for a role; refuse what another role had, is retired or, if ``new``, is held."""
+        for part in set(key.ids):
+            row = self._db.execute("SELECT role, retired FROM key_parts WHERE part=?", (part,)).fetchone()
+            _refuse(row is not None and (new or row != (role, 0)), "trust_policy_invalid", "a key part is reused")
+            self._db.execute("INSERT OR IGNORE INTO key_parts VALUES (?, ?, 0)", (part, role))
+        self._set(**{"pq_" + role: 1} if key.mldsa65 else {})  # never cleared: an emptied role is still held to hybrid
 
-    def _revoke(self, items: list, epoch: int, issued: int, body: bytes) -> None:
-        self._db.executemany("INSERT OR IGNORE INTO revoked VALUES (?, ?)", [(item, epoch) for item in items])
+    def _write(self, items: list, epoch: int, issued: int, body: bytes, *, offline: bool, **policy: str) -> None:
+        self._db.executemany("INSERT OR IGNORE INTO revoked VALUES (?, ?, ?)", [(x, epoch, offline) for x in items])
         self._set(epoch=epoch, issued=issued, clock=max(issued, int(self._get("clock"))),
-                  list_digest=sha256(body).hexdigest())
+                  list_digest=sha256(body).hexdigest(), **policy)
 
     @property
     def state(self) -> tuple[QuorumRevocationPolicy, int, frozenset]:
@@ -445,7 +447,6 @@ class _Ratchet:
 
 class KeyRotationManager(_Ratchet):
     """Rotates the keys of a policy's roles and says which of them may sign now."""
-
     def rotate(self, statement: bytes, continuity: str, cosignatures: tuple) -> int:
         """Apply one rotation; return its epoch. ``statement`` may be accepted before its window opens."""
         given, code = RotationStatement.decode(statement), "trust_policy_invalid"
@@ -461,12 +462,14 @@ class KeyRotationManager(_Ratchet):
             outgoing = roster.get(given.outgoing_key_id)
             _refuse(outgoing is None or outgoing.until != MAX_INT, code, "the outgoing key does not hold this role")
             _refuse(outgoing.state == "revoked" or not self._revoked().isdisjoint(incoming.ids), "signer_key_revoked")
-            downgrade = incoming.mldsa65 is None and any(seat.key.mldsa65 for seat in roster.values())
-            _refuse(downgrade, "hybrid_key_invalid", "a hybrid role cannot rotate to a classical key")
+            _refuse(any(seat.seat == outgoing.seat and seat is not outgoing and seat.state not in ("revoked", "retired")
+                        for seat in roster.values()), code, "an earlier overlap of this seat is still open")
+            _refuse(incoming.mldsa65 is None and self._get("pq_" + role) != "0", "hybrid_key_invalid", "classical key")
             self._quorum({given.outgoing_key_id: outgoing}, "rotation-continuity", statement, (continuity,), 1)
             self._quorum(self._roster(policy, "witness", now), "rotation-cosign", statement, cosignatures,
                          policy.witness_quorum)
             self._claim(incoming, role, new=True)
+            self._db.executemany("UPDATE key_parts SET retired=1 WHERE part=?", [(x,) for x in outgoing.key.ids])
             self._db.execute("INSERT INTO rotations VALUES (?, ?, ?, ?, 0, ?, ?)", (
                 role, epoch, given.outgoing_key_id, given.overlap_until, self._digest, body))
             self._set(clock=now)  # not past the signed end of the window
@@ -486,21 +489,23 @@ class KeyRotationManager(_Ratchet):
 
 class QuorumRevocationLog(_Ratchet):
     """The revoked set, moved forward only by a majority of distinct, unrevoked revokers."""
-
     def observe(self, body: bytes, signatures: tuple) -> int:
         """Take one signed full list; return its epoch. The list already held is accepted again unchanged."""
-        code = "revocations_invalid"
+        code, unsigned = "revocations_invalid", "revocations_signature_invalid"
         obj, epoch, issued, items = _revocations(body, REVOCATION_SCHEMA, {"log_id", "policy_digest"}, code)
         with self._transaction() as (now, policy):
             _refuse((obj["log_id"], obj["policy_digest"]) != (policy.log_id, self._digest), code, "another policy")
-            self._quorum(self._roster(policy, "revoker", now), "revocations", body, signatures, policy.quorum,
-                         "revocations_signature_invalid")
+            self._quorum(self._roster(policy, "revoker", now), "revocations", body, signatures, policy.quorum, unsigned)
             _refuse(not 0 <= now - issued <= policy.max_age_s, "revocations_not_fresh")
             held = int(self._get("epoch"))
             _refuse(epoch == held and sha256(body).hexdigest() != self._get("list_digest"), "revocations_equivocation")
             _refuse(epoch < held or issued < int(self._get("issued")), "revocations_rollback")
-            _refuse(not self._revoked() <= set(map(_short, items)), "revocations_shrank")
-            self._revoke(items, epoch, issued, body)
+            known, listed = self._revoked(), set(map(_short, items))
+            _refuse(not known <= listed, "revocations_shrank")
+            offline = {x for x, in self._db.execute("SELECT part FROM key_parts WHERE role='recovery'")}
+            _refuse(not offline.isdisjoint(listed - known), code, "only the recovery keys revoke a recovery key")
+            _refuse(epoch - held > MAX_EPOCH_STEP, code, "epoch: the step leaves none for a recovery")
+            self._write(items, epoch, issued, body, offline=False)
         return epoch
 
     def check(self, subject: object) -> int:
@@ -517,7 +522,6 @@ class QuorumRevocationLog(_Ratchet):
 class CompromiseRecoveryCeremony(_Ratchet):
     """Replaces a compromised policy. The store's policy wins over the one this was built with, so a restart with
     the host's first configuration continues from the last recovery and never goes back before it."""
-
     def __init__(self, policy: RecoveryPolicy, *, clock: Callable[[], int], db_path: str) -> None:
         _refuse(type(policy) is not RecoveryPolicy, "trust_policy_invalid", "recovery policy")
         self._recovery = policy
@@ -531,15 +535,13 @@ class CompromiseRecoveryCeremony(_Ratchet):
         return held
 
     def execute(self, bundle: bytes, signatures: tuple) -> tuple[int, int]:
-        """Revoke and replace in one transaction; return the new (policy epoch, revocation epoch). Both must be the
-        very next ones and the prior policy digest must match, so no bundle applies twice or out of order. A bundle
-        has no maximum age: offline signing takes as long as it takes."""
-        code = "trust_policy_invalid"
+        """Revoke and replace in one transaction; return the new (policy epoch, revocation epoch). Both must be the next
+        ones, over the prior policy's digest, so no bundle applies twice. Offline signing is slow: none is too old."""
+        code, need = "trust_policy_invalid", self._recovery.quorum
         obj, epoch, issued, items = _revocations(bundle, RECOVERY_SCHEMA, {"prior_policy_digest", "policy"}, code)
         policy = QuorumRevocationPolicy.decode(obj["policy"].encode("ascii") if type(obj["policy"]) is str else None)
         with self._transaction() as (now, prior):
-            keyholders, need = self._roster(self._recovery, "recovery", now), self._recovery.quorum
-            self._quorum(keyholders, "recovery", bundle, signatures, need)
+            self._quorum(self._roster(self._recovery, "recovery", now), "recovery", bundle, signatures, need)
             following = prior.policy_epoch + 1, int(self._get("epoch")) + 1
             _refuse((policy.policy_epoch, epoch) != following, "revocations_rollback", "not the next epochs")
             _refuse((obj["prior_policy_digest"], policy.log_id) != (prior.digest, prior.log_id), code, "another policy")
@@ -548,13 +550,11 @@ class CompromiseRecoveryCeremony(_Ratchet):
             revoked = self._revoked() | set(map(_short, items))
             for role, name in _ROLE_FIELDS.items():
                 before, after = self._roster(prior, role, now), getattr(policy, name)
-                classical = [key for key in after if key.mldsa65 is None]
-                _refuse(any(seat.key.mldsa65 for seat in before.values()) and after != () and (
-                    len(classical) == len(after) or any(key.key_id not in before for key in classical)),
+                kept = [key.key_id in before for key in after if key.mldsa65 is None]  # only beside a hybrid
+                _refuse(self._get("pq_" + role) != "0" and kept != [] and (len(kept) == len(after) or not all(kept)),
                         "hybrid_key_invalid", "a hybrid role cannot return to classical keys")
                 for key in after:
                     _refuse(not revoked.isdisjoint(key.ids), "signer_key_revoked", "the new policy holds a revoked key")
                     self._claim(key, role, new=False)
-            self._revoke(items, epoch, issued, bundle)
-            self._set(policy=obj["policy"], policy_digest=policy.digest)
+            self._write(items, epoch, issued, bundle, offline=True, policy=obj["policy"], policy_digest=policy.digest)
         return following

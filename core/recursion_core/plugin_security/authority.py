@@ -24,10 +24,9 @@ threads, processes and restarts all see one total:
 * the daemon never creates the ledger; ``create_ledger`` is the installer's step. A
   missing ledger refuses, so deleting the file does not silently reset spend.
 
-The anchor can change without losing spend. ``rotate_anchor`` needs both keys' signatures and the old anchor verifies
-until ``overlap_until``. ``emergency_revoke_anchor`` needs the recovery key enrolled beforehand and cuts the old anchor
-off at once. Profiles and charges stay, so a profile signed again keeps its total. The host must then configure the new
-key: a handle that still holds the old one is refused ``ledger_anchor_mismatch``.
+The anchor can change without losing spend. ``rotate_anchor`` needs both keys' signatures; the old one verifies until
+``overlap_until``. ``emergency_revoke_anchor`` needs the recovery key enrolled beforehand and cuts the old one off at
+once. The host must then configure the new key: a handle with the old one is refused ``ledger_anchor_mismatch``.
 
 Same-uid limit (B17, stated, not solved): every guard above lives in the daemon's
 process and files, which in-process plugin code running as the same uid can rewrite
@@ -198,12 +197,14 @@ class Authority:
     def _read_anchor(meta: dict) -> tuple[int, tuple | None]:
         """The anchor generation, and ``(previous key, not_before, overlap_until)`` while an overlap is recorded."""
         overlap = "anchor_prev" in meta
-        numbers = [meta.get("anchor_generation", "0"), *(meta.get(k) for k in _OVERLAP_ROWS[2:] if overlap)]
-        if (not all(type(n) is str and _NUMBER.fullmatch(n) for n in numbers)
-                or overlap and key_id(meta.get("anchor_prev_key")) != meta["anchor_prev"]):
-            raise Refused("ledger_invalid")
-        generation, *window = map(int, numbers)
-        return generation, (meta["anchor_prev_key"], *window) if overlap else None
+        numbers = [meta.get("anchor_generation", "0"), meta.get("anchor_clock", "0"),
+                   *(meta.get(k) for k in _OVERLAP_ROWS[2:] if overlap)]
+        with contextlib.suppress(Refused, ValueError):  # a malformed previous key is a damaged ledger too
+            if (all(type(n) is str and _NUMBER.fullmatch(n) for n in numbers)
+                    and (not overlap or key_id(meta.get("anchor_prev_key")) == meta["anchor_prev"])):
+                generation, _, *window = map(int, numbers)
+                return generation, (meta["anchor_prev_key"], *window) if overlap else None
+        raise Refused("ledger_invalid")
 
     @property
     def anchor_generation(self) -> int:
@@ -223,12 +224,12 @@ class Authority:
         overlap = self._overlap
         if overlap is None or self._now() <= overlap[2]:
             return
-        with self._lock:
+        with self._lock, contextlib.suppress(sqlite3.Error):  # a failed write is tried again at the next use
             if self._overlap is overlap:
+                self._overlap = (*overlap[:2], -1)  # over for this handle already, whatever the clock says next
+                self._db.execute("DELETE FROM meta WHERE k IN (?, ?, ?, ?) AND EXISTS (SELECT 1 FROM meta"
+                                 " WHERE k='anchor_generation' AND v=?)", (*_OVERLAP_ROWS, str(self._generation)))
                 self._overlap = None
-                with contextlib.suppress(sqlite3.Error):  # not written: the window itself still refuses the key
-                    self._db.execute("DELETE FROM meta WHERE k IN (?, ?, ?, ?) AND EXISTS (SELECT 1 FROM meta"
-                                     " WHERE k='anchor_generation' AND v=?)", (*_OVERLAP_ROWS, str(self._generation)))
 
     def _verify(self, signature: object, raw: bytes) -> str | None:
         """The accepted anchor that signed ``raw``, or None, remembering only successes for these exact bytes.
@@ -488,9 +489,8 @@ class Authority:
                 raise Refused("trust_policy_invalid", "an earlier overlap is still open")
             generation = self._proven("rotate", new_anchor_public_key, rotation_signature_new, self._anchor,
                                       rotation_signature_old, not_before, overlap_until)
-            rows.update(zip(_OVERLAP_ROWS, (self._anchor_id, self._anchor, not_before, overlap_until)))
-            rows.update({"anchor_generation": generation, "anchor_clock": now,
-                         "anchor_spent:" + self._anchor_id: "rotated"})
+            rows.update(zip((*_OVERLAP_ROWS, "anchor_generation", "anchor_clock", "anchor_spent:" + self._anchor_id),
+                            (self._anchor_id, self._anchor, not_before, overlap_until, generation, now, "rotated")))
         return generation
 
     def enroll_recovery_anchor(self, recovery_anchor_key: str, signature_anchor: str, signature_recovery: str, *,

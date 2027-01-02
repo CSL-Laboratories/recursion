@@ -190,6 +190,20 @@ class QuartetContractTest(SurfaceCase):
         runtime.close()
         self.assertEqual("STOPPED", seen[0].surface_patch("w", 1, changes={"/nodes/0/value": 1})["status"])
 
+    def test_closed_runtime_keeps_its_surface_translator_stopped(self) -> None:
+        create = {"surface_id": "w", "base_rev": 0, "document": document()}
+        change = {"surface_id": "w", "base_rev": 1, "changes": {"/nodes/0/value": 1}}
+        unused, used = extension_tools.ExtensionRuntime(), extension_tools.ExtensionRuntime()
+        unused.close()  # before any surface call, so the translator is first built after close
+        self.assertEqual("STOPPED", unused.dispatch("ext.surface.patch", create)["status"])
+        self.assertEqual([], unused.dispatch("ext.surface.inspect", {})["surfaces"])
+        self.assertEqual("CREATED", used.dispatch("ext.surface.patch", create)["status"])
+        used.close()
+        for late in (change, {**create, "surface_id": "new"}):
+            self.assertEqual("STOPPED", used.dispatch("ext.surface.patch", late)["status"])
+        kept = used.dispatch("ext.surface.read", {"surface_id": "w"})
+        self.assertEqual((document(), 1), (kept["document"], kept["state_rev"]))
+
 
 class DocumentProfileTest(SurfaceCase):
     def test_closed_catalog_limits_and_calendar(self) -> None:
@@ -380,7 +394,8 @@ class PinAndStopTest(SurfaceCase):
 
     def test_stop_epoch_fence_has_zero_post_stop_commits(self) -> None:
         self.create(doc=document(*(metric(f"m{i}") for i in range(8))))
-        held = self.tr.reserve_effect("w", 1)["ticket"]
+        self.create("quiet")  # never written, so the storm's MAX_EFFECTS cleanup cannot drop its ticket
+        held = self.tr.reserve_effect("quiet", 1)["ticket"]
         pending = self.pin(1)
         running, stopped = threading.Barrier(9), threading.Event()
         def writer(index: int) -> tuple[int, int]:

@@ -667,6 +667,7 @@ class ExtensionRuntime:
         self._host_persistence_status: Callable[[], dict[str, Any]] | None = None
         self._surface_lock = threading.Lock()
         self._surface_translator = surface_translator
+        self._closed = False  # terminal; guarded by _surface_lock
         self._advertise_surface_tools: bool | None = None
 
     @property
@@ -677,7 +678,10 @@ class ExtensionRuntime:
             if self._surface_translator is None:
                 from recursion_core.control.mcp._ext_surface_translator import SurfaceTranslator
 
-                self._surface_translator = SurfaceTranslator()
+                translator = SurfaceTranslator()
+                if self._closed:
+                    translator.stop()  # a first use after close() must not open a writable one
+                self._surface_translator = translator
             return self._surface_translator
 
     @property
@@ -766,7 +770,7 @@ class ExtensionRuntime:
 
     def close(self) -> None:
         with self._surface_lock:
-            translator, self._surface_translator = self._surface_translator, None
-        if translator is not None:
-            translator.stop()  # a request still holding it can write nothing more
+            self._closed = True
+            if self._surface_translator is not None:  # kept, so late requests meet the stopped one
+                self._surface_translator.stop()
         self.codemode.close()

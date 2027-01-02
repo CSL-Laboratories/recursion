@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .names import is_device
+
 TIER_FILE_THRESHOLD: int = 5000
 _AUDIT_KEY = secrets.token_bytes(32)
 
@@ -112,7 +114,7 @@ def _parts(rel):
     text = os.fspath(rel).replace("\\", "/")
     parts = text.split("/")
     if (not text or "\0" in text or text.startswith("/") or ntpath.splitdrive(text)[0]
-            or any(p in ("", ".", "..") or ":" in p or p.endswith((" ", ".")) for p in parts)):
+            or any(p in ("", ".", "..") or ":" in p or p.endswith((" ", ".")) or is_device(p) for p in parts)):
         raise CowRefused("E_COW_ESCAPE")
     return parts
 

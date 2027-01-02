@@ -58,15 +58,18 @@ class LinuxHooks:
         import subprocess
 
         call = subprocess.run if call is None else call
+        if type(user) is not str or not user or user.startswith('-') or not user.isprintable():
+            raise RuntimeError('Linger=yes required for operator (invalid user)')
         refusal = f'Linger=yes required for operator {user}; run loginctl enable-linger {user}'
         try:
             result = call(['loginctl', 'show-user', user, '--property=Linger', '--value'],
                           check=True, text=True, capture_output=True, timeout=15)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
             # logind unknown user, logind not running, loginctl missing or hung: fail closed
             # with the named refusal, not a raw traceback.
             raise RuntimeError(f'{refusal} (linger probe failed: {type(exc).__name__}: {exc})') from exc
-        if result.stdout.strip() != 'yes':
+        stdout = getattr(result, 'stdout', None)
+        if type(stdout) is not str or stdout.strip() != 'yes':
             raise RuntimeError(refusal)
 
     def runtime_dir(self, environ=None, *, create=True):
@@ -75,7 +78,7 @@ class LinuxHooks:
         ``create`` is taken so every platform shares one call. Linux never makes it here.
         """
         environ = os.environ if environ is None else environ
-        return environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+        return _runtime_setting(environ) or f'/run/user/{os.getuid()}'
 
 
 class DarwinHooks:
@@ -91,8 +94,8 @@ class DarwinHooks:
 
         call = subprocess.run if call is None else call
         environ = os.environ if environ is None else environ
-        label = environ.get('XPC_SERVICE_NAME', '').strip()
-        if not _LABEL.fullmatch(label) or not hasattr(os, 'getuid'):
+        label = environ.get('XPC_SERVICE_NAME')
+        if type(label) is not str or not _LABEL.fullmatch(label) or not hasattr(os, 'getuid'):
             raise RuntimeError(_LAUNCH_AGENT_REFUSAL)
         service = f'gui/{os.getuid()}/{label}'
         try:
@@ -100,8 +103,8 @@ class DarwinHooks:
                           check=True, text=True, capture_output=True, timeout=15)
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
             raise RuntimeError(_LAUNCH_AGENT_REFUSAL) from exc
-        stdout = result.stdout if isinstance(getattr(result, 'stdout', ''), str) else ''
-        if service not in stdout or 'state = running' not in stdout:
+        stdout = getattr(result, 'stdout', None)
+        if type(stdout) is not str or not _running_service(stdout, service):
             raise RuntimeError(_LAUNCH_AGENT_REFUSAL)
 
     def runtime_dir(self, environ=None, *, create=True):
@@ -115,14 +118,14 @@ class DarwinHooks:
         0700 folder of this user, not a link.
         """
         environ = os.environ if environ is None else environ
-        chosen = environ.get('XDG_RUNTIME_DIR')
+        if type(create) is not bool:
+            raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+        chosen = _runtime_setting(environ)
         if not chosen:
             if not hasattr(os, 'getuid'):
                 raise RuntimeDirRefused(_RUNTIME_REFUSAL)
             chosen = f'/tmp/recursion-{os.getuid()}'
-        if create:
-            return _ensure_private_runtime(chosen)
-        return _check_private_runtime(chosen)
+        return _check_private_runtime(chosen, create=create)
 
 
 class Win32Hooks:
@@ -139,6 +142,46 @@ def _raise_daemon_unsupported():
     from recursion_core.daemon import PlatformUnsupported
 
     raise PlatformUnsupported(_DAEMON_REFUSAL)
+
+
+def _read_bounded_fd(fd, limit):
+    """Read through EOF or one byte beyond the limit without allocating the limit up front."""
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _running_service(stdout, service):
+    """Read the service's own state, ignoring nested launchctl records."""
+    lines = iter(stdout.splitlines())
+    if next(lines, '').strip() != service + ' = {':
+        return False
+    depth = 1
+    running = False
+    for line in lines:
+        field = line.strip()
+        if field == '}':
+            depth -= 1
+            if not depth:
+                return running
+        elif field.endswith(' = {'):
+            depth += 1
+        elif depth == 1 and field.startswith('state = '):
+            if running or field != 'state = running':
+                return False
+            running = True
+    return False
+
+
+def _runtime_setting(environ):
+    path = environ.get('XDG_RUNTIME_DIR', '')
+    if type(path) is not str or '\0' in path:
+        raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+    return path
 
 
 def _lexical_runtime(path):
@@ -159,51 +202,34 @@ def _lexical_runtime(path):
     return path
 
 
-def _check_private_runtime(path):
-    """The client check: no mkdir, no chmod. Missing is returned as named."""
+def _check_private_runtime(path, *, create=False):
+    """Only a daemon may create or repair the directory. Check the open leaf in both cases."""
     path = _lexical_runtime(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return path
-    except OSError as exc:
-        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o700):
-            raise RuntimeDirRefused(_RUNTIME_REFUSAL)
-    finally:
-        os.close(fd)
-    return path
-
-
-def _ensure_private_runtime(path):
-    path = _lexical_runtime(path)
-    try:
-        os.mkdir(path, 0o700)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError as exc:
-        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise RuntimeDirRefused(_RUNTIME_REFUSAL)
-        if stat.S_IMODE(info.st_mode) != 0o700:
+        if create:
             try:
-                os.fchmod(fd, 0o700)
-            except OSError as exc:
-                raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if not create:
+                return path
+            raise
+        try:
             info = os.fstat(fd)
-        if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
-            raise RuntimeDirRefused(_RUNTIME_REFUSAL)
-    finally:
-        os.close(fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+            if create and stat.S_IMODE(info.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+                info = os.fstat(fd)
+            if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+                raise RuntimeDirRefused(_RUNTIME_REFUSAL)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise RuntimeDirRefused(_RUNTIME_REFUSAL) from exc
     return path
 
 

@@ -41,7 +41,6 @@ __all__ = [
     "darwin_screen_size",
 ]
 
-_PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _MAX_RAW_MAC_CAPTURE_BYTES = 32 * 1024 * 1024
 _MAX_TOOL_STDIO_BYTES = 65536
 _DARWIN_DOWNSCALE_FACTORS: tuple[float, ...] = (1.0, 0.75, 0.5, 0.375, 0.25)
@@ -77,15 +76,6 @@ _DARWIN_OSASCRIPT_MODS: dict[str, str] = {
     "cmd": "command down",
     "meta": "command down",
 }
-
-
-def _parse_png_dims(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
-    if len(data) < 24 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
-        return None
-    if struct.unpack(">I", data[8:12])[0] < 13:
-        return None
-    w, h = struct.unpack(">II", data[16:24])
-    return (w, h) if (1 <= w <= max_dim and 1 <= h <= max_dim) else None
 
 
 def _prealloc_error(detail: str = "desktop_unavailable: CGEvent creation failed") -> Exception:
@@ -185,9 +175,16 @@ class _DarwinNativeApi:
         return bool(self._preflight_screen_capture())
 
     def _release_all(self, events: list[Any]) -> None:
+        failed = None
         for evt in events:
             if evt:
-                self._cf.CFRelease(evt)
+                try:
+                    self._cf.CFRelease(evt)
+                except BaseException as exc:
+                    if failed is None:
+                        failed = exc
+        if failed is not None:
+            raise failed
 
     @contextlib.contextmanager
     def _held(self) -> Iterator[list[Any]]:
@@ -337,7 +334,7 @@ def darwin_display_available(resolve_binary: Callable[[str], str | None], api: o
     try:
         w, h = real.screen_size()
         return type(w) is int and type(h) is int and w > 0 and h > 0
-    except (OSError, AttributeError, ValueError, TypeError):
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError):
         return False
 
 
@@ -351,7 +348,7 @@ def darwin_screen_size(api: object | None = None) -> tuple[int, int]:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: CoreGraphics unavailable")
     try:
         w, h = real.screen_size()
-    except (OSError, AttributeError, ValueError, TypeError) as exc:
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", f"desktop_unavailable: {type(exc).__name__}") from None
     if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: no active macOS display")
@@ -365,8 +362,8 @@ def darwin_accessibility_trusted(api: object | None = None) -> bool:
     if real is None:
         return False
     try:
-        return bool(real.accessibility_trusted())
-    except (OSError, AttributeError, ValueError, TypeError):
+        return real.accessibility_trusted() is True
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError):
         return False
 
 
@@ -377,39 +374,39 @@ def darwin_screen_capture_access(api: object | None = None) -> bool:
     if real is None:
         return False
     try:
-        return bool(real.screen_capture_access())
-    except (OSError, AttributeError, ValueError, TypeError):
+        return real.screen_capture_access() is True
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError):
         return False
 
 
 def _read_bounded_regular_file(path: str, *, max_bytes: int) -> bytes:
+    from recursion_core.hostos import _read_bounded_fd
     from recursion_core.hostos.computer_use import ComputerUseError
 
-    # O_NONBLOCK: a FIFO at the path is opened and then refused below, not waited on for a writer.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot byte limit")
+    # Open nonblocking in case the output is a FIFO. Only the final component must not be a link.
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
     try:
         fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ComputerUseError("engine_error", "invalid_screenshot_png", "screenshot output is not a regular file")
+            if info.st_size > max_bytes:
+                raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {max_bytes} bytes")
+            data = _read_bounded_fd(fd, max_bytes)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         raise ComputerUseError(
             "unavailable",
             "host_desktop_unavailable",
             "macOS screencapture produced no output (check Screen Recording permission)",
         ) from None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ComputerUseError("engine_error", "invalid_screenshot_png", "screenshot output is not a regular file")
-        if info.st_size > max_bytes:
-            raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {max_bytes} bytes")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            data = handle.read(max_bytes + 1)
-    finally:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
     if len(data) > max_bytes:
         raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {max_bytes} bytes")
     if not data:
@@ -431,8 +428,10 @@ def darwin_capture_screenshot_with_size(
 ) -> tuple[bytes, tuple[int, int]]:
     """Capture a bounded PNG via pinned ``screencapture`` and return ``(png_bytes, (point_w, point_h))``."""
 
+    from recursion_core.hostos._computer_use_host import _check_capture_limits, _parse_png_dimensions
     from recursion_core.hostos.computer_use import ComputerUseError
 
+    _check_capture_limits(max_bytes, max_dim)
     real = _resolve_darwin_api(api)
     if real is None or not darwin_screen_capture_access(real):
         raise ComputerUseError(
@@ -441,12 +440,14 @@ def darwin_capture_screenshot_with_size(
             "desktop_unavailable: macOS Screen Recording permission not granted",
         )
     pt_w, pt_h = darwin_screen_size(real)
-    pt_w, pt_h = min(pt_w, max_dim), min(pt_h, max_dim)
     screencapture = resolve_binary("screencapture")
     if screencapture is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "native screencapture tool unavailable on darwin")
     sips = resolve_binary("sips")
-    tmp_dir = tempfile.mkdtemp(prefix="recursion-cu-mac-")
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="recursion-cu-mac-")
+    except OSError as exc:
+        raise ComputerUseError("unavailable", "host_desktop_unavailable", "cannot create screenshot directory") from exc
     try:
         if os.name != "nt":
             with contextlib.suppress(OSError):
@@ -464,7 +465,7 @@ def darwin_capture_screenshot_with_size(
             raise
         raw_cap = max(max_bytes, _MAX_RAW_MAC_CAPTURE_BYTES) if sips is not None else max_bytes
         raw = _read_bounded_regular_file(shot_path, max_bytes=raw_cap)
-        dims = _parse_png_dims(raw, max_dim=max_dim * 4 if sips is not None else max_dim)
+        dims = _parse_png_dimensions(raw, max_dim=max_dim * 4 if sips is not None else max_dim)
         if dims is None:
             raise ComputerUseError("engine_error", "invalid_screenshot_png", "captured screenshot is not a valid bounded PNG")
         img_w, img_h = dims
@@ -500,7 +501,7 @@ def darwin_capture_screenshot_with_size(
                 max_bytes=_MAX_TOOL_STDIO_BYTES,
             )
             scaled = _read_bounded_regular_file(scaled_path, max_bytes=raw_cap)
-            if _parse_png_dims(scaled, max_dim=max_dim) is None:
+            if _parse_png_dimensions(scaled, max_dim=max_dim) is None:
                 raise ComputerUseError("engine_error", "invalid_screenshot_png", "resampled screenshot is not a valid bounded PNG")
             if len(scaled) <= max_bytes:
                 return scaled, (pt_w, pt_h)
@@ -527,8 +528,12 @@ def darwin_capture_screenshot_png(
 def build_darwin_osascript_argv(osascript: str, action: str, arguments: Mapping[str, Any]) -> list[str]:
     """Build a strictly injection-free ``osascript`` argv using ``on run argv`` (no string interpolation)."""
 
+    from recursion_core.hostos._computer_use_host import checked_input_arguments
     from recursion_core.hostos.computer_use import ComputerUseError
 
+    if type(action) is not str or action not in ("type_text", "key_press"):
+        raise ComputerUseError("unavailable", "host_desktop_unavailable", "unsupported osascript action")
+    arguments = checked_input_arguments(action, arguments, 1, 1)
     if action == "type_text":
         return [
             osascript,
@@ -538,16 +543,14 @@ def build_darwin_osascript_argv(osascript: str, action: str, arguments: Mapping[
             "--",
             arguments["text"],
         ]
-    if action == "key_press":
-        keycode = DARWIN_KEYCODES[arguments["key"]]
-        mods = [_DARWIN_OSASCRIPT_MODS[m] for m in arguments["modifiers"]]
-        using_clause = f" using {{{', '.join(mods)}}}" if mods else ""
-        return [
-            osascript,
-            "-e",
-            f'tell application "System Events" to key code {keycode}{using_clause}',
-        ]
-    raise ComputerUseError("unavailable", "host_desktop_unavailable", f"osascript does not support {action}")
+    keycode = DARWIN_KEYCODES[arguments["key"]]
+    mods = [_DARWIN_OSASCRIPT_MODS[m] for m in arguments["modifiers"]]
+    using_clause = f" using {{{', '.join(mods)}}}" if mods else ""
+    return [
+        osascript,
+        "-e",
+        f'tell application "System Events" to key code {keycode}{using_clause}',
+    ]
 
 
 def darwin_execute_input(

@@ -45,16 +45,26 @@ _MAX_INPUT_OUTPUT_BYTES = 65536
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
+def _check_capture_limits(max_bytes: int, max_dim: int) -> None:
+    from recursion_core.hostos.computer_use import ComputerUseError
+
+    if type(max_bytes) is not int or max_bytes <= 0 or type(max_dim) is not int or max_dim <= 0:
+        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot limits")
+
+
 def _parse_png_dimensions(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
+    import zlib
+
     n = len(data)
     if n < 33 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
         return None
     ihdr_len = struct.unpack(">I", data[8:12])[0]
-    if ihdr_len != 13:
+    if ihdr_len != 13 or zlib.crc32(data[12:29]) != struct.unpack_from(">I", data, 29)[0]:
         return None
     w, h = struct.unpack(">II", data[16:24])
     if not (1 <= w <= max_dim and 1 <= h <= max_dim):
         return None
+    view = memoryview(data)
     offset = 33
     saw_idat = False
     saw_iend = False
@@ -65,6 +75,8 @@ def _parse_png_dimensions(data: bytes, *, max_dim: int) -> tuple[int, int] | Non
         chunk_type = data[offset + 4 : offset + 8]
         next_offset = offset + 12 + chunk_len
         if next_offset > n:
+            return None
+        if zlib.crc32(view[offset + 4:next_offset - 4]) != struct.unpack_from(">I", data, next_offset - 4)[0]:
             return None
         if chunk_type == b"IHDR":
             return None
@@ -128,8 +140,12 @@ def checked_input_arguments(action: str, arguments: Mapping[str, Any], width: in
         raw = dict(arguments) if isinstance(arguments, Mapping) else None
     except Exception:  # noqa: BLE001 - a foreign mapping may raise anything
         raw = None
-    if raw is None:
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ComputerUseError("request_invalid", "invalid_argument", "invalid screen dimensions")
+    if raw is None or any(type(key) is not str for key in raw):
         raise ComputerUseError("request_invalid", "invalid_argument", "arguments must be an object")
+    if action == "key_press" and type(raw.get("modifiers")) is list:
+        raw["modifiers"] = raw["modifiers"].copy()
     pairs = [("x", "y")] if action in ("move", "click", "drag") or (action == "scroll" and ("x" in raw or "y" in raw)) else []
     if action == "drag":
         pairs.append(("to_x", "to_y"))
@@ -172,9 +188,13 @@ class HostDesktopBackend:
             raise ComputerUseError("request_invalid", "invalid_argument", "timeout_s must be a finite number")
         if trusted_bin_dirs is not None and type(trusted_bin_dirs) is not tuple and type(trusted_bin_dirs) is not list:
             raise ComputerUseError("request_invalid", "invalid_argument", "trusted_bin_dirs must be a tuple of folders")
+        if platform is not None and (type(platform) is not str or not platform.strip()
+                                     or not platform.isascii() or not platform.isprintable()):
+            raise ComputerUseError("request_invalid", "invalid_argument", "invalid desktop platform")
         self._bounds_explicit = (width is not None or height is not None)
         self._bounds_synced = False
         self._bounds_gen = 0
+        self._next_bounds_gen = 0
         self._width = _clamp_limit(1920 if width is None else width, "width", MAX_SCREEN_DIM)
         self._height = _clamp_limit(1080 if height is None else height, "height", MAX_SCREEN_DIM)
         self._timeout_s = float(max(0.2, min(timeout_s, 30.0)))
@@ -237,6 +257,21 @@ class HostDesktopBackend:
         with self._bounds_lock:
             return self._width, self._height
 
+    def _begin_measurement(self) -> int:
+        with self._bounds_lock:
+            self._next_bounds_gen += 1
+            return self._next_bounds_gen
+
+    def _publish_bounds(self, generation: int, width: int, height: int) -> tuple[int, int]:
+        # Captures and queries may finish out of order. Only the most
+        # recently started successful measurement owns the cached bounds.
+        with self._bounds_lock:
+            if generation > self._bounds_gen:
+                self._width, self._height = width, height
+                self._bounds_synced = True
+                self._bounds_gen = generation
+            return self._width, self._height
+
     def query_screen_size(self) -> tuple[int, int]:
         """Query live OS screen dimensions on Windows/macOS and update cached input bounds."""
 
@@ -244,16 +279,13 @@ class HostDesktopBackend:
         if plat in ("win32", "darwin") and self._native_desktop_enabled():
             from recursion_core.hostos import _desktop_native
 
+            generation = self._begin_measurement()
             w, h = (
                 _desktop_native.win32_screen_size(self._get_native_api("win32"))
                 if plat == "win32"
                 else _desktop_native.darwin_screen_size(self._get_native_api("darwin"))
             )
-            with self._bounds_lock:
-                self._width, self._height = w, h
-                self._bounds_synced = True
-                self._bounds_gen += 1
-            return w, h
+            return self._publish_bounds(generation, w, h)
         with self._bounds_lock:
             return self._width, self._height
 
@@ -426,7 +458,14 @@ class HostDesktopBackend:
         import subprocess
         from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES, ComputerUseError
 
-        cap = MAX_SCREENSHOT_BYTES if max_bytes is None else max(0, int(max_bytes))
+        cap = MAX_SCREENSHOT_BYTES if max_bytes is None else max_bytes
+        if type(cap) is not int or cap < 0:
+            raise ComputerUseError("request_invalid", "invalid_argument", "invalid output byte limit")
+        if type(argv) is not list and type(argv) is not tuple:
+            raise ComputerUseError("request_invalid", "invalid_argument", "expected an argument vector")
+        argv = list(argv)
+        if not argv or any(type(arg) is not str or "\0" in arg for arg in argv) or not argv[0]:
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", "invalid tool arguments")
         deadline = time.monotonic() + self._timeout_s
         timed_out = threading.Event()
 
@@ -438,6 +477,7 @@ class HostDesktopBackend:
 
         proc = None
         timer = None
+        started = False
         try:
             try:
                 proc = subprocess.Popen(
@@ -449,6 +489,7 @@ class HostDesktopBackend:
             timer = threading.Timer(self._timeout_s, _on_timeout)
             timer.daemon = True
             timer.start()
+            started = True
             buf = bytearray()
             if proc.stdout is None:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop stdout pipe unavailable")
@@ -474,11 +515,11 @@ class HostDesktopBackend:
                 if len(buf) > cap:
                     raise ComputerUseError("scope_refused", "screenshot_too_large", f"tool output exceeds {cap} bytes")
             try:
-                rc = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+                rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 timed_out.set()
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop tool timed out") from None
-            if timed_out.is_set():
+            if timed_out.is_set() or time.monotonic() >= deadline:
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop tool timed out")
             if rc != 0:
                 raise ComputerUseError("engine_error", "host_desktop_failed", f"tool exited {rc}")
@@ -487,21 +528,24 @@ class HostDesktopBackend:
             try:
                 if timer is not None:
                     timer.cancel()
+                    # start() may be interrupted after the worker has begun.
+                    if started or timer.ident is not None:
+                        timer.join()
             finally:
                 if proc is not None:
                     try:
                         running = True
                         try:
-                            running = proc.poll() is None
-                        except OSError:
-                            running = True
-                        if running:
-                            try:
-                                with contextlib.suppress(OSError):
-                                    proc.kill()
-                            finally:
-                                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                                    proc.wait(timeout=2.0)
+                            with contextlib.suppress(OSError):
+                                running = proc.poll() is None
+                        finally:
+                            if running:
+                                try:
+                                    with contextlib.suppress(OSError):
+                                        proc.kill()
+                                finally:
+                                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                                        proc.wait(timeout=2.0)
                     finally:
                         if proc.stdout is not None:
                             with contextlib.suppress(OSError):
@@ -550,8 +594,7 @@ class HostDesktopBackend:
         plat = self._effective_platform()
         if action != "screenshot":
             raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
-        with self._bounds_lock:
-            bounds_gen = self._bounds_gen
+        bounds_gen = self._begin_measurement()
         screen_dims: tuple[int, int] | None = None
         if plat == "win32" and self._native_desktop_enabled():
             from recursion_core.hostos import _desktop_native
@@ -579,11 +622,7 @@ class HostDesktopBackend:
             raise ComputerUseError("engine_error", "invalid_screenshot_png", "captured screenshot is not a valid bounded PNG")
         width, height = dims
         scr_w, scr_h = dims if screen_dims is None else screen_dims
-        with self._bounds_lock:
-            if self._bounds_gen == bounds_gen:
-                self._width, self._height = scr_w, scr_h
-                self._bounds_synced = True
-                self._bounds_gen += 1
+        self._publish_bounds(bounds_gen, scr_w, scr_h)
         return {
             "mime_type": "image/png",
             "width": width,

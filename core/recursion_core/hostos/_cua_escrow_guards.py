@@ -14,6 +14,8 @@ from collections.abc import Mapping
 from itertools import islice
 from pathlib import Path
 
+from recursion_core.hostos import _read_bounded_fd
+
 _ORIG_PATH_READ_BYTES = Path.read_bytes
 
 _SECRET_ROLES = frozenset({
@@ -133,7 +135,8 @@ def key_holds_secret(key: str, val: object) -> bool:
 
 def _read_flags() -> int:
     """Read-only, never through a link, and never waiting for the writer of a FIFO put there after the check."""
-    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    return (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0))
 
 
 def journal_bytes_match(path: Path, expected: bytes) -> bool | None:
@@ -143,15 +146,16 @@ def journal_bytes_match(path: Path, expected: bytes) -> bool | None:
             return False
         fd = os.open(path, _read_flags())
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened)
+                    or opened.st_size != len(expected)):
                 return False
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                return handle.read(len(expected) + 1) == expected
+            return _read_bounded_fd(fd, len(expected)) == expected
         finally:
             os.close(fd)
     except FileNotFoundError:
         return False
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -193,7 +197,9 @@ def atomic_replace_journal(
         stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
         tmp = Path(stream.name)
         with stream:
-            stream.write(data)
+            if stream.write(data) != len(data):
+                latch.tainted = True
+                raise error_cls("E_CUA_JOURNAL_TAINTED")
             stream.flush()
             if dio is not None:
                 dio.fsync_or_taint(stream.fileno(), latch=dio_latch)
@@ -218,22 +224,16 @@ def atomic_replace_journal(
         if dio_latch is not None and isinstance(getattr(dio_latch, "taint_error", None), BaseException):
             latch.tainted = True
         if not replaced and tmp is not None:
-            tmp_gone = False
             try:
                 os.lstat(tmp)
-            except FileNotFoundError:
-                tmp_gone = True
             except OSError:
-                tmp_gone = False
-            if tmp_gone:
-                match = bytes_match(path, data)
-                if match is True:
+                # A missing or unstatable source leaves the rename outcome
+                # uncertain. Latch first, even if reconciliation itself fails.
+                latch.tainted = True
+                if bytes_match(path, data) is True:
                     replaced = True
                     if committed is not None:
                         committed[0] = True
-                    latch.tainted = True
-                elif match is None:
-                    latch.tainted = True
         elif replaced:
             latch.tainted = True
         if isinstance(exc, errors):
@@ -253,55 +253,44 @@ def atomic_replace_journal(
 
 def read_journal_payload(path: Path, latch, *, max_bytes: int, error_cls) -> bytes | None:
     try:
-        st = path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        latch.tainted = True
-        raise error_cls("E_CUA_JOURNAL_TAINTED") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-        latch.tainted = True
-        raise error_cls("E_CUA_JOURNAL_TAINTED")
-    # Honor patched/overridden Path.read_bytes hooks used by unit tests while preserving normal O_NOFOLLOW reads.
-    if Path.read_bytes is not _ORIG_PATH_READ_BYTES or type(path).read_bytes is not _ORIG_PATH_READ_BYTES:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("invalid journal size limit")
         try:
-            raw = path.read_bytes()
+            st = path.stat(follow_symlinks=False)
         except FileNotFoundError:
             return None
-        except OSError as exc:
-            latch.tainted = True
-            raise error_cls("E_CUA_JOURNAL_TAINTED") from exc
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError("invalid journal file")
+        # Preserve the class-level read fault hook. An individual path
+        # subclass cannot redirect normal reads away from the checked fd.
+        if Path.read_bytes is not _ORIG_PATH_READ_BYTES:
+            try:
+                raw = Path.read_bytes(path)
+            except FileNotFoundError:
+                return None
+        else:
+            fd = os.open(path, _read_flags())
+            try:
+                opened = os.fstat(fd)
+                if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened)
+                        or opened.st_size > max_bytes):
+                    raise ValueError("invalid opened journal")
+                raw = _read_bounded_fd(fd, max_bytes)
+            finally:
+                os.close(fd)
         if len(raw) > max_bytes:
-            latch.tainted = True
-            raise error_cls("E_CUA_JOURNAL_TAINTED")
+            raise ValueError("oversized journal")
         return raw
-    fd = -1
-    try:
-        fd = os.open(path, _read_flags())
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
-            latch.tainted = True
-            raise error_cls("E_CUA_JOURNAL_TAINTED")
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            raw = handle.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            latch.tainted = True
-            raise error_cls("E_CUA_JOURNAL_TAINTED")
-        return raw
-    except error_cls:
-        raise
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         latch.tainted = True
         raise error_cls("E_CUA_JOURNAL_TAINTED") from exc
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def parse_journal_data(raw: bytes, expected_keys, state_enum, check_snapshot, latch, error_cls):
     try:
         data = json.loads(raw, object_pairs_hook=no_dup_pairs)
-        if (not isinstance(data, dict) or not isinstance(data.get("counts"), dict)
+        if (not isinstance(data, dict) or data.keys() != {"counts", "states"}
+                or not isinstance(data.get("counts"), dict)
                 or not isinstance(data.get("states"), dict)
                 or expected_keys != data["counts"].keys()):
             raise ValueError
@@ -361,8 +350,7 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
             yield key, copied(item, proof or name in ("crop_digest", "identity"))
 
     if isinstance(value, token_types):
-        return {k: copied(v, proof or k in ("crop_digest", "identity"))
-                for k, v in _snapshot_items(vars(value), budget, error_cls)}
+        value = vars(value)
     if not isinstance(value, Mapping) and hasattr(value, "__dict__"):
         for _ in checked(vars(value)):
             pass
@@ -371,9 +359,12 @@ def snapshot_value(value, *, token_types, blocked, error_cls, depth=0, proof=Fal
     if isinstance(value, Mapping):
         out = {}
         for key, item in checked(value):
-            if key in out:  # two keys that hold the same text: which one counts is not decided here
-                raise error_cls("E_CUA_SCHEMA_INVALID")
-            out[key] = item
+            try:
+                if key in out:  # two keys that hold the same text
+                    raise ValueError("duplicate snapshot key")
+                out[key] = item
+            except Exception as exc:  # a foreign key can fail to hash or compare
+                raise error_cls("E_CUA_SCHEMA_INVALID") from exc
         return out
     if isinstance(value, (list, tuple)):
         base = tuple if isinstance(value, tuple) else list
@@ -395,18 +386,17 @@ def normalize_trusted_issuers(trusted_issuer_pubkeys, *, public_key_re, error_cl
         return frozenset()
     try:
         # A mapping is refused: its keys alone would pin an issuer whatever its value says ({key: False}).
-        if isinstance(trusted_issuer_pubkeys, (str, bytes, Mapping)):
+        if isinstance(trusted_issuer_pubkeys, (str, bytes, bytearray, memoryview, Mapping)):
             raise TypeError
         listed = list(islice(trusted_issuer_pubkeys, _MAX_TRUSTED_ISSUERS + 1))
-        keys = frozenset(listed)
     except Exception as exc:  # noqa: BLE001 - a foreign iterable may raise anything
         raise error_cls("E_CUA_UNTRUSTED_ISSUER", "trusted issuers must be an iterable of keys") from exc
     if len(listed) > _MAX_TRUSTED_ISSUERS:
         raise error_cls("E_CUA_UNTRUSTED_ISSUER", "too many trusted issuers")
-    for key in keys:
+    for key in listed:
         if type(key) is not str or not (public_key_re.fullmatch(key) or re.fullmatch(r"ed25519:[0-9a-f]{32}", key)):
             raise error_cls("E_CUA_UNTRUSTED_ISSUER", "invalid issuer key")
-    return keys
+    return frozenset(listed)
 
 
 def norm_box(box):
@@ -416,12 +406,18 @@ def norm_box(box):
 
 
 def check_box_match(expected, dpi, actual, scale, *, max_px_delta: int, error_cls) -> None:
+    def scaled(value):
+        # Round to nearest, ties to even, without losing the low bits of
+        # a 62-bit product at a half-pixel boundary.
+        whole, rem = divmod(value * dpi, scale)
+        return whole + int(2 * rem > scale or (2 * rem == scale and whole % 2))
+
     expected, actual = norm_box(expected), norm_box(actual)
     if (not all(type(s) is int and 0 < s < 2**31 for s in (dpi, scale))
             or not all(isinstance(b, Mapping) and set(b) == {"x", "y", "w", "h"}
                        and all(type(v) is int and abs(v) < 2**31 for v in b.values())
                        and b["w"] > 0 and b["h"] > 0 for b in (actual, expected))
-            or any(abs(round(actual[k] * dpi / scale) - v) > max_px_delta for k, v in expected.items())):
+            or any(abs(scaled(actual[k]) - v) > max_px_delta for k, v in expected.items())):
         raise error_cls("E_CUA_L4_BBOX", layer=4)
 
 
@@ -437,8 +433,9 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
     for proof in (expected, actual):
         if not isinstance(proof, Mapping):
             raise error_cls("E_CUA_L5_PIXELS", layer=5)
-        if proof.get("alg") not in ("blake3", "sha256"):
-            alg = str(proof.get("alg")).casefold()
+        alg = proof.get("alg")
+        if type(alg) is not str or alg not in ("blake3", "sha256"):
+            alg = alg.casefold() if type(alg) is str else ""
             code = "E_CUA_PERCEPTUAL_ONLY" if any(word in alg for word in blocked) else "E_CUA_L5_PIXELS"
             raise error_cls(code, layer=5)
         present = [k for k in ("hex", "digest", "value") if k in proof]
@@ -447,6 +444,8 @@ def check_pixels(target, live, *, hex64_re, blocked, canonical_fn, min_ssim, max
         norm = dict(proof)
         for k in present:
             norm[k] = norm[k].lower()
+        if any(norm[k] != norm[present[0]] for k in present[1:]):
+            raise error_cls("E_CUA_L5_PIXELS", layer=5)
         norm_proofs.append(norm)
     if hmac.compare_digest(canonical_fn(norm_proofs[0]), canonical_fn(norm_proofs[1])):
         return
@@ -464,10 +463,10 @@ def downscale_box_gray_impl(pixels: bytes, width: int, height: int, dst_w: int, 
             or not (0 < dst_w <= width and 0 < dst_h <= height)):
         raise error_cls("E_CUA_SCHEMA_INVALID")
     try:
-        view = memoryview(pixels)
-        if view.format != "B" or view.ndim != 1 or view.nbytes != width * height:
-            raise ValueError
-        pixels = bytes(view)  # the stored bytes, fixed now: wider items or a subclass would answer out of 0..255
+        with memoryview(pixels) as view:
+            if view.format != "B" or view.ndim != 1 or view.nbytes != width * height:
+                raise ValueError
+            pixels = bytes(view)  # copy the stored bytes before releasing the export
     except ValueError as exc:
         raise error_cls("E_CUA_SCHEMA_INVALID") from exc
 

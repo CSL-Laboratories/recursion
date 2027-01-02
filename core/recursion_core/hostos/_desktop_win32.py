@@ -88,6 +88,7 @@ def _encode_bgra_png_strided(
     src_height: int,
     *,
     step: int = 1,
+    snapshot: bool = False,
     max_bytes: int,
 ) -> bytes:
     """Encode top-down 32-bit BGRA pixels (optionally decimated by ``step``) into a bounded RGB PNG."""
@@ -106,14 +107,24 @@ def _encode_bgra_png_strided(
         mv = memoryview(bgra).cast("B")
     except (TypeError, ValueError):
         raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid BGRA pixel buffer") from None
-    expected = src_width * src_height * 4
-    if len(mv) != expected:
-        raise ComputerUseError("engine_error", "invalid_screenshot_png", "BGRA buffer size mismatch")
-    if type(max_bytes) is not int:
-        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot byte limit")
-    cap = max(0, max_bytes)
-    if cap < _PNG_CHUNK_OVERHEAD:
-        raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {cap} bytes")
+    with mv:
+        if len(mv) != src_width * src_height * 4:
+            raise ComputerUseError("engine_error", "invalid_screenshot_png", "BGRA buffer size mismatch")
+        if type(max_bytes) is not int:
+            raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot byte limit")
+        cap = max(0, max_bytes)
+        if cap < _PNG_CHUNK_OVERHEAD:
+            raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {cap} bytes")
+        # Public callers retain their buffer across compression, which can
+        # release the GIL. Native capture owns its pixels and needs no copy.
+        if snapshot and type(mv.obj) is not bytes:
+            with memoryview(bytes(mv)) as frozen:
+                return _encode_rows(frozen, src_width, src_height, step, cap)
+        return _encode_rows(mv, src_width, src_height, step, cap)
+
+
+def _encode_rows(mv: memoryview, src_width: int, src_height: int, step: int, cap: int) -> bytes:
+    from recursion_core.hostos.computer_use import ComputerUseError
 
     out_w = (src_width + step - 1) // step
     out_h = (src_height + step - 1) // step
@@ -131,12 +142,12 @@ def _encode_bgra_png_strided(
         band = bytearray(take * row_stride)
         for i in range(take):
             sy = (oy + i) * step
-            src = mv[sy * src_row_bytes : (sy + 1) * src_row_bytes]
             dst_start = i * row_stride + 1
             dst_end = dst_start + row_rgb
-            band[dst_start:dst_end:3] = src[2::px_stride]
-            band[dst_start + 1 : dst_end : 3] = src[1::px_stride]
-            band[dst_start + 2 : dst_end : 3] = src[0::px_stride]
+            with mv[sy * src_row_bytes : (sy + 1) * src_row_bytes] as src:
+                band[dst_start:dst_end:3] = src[2::px_stride]
+                band[dst_start + 1 : dst_end : 3] = src[1::px_stride]
+                band[dst_start + 2 : dst_end : 3] = src[0::px_stride]
         chunk = comp.compress(band)
         if chunk:
             idat_parts.append(chunk)
@@ -160,7 +171,7 @@ def _encode_bgra_png_strided(
 def encode_bgra_png(bgra: bytes | bytearray | memoryview, width: int, height: int, *, max_bytes: int) -> bytes:
     """Encode top-down 32-bit BGRA pixels into a bounded 8-bit RGB PNG using stdlib zlib."""
 
-    return _encode_bgra_png_strided(bgra, width, height, step=1, max_bytes=max_bytes)
+    return _encode_bgra_png_strided(bgra, width, height, snapshot=True, max_bytes=max_bytes)
 
 
 class _Win32NativeApi:
@@ -457,7 +468,7 @@ def win32_display_available(api: object | None = None) -> bool:
     if real is None:
         return False
     try:
-        if not real.is_interactive_station():
+        if real.is_interactive_station() is not True:
             return False
         w, h = real.screen_size()
         return type(w) is int and type(h) is int and w > 0 and h > 0
@@ -469,12 +480,12 @@ def _raw_screen_size(real: Any) -> tuple[int, int]:
     from recursion_core.hostos.computer_use import ComputerUseError
 
     try:
-        if not real.is_interactive_station():
+        if real.is_interactive_station() is not True:
             raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: non-interactive Windows session")
         w, h = real.screen_size()
     except ComputerUseError:
         raise
-    except (OSError, AttributeError, ValueError, TypeError) as exc:
+    except (OSError, AttributeError, ValueError, TypeError, RuntimeError) as exc:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", f"desktop_unavailable: {type(exc).__name__}") from None
     if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: no active Windows display")
@@ -498,23 +509,20 @@ def win32_capture_screenshot_with_size(
 ) -> tuple[bytes, tuple[int, int]]:
     """Capture the Windows primary desktop once and return ``(png_bytes, (screen_w, screen_h))``."""
 
+    from recursion_core.hostos._computer_use_host import _check_capture_limits
     from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, ComputerUseError
 
+    _check_capture_limits(max_bytes, max_dim)
     real = _resolve_win32_api(api)
     if real is None:
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Windows desktop API unavailable")
     w, h = _raw_screen_size(real)
-    if type(max_dim) is not int or max_dim <= 0:
-        raise ComputerUseError("engine_error", "invalid_screenshot_png", "invalid screenshot dimensions")
     if w > MAX_SCREEN_DIM or h > MAX_SCREEN_DIM or w * h > _MAX_CAPTURE_PIXELS:
         raise ComputerUseError("scope_refused", "screenshot_too_large", "capture resolution exceeds safety cap")
     bgra = real.capture_bgra(w, h)
     min_step = (max(w, h) + max_dim - 1) // max_dim
-    last_detail = f"screenshot exceeds {max_bytes} bytes"
     try:
-        if min_step > 1:
-            return _encode_bgra_png_strided(bgra, w, h, step=min_step, max_bytes=max_bytes), (w, h)
-        return encode_bgra_png(bgra, w, h, max_bytes=max_bytes), (w, h)
+        return _encode_bgra_png_strided(bgra, w, h, step=min_step, max_bytes=max_bytes), (w, h)
     except ComputerUseError as first_err:
         if first_err.reason != "screenshot_too_large" or max(w, h) <= _MIN_DOWNSCALE_LONG_EDGE:
             raise
@@ -576,7 +584,7 @@ def _send_compensating(send_fn: Any, events: list[Any]) -> bool:
             sent = 0
         except BaseException as exc:  # noqa: BLE001 - raised once nothing is held
             sent, interrupted = 0, interrupted or exc
-        if type(sent) is not int or sent < 0:
+        if type(sent) is not int or not 0 <= sent <= len(rem):
             break
         stalls = 0 if sent else stalls + 1
         rem = rem[sent:]
@@ -597,11 +605,28 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
     arguments = checked_input_arguments(action, arguments, *_raw_screen_size(real))
 
     def _require_cursor(x: int, y: int) -> None:
-        if not real.set_cursor_pos(x, y):
+        if real.set_cursor_pos(x, y) is not True:
             raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: SetCursorPos refused")
 
+    def _send_batch(send, events, *, keyboard=False):
+        # An interruption or malformed count leaves the accepted prefix unknown.
+        # Send only possible releases, never repeat a down or a wheel event.
+        try:
+            sent = send(events)
+            if type(sent) is int and 0 <= sent <= len(events):
+                return sent
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", "invalid Win32 SendInput count")
+        except BaseException:
+            if keyboard:
+                ups = [event for event in events if event[2] & _Win32NativeApi.KEYEVENTF_KEYUP]
+            else:
+                ups = [event for event in events if event[0] in _WIN32_MOUSE_DOWN_TO_UP.values()]
+            if ups:
+                _send_compensating(send, list(dict.fromkeys(ups)))
+            raise
+
     def _require_mouse(events: list[tuple[int, int]]) -> None:
-        sent = real.send_mouse(events)
+        sent = _send_batch(real.send_mouse, events)
         if sent == len(events):
             return
         if 0 < sent < len(events):
@@ -616,7 +641,7 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
 
     def _require_keyboard(events: list[tuple[int, int, int]]) -> None:
-        sent = real.send_keyboard(events)
+        sent = _send_batch(real.send_keyboard, events, keyboard=True)
         if sent == len(events):
             return
         if 0 < sent < len(events):
@@ -651,8 +676,9 @@ def win32_execute_input(action: str, arguments: Mapping[str, Any], *, api: objec
         drag_err: BaseException | None = None
         try:
             may_be_down = True
-            if real.send_mouse([(down, 0)]) != 1:
-                may_be_down = False
+            sent = real.send_mouse([(down, 0)])
+            if type(sent) is not int or sent != 1:
+                may_be_down = not (type(sent) is int and sent == 0)
                 raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: Win32 SendInput blocked")
             _require_cursor(arguments["to_x"], arguments["to_y"])
             _require_mouse([(_Win32NativeApi.MOUSEEVENTF_MOVE, 0)])

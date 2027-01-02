@@ -82,7 +82,13 @@ class PluginBrokerService:
 
 def broker_of(hooks) -> PluginBrokerService:
     """The service registered into this composition. ``KeyError`` when it has none."""
-    return _SERVICES[hooks]
+    service = _SERVICES.get(hooks)
+    if service is not None:
+        return service
+    for service in getattr(hooks, "_services", ()):  # a daemon start registers a stand-in, made real on first use
+        if getattr(service, "name", None) == SERVICE_NAME and hasattr(service, "_materialize"):
+            return service._materialize()
+    raise KeyError(hooks)
 
 
 def evaluate_upgrade_diff(installed_caps: object, candidate_caps: object):

@@ -231,8 +231,11 @@ def _strict_loads(data: bytes):
 # -------------------------------------------------------------------------------------- the frame
 
 
+_SHA256 = hashlib.sha256
+
+
 def frame_digest(frame: bytes) -> bytes:
-    if type(frame) is bytes and len(frame) > HEADER_SIZE and frame[4] == CODEC_LZ4:
+    if hashlib.sha256 is _SHA256 and type(frame) is bytes and len(frame) > HEADER_SIZE and frame[4] == CODEC_LZ4:
         from recursion_core.events import _tbw1_native
         if (digest := _tbw1_native.take_digest(frame)) is not None:
             return digest

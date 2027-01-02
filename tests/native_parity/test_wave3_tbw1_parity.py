@@ -87,6 +87,54 @@ class Tbw1Tests(unittest.TestCase):
                 actual = outcome(op, *args)
                 if not nd._same(actual, expected):
                     self.fail(f"unexpected result {str(actual)[:120]}")
+                self.assertFalse(nd._SHADOW_DISABLED)
+
+    def _check_gil_enabled(self):
+        self.assertTrue(_native.free_threaded_build() and sys._is_gil_enabled())
+        with mode("0"):
+            expected = C.encode_frame(record(), ZERO, C.CODEC_LZ4)
+        with mode("auto"), self.assertLogs(nd.__name__, level="ERROR"):
+            self.assertEqual(C.encode_frame(record(), ZERO, C.CODEC_LZ4), expected)
+            self.assertEqual(nd.active_mode(), nd.MODE_PY)
+            with turn_log() as log:
+                for i in range(1, 5):
+                    self.assertEqual(log.append_turn(dict(kind="turn", turn_id=f"turn-{i}", payload={})), i)
+                self.assertEqual(log.verify(), 4)
+                self.assertEqual(log.gc()["horizon"], 0)
+                self.assertIsNone(log.fault)
+        with mode("1"), self.assertRaisesRegex(nd.NativeDispatchError, "E_FT_GIL_REENABLED"):
+            C.encode_frame(record(), ZERO, C.CODEC_LZ4)
+
+    def test_gil_enabled_fallback(self):
+        with (patch.multiple(nd, _GIL_REENABLED=False, _GIL_LATCH_FN=None),
+              patch.object(_native, "free_threaded_build", return_value=True),
+              patch.object(sys, "_is_gil_enabled", return_value=True, create=True)):
+            self._check_gil_enabled()
+        if _native.free_threaded_build():
+            code = "import runpy, sys; runpy.run_path(sys.argv[1])['Tbw1Tests']()._check_gil_enabled()"
+            subprocess.run([sys.executable, "-I", "-B", "-X", "gil=1", "-c", code, __file__],
+                           check=True, timeout=30)
+
+    def test_strict_missing_wheel(self):
+        with mode("1"), patch.object(_native, "probe", return_value=None):
+            with self.assertRaisesRegex(nd.NativeDispatchError, "^E_NATIVE_REQUIRED: TBW1$"):
+                C.encode_frame(record(), ZERO, C.CODEC_LZ4)
+
+    def test_patched_sha256_overrides_cached_digest(self):
+        frame, digest = nd._PURE[ENC](C.canonical(record()), ZERO)
+        with (patch.object(bridge, "take_digest", return_value=digest) as cached,
+              patch.object(C.hashlib, "sha256", wraps=sha256) as hashed):
+            self.assertEqual(C.frame_digest(frame), digest)
+            hashed.assert_called_once_with(frame)
+            cached.assert_not_called()
+
+    def test_null_frame_refusal(self):
+        with turn_log() as log:
+            log._conn.execute("ALTER TABLE turns RENAME TO original_turns")
+            log._conn.execute("CREATE TABLE turns AS SELECT 1 AS seq, 'turn-1' AS turn_id, NULL AS frame, ? AS digest",
+                              (ZERO,))
+            with self.assertRaisesRegex(T.TurnLogRefusal, "^frame_refused:frame_not_bytes$"):
+                log.verify()
 
     def test_wire_and_chain(self):
         records = [record(i, n=[-(1 << 63), (1 << 63) - 1, None, True, False],
@@ -156,6 +204,8 @@ class Tbw1Tests(unittest.TestCase):
                 (good + bytes(LIMIT), None),
                 (good, [(4, "turn-4", raw)]),
             ]
+            for data in (b"\\u00e9", b"{\"a\":\\u00e9}", b"\\u1234.", b"\\u100012345678901234567"):
+                cases.append((encode(data), "E_TBW1_CANONICAL"))
             cases += [(encode(C.canonical(record(4, x=x))), None) for x in (1.0, -0.0, "\u00e9", "\ud800")]
         for i, (frame, expected) in enumerate(cases):
             digest = sha256(good if frame is altered else frame).digest()

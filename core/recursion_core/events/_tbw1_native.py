@@ -19,12 +19,10 @@ def _backend():
                                         "recursion_core.plugin_security._native_dispatch"):
             return None, None
         raise
-    try:
-        return nd, nd._select()
-    except nd.NativeDispatchError as exc:
-        if exc.code == nd.E_NATIVE_UNAVAILABLE:
-            raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "TBW1") from exc
-        raise
+    mod = nd._probe_checked()
+    if mod is None and mode == "1":
+        raise nd.NativeDispatchError("E_NATIVE_REQUIRED", "TBW1")
+    return nd, mod
 
 
 def take_digest(frame: bytes) -> bytes | None:

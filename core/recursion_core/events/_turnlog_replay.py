@@ -158,6 +158,7 @@ class Replay:
                 native = (T.os.environ.get('RECURSION_NATIVE') or '').strip() != '0'
                 count = used = 0
                 for size, header in page:
+                    size = size if type(size) is int else 0
                     if native and type(header) is bytes and len(header) == 5 and header[0] == T.C.CODEC_LZ4:
                         size += 2 * int.from_bytes(header[1:], 'little')
                     if count and used + size > budget:

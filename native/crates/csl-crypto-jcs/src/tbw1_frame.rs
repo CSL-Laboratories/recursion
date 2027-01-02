@@ -239,9 +239,11 @@ fn needs_python(data: &[u8]) -> Check<bool> {
             b'"' => quoted = !quoted,
             b'\\' => {
                 i += 1;
-                if quoted && data.get(i) == Some(&b'u')
+                if data.get(i) == Some(&b'u')
                     && data.get(i + 1..i + 5).is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit)) {
-                    return Ok(true);
+                    if quoted { return Ok(true); }
+                    // The Python scanner consumes all four digits even outside strings.
+                    i += 4;
                 }
             }
             b'{' | b'[' if !quoted => {
@@ -333,6 +335,16 @@ mod tests {
         assert_eq!(tbw1_validate_canonical(base.as_bytes(), false), Err(Tbw1Error::Genesis));
         assert_eq!(test("seq\":1", "seq\":2"), Err(Tbw1Error::Genesis));
         assert_eq!(test("seq\":1", "seq\":0"), Err(Schema));
+    }
+
+    #[test]
+    fn unquoted_unicode_escapes() {
+        let cases: &[&[u8]] = &[
+            b"\\u00e9", b"{\"a\":\\u00e9}", b"\\u1234.", b"\\u100012345678901234567",
+        ];
+        for data in cases {
+            assert_eq!(tbw1_validate_canonical(data, true), Err(Canonical), "{data:?}");
+        }
     }
 
     #[test]

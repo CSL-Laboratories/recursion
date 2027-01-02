@@ -1,5 +1,8 @@
 use std::hint::black_box;
 
+use csl_crypto_jcs::bao_iblt::{bao_create_outboard, iblt_decode, iblt_encode, merkle_root_keys};
+use csl_crypto_jcs::dsse_multisig::dsse_p256_verify;
+use csl_crypto_jcs::ed25519_strict::seal_dsse_jsonl;
 use csl_crypto_jcs::jcs::{canonicalize_value, parse_strict, JcsProfile};
 use csl_crypto_jcs::{blake3_hash, crc32c_masked, verify_ed25519_strict};
 use csl_ffi_kani::{
@@ -7,6 +10,7 @@ use csl_ffi_kani::{
     parse_ring_record_header as decode_ring_record_header, RingRecordHeader,
 };
 use csl_ring_verus::ring_state::{RingState, MIN_CAPACITY};
+use csl_ring_verus::rsl_fence::{rsl_entry_digest, rsl_verify_chain, RslDigest, RslEntry};
 use csl_hotpath_gungraun::{sample_effect_card_bytes, sample_ring_payload};
 use gungraun::{library_benchmark, library_benchmark_group, main};
 
@@ -114,6 +118,104 @@ fn ring_state_reserve_commit_pop() -> u64 {
     black_box(next_seq)
 }
 
+#[library_benchmark]
+fn bao_create_outboard_64k() -> Vec<u8> {
+    let (_, outboard) = checked(bao_create_outboard(black_box(&DATA)));
+    assert!(!outboard.is_empty());
+    outboard
+}
+
+fn sorted_keys(first: u32) -> Vec<[u8; 32]> {
+    (first..first + 512)
+        .map(|i| {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            key
+        })
+        .collect()
+}
+
+#[library_benchmark]
+#[bench::keys(sorted_keys(1), sorted_keys(3))]
+fn iblt_encode_decode_512(local: Vec<[u8; 32]>, peer: Vec<[u8; 32]>) {
+    let a = checked(iblt_encode(black_box(&local), 64));
+    let b = checked(iblt_encode(black_box(&peer), 64));
+    let diff = checked(iblt_decode(&a, &b));
+    assert_eq!(diff.local_only, local[..2]);
+    assert_eq!(diff.peer_only, peer[510..]);
+}
+
+#[library_benchmark]
+#[bench::keys(sorted_keys(1))]
+fn merkle_root_keys_512(keys: Vec<[u8; 32]>) -> [u8; 32] {
+    black_box(merkle_root_keys(black_box(&keys)))
+}
+
+fn chain_fixture() -> (Vec<RslEntry>, RslDigest) {
+    let mut entries = Vec::with_capacity(64);
+    let mut prev_digest = [0; 32];
+    for seq in 1..=64 {
+        let entry = RslEntry {
+            seq,
+            epoch: 1,
+            ref_name_hash: [0x42; 32],
+            target_oid: [seq as u8; 32],
+            prev_digest,
+        };
+        prev_digest = rsl_entry_digest(&entry);
+        entries.push(entry);
+    }
+    (entries, prev_digest)
+}
+
+#[library_benchmark]
+#[bench::chain(chain_fixture())]
+fn rsl_verify_chain_64(chain: (Vec<RslEntry>, RslDigest)) {
+    assert_eq!(checked(rsl_verify_chain(black_box(&chain.0))), chain.1);
+}
+
+#[library_benchmark]
+fn dsse_p256_verify_golden() {
+    // dsse_multisig::golden_pae_and_assertions: authenticator data || SHA-256(CLIENT).
+    const PUBKEY: &[u8] = &[
+        0x02, 0x5b, 0x36, 0x89, 0x0d, 0xac, 0xbd, 0x7c, 0x9a, 0x96, 0xbb, 0x74, 0xa1, 0xee, 0x28, 0xb3,
+        0xd2, 0xd7, 0x5b, 0x72, 0xe0, 0x9a, 0x20, 0xef, 0x25, 0xcf, 0x8e, 0x6f, 0xd8, 0xa9, 0xf0, 0x35,
+        0x0d,
+    ];
+    const MESSAGE: &[u8] = &[
+        0x42, 0x77, 0xca, 0x2f, 0x97, 0x7b, 0x73, 0x75, 0x6a, 0xe5, 0x57, 0xd4, 0x55, 0xa1, 0xa3, 0xf1,
+        0xb0, 0xb8, 0xee, 0xca, 0x81, 0x3a, 0x32, 0x2f, 0x63, 0xfc, 0x51, 0xa0, 0x47, 0x4b, 0x35, 0x9b,
+        0x05, 0x00, 0x00, 0x00, 0x01, 0x33, 0x4e, 0x8a, 0xb0, 0x0d, 0x96, 0x57, 0x95, 0x5b, 0x18, 0xe6,
+        0xcc, 0x0c, 0x2d, 0xd8, 0x2a, 0x55, 0x0c, 0x4f, 0x2f, 0x8e, 0xee, 0x3a, 0x79, 0x71, 0x2b, 0xc8,
+        0x03, 0x74, 0x86, 0xf7, 0x5c,
+    ];
+    const DER: &[u8] = &[
+        0x30, 0x45, 0x02, 0x21, 0x00, 0xb1, 0xbf, 0x0a, 0xc5, 0x63, 0x4c, 0x73, 0xd2, 0x30, 0xbb, 0x4f,
+        0x60, 0xbc, 0x15, 0x04, 0xc4, 0x8a, 0x0c, 0xd0, 0x9e, 0xd7, 0x5b, 0xc0, 0x34, 0x79, 0x2d, 0xcc,
+        0x74, 0xc9, 0xf9, 0xa1, 0xd6, 0x02, 0x20, 0x67, 0xf8, 0x67, 0xed, 0x8a, 0x98, 0xfd, 0x06, 0x42,
+        0x80, 0xf7, 0x3e, 0x4e, 0x53, 0x41, 0xf7, 0x1c, 0x9c, 0x9b, 0x2e, 0xfa, 0x59, 0x83, 0x9a, 0x4f,
+        0x26, 0x61, 0xd5, 0x35, 0xf8, 0x59, 0x8c,
+    ];
+    assert!(checked(dsse_p256_verify(
+        black_box(PUBKEY),
+        black_box(MESSAGE),
+        black_box(DER),
+        false,
+    )));
+}
+
+fn stream_fixture() -> Vec<u8> {
+    let line = b"{\"payload\":\"e30=\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[]}\n";
+    line.repeat(100)
+}
+
+#[library_benchmark]
+#[bench::stream(stream_fixture())]
+fn seal_dsse_jsonl_100(stream: Vec<u8>) {
+    let seal = checked(seal_dsse_jsonl(black_box(&stream)));
+    assert!(matches!(seal, Some((100, Some(_), Some(_), _))));
+}
+
 library_benchmark_group!(
     name = hotpath,
     benchmarks = [
@@ -124,7 +226,13 @@ library_benchmark_group!(
         crc32c_64k,
         lz4_roundtrip_4k,
         ring_frame_header_roundtrip,
-        ring_state_reserve_commit_pop
+        ring_state_reserve_commit_pop,
+        bao_create_outboard_64k,
+        iblt_encode_decode_512,
+        merkle_root_keys_512,
+        rsl_verify_chain_64,
+        dsse_p256_verify_golden,
+        seal_dsse_jsonl_100
     ]
 );
 main!(library_benchmark_groups = hotpath);

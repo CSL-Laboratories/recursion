@@ -22,7 +22,8 @@ from recursion_core.control_transport.framing import encode_frame
 from recursion_core.remote import codec, relay
 from recursion_core.remote import stepup_seam as seam
 from recursion_core.remote.device_state import DeviceBook
-from recursion_core.remote.pairing import DANGEROUS_ASSERTION_TTL_S, DEVICE_SCOPES, PairingGrant, PairingRefused
+from recursion_core.remote.pairing import (DANGEROUS_ASSERTION_TTL_S, DEVICE_SCOPES, PAIRING_MAX_AGE_S,
+                                           PAIRING_UNUSED_AGE_S, PairingGrant, PairingRefused)
 from recursion_core.remote.rights import FULL_RIGHTS, METHOD_RIGHTS, NEEDS_ALL
 from recursion_core.remote.stepup_seam import StepUpAssertion, StepUpVerifier, attenuate_relay_principal, frame_digest
 
@@ -38,6 +39,8 @@ def control(method: str, **params) -> dict:
 
 RUN = control("run.start", prompt="build")
 STOP = control("run.stop", run_id="r1")
+ANSWER = control("approval.answer", approval_id="a1")
+DAY = 86400
 
 
 def check_factor(assertion: StepUpAssertion, signed: bytes) -> bool:
@@ -424,6 +427,86 @@ class RelayStepUpTests(StepUpCase):
         self.door = self.make(device_id="dev_none")
         self.assert_refused(self.ask(listing)[0], "stepup:device_unknown")
         self.assertEqual(len(self.sent), 3)
+
+    def pair_for_the_longest(self, scopes=DEVICE_SCOPES) -> None:
+        self.book = DeviceBook(clock=lambda: self.now)
+        self.book.add(PairingGrant("offer", "dev_one", "phone", scopes, START),
+                      expires_at=START + PAIRING_MAX_AGE_S)
+        self.verifier = StepUpVerifier(self.book, clock=lambda: self.now)
+
+    def last_accepted(self) -> float | None:
+        return self.book._devices["dev_one"].last_accepted_at
+
+    def fresh_step_up(self, frame: dict, action: str) -> dict:
+        nonce = hashlib.sha256(f"{self.now}:{action}".encode("ascii")).hexdigest()[:32]
+        return self.step_up(signed(frame, action=action, nonce=nonce, issued_at=self.now))
+
+    def use_only_step_ups(self, *days: int) -> None:
+        """On each day, on new connections, a ``run`` and an ``approve`` request, each with its own step-up."""
+        for day in days:
+            for frame, action in ((RUN, "run"), (ANSWER, "approve")):
+                with self.subTest(day=day, action=action):
+                    self.now = START + day * DAY + (action == "approve")
+                    before = self.last_accepted()
+                    self.door = self.make()
+                    bare, taken = self.ask(frame, self.fresh_step_up(frame, action))
+                    self.assert_refused(bare, f"stepup:needs_{action}")
+                    self.assertEqual((taken["ok"], self.last_accepted()), (True, before))  # no accepted request yet
+                    self.assertEqual(self.ask(frame), [{"ok": True, "result": {"code": "ok"}}])
+                    self.assertEqual(self.last_accepted(), self.now)
+                    self.assertEqual(self.book._devices["dev_one"].scopes, DEVICE_SCOPES)
+
+    def assert_expires_at(self, end: float) -> None:
+        """A step-up taken in the last second before ``end`` is refused at ``end``, and so is a new one."""
+        sent = len(self.sent)
+        self.now = end - 1
+        self.door = self.make()
+        self.assertTrue(self.ask(self.fresh_step_up(RUN, "run"))[0]["ok"])
+        self.now = end
+        for frame in (RUN, self.fresh_step_up(RUN, "run")):
+            self.assert_refused(self.ask(frame)[0], "stepup:device_expired")
+        self.assertEqual(len(self.sent), sent)
+
+    def test_a_device_that_sends_only_stepped_up_requests_stays_paired(self) -> None:
+        self.pair_for_the_longest()
+        self.assertEqual(PAIRING_UNUSED_AGE_S, 7 * DAY)
+        self.use_only_step_ups(*range(7))
+        self.now = START + 7 * DAY  # the unused bound, had nothing since the pairing been accepted
+        self.door = self.make()
+        self.assertTrue(all(reply["ok"] for reply in self.ask(self.fresh_step_up(RUN, "run"), RUN)))
+        self.assertEqual(self.last_accepted(), self.now)
+        self.assertEqual(self.sent, [RUN, ANSWER] * 7 + [RUN])
+        self.assert_expires_at(START + 14 * DAY)  # seven idle days still end it
+
+    def test_stepped_up_use_never_extends_the_hard_cap(self) -> None:
+        self.pair_for_the_longest()
+        self.use_only_step_ups(0, 6, 12, 18, 24, 29)
+        self.assert_expires_at(START + PAIRING_MAX_AGE_S)
+
+    def test_only_an_accepted_step_up_renews_the_unused_time(self) -> None:
+        self.pair_for_the_longest(("read",))
+        self.door = self.make(rights=["run.stop"])  # the device and this key of it share no standing right
+        bad, run, taken, other = self.ask(self.step_up(signed(), signature="00"), RUN, self.step_up(signed()), ANSWER)
+        for reply, detail in ((bad, "assertion_unverified"), (run, "needs_run"), (other, "assertion_mismatch")):
+            self.assert_refused(reply, f"stepup:{detail}")
+        self.assertEqual((taken["ok"], self.last_accepted()), (True, None))
+        self.assertTrue(self.ask(RUN)[0]["ok"])
+        self.assertEqual(self.last_accepted(), START)
+        self.now = START + 1
+        self.assert_refused(self.ask(RUN)[0], "stepup:assertion_replayed")
+        self.assertEqual((self.last_accepted(), self.sent), (START, [RUN]))
+
+    def test_a_device_revoked_as_its_step_up_is_spent_sends_nothing(self) -> None:
+        def revoked_after(**given):
+            principal = attenuate_relay_principal(**given)
+            self.assertEqual(principal.stepup_method, "run.start")
+            self.book.revoke("dev_one")
+            return principal
+
+        self.assertTrue(self.ask(self.step_up(signed()))[0]["ok"])
+        with mock.patch.object(seam, "attenuate_relay_principal", side_effect=revoked_after):
+            self.assert_refused(self.ask(RUN)[0], "stepup:device_revoked")
+        self.assertEqual((self.last_accepted(), self.sent), (None, []))
 
     def test_a_step_up_that_cannot_be_decided_sends_nothing(self) -> None:
         with mock.patch.object(seam, "attenuate_relay_principal", side_effect=OSError("gone")):

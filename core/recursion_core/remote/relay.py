@@ -514,10 +514,10 @@ class Relay:
                 device = book._devices.get(self.device_id)
             held = self._seam.attenuate_relay_principal(device_record=device, relay_key_rights=self.rights,
                                                         frame=request, stepup_receipt=self._receipt)
-            if held.stepup_method is not None:
-                return None  # the verifier checked the live device when it took the receipt
             if held.allowed:
-                admission = book.admit(self.device_id, name if name in held.scopes else right)
+                # A stepped-up method is no standing scope: a scope the device has records the accepted call.
+                scope = name if name in held.scopes else right
+                admission = book.admit(self.device_id, scope if held.stepup_method is None else device.scopes[0])
                 if admission.ok:
                     return None
                 detail = admission.code

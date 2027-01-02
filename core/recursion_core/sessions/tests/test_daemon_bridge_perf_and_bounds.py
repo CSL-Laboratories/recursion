@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import itertools
+import math
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +34,12 @@ class _Registry:
         row = self.rows.get(run_id)
         return dict(row) if row is not None else None
 
+    def row(self, run_id, started_at, state="ended"):
+        """Like add, with started_at taken as it is."""
+        self.add(run_id, state)
+        self.rows[run_id]["started_at"] = started_at
+        return dict(self.rows[run_id])
+
     def list(self):
         return [dict(row) for row in list(self.rows.values())]
 
@@ -42,8 +50,9 @@ def _bridge(**options):
     return bridge, bridge.orchestrator.store, registry
 
 
-def _caps(runs, sessions):
-    return mock.patch.multiple(bridge_mod, create=True, _MAX_TRACKED_RUNS=runs, _MAX_TRACKED_SESSIONS=sessions)
+def _caps(runs, sessions, pruned=16):
+    return mock.patch.multiple(
+        bridge_mod, create=True, _MAX_TRACKED_RUNS=runs, _MAX_TRACKED_SESSIONS=sessions, _MAX_PRUNED_IDS=pruned)
 
 
 def _sizes(bridge):
@@ -63,11 +72,9 @@ class RecomputeCostTests(unittest.TestCase):
     def test_finished_turns_are_not_read_again(self):
         for number in range(249):
             self.turn(f"run-{number}")
-        before = len(self.registry.gets)
         self.turn("run-249")
         self.bridge._recompute_session_status(SID)
-        self.assertLessEqual(len(self.registry.gets) - before, 5)
-        self.assertLessEqual(before, 250)
+        self.assertEqual(self.registry.gets, [])
         self.assertEqual(self.store.get_session(SID).status, "ended")
 
     def test_an_active_earlier_turn_is_still_read(self):
@@ -111,6 +118,12 @@ class RetentionTests(unittest.TestCase):
         for record in store.list_sessions()[0]:
             self.assertEqual(bridge.session_run_ids(record.session_id), [record.session_id])
             self.assertEqual(bridge._run_states[record.session_id], "ended")
+        self.assertEqual(set(bridge._run_gen), set(bridge._run_states))
+        self.assertEqual(set(bridge._run_starts), set(bridge._run_states))
+        self.assertEqual(len(bridge._pruned) + len(bridge._run_states), 4200)
+        kept = [record.session_id for record in store.list_sessions()[0]]
+        bridge.refresh_from_registry()
+        self.assertEqual([record.session_id for record in store.list_sessions()[0]], kept)
 
     def test_what_is_live_pending_or_kept_by_the_store_stays(self):
         with _caps(16, 8):
@@ -209,6 +222,169 @@ class RetentionTests(unittest.TestCase):
             self.finish(bridge, registry, 40, prefix="last")
             self.assertLessEqual(max(_sizes(bridge)), 33)
             self.assertEqual((bridge._run_states["run-live"], store.get_session("run-live").status), ("running", "active"))
+
+
+class NewRunTests(unittest.TestCase):
+    """What a prune forgets stays forgotten, and no other run is taken for it."""
+
+    def setUp(self):
+        caps = _caps(16, 8)
+        caps.start()
+        self.addCleanup(caps.stop)
+        self.bridge, self.store, self.registry = _bridge(max_terminal_sessions=2)
+
+    def finish(self, count, start=None, prefix="run"):
+        """Report runs that are first seen finished. Returns those that got no session."""
+        lost = []
+        for number in range(count):
+            run_id = f"{prefix}-{number:05d}"
+            at = float(number + 1) if start is None else start(number)
+            self.bridge.sync_run_record(self.registry.row(run_id, at))
+            if self.store.get_session(run_id) is None:
+                lost.append(run_id)
+        return lost
+
+    def sessions(self):
+        return [record.session_id for record in self.store.list_sessions()[0]]
+
+    def test_no_new_run_is_dropped_whatever_its_start_time(self):
+        clocks = {
+            "constant": lambda _: 1000.0, "missing": lambda _: None, "inf": lambda _: math.inf, "nan": lambda _: math.nan,
+            "bool": lambda _: True, "huge": lambda _: 10**400, "text": lambda _: "1000", "wall": lambda _: time.time(),
+            "ticks": lambda number: 1000.0 + number // 50, "backwards": lambda number: 1000.0 - number / 100,
+            "one_inf": lambda number: math.inf if number == 0 else float(number),
+        }
+        for name, clock in clocks.items():
+            with self.subTest(clock=name):
+                self.bridge, self.store, self.registry = _bridge(max_terminal_sessions=2)
+                self.assertEqual(self.finish(16, clock), [])
+                kept = self.sessions()
+                for _ in range(3):
+                    self.bridge.refresh_from_registry()
+                self.assertEqual(self.sessions(), kept)
+                if name != "backwards":  # past the ids kept, an older start is all that tells a forgotten run
+                    self.assertEqual(self.finish(500, clock, "more"), [])
+                self.assertLessEqual(max(_sizes(self.bridge)), 17)
+                self.assertLessEqual(len(self.bridge._pruned), 3 * 16)
+
+    def test_start_times_that_are_no_finite_number_are_unknown(self):
+        for value in (None, True, False, math.inf, -math.inf, math.nan, 10**400, "5", [5]):
+            self.assertIsNone(bridge_mod._started_at({"started_at": value}), repr(value)[:20])
+        self.assertEqual([bridge_mod._started_at({"started_at": value}) for value in (0, 7, 2.5)], [0.0, 7.0, 2.5])
+
+    def test_runs_that_share_a_clock_tick_do_not_come_back(self):
+        self.assertEqual(self.finish(300, lambda number: float(number // 3)), [])
+        kept = self.sessions()
+        for _ in range(3):
+            self.bridge.refresh_from_registry()
+        self.assertEqual(self.sessions(), kept)
+
+    def test_an_earlier_start_than_the_pruned_runs_have_is_still_new(self):
+        with _caps(16, 8, pruned=1000):
+            self.finish(900, lambda number: 1000.0 + number)
+            self.assertNotIn("run-00000", self.bridge._run_states)
+            for run_id, at in (("run-concurrent", 1000.5), ("run-clock-stepped-back", 3.0)):
+                self.bridge.sync_run_record(self.registry.row(run_id, at))
+                self.assertEqual(self.store.get_session(run_id).status, "ended")
+
+    def test_a_live_start_and_a_session_the_store_has_are_never_dropped(self):
+        self.finish(100)
+        for code, state in (("start_failed", "start_failed"), ("start_unconfirmed", "ended"), ("started", "ended")):
+            for at in (100.0, 1.0):
+                run_id = f"run-{code}-{at}"
+                self.bridge.on_run_event("run.start", {"prompt": "p"}, {"code": code, "run": self.registry.row(run_id, at, state)})
+                self.assertEqual(self.store.get_session(run_id).status, "ended")
+        self.store.create_session(engine="codex", session_id="run-made", thread_id="run-made")
+        self.bridge.sync_run_record(self.registry.row("run-made", 1.0))
+        self.assertEqual(self.store.get_session("run-made").status, "ended")
+        self.assertEqual(self.bridge.session_run_ids("run-made"), ["run-made"])
+
+    def test_pruning_runs_that_had_no_session_says_nothing_of_other_runs(self):
+        self.bridge.sync_run_record(self.registry.row("run-live", 50.0, "running"))
+        for number in range(40):
+            self.bridge.on_run_event("run.stop", {"run_id": f"stray-{number}"}, {"code": "ended"})
+        self.assertNotIn("stray-0", self.bridge._run_states)
+        for run_id, at in (("run-new", 10.0), ("stray-0", 11.0)):
+            self.bridge.sync_run_record(self.registry.row(run_id, at))
+            self.assertEqual(self.store.get_session(run_id).status, "ended")
+
+    def test_a_forgotten_run_stopped_again_does_not_come_back(self):
+        self.finish(20)
+        self.bridge.on_run_event("run.stop", {"run_id": "run-00000"}, {"code": "ended"})
+        self.finish(20, lambda number: 100.0 + number, "more")
+        self.assertNotIn("run-00000", self.bridge._run_states)
+        self.bridge.refresh_from_registry("run-00000")
+        self.assertIsNone(self.store.get_session("run-00000"))
+
+    def test_runs_of_an_unknown_engine_are_not_tracked(self):
+        for number, state in itertools.product(range(50), ("running", "ended")):
+            self.bridge.sync_run_record({**self.registry.add(f"run-{number}-{state}", state), "engine": "mystery"})
+        self.assertEqual((_sizes(self.bridge), self.sessions()), ((0, 0, 0), []))
+
+    def test_a_session_id_used_again_during_a_prune_keeps_its_runs(self):
+        with _caps(100, 100):
+            self.finish(6)
+        evicted, get_session, reused = "run-00000", self.store.get_session, []
+
+        def reuse():
+            self.store.create_session(engine="codex", session_id=evicted, thread_id=evicted)
+            self.bridge.sync_run_record(self.registry.add(evicted, "running"), allow_reset=True)
+            self.bridge.sync_run_record(self.registry.add(evicted))
+
+        def asked(session_id):
+            found = get_session(session_id)
+            if session_id == evicted and not reused:
+                reused.append(found)
+                thread = threading.Thread(target=reuse, daemon=True)
+                thread.start()
+                thread.join(WAIT_S)
+                self.assertFalse(thread.is_alive())
+            return found
+
+        with _caps(4, 2), mock.patch.object(self.store, "get_session", side_effect=asked):
+            self.bridge._prune_evicted_terminal()
+        self.assertEqual((reused, get_session(evicted).status), ([None], "ended"))
+        self.assertEqual(self.bridge.session_run_ids(evicted), [evicted])
+        self.assertEqual(self.bridge._managed_runs.get(evicted), ("session", evicted, "default"))
+        self.assertEqual(self.bridge._run_states.get(evicted), "ended")
+        self.assertNotIn("run-00001", self.bridge._run_states)
+
+    def test_an_aborted_turn_of_unconfirmed_start_does_not_become_a_session(self):
+        for listed, state in ((True, "stopped"), (True, "starting"), (False, "stopped")):
+            with self.subTest(listed=listed, state=state), _caps(16, 1000):
+                _, self.store, self.registry = _bridge(max_terminal_sessions=2)
+                answers = {"run.start": {"code": "start_unconfirmed", "run_id": "run-turn"}, "run.stop": {"code": "stopped"}}
+                control = mock.Mock(spec=["call"], call=lambda method, _params: answers[method])
+                self.bridge = DaemonSessionsBridge(
+                    CrossFamilyOrchestrator(self.store), control=control, control_registry=self.registry)
+                self.store.create_session(engine="codex", session_id=SID, thread_id=TID)
+                turn = self.bridge.start_turn_run({"session_id": SID, "engine": "codex", "prompt": "p"})
+                if listed:
+                    self.registry.row("run-turn", 1e6, state)
+                turn["abort"]()
+                self.assertEqual(self.finish(100), [])
+                tracked = "run-turn" in self.bridge._managed_runs
+                self.registry.row("run-turn", 1e6, state)
+                for _ in range(2):
+                    self.bridge.refresh_from_registry()
+                    self.bridge.refresh_from_registry("run-turn")
+                self.assertIsNone(self.store.get_session("run-turn"))
+                self.assertEqual((self.store.get_session(SID).status, tracked), ("active", not listed))
+
+    def test_a_batch_inside_a_batch_does_not_prune(self):
+        sync, seen = self.bridge.sync_run_record, []
+        outer, inner = ([self.registry.add(f"{name}-{number}") for number in range(20)] for name in ("outer", "inner"))
+
+        def nesting(run, **options):
+            sync(run, **options)
+            if run["run_id"] == "outer-9":
+                self.bridge._sync_batch(inner)
+            seen.append(len(self.bridge._run_states))
+
+        with mock.patch.object(self.bridge, "sync_run_record", side_effect=nesting):
+            self.bridge._sync_batch(outer)
+        self.assertEqual((seen, max(seen)), (sorted(seen), 40))
+        self.assertLessEqual(max(_sizes(self.bridge)), 8)
 
 
 class ModuleSizeTests(unittest.TestCase):

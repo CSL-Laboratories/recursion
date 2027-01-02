@@ -43,25 +43,30 @@ shared one.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
+import os
 import queue
 import re
+import stat
 import struct
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 
 from recursion_core.control.client import DEFAULT_TIMEOUT_S as SOCKET_TIMEOUT_S
-from recursion_core.control_transport.errors import PeerNotAdmitted, TransportBusy, TransportRefused
-from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_frame
+from recursion_core.control_transport.errors import FrameError, PeerNotAdmitted, TransportBusy, TransportRefused
+from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body
 
 from .codec import (BUSY_MESSAGE, HELLO_MAX_FRAME_BYTES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_VERSION, UNAVAILABLE,
-                    Message, RefusedFrame, frame_refusal, read_message, relay_error_of)
-from .relay import RELAY_COMMAND
+                    Message, RefusedFrame, encode_frame, read_message, relay_error_of)
+from .pairing import finite_number
+from .relay import RELAY_COMMAND, _close_quietly
 
 HELLO_TIMEOUT_S = 30.0
 # The relay waits up to the socket client's own deadline for the daemon; the SSH hop gets a margin on top.
@@ -148,9 +153,9 @@ class SshTarget:
     identity_file: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.host, str) or self.host.startswith("-") or not _HOST.fullmatch(self.host):
+        if type(self.host) is not str or self.host.startswith("-") or not _HOST.fullmatch(self.host):
             raise ValueError("host must be a host name or address, with no option, user or space in it")
-        if self.user is not None and (not isinstance(self.user, str) or not _USER.fullmatch(self.user)):
+        if self.user is not None and (type(self.user) is not str or not _USER.fullmatch(self.user)):
             raise ValueError("user must be a plain login name")
         if self.port is not None and (type(self.port) is not int or not 1 <= self.port <= 65535):
             raise ValueError("port must be an integer from 1 to 65535")
@@ -158,15 +163,22 @@ class SshTarget:
             value = getattr(self, name)
             if value is None and name == "identity_file":
                 continue
-            if not isinstance(value, str) or not _PATH.fullmatch(value):
+            if type(value) is not str or not _PATH.fullmatch(value):
                 raise ValueError(f"{name} must be an absolute path without spaces, '%', '~' or quotes")
-        if not isinstance(self.host_key_fingerprint, str) or not _FINGERPRINT.fullmatch(self.host_key_fingerprint):
+        if type(self.host_key_fingerprint) is not str or not _FINGERPRINT.fullmatch(self.host_key_fingerprint):
             raise ValueError("host_key_fingerprint must be SHA256:<43 base64 characters>")
 
 
 def ssh_argv(target: SshTarget, *, ssh: Sequence[str] = ("ssh",)) -> list[str]:
     """The exact command line: no config file, hardened options, then ``--``, the host and the relay command."""
-    argv = [*ssh, "-T", "-e", "none", "-F", "none", "-o", f"UserKnownHostsFile={target.known_hosts}"]
+    if type(target) is not SshTarget:
+        raise TypeError("target must be an SshTarget")
+    if not isinstance(ssh, Sequence) or isinstance(ssh, (str, bytes, bytearray)):
+        raise ValueError("ssh must be an argument sequence")
+    prefix = list(ssh)
+    if any(type(arg) is not str or not arg or "\0" in arg for arg in prefix):
+        raise ValueError("invalid ssh argument")
+    argv = [*prefix, "-T", "-e", "none", "-F", "none", "-o", f"UserKnownHostsFile={target.known_hosts}"]
     for option in HARDENED_OPTIONS:
         argv += ["-o", option]
     if target.identity_file is not None:
@@ -180,6 +192,8 @@ def ssh_argv(target: SshTarget, *, ssh: Sequence[str] = ("ssh",)) -> list[str]:
 
 def key_fingerprint(key_type: str, blob_b64: str) -> str | None:
     """``SHA256:<base64, unpadded>`` of a public key blob, as ssh prints it; ``None`` for a malformed key."""
+    if type(key_type) is not str or not key_type or not key_type.isascii() or type(blob_b64) is not str:
+        return None
     try:
         blob = base64.b64decode(blob_b64, validate=True)
     except ValueError:
@@ -187,13 +201,17 @@ def key_fingerprint(key_type: str, blob_b64: str) -> str | None:
     if len(blob) < 4:
         return None
     (length,) = struct.unpack(">I", blob[:4])
-    if blob[4:4 + length] != key_type.encode("ascii", "replace"):
+    if length != len(key_type) or len(blob) <= 4 + length or blob[4:4 + length] != key_type.encode("ascii"):
         return None
     return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
 
 
 def known_host_name(host: str, port: int | None) -> str:
     """The name ssh looks up: the host in lower case, or ``[host]:port`` for a port other than 22."""
+    if type(host) is not str or not _HOST.fullmatch(host) or host.startswith("-"):
+        raise HostKeyNotPinned("invalid host")
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise HostKeyNotPinned("invalid port")
     name = host.lower()
     return name if port in (None, 22) else f"[{name}]:{port}"
 
@@ -216,6 +234,28 @@ def _pattern_matches(pattern: str, name: str) -> bool:
     return _glob(pattern, name)
 
 
+@contextmanager
+def _host_file(path: str):
+    if type(path) is not str or "\0" in path:
+        raise HostKeyNotPinned("invalid known_hosts path")
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode):
+            raise HostKeyNotPinned("known_hosts must be a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info):
+                raise HostKeyNotPinned("known_hosts changed while opening")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                yield handle
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise HostKeyNotPinned("cannot read known_hosts") from exc
+
+
 def pinned_fingerprints(path: str, host: str, port: int | None = None) -> frozenset[str]:
     """The fingerprints ssh would accept for ``host`` from the known_hosts file at ``path`` (and no other).
 
@@ -227,9 +267,11 @@ def pinned_fingerprints(path: str, host: str, port: int | None = None) -> frozen
     name = known_host_name(host, port)
     pins: set[str] = set()
     revoked: set[str] = set()
-    with open(path, encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            fields = raw.split()
+    with _host_file(path) as handle:
+        while raw := handle.readline(MAX_FRAME_BYTES + 1):
+            if len(raw) > MAX_FRAME_BYTES or b"\0" in raw:
+                raise HostKeyNotPinned("invalid known_hosts line")
+            fields = raw.decode("utf-8", "replace").split()
             if not fields or fields[0].startswith("#"):
                 continue
             marker = fields.pop(0) if fields[0].startswith("@") else None
@@ -289,7 +331,7 @@ def _same_id(got: object, sent: object) -> bool:
 
 
 def _positive(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= threading.TIMEOUT_MAX:
+    if not finite_number(value) or not 0 < value <= threading.TIMEOUT_MAX:
         raise ValueError(f"{name} must be a positive number within the timeout limit")
     return value
 
@@ -323,10 +365,9 @@ class SshRelayClient:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         close_grace_s: float | None = None,
     ) -> None:
-        if not isinstance(target, SshTarget):
+        if type(target) is not SshTarget:
             raise TypeError("target must be an SshTarget")
-        if close_grace_s is not None and (isinstance(close_grace_s, bool)
-                                          or not isinstance(close_grace_s, (int, float))
+        if close_grace_s is not None and (not finite_number(close_grace_s)
                                           or not 0 <= close_grace_s <= threading.TIMEOUT_MAX):
             raise ValueError("close_grace_s must be a finite number of seconds, 0 or more, or None for the first value")
         self._close_grace_s = close_grace_s
@@ -334,6 +375,17 @@ class SshRelayClient:
             raise ValueError("max_frame_bytes must be a positive integer")
         hello_timeout_s = _positive(hello_timeout_s, "hello_timeout_s")
         self._timeout_s = _positive(timeout_s, "timeout_s")
+        self.argv = ssh_argv(target, ssh=ssh)
+        if not ssh:
+            raise ValueError("ssh needs an executable")
+        if not callable(spawn):
+            raise ValueError("spawn must be callable")
+        if env is not None:
+            if type(env) is not dict:
+                raise ValueError("env must be a dictionary")
+            env = env.copy()
+            if any(type(k) is not str or type(v) is not str or "\0" in k or "\0" in v for k, v in env.items()):
+                raise ValueError("invalid environment entry")
         pins = pinned_fingerprints(target.known_hosts, target.host, target.port)
         if pins != {target.host_key_fingerprint}:
             raise HostKeyNotPinned(
@@ -353,7 +405,6 @@ class SshRelayClient:
         self._out_of_step = threading.Event()
         self._stderr_tail = bytearray()
         self._stderr_lock = threading.Lock()
-        self.argv = ssh_argv(target, ssh=ssh)
         self._proc = spawn(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=0, env=env)
         self._reader = self._drain = None
@@ -426,12 +477,14 @@ class SshRelayClient:
                 # Something arrived with no request outstanding: the session ended (or is out of step).
                 self._close_locked()
                 raise RelayNotDelivered("session_ended")
-            refusal = frame_refusal(message, max_bytes=self._max_frame_bytes)
-            if refusal is not None:
-                raise RelayNotDelivered(f"request:{refusal}")  # nothing written; the session is intact
+            try:
+                frame = encode_frame(message, max_bytes=self._max_frame_bytes)
+                message = decode_body(frame[HEADER.size:])  # compare the id actually sent
+            except FrameError as exc:
+                raise RelayNotDelivered(f"request:{exc}") from None
             deadline = time.monotonic() + self._timeout_s
             try:
-                sent = self._send(encode_frame(message, max_bytes=self._max_frame_bytes), deadline)
+                sent = self._send(frame, deadline)
                 if sent == "write_unknown":
                     raise RelayDeliveryUnknown("request:write_unknown")
                 if sent is not True:  # Bytes stayed unsent. The relay acts only on whole frames.
@@ -461,7 +514,8 @@ class SshRelayClient:
             return reply
 
     def _relay_refusal(self, error: dict[str, Any], reply: Message) -> Message:
-        detail = f"relay:{error.get('detail') or error.get('code')}"
+        text = error.get("detail")
+        detail = "relay:" + (text if type(text) is str and text else error["code"])
         if error.get("code") == "bad_frame":
             self._close_locked()  # the relay may end its session after a frame it could not read
         if error["delivered"] is False:
@@ -522,6 +576,8 @@ class SshRelayClient:
                         self._in_flight = True
                 while data:
                     written = proc.stdin.write(data)
+                    if written is not None and (type(written) is not int or written > len(data)):
+                        return  # invalid count, no proof that bytes remain unsent
                     if written is None or written <= 0:
                         raise BrokenPipeError("ssh took no bytes")
                     data = data[written:]
@@ -554,24 +610,25 @@ class SshRelayClient:
         proc, self._proc = self._proc, None
         if proc is None:
             return None
-        try:
-            proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            code = proc.wait(timeout=self._grace())
-        except subprocess.TimeoutExpired:
-            _kill(proc)
-            code = proc.wait()
-        for thread in (self._reader, self._drain):
-            if thread is not None and thread.ident is not None and thread is not threading.current_thread():
-                thread.join(timeout=self._grace())
-        for stream in (proc.stdout, proc.stderr):
+        with ExitStack() as cleanup:
+            cleanup.callback(_close_quietly, proc.stderr)
+            cleanup.callback(_close_quietly, proc.stdout)
+            for thread in (self._reader, self._drain):
+                if thread is not None and thread.ident is not None and thread is not threading.current_thread():
+                    cleanup.callback(thread.join, timeout=self._grace())
             try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-        return code
+                _close_quietly(proc.stdin)
+                return proc.wait(timeout=self._grace())
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                _kill(proc)
+                with suppress(OSError, ValueError):
+                    return proc.wait()
+                return None
+            except BaseException:
+                _kill(proc)
+                with suppress(OSError, ValueError):
+                    proc.wait()
+                raise
 
     def _put(self, item: tuple[str, Any]) -> bool:
         with self._reply_lock:
@@ -636,11 +693,17 @@ class RelayAPI:
 
     def __init__(self, target: SshTarget | None = None, *, persistent: bool = False,
                  connect: Callable[[], Any] | None = None, **client_options: Any) -> None:
-        if target is not None and not isinstance(target, SshTarget):
+        if type(persistent) is not bool:
+            raise ValueError("persistent must be a boolean")
+        if target is not None and type(target) is not SshTarget:
             raise TypeError("target must be an SshTarget")
         if connect is None:
             if target is None:
                 raise ValueError("RelayAPI needs a target or a connect function")
+            for option in ("env", "ssh"):
+                value = client_options.get(option)
+                if type(value) is dict or type(value) is list:
+                    client_options[option] = value.copy()
             connect = lambda: SshRelayClient(target, **client_options)  # noqa: E731 - one-line factory
         elif not callable(connect):
             raise TypeError("connect must be a function that opens a session")
@@ -653,32 +716,39 @@ class RelayAPI:
         self._lock = threading.Lock()
 
     def call(self, method: str, params: dict | None = None) -> dict:
+        if type(method) is not str or not method or (params is not None and type(params) is not dict):
+            return {"code": UNAVAILABLE, "delivered": False, "detail": "request:frame_not_object"}
         if self._persistent and method != STOP_METHOD:
             with self._lock:
                 return self._call_persistent(method, params)
         try:
             client = self._open()
-        except (OSError, TransportRefused) as err:
+        except (OSError, TransportRefused, ValueError, TypeError, RecursionError) as err:
             return _connect_failure(err)
         try:
             return self._ask(client, method, params)
         finally:
-            client.close()
+            _close_quietly(client)
 
     def close(self) -> None:
         with self._lock:
             session, self._session = self._session, None
         if session is not None:
-            session.close()
+            _close_quietly(session)
 
     def _call_persistent(self, method: str, params: dict | None) -> dict:
         for attempt in (1, 2):
             if self._session is None:
                 try:
                     self._session = self._open()
-                except (OSError, TransportRefused) as err:
+                except (OSError, TransportRefused, ValueError, TypeError, RecursionError) as err:
                     return _connect_failure(err)
-            answer = self._ask(self._session, method, params)
+            try:
+                answer = self._ask(self._session, method, params)
+            except BaseException:
+                session, self._session = self._session, None
+                _close_quietly(session)
+                raise
             if getattr(self._session, "closed", False):
                 self._session = None
                 # A session that had ended while idle took nothing: open a new one and ask once more.
@@ -689,8 +759,11 @@ class RelayAPI:
 
     def _open(self) -> Any:
         client = self._connect()
-        self.label = getattr(client, "label", None)
-        self.grant = getattr(client, "grant", None)
+        try:
+            self.label, self.grant = copy.deepcopy((getattr(client, "label", None), getattr(client, "grant", None)))
+        except BaseException:
+            _close_quietly(client)
+            raise
         return client
 
     def _ask(self, client: Any, method: str, params: dict | None) -> dict:
@@ -705,15 +778,17 @@ class RelayAPI:
             return {"code": UNAVAILABLE, "delivered": False, "detail": err.detail}
         except RelayDeliveryUnknown as err:
             return {"code": UNAVAILABLE, "delivered": "unknown", "detail": err.detail}
-        except (OSError, TransportRefused) as err:
+        except (OSError, TransportRefused, ValueError, TypeError) as err:
             return {"code": UNAVAILABLE, "delivered": "unknown", "detail": f"request:{type(err).__name__}"}
+        if type(reply) is not dict:
+            return {"code": UNAVAILABLE, "delivered": "unknown", "detail": "request:invalid_reply"}
         error = relay_error_of(reply)
         if error is not None:
-            # The daemon carried the request out and its answer did not come back whole.
-            return {"code": UNAVAILABLE, "delivered": True, "detail": f"relay:{error.get('code')}"}
+            # An injected transport can return the relay refusal directly.
+            return {"code": UNAVAILABLE, "delivered": error["delivered"], "detail": f"relay:{error.get('code')}"}
         result = reply.get("result") if reply.get("ok") is True else None
-        if isinstance(result, dict) and isinstance(result.get("code"), str):
+        if type(result) is dict and type(result.get("code")) is str:
             return result
         error = reply.get("error")
-        code = error.get("code") if isinstance(error, dict) else None
-        return {"code": UNAVAILABLE, "delivered": True, "detail": f"daemon:{code if isinstance(code, str) else 'invalid_reply'}"}
+        code = error.get("code") if type(error) is dict else None
+        return {"code": UNAVAILABLE, "delivered": True, "detail": f"daemon:{code if type(code) is str else 'invalid_reply'}"}

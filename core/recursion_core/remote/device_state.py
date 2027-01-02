@@ -94,7 +94,7 @@ class DeviceRecord:
     revoked_at: float | None = None
     last_accepted_at: float | None = None
 
-    def public(self, now: float) -> dict:
+    def public(self, now: float | None) -> dict:
         """What a list shows: no secret is held here, and none is shown."""
         if self.revoked_at is not None:
             state = "revoked"
@@ -158,7 +158,8 @@ class DeviceBook:
         # Exactly a PairingGrant: a subclass could give one device id to the check and another to the book.
         if type(grant) is not PairingGrant:
             raise PairingRefused("grant_invalid", "a device is added from a PairingGrant")
-        if not is_device_id(grant.device_id):
+        device_id = grant.device_id
+        if not is_device_id(device_id):
             raise PairingRefused("grant_invalid", "a device id is 1 to 64 letters, digits, '_' or '-'")
         if not finite_number(expires_at):
             raise PairingRefused("expiry_invalid", "a device's expiry is a finite number on the book's clock")
@@ -166,17 +167,19 @@ class DeviceBook:
         label = device_label(grant.label)
         with self._lock:
             now = read_clock(self.clock)
-            if grant.device_id in self._devices:
+            if device_id in self._devices:
                 raise PairingRefused("device_exists", "a device id is never reused")
             if not expires_at > now:
                 raise PairingRefused("expiry_invalid", "a device's expiry must be in the future")
             if len(self._devices) >= MAX_DEVICES:
                 raise PairingRefused("pairing_busy", "device book full")
             # A caller may ask for longer. The pairing still lasts at most the settled cap.
-            capped = min(float(expires_at), now + PAIRING_MAX_AGE_S)
-            record = DeviceRecord(grant.device_id, label, scopes, now, capped)
-            self._devices[grant.device_id] = record
-            return record
+            capped = min(expires_at, now + PAIRING_MAX_AGE_S)
+            if capped <= now:
+                raise PairingRefused("expiry_invalid", "the capped expiry must be in the future")
+            record = DeviceRecord(device_id, label, scopes, now, capped)
+            self._devices[device_id] = record
+            return dataclasses.replace(record)
 
     def admit(self, device_id: object, scope: str) -> Admission:
         with self._lock:
@@ -291,14 +294,17 @@ class DeviceBook:
         if keep is None or not math.isfinite(keep):
             return
         while self._revoked_heap and self._revoked_heap[0][0] <= now:
-            _, _, cid = heapq.heappop(self._revoked_heap)
+            _, _, cid = self._revoked_heap[0]
             rec = self._revoked.get(cid)
-            if rec is not None and rec.released_at is not None and rec.released_at + keep <= now:
+            if rec is not None and rec.released_at is not None:
+                if now <= rec.released_at:  # positive keep rounded down to the release instant
+                    break
                 del self._revoked[cid]
+            heapq.heappop(self._revoked_heap)
 
     def list(self) -> list[dict]:
         with self._lock:
-            now = self.clock()
+            now = time_or_none(self.clock)
             return [record.public(now) for record in self._devices.values()]
 
     def _held(self, conn_id: ConnectionId) -> bool:
@@ -310,8 +316,8 @@ class DeviceBook:
         keep = self.revoked_connection_keep_s
         if revoked.released_at is None or keep is None:
             return True
-        now = self.clock()
-        if not finite_number(now) or now < revoked.released_at + keep:
+        now = time_or_none(self.clock)
+        if now is None or now <= revoked.released_at or now < revoked.released_at + keep:
             return True
         del self._revoked[conn_id]
         self._sweep_revoked(now)
@@ -338,8 +344,8 @@ class DeviceBook:
             return Admission(False, "device_unknown"), None, None
         if record.revoked_at is not None:
             return Admission(False, "device_revoked"), None, None
-        now = self.clock()
-        if (not finite_number(now) or now >= record.expires_at
+        now = time_or_none(self.clock)
+        if (now is None or now >= record.expires_at
                 or pairing_lapsed(record.paired_at, record.last_accepted_at, now)):
             return Admission(False, "device_expired"), None, None
         if type(scope) is not str:  # a subclass could equal a scope it does not spell
@@ -348,4 +354,4 @@ class DeviceBook:
             return Admission(False, "scope_refused", "pairing never grants manage"), None, None
         if scope not in record.scopes:
             return Admission(False, "scope_refused", f"the device was not granted {shown_word(scope)}"), None, None
-        return ADMITTED, record, now
+        return dataclasses.replace(ADMITTED), record, now

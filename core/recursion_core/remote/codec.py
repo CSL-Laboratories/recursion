@@ -30,7 +30,7 @@ import re
 from typing import Any, BinaryIO
 
 from recursion_core.control_transport.errors import FrameError
-from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame
+from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame as _encode_frame
 from recursion_core.control_transport.unix import BUSY_FRAME, NOT_ADMITTED_FRAME
 
 Message = dict[str, Any]
@@ -177,19 +177,22 @@ def read_exact(stream: BinaryIO, n: int) -> bytes | None:
     ``n`` bytes is ``FrameError("frame_truncated")``. ``None`` from the stream is no end of it: a pipe left
     non-blocking (sshd's own can be) has no bytes yet. It is ``BlockingIOError``, never a clean end.
     """
-    chunks: list[bytes] = []
-    got = 0
-    while got < n:
-        chunk = stream.read(n - got)
+    if type(n) is not int or n < 0:
+        raise ValueError("n must be a non-negative whole number")
+    data = bytearray()
+    while len(data) < n:
+        count = min(n - len(data), 65536)
+        chunk = stream.read(count)
         if chunk is None:
             raise BlockingIOError("the stream is not a blocking one")
+        if type(chunk) is not bytes or len(chunk) > count:
+            raise FrameError("frame_truncated")
         if not chunk:
-            if got == 0:
+            if not data:
                 return None
             raise FrameError("frame_truncated")
-        chunks.append(chunk)
-        got += len(chunk)
-    return b"".join(chunks)
+        data.extend(chunk)
+    return bytes(data)
 
 
 def _byte_limit(max_bytes: object) -> int:
@@ -238,17 +241,51 @@ def read_message(stream: BinaryIO, *, max_bytes: int = MAX_FRAME_BYTES) -> Messa
     return message
 
 
+def encode_frame(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
+    """Refuse Python-only values before json.dumps can coerce keys or turn tuples into arrays."""
+    _byte_limit(max_bytes)
+    if type(message) is not dict:
+        raise FrameError("frame_not_object")
+    pending: list[Any] = [message]
+    visited: set[int] = set()
+    try:
+        while pending:
+            item = pending.pop()
+            kind = type(item)
+            if kind is dict or kind is list:
+                if id(item) in visited:
+                    continue  # the encoder handles cycles
+                visited.add(id(item))
+                if kind is dict:
+                    if any(type(key) is not str for key in item):
+                        raise TypeError
+                    pending.extend(item.values())
+                else:
+                    pending.extend(item)
+            elif item is not None and kind is not str and kind is not int and kind is not float and kind is not bool:
+                raise TypeError
+        return _encode_frame(message, max_bytes=max_bytes)
+    except FrameError:
+        raise
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise FrameError(f"frame_not_encodable:{type(exc).__name__}") from None
+
+
 def write_message(stream: BinaryIO, message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> None:
     """Write one frame and flush. Encoding fails before a byte is written (``FrameError``)."""
-    data = memoryview(encode_frame(message, max_bytes=_byte_limit(max_bytes)))
-    while data:
-        written = stream.write(data)
-        if written is None or written <= 0:
-            raise OSError("the stream took no bytes")
-        data = data[written:]
-    flush = getattr(stream, "flush", None)
-    if flush is not None:
-        flush()
+    data = memoryview(encode_frame(message, max_bytes=max_bytes))
+    try:
+        while data:
+            written = stream.write(data)
+            if type(written) is not int or not 0 < written <= len(data):
+                raise OSError("invalid stream write count")
+            data = data[written:]
+        flush = getattr(stream, "flush", None)
+        if flush is not None:
+            flush()
+    except (TypeError, ValueError) as exc:
+        # Once a write starts, retrying with an error frame could corrupt the stream.
+        raise OSError("stream write failed") from exc
 
 
 def frame_refusal(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> str | None:
@@ -261,23 +298,25 @@ def frame_refusal(message: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> str 
         encode_frame(message, max_bytes=max_bytes)
     except FrameError as exc:
         return str(exc)
-    except (ValueError, TypeError) as exc:
-        return f"frame_not_encodable:{type(exc).__name__}"
     return None
 
 
 def copyable_id(request: object) -> tuple[bool, Any]:
     """``(True, id)`` when the request carries an ``id`` that can be framed again, else ``(False, None)``."""
-    if not isinstance(request, dict) or "id" not in request:
+    if type(request) is not dict and type(request) is not RefusedFrame:
         return False, None
-    if frame_refusal({"id": request["id"]}) is not None:
+    try:
+        frame = encode_frame({"id": request["id"]})
+        return True, decode_body(frame[HEADER.size:])["id"]
+    except (KeyError, FrameError):
         return False, None
-    return True, request["id"]
 
 
 def ascii_text(text: str, limit: int = 200) -> str:
     """Text the relay writes into its own frames: ASCII, other characters escaped, at most ``limit`` long."""
-    return text.encode("ascii", "backslashreplace").decode("ascii")[:limit]
+    if type(limit) is not int or limit < 0:
+        raise ValueError("limit must be a non-negative whole number")
+    return text[:limit].encode("ascii", "backslashreplace").decode("ascii")[:limit]
 
 
 # The word an error's detail ends with when the relay left the request's id out so that its answer fits a frame.
@@ -296,14 +335,23 @@ def relay_error(code: str, *, delivered: bool | str, detail: str | None = None,
     ``fields`` adds named words to the error (the refused method and the right it needs), made ASCII and
     cut like the detail; they never replace ``code``, ``layer``, ``delivered`` or ``detail``.
     """
+    _byte_limit(max_bytes)
+    if type(code) is not str or not code or _lone_surrogate(code):
+        raise ValueError("a relay error needs a nonempty UTF-8 code")
     if not _is_delivered_value(delivered):
         raise ValueError(f"delivered must be one of {DELIVERED_VALUES!r}")
+    if detail is not None and type(detail) is not str:
+        raise ValueError("relay error detail must be a string")
+    if fields is not None and (type(fields) is not dict or any(
+            type(name) is not str or _lone_surrogate(name) or type(value) is not str
+            for name, value in fields.items())):
+        raise ValueError("relay error fields must map UTF-8 names to strings")
     error: dict[str, Any] = {"code": code, "layer": RELAY_LAYER, "delivered": delivered}
     if detail:
         error["detail"] = ascii_text(detail)
     for name, value in (fields or {}).items():
         if name not in ("code", "layer", "delivered", "detail"):
-            error[name] = ascii_text(str(value), 64)
+            error[name] = ascii_text(value, 64)
     reply: Message = {"ok": False, "error": error}
     has_id, value = copyable_id(request)
     if has_id:
@@ -321,6 +369,8 @@ def without_id(reply: Message) -> Message:
     """
     error = dict(reply["error"])
     detail = error.get("detail")
+    if type(detail) is not str:
+        detail = None
     error["detail"] = f"{detail};{ID_LEFT_OUT}" if detail else ID_LEFT_OUT
     shorter = {key: value for key, value in reply.items() if key != "id"}
     shorter["error"] = error
@@ -351,12 +401,12 @@ def fitted(reply: Message, *, max_bytes: int = MAX_FRAME_BYTES) -> Message | Non
 
 def relay_error_of(reply: Message) -> dict[str, Any] | None:
     """The relay's own error in ``reply``, or ``None`` when the reply is not one."""
-    if not isinstance(reply, dict) or reply.get("ok") is not False:
+    if type(reply) is not dict or reply.get("ok") is not False:
         return None
     error = reply.get("error")
-    if not isinstance(error, dict) or error.get("layer") != RELAY_LAYER:
+    if type(error) is not dict or type(error.get("layer")) is not str or error.get("layer") != RELAY_LAYER:
         return None
-    if not isinstance(error.get("code"), str) or not error["code"]:
+    if type(error.get("code")) is not str or not error["code"]:
         return None
     return error if _is_delivered_value(error.get("delivered")) else None
 

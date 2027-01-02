@@ -81,6 +81,7 @@ the daemon's own admission (lane CONTROL's scopes), not for this file.
 from __future__ import annotations
 
 import argparse
+import copy
 import ipaddress
 import json
 import os
@@ -97,14 +98,14 @@ from recursion_core.control.client import DEFAULT_TIMEOUT_S, socket_path as defa
 from recursion_core.control_transport.errors import (FrameError, InsecureSocketPath, PeerNotAdmitted,
                                                      PlatformNotSupported, RemoteBindRefused, TransportBusy,
                                                      TransportRefused)
-from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, encode_frame
+from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body
 from recursion_core.control_transport.unix import UnixControlClient, refuse_remote_bind, require_unix_transport
 from recursion_core.hostos import RuntimeDirRefused
 from recursion_core.shown_address import shown_address
 
 from recursion_core.remote.codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER,
                                          RELAY_OP_PREFIX, RELAY_VERSION, UNAVAILABLE, Message, RefusedFrame,
-                                         ascii_text, copyable_id, daemon_reply, fitted, frame_refusal, read_message,
+                                         ascii_text, copyable_id, daemon_reply, encode_frame, fitted, read_message,
                                          relay_error, relay_error_of, write_message)
 from recursion_core.remote.codec import HELLO_MAX_FRAME_BYTES
 from recursion_core.remote.pairing import DANGEROUS_ACTIONS, DEVICE_SCOPES, PairingRefused, device_scopes, read_clock
@@ -166,6 +167,8 @@ def check_socket_directory(directory: str, *, uid: int | None = None) -> None:
 
     ``FileNotFoundError`` when it does not exist. It is checked, never created or repaired.
     """
+    if uid is not None and (type(uid) is not int or uid < 0):
+        raise InsecureSocketPath("uid must be a non-negative integer")
     info = os.lstat(directory)  # lstat: a symlink is not a directory here, wherever it points
     if not stat.S_ISDIR(info.st_mode):
         raise InsecureSocketPath(f"{directory} is not a real directory")
@@ -188,7 +191,10 @@ def check_key_label(label: object) -> str | None:
 
 def _client_address(environ: Mapping[str, str]) -> str | None:
     """The client address sshd reports in ``SSH_CONNECTION`` (client ip, client port, server ip, server port)."""
-    fields = environ.get("SSH_CONNECTION", "").split()
+    connection = environ.get("SSH_CONNECTION")
+    if type(connection) is not str:
+        return None
+    fields = connection.split()
     if len(fields) != 4:
         return None
     try:
@@ -338,6 +344,8 @@ class Relay:
         self._stepup_verifier, self._stepup_check = stepup_verifier, stepup_check
         self._receipt: StepUpReceipt | None = None  # the session's last step-up; its verifier lets it be spent once
         self.directory = os.path.dirname(self.socket_path)
+        if uid is not None and (type(uid) is not int or uid < 0):
+            raise ValueError("uid must be a non-negative integer")
         self._uid = os.geteuid() if uid is None else uid
         try:
             check_socket_directory(self.directory, uid=self._uid)
@@ -421,7 +429,7 @@ class Relay:
                 return key_window.take(self._clock, cap, self.window_s)
             forwarded = self._forwarded_stops if stop else self._forwarded
             now = window_time(self._clock)
-            while forwarded and forwarded[0] <= now - self.window_s:
+            while forwarded and now - forwarded[0] >= self.window_s:
                 forwarded.popleft()
             if len(forwarded) >= cap:
                 return len(forwarded)
@@ -455,11 +463,15 @@ class Relay:
         """The answer, and what is known of the request's delivery, in the words ``delivered`` takes:
         ``True`` only when a reply of the daemon was read for it, ``"unknown"`` when it may have reached the
         daemon and no reply was read, ``False`` when nothing was sent."""
-        if not isinstance(request, dict):
+        if type(request) is dict:
+            request = request.copy()
+            if any(type(key) is not str for key in request):
+                return relay_error("bad_frame", delivered=False, detail="frame_not_json"), False
+        elif type(request) is not RefusedFrame:
             return relay_error("bad_frame", delivered=False, detail="frame_not_object"), False
         try:
             op = request.get("op")
-            if isinstance(op, str) and op.startswith(RELAY_OP_PREFIX):
+            if type(op) is str and op.startswith(RELAY_OP_PREFIX):
                 if op == HELLO_OP:
                     return self.hello(request), False
                 if op == STEPUP_OP and self._stepup_verifier is not None:
@@ -530,15 +542,17 @@ class Relay:
         return self._refuse_step_up(request, detail, method=name, needs=right, **asked)
 
     def _forward(self, request: Message) -> tuple[Message, bool | str]:
-        refusal = frame_refusal(request, max_bytes=self._max_frame_bytes)
-        if refusal is None and self._max_frame_bytes > MAX_FRAME_BYTES and frame_refusal(request) is not None:
-            # Over the socket's own frame (a protocol figure): the socket client would refuse it before
-            # writing a byte, so it is not delivered, and is said so here rather than "unknown" after a connect.
-            refusal = SOCKET_FRAME_TOO_LARGE
-        if refusal is not None:
-            if refusal == "frame_too_large":
+        try:
+            frame = encode_frame(request, max_bytes=self._max_frame_bytes)
+            if len(frame) - HEADER.size > MAX_FRAME_BYTES:
+                raise FrameError(SOCKET_FRAME_TOO_LARGE)
+            # Forward exactly what passed the checks, even if the caller mutates nested params
+            # while this request waits for a window lock or a connection.
+            request = decode_body(frame[HEADER.size:])
+        except FrameError as exc:
+            if str(exc) == "frame_too_large":
                 self._note({"refused": "bad_frame", "cap": "max_frame_bytes", "value": self.max_frame_bytes})
-            return relay_error("bad_frame", delivered=False, detail=refusal, request=request), False
+            return relay_error("bad_frame", delivered=False, detail=str(exc), request=request), False
         stop = is_stop_frame(request)
         cap_name, cap = ("max_stop_frames", self.max_stop_frames) if stop else ("max_frames", self.max_frames)
         try:
@@ -563,16 +577,16 @@ class Relay:
         try:
             reply = client.request(request)
         except TransportBusy:
-            return dict(BUSY_MESSAGE), False  # exactly the socket's frame: "not delivered, busy"
+            return copy.deepcopy(BUSY_MESSAGE), False  # exactly the socket's frame: "not delivered, busy"
         except PeerNotAdmitted:
-            return dict(NOT_ADMITTED_MESSAGE), False
+            return copy.deepcopy(NOT_ADMITTED_MESSAGE), False
         except (OSError, TransportRefused) as exc:
             # The frame may have been written and acted on: never report it as not delivered.
             return relay_error(UNAVAILABLE, delivered="unknown", detail=f"request:{type(exc).__name__}",
                                request=request), "unknown"
         finally:
             _close_quietly(client)
-        if not isinstance(reply, dict):
+        if type(reply) is not dict:
             return relay_error(UNAVAILABLE, delivered="unknown", detail="request:invalid_reply",
                                request=request), "unknown"
         return daemon_reply(reply), True
@@ -615,7 +629,7 @@ class Relay:
         """
         if relay_error_of(reply) is not None:
             return reply
-        code = "response_too_large" if isinstance(exc, FrameError) else "response_not_encodable"
+        code = "response_too_large" if str(exc) == "frame_too_large" else "response_not_encodable"
         return relay_error(code, delivered=delivered, request=request)
 
     def _write_quietly(self, stdout: BinaryIO, message: Message) -> bool:
@@ -701,6 +715,8 @@ def main(
     environ = dict(os.environ if environ is None else environ)
     err = sys.stderr if stderr is None else stderr
     try:
+        if type(argv) is not list or any(type(arg) is not str or "\0" in arg for arg in argv):
+            raise _Usage("expected a list of arguments")
         args = _parser().parse_args(argv)
         max_frames = _count_option(args.max_frames, "--max-frames", RELAY_MAX_FRAMES)
         max_frame_bytes = _count_option(args.max_frame_bytes, "--max-frame-bytes", RELAY_MAX_FRAME_BYTES)
@@ -711,7 +727,7 @@ def main(
         print(f"recursion relay: usage error: {exc}", file=err)
         return EXIT_REFUSED
     original = environ.get("SSH_ORIGINAL_COMMAND")
-    if original is not None and original.strip() != RELAY_COMMAND:
+    if original is not None and (type(original) is not str or original.strip() != RELAY_COMMAND):
         print("recursion relay: refused: this key runs only the relay", file=err)
         return EXIT_REFUSED
     try:

@@ -413,6 +413,10 @@ def fit_row(row: str, width: int) -> str:
 
     if width <= 0:
         return ""
+    if type(row) is str and type(width) is int and row.isascii():
+        if len(row) <= width:
+            return row
+        return row[:width - 1] + "\u2026"
     if sum(map(cell_width, row)) <= width:
         return row
     used = 0
@@ -427,4 +431,6 @@ def fit_indent(row: str, width: int) -> str:
     """A wrapped row without its two-space indent when the indent pushes it past ``width`` cells (a wide
     character at width 3), so the text is shown and not clipped."""
 
+    if type(row) is str and type(width) is int and row.isascii():
+        return row[2:] if row.startswith("  ") and len(row) > width else row
     return row[2:] if row.startswith("  ") and sum(map(cell_width, row)) > width else row

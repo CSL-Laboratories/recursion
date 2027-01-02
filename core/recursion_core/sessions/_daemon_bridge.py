@@ -36,8 +36,9 @@ _MAX_EARLY_RESULTS = 256
 _MAX_TRACKED_RUNS = 4096
 _MAX_TRACKED_SESSIONS = 2048
 _MAX_PRUNED_IDS = 16384  # forgotten runs still known by id, a few MB; older ones are known by _pruned_filters only
-# 256 KiB per Bloom filter and 2 MiB in all. A run adds two tokens, so the last 525,000 to 600,000 runs are known.
-_PRUNED_FILTER_BITS, _PRUNED_FILTER_SLICE_CAP, _PRUNED_FILTER_MAX_SLICES = 1 << 21, 150_000, 8
+# 256 KiB per Bloom filter and 2 MiB in all. A run adds two tokens, so the last 175,000 to 200,000 runs are known.
+_PRUNED_FILTER_BITS, _PRUNED_FILTER_SLICE_CAP, _PRUNED_FILTER_MAX_SLICES = 1 << 21, 50_000, 8
+_PRUNED_FILTER_SHIFT = _PRUNED_FILTER_BITS.bit_length() - 1
 
 
 def _raw_run_state(run: Mapping[str, Any]) -> str:
@@ -140,7 +141,7 @@ class DaemonSessionsBridge:
         self._run_starts: dict[str, float] = {}  # run_id -> started_at, where known
         self._pruned: dict[str, float | None] = {}  # run_id -> started_at (None: unknown) of the runs pruned last
         self._pruned_filters: list[bytearray] = []  # oldest first: the pruned runs not in _pruned any more
-        self._pruned_filter_inserts, self._bloom_key = 0, os.urandom(16)
+        self._pruned_filter_inserts, self._pruned_has_undated, self._bloom_key = 0, False, os.urandom(16)
         self._attached = False
 
     def attach(self) -> None:
@@ -307,8 +308,7 @@ class DaemonSessionsBridge:
     def _abort_turn_run(self, session_id: str, run_id: str) -> None:
         confirmed = False
         try:
-            ans = self._call_run_stop(run_id)
-            code = ans.get("code") if isinstance(ans, Mapping) else None
+            code = self._call_run_stop(run_id).get("code")
             confirmed = code in ("stopped", "ended", "run_unknown")
             with self._lock:
                 self._set_state_locked(run_id, "stopped" if code == "stopped" else "ended" if confirmed else "stop_pending")
@@ -470,8 +470,7 @@ class DaemonSessionsBridge:
         for rid, (owner, seen_gen, start) in runs.items():
             if owner is not None:
                 kept = (store.get_subagent if owner[0] == "subagent" else store.get_session)(owner[1]) is not None
-                aborted = owner[0] == "aborted_turn" and tracked > _MAX_TRACKED_RUNS
-                if kept and not aborted:
+                if kept and not (owner[0] == "aborted_turn" and tracked > _MAX_TRACKED_RUNS):
                     continue
                 if start is None:  # its start was never confirmed, or named no time
                     start = _started_at(self._try_read_run(rid) or {})
@@ -491,14 +490,15 @@ class DaemonSessionsBridge:
                 for table in (self._managed_runs, self._run_states, self._run_gen, self._run_starts):
                     table.pop(rid, None)
                 if owner is not None:  # with none, no session was made of it yet, and one still can be
+                    self._pruned.pop(rid, None)  # an id pruned before goes last again
                     self._pruned[rid] = start
             self._trim_pruned_locked()
             # An eighth of growth before the next try, so tables full of kept runs are not scanned on every update.
             self._prune_marks = len(self._run_states) * 9 // 8, len(self._session_runs) * 9 // 8
 
     def _bloom_bits(self, token: bytes) -> tuple[int, ...]:
-        value = int.from_bytes(hashlib.blake2b(token, digest_size=16, key=self._bloom_key).digest(), "little")
-        return tuple((value >> (21 * i)) & (_PRUNED_FILTER_BITS - 1) for i in range(6))
+        value = int.from_bytes(hashlib.blake2b(token, digest_size=32, key=self._bloom_key).digest(), "little")
+        return tuple((value >> (_PRUNED_FILTER_SHIFT * i)) & (_PRUNED_FILTER_BITS - 1) for i in range(12))
 
     def _bloom_add_locked(self, token: bytes) -> None:
         if not self._pruned_filters or self._pruned_filter_inserts >= _PRUNED_FILTER_SLICE_CAP:
@@ -514,8 +514,11 @@ class DaemonSessionsBridge:
 
     def _trim_pruned_locked(self) -> None:
         """Past the cap, move the runs pruned first to the filters: as id and start (*: unknown), and as id alone (?)."""
+        if len(self._pruned) <= _MAX_PRUNED_IDS:
+            return
         for rid in list(self._pruned)[:-_MAX_PRUNED_IDS]:
             start = self._pruned.pop(rid)
+            self._pruned_has_undated = self._pruned_has_undated or start is None
             for mark in ("?", "*" if start is None else repr(start + 0.0)):  # + 0.0 makes -0.0 the 0.0 it equals
                 self._bloom_add_locked(f"{rid}\0{mark}".encode("utf-8", "surrogatepass"))
 
@@ -523,9 +526,9 @@ class DaemonSessionsBridge:
         """Whether a record is of a pruned run. Another start time under the same id is a later launch."""
         if run_id in self._pruned:
             return start is None or self._pruned[run_id] in (None, start)
-        if not self._pruned_filters:
+        if not self._pruned_filters or state == "running":  # a filter can be wrong, and must not hide a live run
             return False
-        marks = ("?",) if start is None else (repr(start + 0.0), "*")
+        marks = ("?",) if start is None else (repr(start + 0.0), "*") if self._pruned_has_undated else (repr(start + 0.0),)
         return any(self._bloom_has_locked(f"{run_id}\0{mark}".encode("utf-8", "surrogatepass")) for mark in marks)
 
     def _sync_batch(self, records: list[Any]) -> None:
@@ -599,14 +602,12 @@ class DaemonSessionsBridge:
         run = answer.get("run")
         if isinstance(run, Mapping):
             self.sync_run_record(run, initial_prompt=prompt, allow_reset=allow_reset, live=method == "run.start")
-        runs = answer.get("runs")
-        if isinstance(runs, list):
-            self._sync_batch(runs)
+        if isinstance(answer.get("runs"), list):
+            self._sync_batch(answer["runs"])
         if method == "run.stop":
             run_id = answer.get("run_id") or (params.get("run_id") if isinstance(params, Mapping) else None)
-            code = answer.get("code")
-            if type(run_id) is str and run_id and code in ("stopped", "ended", "pending"):
-                self._apply_stop_code(run_id, code)
+            if type(run_id) is str and run_id and answer.get("code") in ("stopped", "ended", "pending"):
+                self._apply_stop_code(run_id, answer["code"])
 
     def _normalize_result_payload(self, payload: Any) -> Any:
         if not isinstance(payload, Mapping):
@@ -755,12 +756,11 @@ class DaemonSessionsBridge:
                 states.add(st)
         if not states:
             return
-        has_active_run = not _ACTIVE_DAEMON_STATES.isdisjoint(states)
         has_stop_pending, has_stopped = "stop_pending" in states, "stopped" in states
         has_active_subs = bool(self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True))
         if has_stop_pending:
             desired = "stopping"
-        elif has_active_run:
+        elif not _ACTIVE_DAEMON_STATES.isdisjoint(states):
             desired = "stopping" if ses.status == "stopping" else "active"
         elif has_active_subs:
             desired = "stopping" if (has_stopped or ses.status == "stopping") else "active"

@@ -348,6 +348,97 @@ class NewRunTests(unittest.TestCase):
         self.assertEqual({len(part) for part in self.bridge._pruned_filters}, {256 * 1024})
         self.assertNotEqual(self.bridge._bloom_bits(b"run"), _bridge()[0]._bloom_bits(b"run"))  # keyed per bridge
 
+    def probes(self, run_id, state, at):
+        """The bridge's answer on whether the record is of a pruned run, and the filter lookups it took."""
+        with mock.patch.object(self.bridge, "_bloom_has_locked", wraps=self.bridge._bloom_has_locked) as lookup:
+            return self.bridge._is_pruned_locked(run_id, state, at), lookup.call_count
+
+    def test_full_filters_drop_no_new_run(self):
+        self.bridge._bloom_key = bytes(16)  # the same filters on every run of this test
+        slices, cap = bridge_mod._PRUNED_FILTER_MAX_SLICES, bridge_mod._PRUNED_FILTER_SLICE_CAP
+        for number in range(slices * cap):
+            self.bridge._bloom_add_locked(b"spilled-%d" % number)
+        self.assertEqual((len(self.bridge._pruned_filters), self.bridge._pruned_filter_inserts), (slices, cap))
+        self.assertTrue(self.bridge._bloom_has_locked(b"spilled-0"))  # the oldest slice is still there
+        for has_undated in (False, True):
+            self.bridge._pruned_has_undated = has_undated
+            for state in ("ended", "running"):
+                dropped = sum(self.bridge._is_pruned_locked(f"new-{number}", state, 1000.0 + number) for number in range(5000))
+                self.assertEqual(dropped, 0, f"{dropped} of 5000 new {state} runs dropped, has_undated={has_undated}")
+
+    def test_the_filter_parameters_keep_wrong_matches_below_one_in_a_million(self):
+        bits, cap = bridge_mod._PRUNED_FILTER_BITS, bridge_mod._PRUNED_FILTER_SLICE_CAP
+        rows = [self.bridge._bloom_bits(b"run-%d" % number) for number in range(200)]
+        self.assertEqual((cap, {len(row) for row in rows}), (50_000, {12}))
+        self.assertTrue(all(0 <= bit < bits for row in rows for bit in row))
+        for column in zip(*rows):  # every position has hash bits of its own, over the whole slice
+            self.assertGreater(len(set(column)), 190)
+            self.assertGreater(max(column), bits // 2)
+        self.assertEqual(1 << bridge_mod._PRUNED_FILTER_SHIFT, bits)
+        self.assertLessEqual(bits // 8 * bridge_mod._PRUNED_FILTER_MAX_SLICES, 2 * 1024 * 1024)
+        wrong = (1 - math.exp(-12 * cap / bits)) ** 12
+        self.assertLess(2 * bridge_mod._PRUNED_FILTER_MAX_SLICES * wrong, 1e-6)
+
+    def test_a_running_run_is_never_dropped_by_the_filters(self):
+        everything = b"\xff" * (bridge_mod._PRUNED_FILTER_BITS // 8)
+        self.bridge._pruned_filters = [bytearray(everything) for _ in range(bridge_mod._PRUNED_FILTER_MAX_SLICES)]
+        for at in (5.0, None):
+            self.assertEqual(self.probes("new-run", "running", at), (False, 0))
+            for state in ("ended", "starting", "stop_pending"):  # each can be the record of a pruned run
+                self.assertEqual(self.probes("new-run", state, at), (True, 1), (state, at))
+        self.assertEqual(sum(self.bridge._is_pruned_locked(f"new-{number}", "running", 5.0) for number in range(5000)), 0)
+        for number in range(20):
+            self.registry.row(f"live-{number}", float(number), "running")
+        self.bridge.refresh_from_registry()
+        self.assertEqual({(rec.session_id, rec.status) for rec in self.store.list_sessions()[0]},
+                         {(f"live-{number}", "active") for number in range(20)})
+        self.bridge._pruned["run-kept"] = 5.0  # an id still kept is known for certain, so its state says nothing
+        self.assertTrue(self.bridge._is_pruned_locked("run-kept", "running", 5.0))
+
+    def test_undated_runs_are_looked_up_only_after_one_was_spilled(self):
+        self.spill(("run-dated", 5.0))
+        self.assertEqual(self.probes("new-run", "ended", 7.0), (False, 1))
+        self.assertEqual(self.probes("run-dated", "ended", 5.0), (True, 1))
+        self.assertFalse(self.bridge._pruned_has_undated)
+        self.bridge.sync_run_record(self.registry.row("run-undated", None))
+        self.assertEqual(self.finish(100, lambda number: 2000.0 + number, "last"), [])
+        self.assertNotIn("run-undated", self.bridge._pruned)
+        self.assertTrue(self.bridge._pruned_has_undated)
+        self.assertEqual(self.probes("new-run", "ended", 7.0), (False, 2))
+        for at in (None, 5.0):
+            self.assertFalse(self.made("run-undated", at), at)
+
+    def test_an_id_pruned_again_is_spilled_after_the_ids_pruned_before_it(self):
+        with _caps(16, 8, pruned=1000):
+            self.finish(60)
+            before = list(self.bridge._pruned)
+            again = before[0]
+            self.assertTrue(self.made(again, 5000.0))
+            self.finish(60, lambda number: 6000.0 + number, "more")
+            order = list(self.bridge._pruned)
+            self.assertEqual(self.bridge._pruned[again], 5000.0)
+        place = order.index(again)
+        self.assertEqual(order[:len(before) - 1], before[1:])
+        self.assertGreaterEqual(place, len(before) - 1)
+        with _caps(16, 8, pruned=len(order) - place):
+            self.bridge._trim_pruned_locked()
+        self.assertEqual(list(self.bridge._pruned), order[place:])
+
+    def test_a_trim_up_to_the_cap_does_not_go_through_the_ids(self):
+        class Ids(dict):
+            walks = 0
+
+            def __iter__(self):
+                self.walks += 1
+                return super().__iter__()
+
+        self.bridge._pruned = ids = Ids((f"run-{number}", float(number)) for number in range(16))
+        self.bridge._trim_pruned_locked()
+        self.assertEqual((ids.walks, len(ids), self.bridge._pruned_filters), (0, 16, []))
+        ids["run-16"] = 16.0
+        self.bridge._trim_pruned_locked()
+        self.assertEqual((ids.walks, len(ids), "run-0" in ids, len(self.bridge._pruned_filters)), (1, 16, False, 1))
+
     def test_a_live_start_and_a_session_the_store_has_are_never_dropped(self):
         self.finish(100)
         for code, state in (("start_failed", "start_failed"), ("start_unconfirmed", "ended"), ("started", "ended")):

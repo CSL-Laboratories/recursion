@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import heapq
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import stat
 import threading
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +30,10 @@ _SIGNOFF = b"csl.human-signoff.v1\x00"
 _TTL, _CAP = 300_000, 16_384
 _TOKEN = re.compile(r"[!-~]{1,256}")  # a digest, a key id or a group: nothing a reader cannot see, and bounded
 _PRINCIPAL = re.compile(r"(agent|human):[a-z0-9][a-z0-9._-]{0,63}")
+# Raw key bytes per algorithm, and the signature bytes of the two fixed-size ones (P-256 signs in DER).
+_KEY_BYTES = {"ed25519": (32,), "ml-dsa-65": (1952,), "p256": (33, 65)}
+_SIG_BYTES = {"ed25519": 64, "ml-dsa-65": 3309}
+_ASSERTION = {"authenticatorData", "clientDataJSON"}
 _TX_DEFERRED = threading.local()
 
 
@@ -48,6 +54,7 @@ class PrincipalRegistryError(RuntimeError):
 class PrincipalRecord:
     principal_id: str; principal_kind: str; key_alg: str; pubkey_b64u: str; key_id: str
     hardware_backed: bool = False; multisig_group: str | None = None
+    rp_id: str | None = None; expected_site: str | None = None  # the WebAuthn binding, whole or absent
 
 
 def _token(value) -> bool:
@@ -57,6 +64,34 @@ def _token(value) -> bool:
 def _kind(principal_id):
     match = type(principal_id) is str and _PRINCIPAL.fullmatch(principal_id)
     return match.group(1) if match else None
+
+
+def _raw_key(key_alg: str, pubkey_b64u) -> bytes:
+    """The key's raw bytes. A P-256 point comes back compressed, so its two encodings are one key."""
+    if type(pubkey_b64u) is not str or len(pubkey_b64u) > 2603: raise ValueError
+    raw = _decode(pubkey_b64u)
+    if len(raw) not in _KEY_BYTES[key_alg]: raise ValueError
+    if key_alg == "p256":
+        if raw[0] not in ((2, 3) if len(raw) == 33 else (4,)): raise ValueError
+        if len(raw) == 65: raw = bytes([2 + (raw[64] & 1)]) + raw[1:33]
+    return raw
+
+
+def _webauthn_signed(rec: PrincipalRecord, assertion, message: bytes, floor: int | None) -> tuple[bytes, int]:
+    """The bytes an authenticator signed for this message, and its counter, or ValueError."""
+    if rec.rp_id is None or not isinstance(assertion, Mapping) or set(assertion) != _ASSERTION: raise ValueError
+    encoded = assertion["authenticatorData"], assertion["clientDataJSON"]
+    if any(type(text) is not str or len(text) > 4096 for text in encoded): raise ValueError
+    auth, client_raw = map(_decode, encoded)
+    client = parse_strict_jcs(client_raw)
+    if (len(auth) < 37 or auth[:32] != hashlib.sha256(rec.rp_id.encode()).digest() or auth[32] & 0x05 != 0x05
+            or client.get("type") != "webauthn.get" or client.get("origin") != rec.expected_site
+            or client.get("crossOrigin", False) is not False
+            or client.get("challenge") != _encode(hashlib.sha256(message).digest())):
+        raise ValueError
+    count = int.from_bytes(auth[33:37], "big")
+    if floor and count <= floor: raise ValueError  # a cloned or rolled back authenticator
+    return auth + hashlib.sha256(client_raw).digest(), count
 
 
 class _CallbackAbort(Exception):
@@ -108,24 +143,27 @@ class PrincipalRegistry:
         return self._register("agent", principal_id, pubkey_b64u, key_alg, key_id_override)
 
     def register_human(self, principal_id: str, pubkey_b64u: str, *, key_alg: str = "ed25519", hardware_backed: bool = False,
-                       multisig_group: str | None = None, key_id_override: str | None = None) -> PrincipalRecord:
-        return self._register("human", principal_id, pubkey_b64u, key_alg, key_id_override, hardware_backed, multisig_group)
+                       multisig_group: str | None = None, key_id_override: str | None = None,
+                       rp_id: str | None = None, expected_site: str | None = None) -> PrincipalRecord:
+        return self._register("human", principal_id, pubkey_b64u, key_alg, key_id_override, hardware_backed, multisig_group,
+                              rp_id, expected_site)
 
     def _register(self, kind, principal_id, pubkey_b64u, key_alg, override,
-                  hardware_backed=False, multisig_group=None):
-        if (_kind(principal_id) != kind or type(key_alg) is not str or key_alg != "ed25519" or type(hardware_backed) is not bool
+                  hardware_backed=False, multisig_group=None, rp_id=None, expected_site=None):
+        if (_kind(principal_id) != kind or type(key_alg) is not str or key_alg not in _KEY_BYTES or type(hardware_backed) is not bool
                 or multisig_group is not None and not _token(multisig_group)
+                or (rp_id, expected_site) != (None, None) and not (_token(rp_id) and _token(expected_site))
                 or override is not None and not _token(override)):
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid principal or key metadata")
         try:
-            if type(pubkey_b64u) is not str or len(pubkey_b64u) != 43:
-                raise ValueError
-            raw = _decode(pubkey_b64u)
-            own = signing.key_id(raw.hex())
+            raw = _raw_key(key_alg, pubkey_b64u)
+            own = (signing.key_id(raw.hex()) if key_alg == "ed25519"
+                   else f"{key_alg}:{hashlib.sha256(raw).hexdigest()[:32]}")
             kid = own if override is None else override
         except (ValueError, EffectCardError, Refused):
             self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "invalid public key")
-        record = PrincipalRecord(principal_id, kind, key_alg, pubkey_b64u, kid, hardware_backed, multisig_group)
+        record = PrincipalRecord(principal_id, kind, key_alg, pubkey_b64u, kid, hardware_backed, multisig_group, rp_id, expected_site)
+        point = _encode(raw)
         store = self._agent_keys if kind == "agent" else self._human_keys
         with self._lock:
             # Index the bytes separately so an overridden key id cannot hide a shared key, and the key's own id
@@ -133,10 +171,10 @@ class PrincipalRegistry:
             if (self._key_ids.get(kid, principal_id) == principal_id
                     and self._key_ids.get(own, principal_id) == principal_id
                     and (principal_id in store or len(store) < _CAP)
-                    and self._pubkeys.get(pubkey_b64u, principal_id) == principal_id
+                    and self._pubkeys.get(point, principal_id) == principal_id
                     and store.get(principal_id, record) == record):
                 store[principal_id] = record
-                self._key_ids[kid] = self._key_ids[own] = self._pubkeys[pubkey_b64u] = principal_id
+                self._key_ids[kid] = self._key_ids[own] = self._pubkeys[point] = principal_id
                 return record
         self.refuse(E_PRINCIPAL_KEYSTORE_OVERLAP, "key or principal already pinned")
 
@@ -184,11 +222,16 @@ class PrincipalRegistry:
 
     @staticmethod
     def _valid_signature(record, sig_b64u, message, verifier):
-        if record is None or type(message) is not bytes or type(sig_b64u) is not str or len(sig_b64u) != 86:
+        if record is None or type(message) is not bytes or type(sig_b64u) is not str or len(sig_b64u) > 4412:
             return False
         try:
-            check = signing.verify if verifier is None else verifier
-            return check(_decode(record.pubkey_b64u).hex(), _decode(sig_b64u).hex(), message) is True
+            key, sig, alg = _decode(record.pubkey_b64u), _decode(sig_b64u), record.key_alg
+            if not (8 <= len(sig) <= 72 and sig[0] == 0x30 if alg == "p256" else len(sig) == _SIG_BYTES[alg]):
+                return False
+            if verifier is not None or alg == "ed25519":
+                return (signing.verify if verifier is None else verifier)(key.hex(), sig.hex(), message) is True
+            check = signing.p256_verifier() if alg == "p256" else signing.mldsa65_verifier()
+            return check(key, sig, message) is True
         except Exception:
             return False
 
@@ -400,11 +443,16 @@ class PrincipalRegistry:
 
     def verify_human_signoff(self, *, principal_id, card_digest, decision, sig_b64u=None, nonce=None,
                              user_presence_attested=False, message=None, issued_at_ms=None, ttl_ms=_TTL,
-                             params_digest=None, now_ms=None, verifier=None, before_commit=None) -> dict:
+                             params_digest=None, now_ms=None, verifier=None, before_commit=None,
+                             webauthn_assertion: Mapping[str, object] | None = None, min_sign_count: int | None = None) -> dict:
+        """Verify and spend one human sign-off. A hardware principal pinned with an rp_id must bring a WebAuthn
+        assertion over it: authenticatorData and clientDataJSON as unpadded base64url. The result then carries its
+        sign_count, the caller's next min_sign_count."""
         rec, now = self.get_human(principal_id), _now(now_ms)
         if (rec is None or user_presence_attested is not True or type(nonce) is not str
                 or not re.fullmatch(r"[!-~]{1,128}", nonce) or type(decision) is not str or decision not in ("approve", "deny")
                 or not _token(card_digest)
+                or min_sign_count is not None and (type(min_sign_count) is not int or min_sign_count < 0)
                 or params_digest is not None and not _token(params_digest)):
             self.refuse(E_CARD_AGENT_APPROVER, "invalid sign-off fields")
         try:
@@ -433,6 +481,10 @@ class PrincipalRegistry:
             key = json.dumps([principal_id, card_digest, nonce])
             with self._lock:
                 if key in self._consumed_signoffs: raise ValueError
+            sign_count = None
+            if webauthn_assertion is not None or rec.hardware_backed and rec.rp_id is not None:
+                message, sign_count = _webauthn_signed(rec, webauthn_assertion, message, min_sign_count)
+            elif min_sign_count: raise ValueError  # nothing here reports a counter
             if not self._valid_signature(rec, sig_b64u, message, verifier): raise ValueError
         except (ValueError, KeyError, TypeError, EffectCardError, OSError):
             self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")
@@ -440,4 +492,5 @@ class PrincipalRegistry:
         if not ok: self.refuse(E_CARD_AGENT_APPROVER, "invalid, expired or consumed sign-off")
         res = dict(principal_id=principal_id, card_digest=card_digest, decision=decision,
                    trailer=f"{HUMAN_TRAILER} {principal_id}", hardware_backed=rec.hardware_backed)
+        if sign_count is not None: res["sign_count"] = sign_count
         return res if before_commit is None else {**res, "outcome": outcome}
